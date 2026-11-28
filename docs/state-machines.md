@@ -675,8 +675,9 @@ Pure Live（`VOICE_PIPELINE=live`）过了这四道闸之后不直接合成：�
 `presence` 事件时**无条件**调 `dialog.onPresenceChanged(wearing)`（宠物关闭也生效），
 `onPresenceChanged(true)` 取消暂缓并立刻补播队首。`onClose()` 在 `dispose()` 之前调
 `drainUnsentAnnounces()`，把尚未出声的排队条目与 `opening_mic` 活动条（跳过 `shouldSkipAnnounce`）
-逐条回灌 `announceStore.push(speech, emotion, taskId)`，不触发 `onAnnounceDropped`；下次建连
-戴着后可补播。
+逐条回灌 `announceStore.push(speech, emotion, taskId, extra?)`，不触发 `onAnnounceDropped`。
+`extra` 同时保真 `verbatim`、`needsConfirm`、`query`（`verbatim !== true` 或空串不落键）；
+下次建连 `start()` 再经 `claim()` 把同一组字段原样还原进 `enqueueAnnounce`，戴着后可补播。
 
 **清空与失败是两个不同结局**：
 

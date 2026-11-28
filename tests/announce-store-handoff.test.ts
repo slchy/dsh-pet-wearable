@@ -22,6 +22,10 @@
  *    （`shouldSkipBackgroundReport` / `announce.settled`），离线补播不能丢。
  * 6. **旧 JSONL 向前兼容**：没有 `id` / `taskId` 的老行仍能读，`emotion` 保留；
  *    `id` 由内容/位置稳定派生，重启不漂。
+ * 7. **可选语义字段保真**：`push(text, emotion?, taskId?, extra?)` 第 4 参
+ *    `extra?: AnnounceExtra` 可带 `verbatim?` / `needsConfirm?` / `query?`，条目在
+ *    第 0 条的模型上追加这三个可选字段。1/2/3 参旧调用不变；`verbatim` 只在 `true`
+ *    时落盘，`needsConfirm` / `query` 只收非空字符串，回灌与补播原样还原。
  *
  * 故障注入只替换测试进程里的 `node:fs` 写入函数，路径全部在临时目录；
  * 不读写真实 `~/.voice-agent/announce.jsonl`。

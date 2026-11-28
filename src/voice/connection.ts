@@ -714,6 +714,11 @@ export class VoiceConnection {
             speech: item.text,
             ...(item.emotion === undefined ? {} : { emotion: item.emotion }),
             ...(item.taskId === undefined ? {} : { taskId: item.taskId }),
+            // 逐字 / 确认追问 / 原问题都是补播语义的一部分：漏一个，
+            // 离线攒下的精确播报就会被对话态 Omni 自由转述。
+            ...(item.verbatim === true ? { verbatim: true } : {}),
+            ...(item.needsConfirm === undefined ? {} : { needsConfirm: item.needsConfirm }),
+            ...(item.query === undefined ? {} : { query: item.query }),
           });
           committed.push(item.id);
         } catch (error) {
@@ -915,9 +920,15 @@ export class VoiceConnection {
     this.app?.close();
     // 断连时把尚未出声的播报回灌离线队列（下一条连接戴着后再补播）。
     // 必须在 `app.dispose()` / `dialog.dispose()` 之前取：之后队列已作废。
-    // `push` 保留 emotion 与 taskId，补播时语气和任务关联都不丢。
+    // `push` 保留 emotion / taskId / verbatim / needsConfirm / query，补播时
+    // 语气、任务关联与逐字语义都不丢。
     for (const item of this.dialog.drainUnsentAnnounces()) {
-      this.options.announceStore?.push(item.speech, item.emotion, item.taskId);
+      const extra = {
+        ...(item.verbatim === true ? { verbatim: true } : {}),
+        ...(item.needsConfirm === undefined ? {} : { needsConfirm: item.needsConfirm }),
+        ...(item.query === undefined ? {} : { query: item.query }),
+      };
+      this.options.announceStore?.push(item.speech, item.emotion, item.taskId, extra);
     }
     this.app?.dispose();
     this.omni?.stop();

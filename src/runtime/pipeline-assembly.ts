@@ -4,7 +4,7 @@
  * 热路径上那几行 `envNum` / `env['FAST_LANE_*']` 的字面量是
  * `scripts/time-knobs.py` 的扫描点，保持单行，不要改写成别的读法。
  */
-import type { AnnounceStore } from '../announce-store.ts';
+import type { AnnounceExtra, AnnounceStore } from '../announce-store.ts';
 import type { EngineEvent, FastVoiceEngine } from '../engine-contract.ts';
 import { trackActivity, type ActivityState } from '../keepalive.ts';
 import {
@@ -129,8 +129,13 @@ function armLiveOfflineAnnounce(
   store: AnnounceStore | null,
   log: (line: string) => void,
 ): LiveOrchestrator {
-  const persist = (speech: string, emotion?: string, taskId?: string): void => {
-    const pending = store?.push(speech, emotion, taskId) ?? 0;
+  const persist = (
+    speech: string,
+    emotion?: string,
+    taskId?: string,
+    extra?: AnnounceExtra,
+  ): void => {
+    const pending = store?.push(speech, emotion, taskId, extra) ?? 0;
     log(`  后台    没有连接，存入待补播（积压 ${pending} 条）`);
   };
   const fallbackAnnouncer = (speech: string, emotion?: string): void => {
@@ -138,7 +143,13 @@ function armLiveOfflineAnnounce(
   };
   const fallbackReport = (report: BackgroundTaskReport): void => {
     // verbatim 是精确播报的唯一来源；taskId 要一路带到补播，Live 结算才认领得回来。
-    persist(report.verbatim ?? report.summary, report.emotion, report.taskId);
+    // needsConfirm / query 同样属于这条汇报的语义，漏传会让补播少一次确认追问、
+    // 也认不回原始提问。
+    persist(report.verbatim ?? report.summary, report.emotion, report.taskId, {
+      verbatim: report.verbatim !== undefined,
+      needsConfirm: report.needsConfirm,
+      query: report.query,
+    });
   };
   orch.setAnnouncer(fallbackAnnouncer);
   orch.setTaskReporter(fallbackReport);

@@ -48,6 +48,13 @@ export interface AnnounceStoreOptions {
  */
 export const DEFAULT_ANNOUNCE_MAX = 20;
 
+/** 可选的播报语义附加字段（逐字朗读、确认追问、原问题上下文）。 */
+export interface AnnounceExtra {
+  readonly verbatim?: boolean;
+  readonly needsConfirm?: string;
+  readonly query?: string;
+}
+
 /** 一条待补播。`id` 供交接成功后精确 `commit`，跨重启稳定。 */
 export interface AnnounceEntry {
   readonly id: string;
@@ -57,6 +64,12 @@ export interface AnnounceEntry {
   readonly emotion?: string;
   /** 后台任务标识；同一 taskId 重放不会变成两条 */
   readonly taskId?: string;
+  /** 是否必须逐字朗读（非 Live 路径绕过 speakAnnounce、Live 路径打标） */
+  readonly verbatim?: boolean;
+  /** 播报完成后需追问用户确认的话术 */
+  readonly needsConfirm?: string;
+  /** 触发该后台任务的原始提问，供 Live 提示词与结算关联 */
+  readonly query?: string;
 }
 
 /** `drain()` 的旧返回形状：它保留"取走"语义，只给旧调用方/测试用。 */
@@ -145,7 +158,7 @@ export class AnnounceStore {
    * 队列」覆盖旧文件。
    * 不能把没写上的条目算进返回值，否则调用方会以为积压里有一条其实不在的汇报。
    */
-  push(text: string, emotion?: string, taskId?: string): number {
+  push(text: string, emotion?: string, taskId?: string, extra?: AnnounceExtra): number {
     const next = this.read();
     if (next === null) {
       return 0;
@@ -161,12 +174,20 @@ export class AnnounceStore {
       id = `ann-${Date.now().toString(36)}-${(nextEntrySeq++).toString(36)}`;
     } while (taken.has(id));
     const mood = optionalText(emotion);
+    // 只有显式 `true` 才算逐字；`false` / `undefined` 一律不写键，旧行与
+    // 旧调用方的 JSONL 形状保持不变。空串同理：`optionalText` 把它归一成「没有」。
+    const verbatim = extra?.verbatim === true;
+    const needsConfirm = optionalText(extra?.needsConfirm);
+    const query = optionalText(extra?.query);
     const entry: Entry = {
       id,
       t: Date.now(),
       text,
       ...(mood === undefined ? {} : { emotion: mood }),
       ...(task === undefined ? {} : { taskId: task }),
+      ...(verbatim ? { verbatim: true } : {}),
+      ...(needsConfirm === undefined ? {} : { needsConfirm }),
+      ...(query === undefined ? {} : { query }),
     };
     next.push(entry);
     while (next.length > this.maxItems) {
@@ -290,6 +311,9 @@ export class AnnounceStore {
             readonly speech?: unknown;
             readonly emotion?: unknown;
             readonly taskId?: unknown;
+            readonly verbatim?: unknown;
+            readonly needsConfirm?: unknown;
+            readonly query?: unknown;
           };
           const text = typeof raw.text === 'string' && raw.text !== ''
             ? raw.text
@@ -299,14 +323,23 @@ export class AnnounceStore {
           }
           const emotion = optionalText(raw.emotion);
           const taskId = optionalText(raw.taskId);
+          // 旧行没有这些键（或带着假值）：读出来统一是「没有」，不凭空造字段。
+          const verbatim = raw.verbatim === true;
+          const needsConfirm = optionalText(raw.needsConfirm);
+          const query = optionalText(raw.query);
           const base = {
             t: typeof raw.t === 'number' ? raw.t : 0,
             text,
             ...(emotion === undefined ? {} : { emotion }),
             ...(taskId === undefined ? {} : { taskId }),
+            ...(verbatim ? { verbatim: true } : {}),
+            ...(needsConfirm === undefined ? {} : { needsConfirm }),
+            ...(query === undefined ? {} : { query }),
           };
           // 旧行没有 id：按「位置 + 内容」稳定派生。任何一次 push/commit 重写
           // 都会把这个 id 落盘，之后即使前面的条目被删掉也不会漂。
+          // 哈希只吃 `[t, text, emotion, taskId]` 四元组（见 `derivedId`），
+          // 新增字段不参与 —— 否则旧文件里的无 id 行跨重启会换 id。
           const id = optionalText(raw.id) ?? derivedId(out.length, base);
           out.push({ id, ...base });
         } catch {

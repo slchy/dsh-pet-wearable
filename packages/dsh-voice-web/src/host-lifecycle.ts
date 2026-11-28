@@ -251,6 +251,9 @@ export function mountHostPlugin(
       workDir,
       sessionId: effectiveSessionId,
       log: report,
+      // 仅为预启动 UI 会话列表占位：`boot-voice-stack.ts` 启动语音栈时会先 dispose 本实例，
+      // 再换成持有唯一 `AnnounceStore` 的实例。此处传 `null` 是刻意为之 —— 两个实例同时
+      // 持同一 JSONL 文件会形成双写竞态。
       announceStore: null,
     })
     return state.inProcessAgent
