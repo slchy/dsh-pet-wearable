@@ -73,9 +73,9 @@
 
 | 参数 | 默认 | 时钟 | 持有者 | 被谁遮住 | 上限 |
 |:---|:---:|:---|:---|:---|:---|
-| `TAIL_TTL_MS` | 120000 | wall | `src/app/dialog.ts:44` | 无关首声（不在停嘴→出声路径上） | — |
-| `ANNOUNCE_QUIET_MS` | 800 | wall | `src/app/dialog.ts:53` | 无关首声（不在停嘴→出声路径上） | — |
-| `PRESENCE_GRACE_MS` | 500 | wall | `src/app/dialog.ts:59` | 无关首声（不在停嘴→出声路径上） | — |
+| `ANNOUNCE_QUIET_MS` | 800 | wall | `src/app/announce-scheduler.ts:26` | 无关首声（不在停嘴→出声路径上） | — |
+| `PRESENCE_GRACE_MS` | 500 | wall | `src/app/announce-scheduler.ts:32` | 无关首声（不在停嘴→出声路径上） | — |
+| `TAIL_TTL_MS` | 120000 | wall | `src/app/dialog.ts:50` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_SEMANTIC_BUDGET_MS` | 300 | wall | `src/assembler/semantic-gate.ts:70` | 模块兜底默认（生产由 `SEMANTIC_END_TAG_BUDGET_MS` 覆写；仅直接调 `UtteranceAssembler` 未传 `semanticBudgetMs` 时生效） | — |
 | `CLOCK_MISMATCH_MS` | 1e9 | —（判据） | `src/barge-voicing.ts:52` | 无（纯判据：只用来发现两把时钟接错，不放慢任何东西） | — |
 | `STALL_PROBE_MS` | 600 | wall | `src/cosyvoice.ts:252` | 无（纯诊断看门狗：正常轮首块 ~350 ms 就拆掉，不产生任何等待） | — |

@@ -78,7 +78,7 @@ main.ts ──▶ pipeline-mode（纯函数：VOICE_PIPELINE=live | cascade）
 live 的空窗汇报不进 respond()：
   BackgroundTaskBus.onReport
     → voice-session.setTaskReporter → DialogRuntime.flushAnnounce
-         （相位 listening，且距上次人声 ≥ 800 ms）
+         （门面委托 AnnounceScheduler.flush；相位 listening，且距上次人声 ≥ 800 ms）
     → LiveOrchestrator.speakBackgroundReport
          ├─ enqueueSpeech / speakFromText → TurnRunner.speakAudioAnswer
          │    （与 speakCanned 共用取消令牌、残句、speechChain）
@@ -95,6 +95,16 @@ reducer 直接把仍为 `pending` 的投递写成 `dropped`。`speakAnnounce` �
 `noteAnnounceFailure`：**失败不是结算**，`delivered` 仍是 `pending`，条目排回队首退避重试。
 装配链是 `pipeline-assembly` 的 `onAnnounceDropped` / `onAnnounceFailed` →
 `main.ts` → `voice-session` → `DialogRuntime`，少传一层就等于没接。
+
+播报的相位与调度不在 `DialogRuntime` 里：`src/app/announce-scheduler.ts` 的
+`AnnounceScheduler` + `AnnounceFsm` 独立承担播报队列、佩戴门控、建连首帧
+`PRESENCE_GRACE_MS`（500 ms）防抢跑、800 ms 空窗、退避重试与断连回灌
+（`drainUnsent()`）；`DialogRuntime` 聚焦前景对话编排，只作门面委托 ——
+`enqueueAnnounce` / `clearAnnounce` / `onPresenceChanged` / `drainUnsentAnnounces` /
+`flushAnnounce` 签名不变，`announceTail` / `TAIL_TTL_MS` 仍留在门面。
+`AnnounceFsm` 与纯决策函数 `decideAnnounceFlush` / `decideAnnounceFinish` 由
+`tests/announce-fsm-verify.ts` 纳入 `npm run verify:formal`，与 `tests/fsm-verify.ts`、
+`tests/backchannel-verify.ts` 三段串行（见 §8）。
 
 `src/` 是**严格无环**的：箭头只有一个方向（`app/dialog` → `session-core` →
 `dialog-fsm` → `kernel-runtime` → `kernel` → `causal`）。`dialog-fsm` 只是
@@ -272,15 +282,16 @@ drop            丢弃这句话（纯噪声）
 | `interrupted-tail.ts` | 按**已播时长**切出「被打断、没说出口」的那一段，交给下一轮当上下文 | 速率是标定值（实测 4.8 字/秒），切点优先落回上一处标点；一次性，隔一轮就丢 |
 | `photo-inbox.ts` | 「请设备拍一张」变成可等待 / 可超时 / 可取消的请求（见 §4.3） | 两种使用者：工具口等人取图；设备自己按快门时没人等就转成一轮识图 |
 | `spontaneous.ts` | 判定**没人催的轮次**（后台作业结算后自己开的一轮） | 有等待者的轮次不算；只认 `running → idle` 且没有 prompt 在飞 |
+| `app/announce-scheduler.ts` | 播报调度与相位：`AnnounceScheduler` 独立承担播报队列、佩戴门控、建连首帧 500 ms 防抢跑（`PRESENCE_GRACE_MS`）、800 ms 静默空窗、退避重试与断连回灌（`drainUnsent()`）；`AnnounceFsm` 是相位 / 代次 / 吸收态的纯状态机 | 零反向依赖 `app/dialog.ts`，也不碰真实时钟，定时只经注入的 `Clock`。决策收在两个纯函数 `decideAnnounceFlush` / `decideAnnounceFinish` 里，穷举验证在 `tests/announce-fsm-verify.ts`（`verify:formal` 第三段）。`DialogRuntime` 聚焦前景对话编排，只作门面委托；`announceTail` / `TAIL_TTL_MS` 仍留在门面 |
 
-仓根 `src/**/*.ts` 共 **150** 个文件。上面几处上帝对象拆开之后，旧路径仍是公开入口，新逻辑在子目录：
+仓根 `src/**/*.ts` 共 **151** 个文件。上面几处上帝对象拆开之后，旧路径仍是公开入口，新逻辑在子目录：
 
 | 目录 | 文件数 | 现在各自管什么 |
 |---|---:|---|
 | `src/voice/` | 8 | `connection.ts`（`VoiceConnection`）、`server.ts`、`handshake.ts`、`session-options.ts`、`endpoint-wire.ts`、`asr-front.ts`、`device-io.ts`、`mic-phase.ts`。`voice-session.ts` 只再导出 |
 | `src/session/` | 9 | `sdk-process.ts`、`headless.ts`、`turn-router.ts`（dsh 轮次机，不是 `src/turn-router.ts`）、`live-sideband.ts`、`rollback-ledger.ts`、`superseded.ts`、`parse-events.ts`、`usage.ts`、`types.ts`。`session.ts` 的 `DshSession` 仍是门面 |
 | `src/assembler/` | 2 | `semantic-gate.ts`、`audio-snapshot.ts`。轮次合并入口仍是 `utterance-assembler.ts` |
-| `src/app/` | 4 | `session.ts`（`AppSession`）、`dialog.ts`（`DialogRuntime`）、`announce.ts`、`clock.ts` |
+| `src/app/` | 5 | `session.ts`（`AppSession`）、`dialog.ts`（`DialogRuntime` 门面）、`announce-scheduler.ts`（`AnnounceScheduler` + `AnnounceFsm`）、`announce.ts`、`clock.ts` |
 | `src/runtime/` | 10 | `pipeline-assembly.ts`、`providers-factory.ts`、`vad-bootstrap.ts`、`env-bootstrap.ts`、`asr-context.ts`、`asr-refine.ts`、`audit-slot.ts`、`is-main.ts`、`model-assets.ts`、`turn-judge-bootstrap.ts` |
 | `src/pipelines/` | 5 | `live-orchestrator.ts`、`live-session-store.ts`、`entity-divergence.ts`、`cascade-agent.ts`、`index.ts` |
 | `src/engines/` | 5 | `live-voice-engine.ts`、`cascade-voice-engine.ts`、`agent-engine-adapter.ts`、`stream-utils.ts`、`index.ts` |
@@ -458,8 +469,9 @@ request({id, intent, needsUser}) ── capture ──▶ WAIT ◀── deliver
 → `idle` / `closed`。连接就绪**不再自动开麦**，也没有「先观察 1.5 s」的宽限期；`listen.start`
 只由播报 / 宠物显式发起。只许 `MicController.enterMic` 迁移；`closed` 是吸收态。`listen.start`
 只有字节真的交出去才进 `opening`，发送失败不会把相位留在「正在开」。`listen.stop` 成功时从
-`opening` / `open` 回到 `idle`；回到 `idle` 后的尾包不改相位。未佩戴时后台播报暂缓
-（`deferred`）不自动开麦，戴回后补播；断连时未出声的播报回灌 `announceStore`，下次戴着可补。
+`opening` / `open` 回到 `idle`；回到 `idle` 后的尾包不改相位。未佩戴时后台播报由
+`AnnounceScheduler` 收成 `deferred`，不自动开麦，戴回后补播；断连时 `drainUnsent()` 把
+未出声的播报回灌 `announceStore`，下次戴着可补。
 
 ---
 
@@ -549,7 +561,7 @@ TTS首块  1.04 s
 |---|---|
 | 用户插话 | `voice-session.ts` 透传 `commitSeq` → `SessionCore` 经 `kernel.ts::isPreTurnCommit` 拦截开轮前旧段 → `DialogFsm.bargeIn(why, commitSeq)` → `KernelRuntime.dispatchAndApply()` 经 `DialogRuntime` 绑定的 `KernelPorts` 唯一执行 `stopDeviceAudio` + `invalidateTurn` + `abortEngine('barge_in')` + 当场 `settleTurn`（并按 `{no, gen}` 回写 `ConversationLedger`） |
 | 系统旁白（"请按一下快门"） | `TurnRunner.speakCanned` —— **不属于任何一轮**，不改状态机，只借同一条下行。`speakAudioAnswer` 与它共用 `canned` 取消令牌、`cannedResidue`、`speechChain` |
-| dsh 自发播报 | `SpontaneousTurn` 放行后走 `onAnnounce`。`live`：`LiveOrchestrator` 收进 `BackgroundTaskBus.ingestExternalAnnouncement`，再经 `setTaskReporter` 进空窗，`enqueueSpeech` / `speakFromText` → `speakAudioAnswer`。`cascade`：`setAnnouncer` 原样转到内层，`enqueueAnnounce` → `speakCanned`。没连接进 `announce-store` |
+| dsh 自发播报 | `SpontaneousTurn` 放行后走 `onAnnounce`。`live`：`LiveOrchestrator` 收进 `BackgroundTaskBus.ingestExternalAnnouncement`，再经 `setTaskReporter` 进空窗，`enqueueSpeech` / `speakFromText` → `speakAudioAnswer`。`cascade`：`setAnnouncer` 原样转到内层，`enqueueAnnounce` → `AnnounceScheduler`（空窗 / 佩戴门控）→ `speakCanned`。没连接进 `announce-store` |
 | live 前台派出去的任务 | `BackgroundTaskBus.dispatch`（`early_rule` / `tool_call` / `image` / `memory_silent`）。要播报的完成后走同一条空窗。`memory_silent` 写完不播。用户说「别查了」只取消要播报的任务 |
 | 宠物主动开口（负票） | `VoiceConnection` 每次宠物 compose 发一张 `{no: -k, gen: 0}`；`LiveOrchestrator` / `CascadeAgent` / `FrontedAgent` 都在路由、取消词、投机与后台总线之前把负票原样交给 inner，取消也只透传同一张票。正常轮从 `{no: 1, gen: 0}` 起，两个票据域不相交，所以宠物迟到的取消不会顶掉在途正票，也不会停掉后台任务 |
 | 离线补播 | 下一条连接 `start()` 时 `claim()`；入队成功的 id 再 `commit()`，commit 失败下次重连再交接（至少一次） |
@@ -687,6 +699,7 @@ node src/main.ts --replay ../tmp/voice.sbc          # 离线回放一段 mSBC
 |---|---|
 | 部署运行时（`npm test`） | `node --test tests/*.test.ts tests/contracts/*.test.ts`。`tests/deploy-boundary.test.ts` 守边界：这些测试只能引用部署清单里的路径（`src`、`mcp`、`tools`、`tests`、`scripts`，以及 `package.json` / `tsconfig.json` / `README.md` / `docs/TIME-KNOBS.md`）。`bench/` 与 `packages/` 不在清单里 |
 | 全量（`npm run test:all`） | `npm test`，再加 `npm run test:bench`（`bench/eval/*.test.ts`、`bench/replay/*.test.ts`）和 `npm run test:web`（`packages/dsh-voice-web/tests/*.test.ts`） |
+| 形式验证（`npm run verify:formal`） | 三段串行：`tests/fsm-verify.ts`（`DialogFsm` 穷举状态空间：36 配置 / 330 转移 + INV1–INV10 + P1–P5）→ `tests/backchannel-verify.ts`（22 条 `isBackchannelOnly` 用例）→ `tests/announce-fsm-verify.ts`（`AnnounceFsm` 可达状态空间穷举 + `decideAnnounceFlush` / `decideAnnounceFinish` 全输入组合 + INV-A1..A8，违例打印反例、退出码 1）。**不在 `npm test`**（那份 glob 只收 `.test.ts`），改状态机或回话词后单跑 |
 | 端到端（无真机） | `tools/fake-phone.ts`：假手机，可发 mSBC、收下行、按剧本触发高清照三条分支 |
 | 类型安全 | `tsc --noEmit` + **strip-only 语法检查**：Node 的类型擦除不支持参数属性这类写法，`tsc` 查不出，必须静态挑一遍 |
 | 启动自检 | 无参数跑 `node src/main.ts` 应当打印用法并以 2 退出 —— 用它当"整张依赖图能加载"的冒烟 |

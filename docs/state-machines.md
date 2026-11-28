@@ -25,7 +25,7 @@
 | 快车道闸门 | `FrontedAgent.innerMode`（`pass` / `buffer` / `drop`） | dsh 的流式增量按闸门决定直通、缓冲还是丢弃 |
 | 委派回执 | `TurnRunner.receipt`（+ `receiptPlaying` / `firstAudioSeen`） | 出声前锁存票据，`receiptStarted(ticket)` / `receiptEnded(ticket)` 由内核按 `{no, gen}` 核对。自然播完先在 `this.receipt === current` 时把引用清掉，再 `receiptEnded`。过期票是空操作 |
 | 宠物状态 | `PetSession.state`（`PetState`） | 纯函数 `brain.step` 产出；执行器无判断 |
-| 后台汇报什么时候开口 | `DialogRuntime.announceQueue` + `announcePhase`（`empty` / `queued` / `opening_mic` / `speaking` / `deferred`）+ 四道闸；Pure Live 的开口结果在 `speakAnnounce` | `queue.length > 0` → 宠物闸门 `floorFree` 不通过（`announcePending`），宠物自己不说话；`announce` 抢不动 `reply`。开口三态见 §5.7：`spoken` / `defer`（排回队首）/ `fallback`（`allowTtsFallback !== false` 时逐字 TTS，再静默回注；Pure Live 只展示文字）；清空时尚未开始的条目另结算 `dropped`，`speakAnnounce` 抛错只记失败并保持 `pending`。见 §5.5 |
+| 后台汇报什么时候开口 | `AnnounceScheduler`（[`src/app/announce-scheduler.ts`](../src/app/announce-scheduler.ts)）的队列 + `AnnounceFsm.phase`（`empty` / `queued` / `opening_mic` / `speaking` / `deferred`）+ 四道闸；Pure Live 的开口结果在 `speakAnnounce`。**播报状态机与调度已从 `src/app/dialog.ts` 独立抽取**（`AnnounceFsm` + `AnnounceScheduler`），`DialogRuntime` 只作对外门面委托 | `queue.length > 0` → 宠物闸门 `floorFree` 不通过（`announcePending`），宠物自己不说话；`announce` 抢不动 `reply`。开口三态见 §5.7：`spoken` / `defer`（排回队首）/ `fallback`（`allowTtsFallback !== false` 时逐字 TTS，再静默回注；Pure Live 只展示文字）；清空时尚未开始的条目另结算 `dropped`，`speakAnnounce` 抛错只记失败并保持 `pending`。`AnnounceFsm` 与纯决策函数 `decideAnnounceFlush` / `decideAnnounceFinish` 由 [`tests/announce-fsm-verify.ts`](../tests/announce-fsm-verify.ts) 纳入 `npm run verify:formal` 穷举验证（可达状态空间 + INV-A1..A8）。见 §5.5 |
 | 后台任务跑到哪 | `BackgroundTaskBus` 上每条任务的 `state` | `queued → running → completed \| failed \| cancelled`。同一 `turnNo` 上 `early_rule` 与 `tool_call` 去重，还在排队时 `tool_call` 升级查询；`memory_silent` 不进这张去重表、也不播报。插话不取消，显式取消才停，迟到结果不再汇报。见 §5.7 |
 | 这一轮的出话泵 | `TurnRunner` 持有的那一个 `FastVoiceEngine` | `run()` 只 `for await` `respond()`。`VOICE_PIPELINE=live\|cascade` 启动时二选一，会话内不换泵。见 §5.9 与 [ADR-0004](adr/0004-flattened-pipelines.md) |
 | omni 车道状态 | `VoiceConnection.omni`（`OmniShadow.state`：`idle`/`connecting`/`ready`/`busy`/`broken`） | `FrontedAgent.audioLane.willServe()` / `explain()`；宿主只经这两个入口读，不复制状态 |
@@ -633,18 +633,15 @@ partial，段与段之间一个字都不吐（`071340` 轮 4 从 −764 ms 到 �
 
 ## 5.5 播报队列 —— 后台任务的结论什么时候开口
 
-**持有**：`DialogRuntime.announceQueue`（+ `announcePhase`、`announceGeneration` /
-`announceClearGeneration`、`announceRetryNotBefore`、`lastUserSpeechAt`、
-`lastUserSentenceAt`、单个 `announceRetry` 定时器）。
-**驱动**：`agent.setAnnouncer` → `enqueueAnnounce`；`onTurnFinished`；定时器重试；
-`clearAnnounce()`（用户清空）/ `dispose()`（断连）。
+**持有**：[`src/app/announce-scheduler.ts`](../src/app/announce-scheduler.ts) 的 `AnnounceScheduler`（播报队列、调度时刻、`lastUserSpeechAt` / `lastUserSentenceAt`、单个重试定时器）与 `AnnounceFsm`（`phase`、`generation` / `clearGeneration`、`disposed`、`busy`）。**播报状态机与调度已从 `src/app/dialog.ts` 独立抽取**（`AnnounceFsm` + `AnnounceScheduler`），`DialogRuntime` 只作对外门面：`enqueueAnnounce` / `clearAnnounce` / `onPresenceChanged` / `drainUnsentAnnounces` / `flushAnnounce` 签名与行为不变，`announceTail` 与 `TAIL_TTL_MS` 仍留在门面。
+**驱动**：`agent.setAnnouncer` → `DialogRuntime.enqueueAnnounce`（委托 `AnnounceScheduler.enqueue`）；`onTurnFinished`；定时器重试；`clearAnnounce()`（用户清空）/ `dispose()`（断连）。
 
 播报**不属于任何一轮**：默认走 `speakCanned` 的旁白通道，不占轮次票据、不改状态机。
 所以「等它该开口了」这件事只能自己判断，四道闸：
 
 | 闸 | 条件 | 不满足时 |
 |---|---|---|
-| `disposed` / `announceBusy()` / 队列空 | — | 直接返回 |
+| `AnnounceFsm.disposed` / `AnnounceFsm.busy` / 队列空 | — | 直接返回 |
 | 没有正题在跑 | `core.phase === 'listening'` | 返回，`onTurnFinished` 会再叫一次 |
 | 用户真的安静了 | `now - lastUserSpeechAt ≥ 800 ms` | `scheduleAnnounceRetry(800 - quietFor)`，**只排一个** |
 | 开麦窗口没被打断 | `lastUserSentenceAt ≤ mark`（开麦前记的时刻） | 排回**队首**，等下一轮 |
@@ -660,35 +657,37 @@ Pure Live（`VOICE_PIPELINE=live`）过了这四道闸之后不直接合成：�
 `shouldSpeak` 再查一遍：`!disposed`、相位仍是 `listening`、并且
 `lastUserSentenceAt ≤ mark`。
 
-**协程相位**：`announcePhase` 只有 `empty` / `queued` / `opening_mic` / `speaking` /
-`deferred` 五个值。`opening_mic` 与 `speaking` 算 `announceBusy()`；`queued` / `deferred`
+**协程相位**：`AnnounceFsm.phase` 只有 `empty` / `queued` / `opening_mic` / `speaking` /
+`deferred` 五个值。`opening_mic` 与 `speaking` 算 `AnnounceFsm.busy`；`queued` / `deferred`
 只是在等空窗，不占协程。开麦窗口的 `shouldSpeak` 除了 `disposed`、相位仍是 `listening`、
-`lastUserSentenceAt <= mark`，还要核对本次尝试的 `announceGeneration` —— 开麦最长 1.5 s，
+`lastUserSentenceAt <= mark`，还要核对本次尝试的 `AnnounceFsm.generation` —— 开麦最长 1.5 s，
 期间用户可能已经清空了整队。
 
 **佩戴门控**（只对 `caps.presence === true` 的设备；未传 `isWearing` 或 `caps.presence === false`
-时不设门控）：`isWearing()` 返回 `false` 时，`enqueueAnnounce()` / `flushAnnounce()` 不开麦、
-不调 `speakAnnounce` / `speakCanned`，队列原样保留，`announcePhase` 收成 `deferred`，也不排
+时不设门控；判据在 `decideAnnounceFlush` 的 `wearGate`：`allow` / `not_wearing` / `grace`）：
+`isWearing()` 返回 `false` 时，`enqueueAnnounce()` / `flushAnnounce()` 不开麦、
+不调 `speakAnnounce` / `speakCanned`，队列原样保留，`AnnounceFsm.phase` 收成 `deferred`，也不排
 800 ms 重试定时器（摘下时零空转）。建连首帧还没报出佩戴（`isWearing() === null`）时，首次播报
 先等 `PRESENCE_GRACE_MS`（500 ms）防抢跑：`t = 0` 不出声；期间报来 `presence: true` 立刻取消
 静候窗开播，报来 `false` 转入暂缓，满 500 ms 仍未报则按未知放行。`VoiceConnection` 收到 v2
 `presence` 事件时**无条件**调 `dialog.onPresenceChanged(wearing)`（宠物关闭也生效），
 `onPresenceChanged(true)` 取消暂缓并立刻补播队首。`onClose()` 在 `dispose()` 之前调
-`drainUnsentAnnounces()`，把尚未出声的排队条目与 `opening_mic` 活动条（跳过 `shouldSkipAnnounce`）
-逐条回灌 `announceStore.push(speech, emotion, taskId, extra?)`，不触发 `onAnnounceDropped`。
+`drainUnsentAnnounces()`（门面委托 `AnnounceScheduler.drainUnsent()`），把尚未出声的
+排队条目与 `opening_mic` 活动条（跳过 `shouldSkipAnnounce`）逐条回灌
+`announceStore.push(speech, emotion, taskId, extra?)`，不触发 `onAnnounceDropped`。
 `extra` 同时保真 `verbatim`、`needsConfirm`、`query`（`verbatim !== true` 或空串不落键）；
 下次建连 `start()` 再经 `claim()` 把同一组字段原样还原进 `enqueueAnnounce`，戴着后可补播。
 
 **清空与失败是两个不同结局**：
 
-- `clearAnnounce()` 先递增 `announceGeneration` 与 `announceClearGeneration`，再把
-  `announceQueue` 里**还没开始**的条目逐条结算 `dropped`（只结算带 `taskId` 的；优先
+- `clearAnnounce()` 经 `AnnounceFsm.beginClear()` 先递增 `generation` 与 `clearGeneration`，再把
+  调度器队列里**还没开始**的条目逐条结算 `dropped`（只结算带 `taskId` 的；优先
   `onAnnounceDropped`，否则 `onAnnounceSettled(item, 'dropped')`，不会双调）。活动条目
   已经 `shift()` 出队、不在数组里，clear 调用**当场**不补 `dropped`；它恢复后按旧代次
   判定（下一条）。
 - 旧代次的尝试恢复时按结局分叉：已经出声（`spoken` / `interrupted` / 已走 fallback）
   保持原结局；`speakAnnounce` 抛错只走失败回调，不补 `dropped`，也不排回队列；
-  **只有用户主动 `clearAnnounce()`**（`announceClearGeneration` 也变了）且从未出声
+  **只有用户主动 `clearAnnounce()`**（`clearGeneration` 也变了）且从未出声
   （开麦窗口没走完，或 `speakAnnounce` 最终返回 `defer`）才补一次 `dropped`。
   仅 `dispose()`（断连）只作废在途尝试并清队，不逐条结算 `dropped` —— 跨重连存活的
   后台任务应保持 `pending`，断连不是用户放弃。
@@ -697,6 +696,16 @@ Pure Live（`VOICE_PIPELINE=live`）过了这四道闸之后不直接合成：�
   失败可观测口优先 `onAnnounceFailed`，否则 `onAnnounceError`（都没有就只记日志）。
 - `shouldSkipAnnounce` 命中的条目直接跳过（前台已经代播 / 已结算），不结算 `dropped`、
   不开麦、不记出过声。
+
+**形式验证**：`AnnounceFsm` 与两个纯决策函数 `decideAnnounceFlush` / `decideAnnounceFinish`
+已由 [`tests/announce-fsm-verify.ts`](../tests/announce-fsm-verify.ts) 纳入 `npm run verify:formal`
+（与 `fsm-verify` / `backchannel-verify` 串行）：黑盒重放穷举 `AnnounceFsm` 的可达状态空间，
+并穷举两个决策函数的全部输入组合，检查 8 条不变量 **INV-A1..A8** —— `disposed` 吸收、
+未佩戴永不 `start` 且零 800 ms 空转、`grace` 不 `start` 且 `retryMs >= 1`、前台非
+`listening` 不 `start`、`busy` 单协程互斥、`beginDrain()` / `dispose()` 不动
+`clearGeneration` 因而不误结算 `dropped`、失败或已出声不重复结算 `dropped`、
+`clearGeneration <= generation` 且所有迁移受 `canTransitionAnnouncePhase` 守护。
+违例时打印反例并以退出码 1 失败。
 
 生产装配（`assembleStreamingAgent()` → `VoiceConnection` → `DialogRuntime`）把这两个口
 接到 `LiveOrchestrator.settleAnnounceDropped()` / `noteAnnounceFailure()`；只装配不往下传
@@ -720,6 +729,9 @@ stateDiagram-v2
     排队 --> 等安静 : 用户 800ms 内出过声
     等正题 --> 排队 : onTurnFinished
     等安静 --> 排队 : 重试定时器到期
+    排队 --> 暂缓 : 未佩戴 / 首帧 500ms 内未知（不排重试）
+    暂缓 --> 开麦 : onPresenceChanged(true)
+    暂缓 --> 开麦 : 满 500 ms 仍未报（按未知放行）
     排队 --> 开麦 : 四道闸全过
     开麦 --> 出声 : 麦开了且没说整句
     开麦 --> 排队 : 说了整句（排回队首）
@@ -952,8 +964,9 @@ discard 当场通常连 `created` 都没到。
 
 ## 5.7 扁平 Pure Live —— 后台任务与播报投递
 
-**持有**：每条任务的 `state` 在 `BackgroundTaskBus`；播报队列仍在
-`DialogRuntime.announceQueue`；`origin: 'announce'` 那一份回复在 `OmniShadow`。
+**持有**：每条任务的 `state` 在 `BackgroundTaskBus`；播报队列在
+`src/app/announce-scheduler.ts` 的 `AnnounceScheduler`（`DialogRuntime` 只作门面）；
+`origin: 'announce'` 那一份回复在 `OmniShadow`。
 **驱动**：`LiveOrchestrator` 把 `tool_call` / `early_rule` / `image` /
 `memory_silent` 收进总线，dsh 自己的 `onAnnounce` 走
 `ingestExternalAnnouncement`；汇报经 `setTaskReporter` → `enqueueAnnounce` →
@@ -1108,7 +1121,7 @@ stateDiagram-v2
 
 ### `origin: 'announce'` 与 `flushAnnounce`
 
-汇报进了 `announceQueue` 之后，§5.5 的四道闸先过。过了之后，Pure Live 的开口是
+汇报进了 `AnnounceScheduler` 的队列之后，§5.5 的四道闸先过。过了之后，Pure Live 的开口是
 一台单独的投递机。`FloorArbiter` 这边：`phase === 'listening'` 时 `reply` 已释放，
 `announce` 才占得上话筒（它抢不动 `reply`）；宠物看到 `announcePending` 就不再自己开口。
 omni 这边再加一道空闲闸，空闲的定义是 `canSpeakBackground()`，要同时成立：
