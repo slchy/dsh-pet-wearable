@@ -74,14 +74,23 @@ export class OmniSocket {
     });
   }
 
-  send(payload: object): void {
-    if (this.ws === null) {
-      return;
+  /**
+   * 写一帧 JSON。
+   *
+   * 返回 `true` 只表示已交给本端 socket；没有 socket（未建连 / 已 `detach`）
+   * 或底层抛错都返回 `false`。异常在这里收口，不抛给调用方。
+   */
+  send(payload: object): boolean {
+    const ws = this.ws;
+    if (ws === null) {
+      return false;
     }
     try {
-      this.ws.send(JSON.stringify(payload));
+      ws.send(JSON.stringify(payload));
+      return true;
     } catch (error) {
       this.log(`[omni] 发送失败：${(error as Error).message}`);
+      return false;
     }
   }
 

@@ -14,7 +14,23 @@
  */
 import process from 'node:process';
 
-const CTL = process.env.SESSION_CTL_URL ?? 'http://127.0.0.1:8767/end_session';
+/**
+ * 控制口默认端口。
+ *
+ * `src/main.ts` 用 `--listen + 2` 算出控制口并在启动 dsh 之前写回
+ * `PHOTO_CTL_PORT`，懒启动的 MCP 子进程因此天然对齐（`--listen 8766` → 8768）。
+ * 手工直接起这个进程、没有继承环境时，按线上惯用的 8766 监听回落到 8768。
+ * 非法值（空串、0、负数、小数、超范围）一律回落，绝不把坏端口交给 fetch。
+ */
+function controlPort() {
+  const raw = (process.env.PHOTO_CTL_PORT ?? '').trim();
+  if (!/^\d+$/u.test(raw)) return '8768';
+  const port = Number(raw);
+  return port >= 1 && port <= 65535 ? String(port) : '8768';
+}
+
+const PORT = controlPort();
+const CTL = process.env.SESSION_CTL_URL?.trim() || `http://127.0.0.1:${PORT}/end_session`;
 
 const TOOL = {
   name: 'end_session',

@@ -232,7 +232,8 @@ export const LIVE_BACKEND_TASK_DIRECTIVE =
   + '1. 无需任何工具即可凭已有上下文直接回答的纯记忆/纯追问，直接输出简洁事实结论；'
   + '2. 后台 subagent / job 完成后系统自动唤醒的回调轮，直接汇总并输出最终简洁事实结论，不要再次派发；'
   + '若 subagent-settled 通知与刚播报过的 agent-message 内容重复、无新增结论，直接输出 [ASYNC] 不要复述；'
-  + '3. 用户明确取消后台任务时，直接调用 interrupt_agent / job_kill 停掉。';
+  + '3. 用户明确取消后台任务时，直接调用 interrupt_agent / job_kill 停掉。'
+  + '4. 本机设备、会话控制与记忆即时 MCP 工具（如挂断 end_session、拍照 take_photo / take_photo_hq、记长期记忆 remember、搜历史对话 search_sessions）直接在主对话同步调用并直接返回结果，不要派给 subagent，也不要只输出 [ASYNC]。';
 
 /**
  * Pure Live 下需要 omni 自己口头应一声的四种短回执类型。

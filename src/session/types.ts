@@ -73,7 +73,57 @@ export interface SessionOptions {
   liveTokenThreshold?: number;
 }
 
-export class DshError extends Error {}
+/**
+ * `DshError` 的稳定机器分类。调用方只认这个字段，**绝不看 message**：
+ * 同一类错误换个语言/换个措辞（甚至文案里带“超时/未就绪”）都不能改变分类。
+ *
+ * - `rpc`：宿主明确回了 JSON-RPC error（请求有没有生效由方法语义决定）
+ * - `timeout`：请求或单轮等待超时（结果未知）
+ * - `disconnected`：SDK 子进程退出 / 传输断开（结果未知）
+ * - `not_ready`：进程或 stdio 不可用，请求根本没发出去
+ * - `empty_answer`：请求成功但没有任何文本
+ */
+export type DshErrorKind = 'rpc' | 'timeout' | 'disconnected' | 'not_ready' | 'empty_answer';
+
+/** 与 {@link DshErrorKind} 一一对应的稳定码，便于日志/跨进程比较。 */
+export type DshErrorCode =
+  | 'DSH_RPC_ERROR'
+  | 'DSH_TIMEOUT'
+  | 'DSH_DISCONNECTED'
+  | 'DSH_NOT_READY'
+  | 'DSH_EMPTY_ANSWER';
+
+const CODE_BY_KIND: Readonly<Record<DshErrorKind, DshErrorCode>> = {
+  rpc: 'DSH_RPC_ERROR',
+  timeout: 'DSH_TIMEOUT',
+  disconnected: 'DSH_DISCONNECTED',
+  not_ready: 'DSH_NOT_READY',
+  empty_answer: 'DSH_EMPTY_ANSWER',
+};
+
+export interface DshErrorOptions {
+  readonly kind?: DshErrorKind;
+  /** 不传时从 `kind` 推导；两者都传时以传进来的为准。 */
+  readonly code?: DshErrorCode;
+  readonly cause?: unknown;
+}
+
+/**
+ * 会话层公共错误。
+ *
+ * 构造签名向后兼容：`new DshError(message)` 仍然可用，只是没有结构分类。
+ * 生产抛错点按场景填 `kind`（同时得到稳定 `code`），**不要把 message 当分类器**。
+ */
+export class DshError extends Error {
+  readonly kind: DshErrorKind | undefined;
+  readonly code: DshErrorCode | undefined;
+
+  constructor(message: string, options: DshErrorOptions = {}) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause });
+    this.kind = options.kind;
+    this.code = options.code ?? (options.kind === undefined ? undefined : CODE_BY_KIND[options.kind]);
+  }
+}
 
 /**
  * 主会话一轮的相位。`askSdk` 的 `finally` 只按它归位：

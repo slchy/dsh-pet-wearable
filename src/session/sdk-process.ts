@@ -237,13 +237,14 @@ export class SdkProcess {
     return new Promise<unknown>((resolve, reject) => {
       const stdin = this.proc?.stdin;
       if (stdin === null || stdin === undefined || !stdin.writable) {
-        reject(new DshError(`sdk 未就绪，无法调用 ${method}`));
+        // 请求根本没写出去：这是有定论的“未就绪”，不是结果未知的超时。
+        reject(new DshError(`sdk 未就绪，无法调用 ${method}`, { kind: 'not_ready' }));
         return;
       }
       const id = this.nextId++;
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new DshError(`${method} 超时（${timeoutMs} ms）`));
+        reject(new DshError(`${method} 超时（${timeoutMs} ms）`, { kind: 'timeout' }));
       }, timeoutMs);
 
       this.pending.set(id, {
@@ -334,7 +335,7 @@ export class SdkProcess {
       this.sdkReady = false;
       if (this.proc === proc) this.proc = null;
       for (const slot of this.pending.values()) {
-        slot.reject(new DshError(`sdk 进程退出（code=${code}）`));
+        slot.reject(new DshError(`sdk 进程退出（code=${code}）`, { kind: 'disconnected' }));
       }
       this.pending.clear();
       this.exitReason = `sdk 进程退出（code=${code}）`;
@@ -369,8 +370,15 @@ export class SdkProcess {
       if (slot === undefined) return;
       this.pending.delete(id);
       const err = msg['error'];
-      if (err) slot.reject(new DshError(`JSON-RPC 错误：${JSON.stringify(err).slice(0, 300)}`));
-      else slot.resolve(msg['result']);
+      if (err) {
+        // 宿主明确回了错误：分类只看这一层协议事实，不看 error.message 的措辞。
+        slot.reject(new DshError(`JSON-RPC 错误：${JSON.stringify(err).slice(0, 300)}`, {
+          kind: 'rpc',
+          cause: err,
+        }));
+      } else {
+        slot.resolve(msg['result']);
+      }
       return;
     }
     if (typeof method !== 'string') return;

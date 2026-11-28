@@ -1,6 +1,6 @@
 # 状态机一览
 
-以**当前代码**为准（2026-11-24）。旧记录见 [ADR-0001](adr/0001-app-layer-and-pet.md)、
+以**当前代码**为准（2026-11-28）。旧记录见 [ADR-0001](adr/0001-app-layer-and-pet.md)、
 [ADR-0002](adr/0002-virtual-time-simulator.md)、[ADR-0003](adr/0003-deterministic-kernel.md)、
 [ADR-0004](adr/0004-flattened-pipelines.md)；
 与本文件冲突的地方已在各自文件里标注取代关系。
@@ -17,7 +17,7 @@
 |---|---|---|
 | 话筒归谁 | `AppSession.floor`（`FloorArbiter.owner`） | `floor.busy` / `floor.owner`；宠物经 `PetWorld.floorBusy` 与 `floorTaken` 输入得知 |
 | 当前相位 / 轮次 / 代次 | `kernel.ts` 的 `dialog` 区域（`KernelRuntime.state.dialog`）；`DialogFsm` 只是它的**薄门面** | `DialogFsm.ticket()` 读 `runtime.state.dialog.ticket` → `{no, gen, baseCommitSeq?, startedAtMs?}`；上游取消、迟到回调一律拿票据比对（`isStale` / `isCurrent`）。内核意图的唯一执行路径是 `KernelRuntime.dispatchAndApply` + `DialogRuntime.attachPorts`（`stopDeviceAudio` / `invalidateTurn` / `abortEngine` / `settleTurn`）；`SessionCore` 不另发插话的 `audio.stop` |
-| 播放进度 | 内核 `playback`（`sentMediaMs` / `playedAtMs`） | `devicePlayed` 写入 `playedAtMs`。`TurnRunner.playedSeen` 只打断「等到估算时长下限」的等待环，不算第二套 heard。结算仍只走 `settleTurn`；`DialogFsm` 只收 `audioDone(ticket)` |
+| 播放进度 | 内核 `playback`（`sentMediaMs` / `playedAtMs`） | `devicePlayed` 写入 `playedAtMs`，但只在本轮**已经出过回答音频**（或此前从未有任何一轮出过回答音频）时认领；开轮后、首块音频前收到的回执是上一轮迟到的，丢弃。`TurnRunner.playedSeen` 只打断「等到估算时长下限」的等待环，不算第二套 heard。结算仍只走 `settleTurn`；`DialogFsm` 只收 `audioDone(ticket)` |
 | 这一轮听到多少 / 少听没少听 / 该不该回注 | `kernel.ts`（`step()` 的 `settleTurn` 意图；`stale` 归 `dialog` 区域、`truncated` 归 `playback` 区域） | `TurnRunner` 只喂事实（`audioSent` / `devicePlayed` / `ticketInvalidated` / `turnEnded`），结算数字**不许自己再算一遍**；回注口气 `inject` 三态（`spoken` / `unspoken` / `none`）也**只在这里算一次**；历史档案对账用 `scripts/kernel-replay.ts`。**因果旧段拦截唯一归口在 `kernel.ts::isPreTurnCommit`**（`kernel.isCausallyStale` 与 `SessionCore` 都调它；`voice-session.ts` 不再保留 `fromPreTurnSegment` 副本） |
 | 这一轮先由谁答 | `turn-router.ts::routeTurn()`（纯函数，判据与引擎实现无关）；`live` 另由车道健康度与 omni 自己的 `tool_call` 决定 | `CascadeAgent` / `FrontedAgent` 问 `routeTurn()`。`TurnRunner` 不判，也不按 `reply.audio` 分叉：它只消费 `respond()` 的 `EngineEvent` |
 | 上一轮谁答的 / 少听没少听（路由与回注要读） | `FrontedAgent.ledger`（`ConversationLedger`，只记已结束的轮次） | `lastAnsweredLane()` 给 `routeTurn()` 的 `lastLane`；`pet` 轮不算"答过用户"。`KernelPorts.settleTurn` 把后验的 `truncated` 与 `endedAtMs` 按 `{no, gen}` 精确回写（`ConversationLedger.reconcileOutcome`）；重连时 `DialogRuntime` 用 `agent.lastLedgerLane()` 播种 `initialKernelState` 的 `lastLane`，两份账不漂 |
@@ -25,7 +25,7 @@
 | 快车道闸门 | `FrontedAgent.innerMode`（`pass` / `buffer` / `drop`） | dsh 的流式增量按闸门决定直通、缓冲还是丢弃 |
 | 委派回执 | `TurnRunner.receipt`（+ `receiptPlaying` / `firstAudioSeen`） | 出声前锁存票据，`receiptStarted(ticket)` / `receiptEnded(ticket)` 由内核按 `{no, gen}` 核对。自然播完先在 `this.receipt === current` 时把引用清掉，再 `receiptEnded`。过期票是空操作 |
 | 宠物状态 | `PetSession.state`（`PetState`） | 纯函数 `brain.step` 产出；执行器无判断 |
-| 后台汇报什么时候开口 | `DialogRuntime.announceQueue` + 四道闸；Pure Live 的开口结果在 `speakAnnounce` | `queue.length > 0` → 宠物闸门 `floorFree` 不通过（`announcePending`），宠物自己不说话；`announce` 抢不动 `reply`。开口三态见 §5.7：`spoken` / `defer`（排回队首）/ `fallback`（逐字 TTS，再静默回注） |
+| 后台汇报什么时候开口 | `DialogRuntime.announceQueue` + `announcePhase`（`empty` / `queued` / `opening_mic` / `speaking` / `deferred`）+ 四道闸；Pure Live 的开口结果在 `speakAnnounce` | `queue.length > 0` → 宠物闸门 `floorFree` 不通过（`announcePending`），宠物自己不说话；`announce` 抢不动 `reply`。开口三态见 §5.7：`spoken` / `defer`（排回队首）/ `fallback`（`allowTtsFallback !== false` 时逐字 TTS，再静默回注；Pure Live 只展示文字）；清空时尚未开始的条目另结算 `dropped`，`speakAnnounce` 抛错只记失败并保持 `pending`。见 §5.5 |
 | 后台任务跑到哪 | `BackgroundTaskBus` 上每条任务的 `state` | `queued → running → completed \| failed \| cancelled`。同一 `turnNo` 上 `early_rule` 与 `tool_call` 去重，还在排队时 `tool_call` 升级查询；`memory_silent` 不进这张去重表、也不播报。插话不取消，显式取消才停，迟到结果不再汇报。见 §5.7 |
 | 这一轮的出话泵 | `TurnRunner` 持有的那一个 `FastVoiceEngine` | `run()` 只 `for await` `respond()`。`VOICE_PIPELINE=live\|cascade` 启动时二选一，会话内不换泵。见 §5.9 与 [ADR-0004](adr/0004-flattened-pipelines.md) |
 | omni 车道状态 | `VoiceConnection.omni`（`OmniShadow.state`：`idle`/`connecting`/`ready`/`busy`/`broken`） | `FrontedAgent.audioLane.willServe()` / `explain()`；宿主只经这两个入口读，不复制状态 |
@@ -127,7 +127,7 @@
 | `audioStarted(t)` | `thinking` | `speaking` | 票据须 `{no, gen}` 都对上当前轮；**清 `receiptOnly`**（真音频接管）。**触发点是首块音频要下发的那一刻**（`turn-runner` 的 `emit()` 里，紧挨着 `sendAudio`），不是回复文本到达时 |
 | `audioDone(t)` | `thinking`、`speaking` | `endAfterSpeech ? ending : listening` | 本轮相位的收尾出口。票据对上才走，并清掉 `receiptOnly`。回执自己播完走 `receiptEnded`（回 `thinking`），不走这里。`turnEnded` **不改** `dialog.phase`，只结算 `playback` 与 `ledger` |
 | `requestEnd()` | `listening`、`awaiting_shot` | `ending` | 在 `speaking`/`thinking` 只置标志，让告别语播完 |
-| `bargeIn(why, commitSeq?)` | **仅** `speaking`（含回执那段） | `listening` | 先过因果屏障：带 `commitSeq` 时 `kernel.ts::isPreTurnCommit` 判「开轮前录的旧段」，是旧段就不算插话（相位不动、返回 `false`）。成立时 `gen += 1`（作废排队轮次）→ 清 `receiptOnly` → 内核声明四条意图：`stopDeviceAudio`、`invalidateTurn(ticket, 'bargeIn')`、`abortEngine('barge_in')`、`settleTurn`（当场按媒体游标结算这一轮），由 `KernelRuntime.dispatchAndApply()` 经 `KernelPorts` 各执行一次 |
+| `bargeIn(why, commitSeq?)` | **仅** `speaking`（含回执那段） | `listening` | 先过因果屏障：带 `commitSeq` 时 `kernel.ts::isPreTurnCommit` 判「开轮前录的旧段」，是旧段就不算插话（相位不动、返回 `false`）。成立时 `gen += 1`（作废排队轮次）→ 清 `receiptOnly` → 内核按序声明 `stopDeviceAudio`、`invalidateTurn(ticket, 'bargeIn')`、`abortEngine('barge_in')`；播放区还挂着这一轮时再追加 `settleTurn`（当场按媒体游标结算），由 `KernelRuntime.dispatchAndApply()` 经 `KernelPorts` 各执行一次 —— 没有播放残留时只有前三条 |
 | `close()` | 任意 | `closed` | 宣告这一轮作废（内核发 `invalidateTurn(ticket, 'closed')`）→ 清票 |
 
 票据 `{no, gen, baseCommitSeq?, startedAtMs?}` 是**唯一的轮次令牌**：`no` 每轮 +1，
@@ -182,10 +182,24 @@
 2. `receiptEnded(receiptTicket)`。票是出声时锁存的那张；内核按 `{no, gen}` 丢掉过期票。
 
 `run()` 的 `finally` 先 `cancelActiveReceipt()`，再 `audioDone`。这样晚醒的 `holdReceipt`
-只能拿旧票去 `receiptEnded`。
+只能拿旧票去 `receiptEnded`。失败轮也走同一个 `finish('failed')` 出口：`turnEnded` 与
+`turn.report` 照发，不会把 `ledger.lastSettled` 停在上一轮，也不会让播放区挂着旧票。
 
 `isTurnDead` 用在 `emit`、`respond` 循环和播完等待上。`speakCanned` 的合成循环与播完等待
 同样看见 `fsm.state === 'closed'` 就停，不再往已关的连接上送字节。
+
+**`played` 回执没有轮次号，归属只能按播放事实判。** `devicePlayed()` 先要求设备声明
+`played` 且有在途轮次；本轮还没出过回答音频、而此前已经有轮次出过回答音频时，这条回执
+只可能是上一轮的迟到回执，直接丢弃。它只置 `playedSeen` 让等待环在估算时长之后提前结束，
+并只在 `ownsPlayback(ticket)` 时喂内核 `devicePlayed`。`turnEnded` 清空播放区之前，
+`finish()` 已经把这一轮的 `played_ms` 读走，所以迟到的回执不会写进下一轮的报告。
+
+**旁白令牌的所有权只在真正开始执行时转移。** `speakCanned` / `speakAudioAnswer` 先把
+令牌放进 `queuedCanned`，轮到它在 `speechChain` 上执行时才认领 `this.canned`。
+`cancelCanned()` 会标记所有排队项，但只有活动令牌负责 `audio.stop`、已播时长与残句；
+排队项轮到执行时看见 `cancelled` 直接退出，不调 TTS，也不冒领残句。活动令牌已经
+`cancelled` 后重复取消是空操作，不会重复发 `audio.stop`。`speakReceipt()` 同样把
+`queuedCanned` 当同一条下行通道占用，避免回执插进排队旁白前面。
 
 ### PhotoInbox
 
@@ -620,16 +634,18 @@ partial，段与段之间一个字都不吐（`071340` 轮 4 从 −764 ms 到 �
 
 ## 5.5 播报队列 —— 后台任务的结论什么时候开口
 
-**持有**：`DialogRuntime.announceQueue`（+ `announcing`、`lastUserSpeechAt`、
+**持有**：`DialogRuntime.announceQueue`（+ `announcePhase`、`announceGeneration` /
+`announceClearGeneration`、`announceRetryNotBefore`、`lastUserSpeechAt`、
 `lastUserSentenceAt`、单个 `announceRetry` 定时器）。
-**驱动**：`agent.setAnnouncer` → `enqueueAnnounce`；`onTurnFinished`；定时器重试。
+**驱动**：`agent.setAnnouncer` → `enqueueAnnounce`；`onTurnFinished`；定时器重试；
+`clearAnnounce()`（用户清空）/ `dispose()`（断连）。
 
 播报**不属于任何一轮**：默认走 `speakCanned` 的旁白通道，不占轮次票据、不改状态机。
 所以「等它该开口了」这件事只能自己判断，四道闸：
 
 | 闸 | 条件 | 不满足时 |
 |---|---|---|
-| `disposed` / `announcing` / 队列空 | — | 直接返回 |
+| `disposed` / `announceBusy()` / 队列空 | — | 直接返回 |
 | 没有正题在跑 | `core.phase === 'listening'` | 返回，`onTurnFinished` 会再叫一次 |
 | 用户真的安静了 | `now - lastUserSpeechAt ≥ 800 ms` | `scheduleAnnounceRetry(800 - quietFor)`，**只排一个** |
 | 开麦窗口没被打断 | `lastUserSentenceAt ≤ mark`（开麦前记的时刻） | 排回**队首**，等下一轮 |
@@ -644,6 +660,35 @@ Pure Live（`VOICE_PIPELINE=live`）过了这四道闸之后不直接合成：�
 但一个语气词的 partial 不值得把汇报再推后一轮。`awaitMicOpen` 回来之后
 `shouldSpeak` 再查一遍：`!disposed`、相位仍是 `listening`、并且
 `lastUserSentenceAt ≤ mark`。
+
+**协程相位**：`announcePhase` 只有 `empty` / `queued` / `opening_mic` / `speaking` /
+`deferred` 五个值。`opening_mic` 与 `speaking` 算 `announceBusy()`；`queued` / `deferred`
+只是在等空窗，不占协程。开麦窗口的 `shouldSpeak` 除了 `disposed`、相位仍是 `listening`、
+`lastUserSentenceAt <= mark`，还要核对本次尝试的 `announceGeneration` —— 开麦最长 1.5 s，
+期间用户可能已经清空了整队。
+
+**清空与失败是两个不同结局**：
+
+- `clearAnnounce()` 先递增 `announceGeneration` 与 `announceClearGeneration`，再把
+  `announceQueue` 里**还没开始**的条目逐条结算 `dropped`（只结算带 `taskId` 的；优先
+  `onAnnounceDropped`，否则 `onAnnounceSettled(item, 'dropped')`，不会双调）。活动条目
+  已经 `shift()` 出队、不在数组里，clear 调用**当场**不补 `dropped`；它恢复后按旧代次
+  判定（下一条）。
+- 旧代次的尝试恢复时按结局分叉：已经出声（`spoken` / `interrupted` / 已走 fallback）
+  保持原结局；`speakAnnounce` 抛错只走失败回调，不补 `dropped`，也不排回队列；
+  **只有用户主动 `clearAnnounce()`**（`announceClearGeneration` 也变了）且从未出声
+  （开麦窗口没走完，或 `speakAnnounce` 最终返回 `defer`）才补一次 `dropped`。
+  仅 `dispose()`（断连）只作废在途尝试并清队，不逐条结算 `dropped` —— 跨重连存活的
+  后台任务应保持 `pending`，断连不是用户放弃。
+- 普通 `speakAnnounce` 抛错**不是结算**：条目排回队首，`announceRetryNotBefore =
+  now + 800 ms` 退避；后台任务保持 `pending`，退避后重试，成功一次才继续下一条。
+  失败可观测口优先 `onAnnounceFailed`，否则 `onAnnounceError`（都没有就只记日志）。
+- `shouldSkipAnnounce` 命中的条目直接跳过（前台已经代播 / 已结算），不结算 `dropped`、
+  不开麦、不记出过声。
+
+生产装配（`assembleStreamingAgent()` → `VoiceConnection` → `DialogRuntime`）把这两个口
+接到 `LiveOrchestrator.settleAnnounceDropped()` / `noteAnnounceFailure()`；只装配不往下传
+等于没接，任务会永远停在 `pending`。
 
 已经念到一半被打断：旁白期间 FSM 停在 `listening`，`bargeIn` 对它不成立，所以只有
 `dispatch` 里那一次 `interruptCanned()`（非旁听句子才触发）。没念完的部分切成残句，
@@ -868,6 +913,14 @@ discard 当场通常连 `created` 都没到。
 
 `flushReady` 的顺序：orphans → `pendingDeletes` → 工具回执 → 整份 `session.update` → 旧回注队列。
 
+`ControlPlaneDeps.send` 的返回值是**本端 socket 写入回执**，不是服务端业务确认：`true`
+或旧发送端的 `void` 算写入，`false` 或抛错算未写入并留队。`pendingDeletes`、工具回执、
+回注都只移除已经写入的项；工具回执与回注是**有序队列**，队头没写进去就停，后面的
+条目不许越过它先发（已确认的前缀不重发）。动态事实只在 `session.update` 写入成功后才
+更新 `sentDynamicContext` / 清 `dynamicContextDirty`；首帧 `session.update` 失败走
+`markSessionDirty()`，由下一次 `flushReady()` 补发最新一整份。`flushReady` 里前一类
+失败不挡后一类，各类只结算自己的成功项。
+
 ### 验收：怎么知道硬约束还成立
 
 `agent.lane` 每次 `FrontedAgent.willServeAudio()` 落一条。`routeTurn()` 之后的格式是：
@@ -914,6 +967,12 @@ discard 当场通常连 `created` 都没到。
 `looksMemorable` 且决策不是 `cancel_bg` / `photo_delegate` 时，另派一条 `memory_silent`。
 它不进 `turnNo` 去重，也不播报。
 
+**宠物负票是旁路，不是前台轮。** 宠物环自己铸的票是 `{ no: < 0, gen: 0 }`，正常对话
+永远铸不出这个坐标。`LiveOrchestrator.reply()` 在取消词判定与后台总线之前把负票原样
+交给 `inner.reply()`；`cancelTurn()` 在 `foregroundActive` 检查之前把负票原样透传。
+否则宠物提示词会被吞成「好，不查了」，或者被当成用户取消去停后台任务。正票语义不变：
+只取消当前前台轮。
+
 `live_with_bg_guard` **不在进 omni 之前派单**。工人晚一个微任务就会开跑，
 提前派的 `early_rule` 会拿着 ASR 原话跑完，后面的改写查询赶不上。
 
@@ -934,12 +993,13 @@ discard 当场通常连 `created` 都没到。
 
 **持有**：`LiveOrchestrator.state`（`src/pipelines/live-session-store.ts`）。
 **驱动**：`reduceLiveSession(state, event)`。纯函数，没有 IO。同一串事件得到同一份状态和同一批意图。
-编排器 `apply` 之后按意图调用车道：`sendFunctionCallOutput`、`deleteItems`、`updateDynamicContext`。
-快照字符串没变就不发 `sync_omni_snapshot`。空快照是空串。
+编排器 `apply` 之后按意图调用车道 / 汇报口：`sendFunctionCallOutput`、`deleteItems`、
+`updateDynamicContext`、`deliver_report`。调用成功 / 失败另记在提交账（见下），不复用
+reducer 的 state。快照字符串没变就不发 `sync_omni_snapshot`。空快照是空串。
 
 | 事件 | 状态 | 意图 |
 |---|---|---|
-| `lane.replaced` | `epoch++`。上一代 `pending` 投递改成 `dropped`。旧 item id 清掉。在途任务不改成 `cancelled` | 无。新连接上删不到旧 id |
+| `lane.replaced` | `epoch++`。上一代 `pending` 投递改成 `dropped`。旧 item id 清掉。在途任务不改成 `cancelled` | 无（reducer）。新连接上删不到旧 id；编排器侧清空 effect 提交账并按代际重投 desired 快照，见下 |
 | `turn.delegated` | 记下任务和这一轮的工具 id | 有 `call_id` 就 `send_tool_output`：`accepted_running`，`executed: false` |
 | `turn.early_guarded` | 记 `early_rule`。未核实助手项只清一次（`unverifiedReplyCleared`） | `delete_omni_items`。同句用户音频不在这张单子里 |
 | `turn.recorded` | 写入 `assistantSpoken` 和 `lane`。有正文才更新 `lastAnsweredLane` | 快照若变了就同步 |
@@ -948,7 +1008,7 @@ discard 当场通常连 `created` 都没到。
 | `task.cancelled_all` | 要播报的 `queued` / `running` 进 `cancelled`，投递改 `dropped`。静默任务不动 | 无 |
 | `task.completed` | 终态不可逆。取消之后迟到的成功丢掉 | 非静默则 `deliver_report`。`[原意]` 和 ASR 不同时，把 `canonicalUser` 写进轮次；界面纠偏附在这份汇报上，不另发 |
 | `task.failed` | 同样不可逆 | 非静默则 `deliver_report` |
-| `announce.settled` | `spoken` 或 `interrupted` | 快照里的「已口头告知 / 播报被打断」变了才刷新单槽 |
+| `announce.settled` | `spoken` / `interrupted` 是播出结局；`dropped` 是**从未开始**就被用户 `clearAnnounce()` 清掉的结局（断连 `dispose()` 不产生 `dropped`）。`dropped` 只改仍是 `pending` 的条目，已经 `spoken` / `interrupted` 的不会被迟到的 `dropped` 改写；同一结局重复到达不推进 `seq` | 无额外意图；投影快照变了才由 reducer 结尾追加 `sync_omni_snapshot` |
 
 任务执行态与总线那一节相同：`queued` → `running` → `completed` / `failed` / `cancelled`。
 `[原意: …]` 由 `background-task-bus.ts` 从结论第一行剥下来，写进 `canonicalUser`。
@@ -956,6 +1016,28 @@ discard 当场通常连 `created` 都没到。
 
 总线上「排队中的 `early_rule` 可被后到的 `tool_call` 升级」仍然有效
 （`clock_override` 就是进 omni 之前就派了 `early_rule`）。守卫轮自己不会在同一同步回合里先派粗查询。
+
+### effect 的提交账本：desired 与「已送达」分开
+
+`reduceLiveSession` 给出的只是 **desired**（外部世界应该变成什么）。`LiveOrchestrator`
+另外按 effect 记「已确认送达」与「失败待补投」，不能拿 reducer 里的状态冒充外部已收到：
+
+| 意图 | 成功判据 | 失败后 |
+|---|---|---|
+| `sync_omni_snapshot` | `updateDynamicContext()` 调用返回且不抛 | 只留**最新一份**待补投（带 `epoch`）；下一次 `respond()` 或后台生命周期补投 |
+| `send_tool_output` | `sendFunctionCallOutput()` 不抛 | 按 `callId` 留待补投；同一 `callId` 成功一次后不再发，换 `callId` 照发 |
+| `delete_omni_items` | `deleteItems()` 不抛 | 失败的 id 留待补投；已确认的 id 不重发 |
+| `deliver_report` | `taskReporter` / announcer 不抛 | 按 `taskId` 留待补投；成功一次后不再发 |
+
+- 一条 effect 失败**不挡同批其它 effect**；补投只补失败的那一类，不整批重放，已成功的
+  前缀不重发。
+- `lane.replaced` 时编排器先清空整本提交账（旧连接的失败值不可达），再按当前代际重投
+  desired 快照：`epoch > 1` 或此前有过投递时必投；否则新会话本来就是空的，不必额外发
+  空快照。
+- 没有对应车道方法的旧假车道按「已确认」处理（它没有可失败的投递）；真车道挂上来时
+  只重投当前 desired 快照，不重放旧工具回执 / 删项 / 汇报。
+- 这里的「确认」是**车道调用没有同步抛错**，不是服务端业务确认；控制面自己的 `send`
+  回执口径见 §5.6。
 
 ### 每条后台任务
 
@@ -1029,6 +1111,10 @@ omni 这边再加一道空闲闸，空闲的定义是 `canSpeakBackground()`，�
 | `spoken` | `canSpeakBackground()` 为真，`enqueueSpeech` 或 `speakFromText` 非 null，并且播过字节，或 0 字节但是被打断 | `announce.settled` 写成 `spoken` 或 `interrupted`，单槽快照跟着变。真车道不再 `injectAnswer` |
 | `defer` | 还没开口就 `disposed`、车道不空闲，或 `speakFromText` 返回 null；开口后 0 字节且已经 `disposed` 也走这里 | **排回队首**，不 `markInjected`。`finally` 再排一个 800 ms 重试 |
 | `fallback` | 车道没有 `enqueueSpeech` / `speakFromText`，或开口后 0 字节且不是打断 | `allowTtsFallback !== false` 时 `speakCanned`。`VOICE_PIPELINE=live` 关掉这个开关：只展示文字。`noteFallbackAnnounceSpoken` 在真车道上只记 `announce.settled`；没有 `updateDynamicContext` 的假车道、且没被打断，才 `injectAnswer(..., 'spoken')` |
+
+出队前的 `shouldSkipAnnounce`（接 `shouldSkipBackgroundReport`）命中的条目不会进这张表：
+它已经是非 `pending`（前台代播 / 已播报 / 已 `dropped` / `interrupted`），直接跳过，
+不重新开口、也不写第二条结算。
 
 `needsVerbatimRead` 仍给报告带上 `verbatim`（显式逐字标记、长数字、IPv4、订单号、
 带目录分隔符的代码路径、超过 180 个码点）和截到 160 个码点的 `summary`。
@@ -1150,6 +1236,13 @@ node --experimental-strip-types scripts/fsm-trace-check.ts <档案目录 | event
 不幂等的话，"少听了一半"会被重算成"听了 0 秒、没少听" → 该吞的答案反而被回注。
 现在 `turnEnded` 发现这一轮已结算就**原样重述**同一份结算。
 
+**意图执行失败只影响自己。** `KernelRuntime.applyEffects()` 按内核声明的顺序逐条执行，
+单条意图抛错只写 `ports.log`，不阻断同批后面的意图（例如 `stopDeviceAudio` 失败不能把
+`settleTurn` 一起带走）。幂等由端口侧守：`TurnRunner.invalidateTurn` 按整张 `{no, gen}`
+票据 + `invalidated` 标志只作一次；`settleTurn` 端口只收下内核给的那份快照，执行层不
+另算。`turnReport` 只写 `ledger.lastReport`，不产 Effect、不在 `PHASE_EVENTS` 里，
+所以连接已进入 `closed` 之后，失败轮的收尾仍能落账。
+
 ## 6 一轮对话的完整时序
 
 > **泵已经收成一条（2026-11-23）。** 下面主图里的「投机双轨 / 快车道 / TTS」是
@@ -1233,7 +1326,7 @@ sequenceDiagram
     else 这一段算数
         SC->>FSM: bargeIn(text, commitSeq)
         FSM->>KR: dispatchAndApply
-        KR->>KP: 四条意图，只执行一次
+        KR->>KP: 三条固定 + 有播放残留时 settleTurn，各一次
         KP->>U: stopDeviceAudio，设备 audio.stop
         KP->>TR: invalidateTurn
         TR->>D: cancelTurn(ticket)
@@ -1269,7 +1362,10 @@ sequenceDiagram
 ### 分支 C：omni 直出（`OMNI_ANSWER=full` / `VOICE_PIPELINE=live`）
 
 omni **不等定稿**：封段在 `onCommit`（20 ms）先跑，早于 `onSttCommit`（150 ms）的 `stt.commit()`，用 `asr.commit.lane_seq` 配对。
-图里的 `willServeAudio` / `claim` 是这条车道的时序；调用点在 `LiveVoiceEngine`，`TurnRunner` 只收 `EngineEvent`。Pure Live 这一轮走哪条分支由 `decideLiveTurn` 决定（§5.7），不在 `TurnRunner` 里再分一次。后台结论的开口也见 §5.7。
+图里的 `willServeAudio` / `claim` 是这条车道的时序；生产调用点在 `LiveOrchestrator`
+（`playOmni` / `playLive`），`LiveVoiceEngine` 是同一契约的端口化实现，`TurnRunner`
+只收 `EngineEvent`。Pure Live 这一轮走哪条分支由 `decideLiveTurn` 决定（§5.7），
+不在 `TurnRunner` 里再分一次。后台结论的开口也见 §5.7。
 
 ```mermaid
 sequenceDiagram
@@ -1481,7 +1577,7 @@ stateDiagram-v2
 | **INV-6** | `OmniShadow` 离开 `ready`/`busy` 后，`willServe` / `canAnswerText` / `canSpeakBackground` 为假。下一轮 `decideLiveTurn` 落到 `fallback_dsh`，账本车道是 `dsh` |
 | **INV-7** | Qwen / Aliyun / OmniTts 的旧 socket 回调被 `wsGen` 挡住。Qwen `resetSessionState` 解开 `whenDecoded`，积压按 FIFO 补发并保留 `voiced` |
 | **INV-8** | 子会话事件过不了 `openSessionId`。旧 `procGen` 的退出不碰新进程。`askSdk` 的 `finally` 把相位归回 `idle` 或 `detached_running`。过期票据的 `detachTurn` 是空操作。`tailSwallow` 吃掉旧轮那条不带轮号的 `idle` |
-| **INV-9** | `live_with_bg_guard` 在首块音频前没有 `delegate` 就 `discard` 并补 `early_rule`；已经标了 `delegate` 才派 `tool_call`，主查询是用户原话。`announce.settled` 在 `playAudio` 确认说出或被打断之后才写。真车道用单槽快照，不靠 `injectAnswer` 堆结论 |
+| **INV-9** | `live_with_bg_guard` 在首块音频前没有 `delegate` 就 `discard` 并补 `early_rule`；已经标了 `delegate` 才派 `tool_call`，主查询是用户原话。`announce.settled` 的 `spoken` / `interrupted` 在 `playAudio` 确认之后才写，`announce.settled` 的 `dropped` 只由 clear 清掉的 `pending` 条目写，失败不写结算（§5.5、§5.7）。真车道用单槽快照，不靠 `injectAnswer` 堆结论 |
 | **INV-10** | 话筒只写在 `AppSession.floor`。宠物经 `acquireFloor` / `releaseFloor` 看到同一份。`DialogRuntime.dispose` 取消旁白并 `photos.dispose`；`onClose` 先把开麦收成 `closed` |
 | **INV-11** | 生产上行只在 `VoiceConnection` 构造管道时传入 `voiceDebounceFrames: 2`。能量门自己的缺省仍是 1，给不走这条装配的调用方。`assemblerSilenceFromGate` 把配置里的 `0` 原样传下去 |
 | **INV-12** | `appendToken` 只把 `ENOENT` 当成空表，其它读失败原样抛出。帧超长、连接错误、主动关闭都进 `VoiceClient.teardown` 一次 |

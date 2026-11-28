@@ -3,26 +3,38 @@
 跑起来之后的事：怎么常驻、怎么收鉴权、出问题怎么查。**不含业务逻辑**，那部分见
 [CLOUD-ARCHITECTURE.md](./CLOUD-ARCHITECTURE.md)。
 
+> **版本说明**：本文按当前工作区的 `package.json`、`.github/workflows/deploy.yml`、
+> `scripts/remote-deploy.sh`、`scripts/install-profile-patch.mjs`、`mcp/`、`src/session.ts`
+> 与 `src/announce-store.ts` 对齐。文中带日期的实测、调参与故障段落是**历史记录**，
+> 只说明当时观察到什么；**不代表这些行为已经部署到线上**。当前线上是什么，以实际部署
+> 记录和 `systemctl cat` 为准。部署流程、参数与回滚见 [CD.md](./CD.md)。
+
 ## 两种运行形态
 
 | 形态 | 谁在跑 | 什么时候用 |
 |---|---|---|
-| **插件**（目标形态） | `dsh` 进程内的 `src/driver.ts`，`ctx.agents` 驱动对话 | 生产 |
-| **独立进程**（现状） | `node src/main.ts --listen <port>` | 联调、真机验证、插件还没接线的部分 |
+| **独立进程**（服务端生产入口） | `node src/main.ts --listen <port> ...` | 穿戴设备 / 服务器 |
+| **Web 插件** | `dsh` 进程内的 `packages/dsh-voice-web/src/driver.ts` | 浏览器 / 桌面 |
 
-独立进程形态目前是唯一能跑通完整语音链路的形态。它自己不起 agent，而是把
-`dsh` 当子进程拉起来说话（`--agent dsh`）：
+仓根的 `src/driver.ts` 仍是配置骨架，不建监听；完整语音链路走独立进程，或走
+`packages/dsh-voice-web` 里的插件副本。
+
+独立进程自己不起 agent，而是把 `dsh` 当子进程拉起来说话（`--agent dsh`）。**要挂
+MCP 工具和 `--patch`，还必须带 `--dsh-sdk`**；不带这个标志的 headless 模式不会注册工具。
 
 ```
-node src/main.ts --listen 8766 --stt qwen-realtime --tts cosyvoice --agent dsh
-  └─ dsh --profile sdk --patch <patch.yml>      ← stdio JSON-RPC，一辈子跟着父进程
+node src/main.ts --listen 8766 --stt qwen-realtime --tts cosyvoice --agent dsh --dsh-sdk
+  └─ dsh --profile sdk --patch <DSH_PATCH>      ← stdio JSON-RPC，一辈子跟着父进程
      ├─ mcp/mcp-camera.mjs       拍照
      ├─ mcp/mcp-session.mjs      挂断
      ├─ mcp/mcp-memory.mjs       remember（写 MEMORY.md）
      └─ mcp/mcp-sessions.mjs     搜过去的对话
 ```
 
-这行是现网组合：`--stt qwen-realtime`（DashScope）＋ `--tts cosyvoice`。
+服务端常用组合是 `--stt qwen-realtime`（DashScope）＋ `--tts cosyvoice`；服务端 unit
+常见用 `--tts omni`（实际以 `systemctl cat` 为准，见 [CD.md](./CD.md) 第三节）。
+`DSH_PATCH` 是 `mcp/camera.yml` 这一层 `--patch` 的路径，和下面的人设 profile patch
+不是同一个文件。
 `QWEN_ASR_TURN_DETECTION` 默认 `manual`：端点由我们控，`VOICE_COMMIT_MS` /
 `VOICE_STT_COMMIT_MS` / `VOICE_OPEN_QUIET_MS` 才有意义。设成 `vad` 时端点交给服务端，
 `src/voice-config.ts` 把 `commitMs` / `sttCommitMs` 收成 0，并且不传开轮静音门槛，
@@ -31,22 +43,81 @@ node src/main.ts --listen 8766 --stt qwen-realtime --tts cosyvoice --agent dsh
 
 `MEMORY.md` 放在 `--work-dir` 目录下，由 dsh 的 `agent-instructions` **每轮注入**
 系统提示词（不用调工具，省一轮往返）；改它会让下一轮前缀缓存失效一次。
+`mcp/mcp-memory.mjs` 写入的是 `MEMORY_FILE`（缺省 `~/voice-workspace/MEMORY.md`）；
+`--work-dir` 改过时要把 `MEMORY_FILE` 一起指过去，否则 remember 写一份、注入读另一份。
 
-**两套主对话形态并存**，用部署侧的环境变量切（两份文件都在仓里，实测后再二选一）：
+## Profile patch 安装与 DSH 目录
 
-| `MIAI_AGENT_SHAPE` | 工具面 | 人设 |
-|---|---|---|
-| `full`（默认） | 主对话握全部工具（bash / 文件 / 工作流都在） | `mcp/profile.cordis.yml` |
-| `delegate` | 主对话只留报时/天气/股价、搜资料、拍照、挂断、派人、叫停；跑命令与读写文件交给子代理 | `mcp/profile.delegate.cordis.yml` |
+人设与模型参数在 `mcp/profile.cordis.yml`。安装动作只有一件：把它复制到
+`<DSH_HOME>/profiles/sdk/cordis.patch.yml`；`DSH_HOME` 缺省 `~/.dsh`，空串或纯空白
+按未设处理。本地改完必须：
 
 ```bash
-MIAI_AGENT_SHAPE=delegate python scripts/deploy_cloud.py   # 切到 delegate
-python scripts/deploy_cloud.py                             # 不带就回 full
+npm run install-profile
 ```
+
+服务器上由 `scripts/remote-deploy.sh` 在解压完 release、切 `current` 之前尽力安装一次。
+**这一步失败只打警告，不影响主部署**（人设丢失比切版本失败轻），所以部署绿了不等于
+profile 装上了。
+
+### 服务用户与 SSH 用户不一致时
+
+这是最容易静默出错的地方，现行规则如下（按本仓代码）：
+
+- 部署 workflow 有一个可选 **Variable** `DEPLOY_DSH_HOME`。`remote-deploy.sh` 只在
+  调用安装脚本的那一行把它映射成 `DSH_HOME`：
+  `DSH_HOME="${DEPLOY_DSH_HOME}" node .../install-profile-patch.mjs`。
+- 它**不改变 dsh 进程的 HOME**。dsh 子进程由 `src/session/sdk-process.ts` 用
+  `process.env` 启动，继承 systemd 的环境；本仓没有把 `DEPLOY_DSH_HOME` 写进 dsh 的环境。
+  `mcp/mcp-sessions.mjs` 的扫描根、`src/session.ts` 维护的 `~/.dsh/sessions`、会话指针
+  `~/.voice-agent/session.json` 和 `~/.voice-agent/announce.jsonl` 也都按进程的
+  `homedir()` 定位，不读 `DEPLOY_DSH_HOME`。
+- 因此：**安装脚本写到的目录，必须就是服务用户的 dsh 实际读取的目录**。服务跑在哪个
+  用户下，先看 `systemctl show <服务名> -p User`。若 unit 没写 `User=`，服务通常是
+  root，dsh 读的是 `/root/.dsh`，而不是 SSH 部署用户的 `~/.dsh`。
+- 两者不一致时，把 `DEPLOY_DSH_HOME` 设为 `<服务用户 HOME>/.dsh`，并保证执行
+  `remote-deploy.sh` 的 SSH 用户能进入、能写入该目录（服务用户 HOME 可能只有属主
+  可进入，例如 `700`；SSH 用户进不去就会安装失败）。部署脚本不会替你建这个目录，
+  也不会改 systemd。
+- 如果 dsh 版本通过 `DSH_HOME` 而不是 `HOME` 定位配置，systemd 里也要设同一个
+  `DSH_HOME`；否则会出现「安装脚本写对目录、dsh 却读另一个」的错位。本仓不负责推导
+  这一层，部署后必须实际核对。
+- 核对（只读）：
+
+  ```bash
+  systemctl show <服务名> -p User -p Environment
+  pid=$(systemctl show -p MainPID --value <服务名>)
+  sudo cat "/proc/${pid}/environ" | tr '\0' '\n' | grep -E '^(HOME|DSH_HOME)='
+  ls -l "<服务用户 HOME>/.dsh/profiles/sdk/cordis.patch.yml"
+  ```
+
+  文件的 mtime 应当是本次部署时间。没有自动校验。
+
+- 会话搜索还有第二个错位：`mcp/mcp-sessions.mjs` 缺省扫 `~/.dsh/sessions`
+  （`SESSION_SEARCH_ROOT` 可覆盖），不读 `DSH_HOME`。dsh 的会话若在别处，要把它指到
+  同一棵树，否则 `search_sessions` 什么都搜不到。
+
+### full 与 delegate 两套人设
+
+仓里两份都在：`mcp/profile.cordis.yml` + `mcp/camera.yml`（full），以及
+`mcp/profile.delegate.cordis.yml` + `mcp/camera.delegate.yml`（delegate）。**当前仓内
+没有代码读 `MIAI_AGENT_SHAPE`**：`grep` 只会在文档和测试注释里命中它；
+`install-profile-patch.mjs` 固定安装 `profile.cordis.yml`，`remote-deploy.sh` 固定把
+`shared/camera.yml` 挂成 `mcp/camera.yml`。
+
+所以：
+
+- 旧的 `MIAI_AGENT_SHAPE=delegate python scripts/deploy_cloud.py` 是**历史部署脚本**
+  （不在本仓）的用法，当前 GitHub 部署不会因此切换；
+- 要切 delegate 只能人工：把 `profile.delegate.cordis.yml` 安装到服务用户实际的
+  `profiles/sdk/cordis.patch.yml`，并让 `DSH_PATCH` 指向
+  `<部署路径>/current/mcp/camera.delegate.yml`（若 `shared/camera.delegate.yml` 存在，
+  `remote-deploy.sh` 会把它链到 release 里）；
+- 下一次部署会重新安装 full 的 profile，人工切换会被覆盖。这里不新增自动切换。
 
 `KEEPALIVE_MINUTES`（默认 180，`0` 关闭）：空闲这么久就发一条极短请求把 DeepSeek
 的前缀缓存焐热。实测缓存空闲 4.7 小时仍热、23 小时凉，凉了当天第一次开口要多等
-1–3 秒。
+1–3 秒（历史实测，不是当前线上承诺）。
 
 两个要点：
 
@@ -54,8 +125,10 @@ python scripts/deploy_cloud.py                             # 不带就回 full
 - **`--dsh-sdk` 才能挂 MCP 工具**。不带这个标志的 headless 模式不接 `--patch`，工具根本
   不注册，模型只会回"工具不可用"。
 
-常驻用一个 systemd 单元就够（`Restart=always`、`RestartSec=3`），`WorkingDirectory`
-指向仓库/部署目录，凭据放 `.env` 且**不进同步范围**。
+常驻单元、目录布局、`DEPLOY_DSH_HOME` 的部署侧配置与权限要求统一写在
+[CD.md](./CD.md)，这里不重复一份。最短要求是：`WorkingDirectory` 指到
+`<部署路径>/current`，`EnvironmentFile` 指到 `<部署路径>/shared/.env`，unit 里要有
+`--agent dsh --dsh-sdk`。
 
 ## 语音主管道
 
@@ -78,8 +151,8 @@ python scripts/deploy_cloud.py                             # 不带就回 full
 
 | 缺什么 | 错误 |
 |---|---|
-| `OMNI_API_KEY` 与 `DASHSCOPE_API_KEY` 都空（只含空白也算空）。`resolveOmniApiKey`（`src/voice-config.ts`）有 `OMNI_API_KEY` 就用它，否则用 `DASHSCOPE_API_KEY`。CLI、Web 插件、评测沙盒同一份 | `VOICE_PIPELINE=live 需要 OMNI_API_KEY 或 DASHSCOPE_API_KEY` |
-| 装配层传入的 STT 不是 `qwen-realtime` | `VOICE_PIPELINE=live 需要 --stt qwen-realtime（当前是 <名字>）` |
+| 音频 key 全空（只含空白也算空）。`resolveLiveApiKey`（`src/voice-config.ts`）按 `LIVE_API_KEY` → `OMNI_API_KEY` / `DASHSCOPE_API_KEY`（OpenAI 方言还会看 `OPENAI_API_KEY`）取；CLI、Web 插件、评测沙盒同一份 | `VOICE_PIPELINE=live 需要 OMNI_API_KEY 或 DASHSCOPE_API_KEY（或 LIVE_API_KEY / OpenAI 方言下的 OPENAI_API_KEY）` |
+| 装配层传入的 STT 不支持客户端手动封段（`qwen-realtime` / `openai-realtime` 等） | `VOICE_PIPELINE=live 需要支持手动封段的 STT（--stt qwen-realtime / openai-realtime，当前是 <名字>）` |
 
 两样都缺时先报 key。按旧变量**推断**出来的 live 走同一套失败条件。
 
@@ -87,12 +160,14 @@ python scripts/deploy_cloud.py                             # 不带就回 full
 
 | `OMNI_SHADOW` | `OMNI_ANSWER` | 推断 |
 |---|---|---|
-| `1` | `full` 或 `clip`（凡不是 `off`） | `live` |
+| `1` | `full` 或 `clip`（凡不是 `off`） | `live`。`clip` 已并入 `full`，启动时会打一行说明 |
 | `1` | `off`，或未设（未设按 `off`） | `cascade`，并挂只读探针（见下） |
 | 不是精确的 `1` | 任意 | `cascade`，不挂探针 |
 
+`OMNI_ANSWER` 的其它值在 live 装配时直接报错（`off|full`，`clip` 兼容并降级为 full）。
+
 **只读探针**（cascade 里量封段→首块，不认领、不发声）：`OMNI_SHADOW=1`、
-`OMNI_ANSWER=off`、音频 key 非空，并且 STT 未指定或就是 `qwen-realtime`。
+`OMNI_ANSWER=off`、音频 key 非空，并且 STT 未指定或支持手动封段。
 显式 `VOICE_PIPELINE=cascade` 时同样可以这样挂。`OMNI_ANSWER` 写成 `full` / `clip`
 时探针不挂，启动说明里会有一句
 `显式 VOICE_PIPELINE=cascade：忽略 OMNI_ANSWER，不接管发声`。
@@ -106,7 +181,7 @@ python scripts/deploy_cloud.py                             # 不带就回 full
 
 | 管道 | `--tts` 的角色 |
 |:--|:--|
-| `live` | **不是主嗓子**。主嗓子是 omni 直出；`--tts` 只用于短回执（`live-orchestrator` 的 `receiptOnly`）、识图应声、取消确认与断线兜底。生产上配 `--tts omni` 是为了让回执与 omni 同音色 |
+| `live` | **不参与出声**。主嗓子是 omni 直出；`VOICE_PIPELINE=live` 时 `DialogRuntime` 的 `allowTtsFallback` 为 false，短回执钩子直接返回，后台汇报的 `fallback` 只展示文字，识图应声改走 `enqueueAnnounce`。`--tts` 仍会被装配与预热，但这条管道不合成语音 |
 | `cascade` | **就是主嗓子**。逐句 `tts.synthesizeStream`，流式失败退回整段 `synthesize` |
 
 所以 `VOICE_PIPELINE=cascade` + `MIAI_TTS=omni` 是**合法但没定义过**的组合：omni 朗读
@@ -140,6 +215,10 @@ npm run pair -- new --device pixel-9 --host 203.0.113.10 --port 8766 --tls
 | **弱 token 拒绝启动** | `< 32 字节` 报错并指向 `pair new`。`^[0-9a-f]{32}$` 额外判成「这是眼镜的 token」 |
 | **文件变化自动重读** | 吊销不必重启。`TokenGate` 按 mtime 判，读不到就拒绝一切（fail closed） |
 | **`token:deviceId` 真绑定** | `Hello.deviceId` 对不上也拒。否则那一列只是注释 |
+
+`tokens.txt` 需要服务用户可读；`.env` 通常由 systemd 以 root 读入。两者都建议 `600`，
+属主给实际读取者；服务用户与 SSH 用户不同时用属组解决。部署脚本不维护 `shared/` 的
+权限，换机器或迁移后要自己核对（完整清单见 [CD.md](./CD.md)「密钥与文件权限」）。
 
 ### 宠物环（主动开口）
 
@@ -185,11 +264,24 @@ npm run pair -- new --device pixel-9 --host 203.0.113.10 --port 8766 --tls
 |---|---|
 | `MIAI_TLS_KEY` / `MIAI_TLS_CERT` | 给了就走 TLS（另一条路径是明文 TCP，同一份代码）。**只给一个会启动即失败** —— 静默降级成明文会让人以为已经加密了 |
 | `MIAI_TOKENS` | 指向 `token` 或 `token:deviceId` 一行的文件；配了就要求首帧 `Hello` |
+| `MIAI_STT` / `MIAI_TTS` | `--stt` / `--tts` 的缺省；`--tts` 为空时仍兜底成 `mimo`（不是静音） |
+| `MIAI_AGENT` | `--agent` 的缺省；不设时是 `none`（不启 agent）。服务端 unit 要显式 `--agent dsh` |
+| `MIAI_SERVE` | `1` 等价 `--serve`：允许多条连接并存，但同一时间只有一个活跃连接 |
 | `QWEN_ASR_TURN_DETECTION` | `manual`（默认）或 `vad`。`vad` 时 `src/voice-config.ts` 把客户端 `commitMs` / `sttCommitMs` 收成 0，并且不传 `openQuietMs`，于是 `VOICE_COMMIT_MS` / `VOICE_STT_COMMIT_MS` / `VOICE_OPEN_QUIET_MS` 不再生效，避免和服务器 VAD 各切一次。服务端静音窗是 `QWEN_ASR_VAD_SILENCE_MS`（默认 `200`，下限 200） |
-| `OMNI_API_KEY` | omni 车道的 key。`resolveOmniApiKey`（`src/voice-config.ts`）优先用它，空则落到 `DASHSCOPE_API_KEY`（只含空白当没配）。CLI（`src/main.ts`）、Web 插件、评测沙盒（`bench/eval/server.ts` 经 `assemblePipelinePlan`）同一份 |
+| `LIVE_API_KEY` / `OMNI_API_KEY` / `DASHSCOPE_API_KEY` | 音频直出车道的 key。`resolveLiveApiKey`（`src/voice-config.ts`）的优先级是 `LIVE_API_KEY` > `OMNI_API_KEY` > 方言回落（OpenAI 方言/URL 用 `OPENAI_API_KEY`，其余用 `DASHSCOPE_API_KEY`），只含空白当没配。CLI（`src/main.ts`）、Web 插件、评测沙盒（`bench/eval/server.ts` 经 `assemblePipelinePlan`）同一份 |
+| `DSH_BIN` | dsh 可执行文件，缺省 `dsh`；`src/session.ts` 读它。用绝对路径可以绕开 systemd 的 PATH |
+| `DSH_PATCH` | `--patch` 层的路径（通常是 `mcp/camera.yml`）。**不要写死 `releases/<id>`**：生产指向 `<部署路径>/current/mcp/camera.yml`，切版本后自然跟着 `current` 走 |
+| `MEMORY_FILE` | `mcp/mcp-memory.mjs` 的写入目标，缺省 `~/voice-workspace/MEMORY.md`；`--work-dir` 不是缺省值时必须同步设置，否则和 `agent-instructions` 读的 `MEMORY.md` 不是同一份 |
+| `VOICE_AGENT_SESSION` | 会话指针文件路径，缺省 `~/.voice-agent/session.json`。空串/纯空白按未设处理。同机第二实例（bench、探针）必须指到别处，见「会话指针与恢复」 |
+| `MIAI_ANNOUNCE_FILE` | 待补播队列，缺省 `~/.voice-agent/announce.jsonl`；空串 = 不持久化 |
+| `MIAI_ANNOUNCE_MAX` | 待补播上限条数，缺省 `DEFAULT_ANNOUNCE_MAX = 20` |
 | `VOICE_VAD` | 缺省 `auto`。`energy` / `0` / `off` / `false` 退回能量门，不加载 ONNX。其它值（含 `auto`）尝试 Silero v5。见下节 |
-| `VOICE_VAD_MODEL` | 非空则原样当模型路径（相对路径也可以，存在性由加载时再查）。空则按下面的顺序找 `models/silero_vad.onnx` |
+| `VOICE_VAD_MODEL` | 非空则原样当模型路径（相对路径也可以，存在性由加载时再查）。空则按下面的顺序找 `models/silero_vad.onnx`；显式给了但文件缺失时**不会**自动下载 |
 | `--host` | 缺省 `127.0.0.1`；上公网由部署方显式给 `0.0.0.0`（**且必须配齐 `MIAI_TLS_*` 与 `MIAI_TOKENS`**） |
+
+`DSH_BIN` / `DSH_PATCH` 属于 dsh 的启动环境。某些 dsh 版本会拒绝 `.env` 里出现
+`only the launching environment may set` 的键，这类值放 systemd unit 或显式 `export`，
+不要只写进 `shared/.env`。
 
 最短人声与分层预卷属于 `src/voice-config.ts` 的二级热路径常量（不通过环境变量覆盖），由 `buildVoiceRuntimeConfig` 直接填进 `gate`：
 
@@ -201,30 +293,43 @@ npm run pair -- new --device pixel-9 --host 203.0.113.10 --port 8766 --tls
 
 ### 神经 VAD（Silero v5）模型与降级
 
-模型文件是 `models/silero_vad.onnx`。`.gitignore` 忽略 `models/*.onnx`，**不进 git**。
-`deploy_cloud.py` 的同步清单不含 `models/`（`.env`、`docs`、`models`、`node_modules`、`tmp` 一律不同步，见本机 `docs/OPS-RECORD.md` §2.1）。
-新机器要自己把文件放进部署目录的 `models/`，或设置 `VOICE_VAD_MODEL`。
+模型文件是 `models/silero_vad.onnx`。`.gitignore` 忽略 `models/*.onnx`，**不进 git**；
+`scripts/pack-server-bundle.mjs` 的部署包清单里只有 `models/README.md`，**不带 `.onnx`**。
+新机器把文件放进部署目录的 `shared/models/`（`remote-deploy.sh` 会把它链成 release 的
+`models/`），或设 `VOICE_VAD_MODEL` / `VOICE_MODELS_DIR`。
 
 未设置 `VOICE_VAD_MODEL` 时，`resolveVadModelPath` 按固定顺序找第一个存在的文件。
-后三档是相对**这个模块文件**的 URL，CLI 与插件同步副本因此落到不同目录：
+其中第 3–5 档是相对**这个模块文件**的 URL，CLI 与插件同步副本因此落到不同目录：
 
-1. 进程 cwd 下的 `models/silero_vad.onnx`
-2. `../../models/silero_vad.onnx`。文件在 `src/runtime/` 时这是仓根 `models/`
-3. `../../../models/silero_vad.onnx`。文件在 `packages/dsh-voice-web/src/voice/runtime/` 时这是插件包内的 `models/`
-4. `../../../../../models/silero_vad.onnx`。同一份插件副本再往上，回到仓根 `models/`
+1. `VOICE_MODELS_DIR` 下的 `silero_vad.onnx`（设置了才看）
+2. 进程 cwd 下的 `models/silero_vad.onnx`
+3. `../../models/silero_vad.onnx`。文件在 `src/runtime/` 时这是仓根 `models/`
+4. `../../../models/silero_vad.onnx`。文件在 `packages/dsh-voice-web/src/voice/runtime/` 时这是插件包内的 `models/`
+5. `../../../../../models/silero_vad.onnx`。同一份插件副本再往上，回到仓根 `models/`
+6. `defaultModelCacheDir()`：缺省 `~/.voice-agent/models/`，可用 `VOICE_MODELS_DIR` 改
+
+本地全缺失、且没有显式给 `VOICE_VAD_MODEL` 时，会尝试首次启动自动下载到上面那个缓存
+目录，先写临时文件、**SHA-256 校验通过才原子改名**。开关是
+`VOICE_AUTO_DOWNLOAD_MODELS`：显式 `0|off|false|no` 关闭、`1|on|true|yes` 开启；
+默认在真实运行态开启，在 `CI` / `NODE_TEST_CONTEXT` 下关闭。镜像可用
+`VOICE_MODEL_BASE_URL` 覆盖（只接受 HTTPS，或本机 HTTP）。下载失败只打一行日志。
 
 `loadSharedVad` 由 CLI（`src/main.ts`）和 Web 插件（`packages/dsh-voice-web/src/boot-voice-stack.ts`，同步后的 `voice/runtime/vad-bootstrap.ts`）共用。
 找不到文件，或 ONNX 加载失败，都打一行日志并返回 `null`，能量门接着用，**不阻断启动**。
 神经门接上的标志是启动日志里的 `VAD Silero v5 神经 VAD 已就绪`（后面带加载毫秒和模型路径）。
 退回时是 `退回能量门`，显式关掉时是 `能量门（VOICE_VAD=…，神经 VAD 已关闭）`。
+缓存目录在服务用户的 HOME 下；服务用户与 SSH 用户不同、目录不可写时，自动下载会失败并
+退回能量门。
 
 ### 声学判停（Smart Turn v3.2）模型与降级
 
-模型文件是 `models/smart-turn-v3.2-cpu.onnx`（8 679 182 字节），同样不进 git、不同步。
+模型文件是 `models/smart-turn-v3.2-cpu.onnx`（8 679 182 字节），同样不进 git、不进部署包。
 `src/runtime/turn-judge-bootstrap.ts` 的 `resolveTurnJudgeModelPath()` 先读
-`TURN_JUDGE_MODEL`（兼容旧名 `SMART_TURN_MODEL`），否则按 cwd 与相对模块文件的四档路径
-找第一个存在的 `models/smart-turn-v3.2-cpu.onnx`。`loadSharedTurnJudge()` 在进程启动时
-加载一次并用 1 s 低幅正弦预热；CLI、Web 插件、评测沙盒三端共用。
+`TURN_JUDGE_MODEL`（兼容旧名 `SMART_TURN_MODEL`），否则按 `VOICE_MODELS_DIR`、cwd、
+相对模块文件的三档路径、`~/.voice-agent/models/` 找第一个存在的
+`smart-turn-v3.2-cpu.onnx`；同样支持 `VOICE_AUTO_DOWNLOAD_MODELS` 的首次下载与
+SHA-256 校验。`loadSharedTurnJudge()` 在进程启动时加载一次并用 1 s 低幅正弦预热；
+CLI、Web 插件、评测沙盒三端共用。
 特征提取是纯 TypeScript（`src/whisper-features.ts`，400 点混合基 FFT），推理走
 `onnxruntime-node` 动态 `import` —— **不再需要 `TURN_JUDGE_PYTHON` / `TURN_JUDGE_SCRIPT`，
 也不需要 Python 运行时**。`TURN_JUDGE=0|off|false`（兼容 `SMART_TURN`）显式关闭；
@@ -300,8 +405,11 @@ curl -X POST --data '你好，介绍一下你自己' http://127.0.0.1:8770/say
 **安全面**：这条口子没有鉴权，本机任何进程都能往里塞话。只绑 `127.0.0.1`、别转发出去。
 插件形态里它应该被删掉 —— 直接给 agent 注册工具（`ctx.tools.register`）比绕 HTTP 更窄。
 
-`mcp/` 里那两个脚本读 `PHOTO_CTL_URL` / `SESSION_CTL_URL`，端口变了要一起改，
-否则模型会说"挂断的工具现在不可用了"。
+`mcp/mcp-camera.mjs` / `mcp/mcp-session.mjs` 读 `PHOTO_CTL_URL` / `PHOTO_CTL_HQ_URL` /
+`PHOTO_CAPS_URL` / `SESSION_CTL_URL`。不显式设这些 URL 时，它们按 `PHOTO_CTL_PORT` 拼
+`127.0.0.1` 地址；`src/main.ts` 在启动 dsh **之前**用 `--listen + 2` 把 `PHOTO_CTL_PORT`
+写回环境，所以改 `--listen` 不需要手改脚本。反过来，一旦在 `.env` 里显式写了这些 URL，
+就必须和当前 `--listen` / `PHOTO_CTL_PORT` 对齐，否则拍照、挂断会静默打到空端口。
 
 ## 事后排障：原始档案
 
@@ -368,8 +476,106 @@ DASHSCOPE_API_KEY=<key> node scripts/probe-omni-inject-speak.mjs
 ## 待补播
 
 后台任务完成时如果没有连接，那句话会落到 `~/.voice-agent/announce.jsonl`
-（`MIAI_ANNOUNCE_FILE` 可改，条数上限 `MIAI_ANNOUNCE_MAX` 默认 20），下次连上第一条就补播。
-语义是**至少一次**：崩溃在播放中途会重复播一句，比丢一句好。
+（`MIAI_ANNOUNCE_FILE` 可改；**空串 = 不持久化**，回到「丢了就丢了」）。
+条数上限是 `MIAI_ANNOUNCE_MAX`（缺省 `DEFAULT_ANNOUNCE_MAX = 20`，超了丢最旧的）。
+路径按**进程的 `homedir()`** 算，不读 `DEPLOY_DSH_HOME`；服务用户与 SSH 用户不同时，
+要确认写的是服务用户的目录。
+
+现行语义是 **claim → commit，不是读走**：
+
+- 连接建立时 `claim()` 读出全部条目（不删文件），逐条交给播报队列；
+- 入队成功的 id 才 `commit(ids)`；入队失败的条目留在盘上，下次重连再试；
+- 因此**至少一次只到交接为止**：进程在「入队成功、commit 未完成」之间崩溃，下次会重复
+  播一句。重复一句比丢一句好。
+- 反过来，`commit` 成功后、真正播出前崩溃，这一条会丢：`commit` 只是队列交接，不是
+  播放确认。
+
+写入/读取失败都不会拿空队列覆盖旧文件：
+
+- `push` / `commit` 先写同目录临时文件再原子 `rename`；写失败时主文件逐字节不变，
+  `push` 返回 0（不要把 0 当「已存上」）；
+- 主文件存在但读不出来（权限、IO）时不是空队列：`push` 不写、`commit` 不动文件，
+  下次重连继续重试；
+- 同一 `taskId` 的后台汇报重复 `push` 只保留第一条；旧文件里没有 `id` 的行会按
+  「位置 + 内容」派生稳定 id，跨重启不变。
+
+排障先看权限：文件或目录对服务用户不可写时，会打
+`✗ 待补播写入失败` / `✗ 待补播读取失败`，队列会一直补播不出去。
+
+## 会话指针与恢复
+
+`DshSession` 只用一份指针判断「会话历史还在不在」：`~/.voice-agent/session.json`
+（`VOICE_AGENT_SESSION` 可改；空串/纯空白按未设处理）。文件内容是
+`{"id":"<session-id>","at":"<ISO 时间>"}`；读取时只认 `id`。dsh 的会话正文在
+`~/.dsh/sessions/<workspace>/<id>/`，**指针和会话目录必须同时存在**才算能续；
+默认两者都在进程的 `homedir()` 下（dsh 自己实际用哪个 sessions 根，取决于它继承的
+HOME/DSH_HOME），`DEPLOY_DSH_HOME` 不参与。
+
+### 指针怎么写
+
+- **SDK 模式**的新会话：先生成 `session-<uuid>` 并**先把指针落盘**，再发第一轮 prompt；
+  headless 模式是拿到结果之后再保存（两种模式都用同一份指针文件）；
+- 续会话：`session/resume` 失败时，打一行
+  `恢复 <id> 失败，改开新会话`，换新 id 并**尝试**覆盖指针（覆盖失败时旧指针仍原样）；
+  headless 模式续会话失败会先 `reset()` 再开新会话，指针同样只有保存成功才更新；
+- 写指针：同目录临时文件 → `write` → `fsync` → `close` → 原子 `rename`。任何一步失败
+  都删临时文件、返回 false，**旧指针逐字节不变**，只打
+  `会话 id 保存失败`。这一轮不会因此失败；但如果新会话的指针没写上，下一轮还会从旧
+  指针恢复，或者开出另一个新会话。
+
+**不要就地 truncate 或直接写 `session.json`**：它是历史还在不在的唯一指针，写坏一次
+就找不回来。手工恢复时也走临时文件 + `mv`。
+
+### 撤不回 / 结果未知（SDK 的 `session/fork`）
+
+用户插话后，上一轮如果已经答完，会用 `session/fork` 把那一轮从历史里切掉。结果分五种，
+`takeRollbackOutcome()` 取一次就清：
+
+| 结果 | 指针 | 后续 |
+|---|---|---|
+| `ok` | 先落盘子会话 id，再切 `openSessionId` | 旧会话目录找得到才登记进 `<指针目录>/superseded.jsonl`；至少保留 7 天，下一次有会话被透明化时才清理到期项；下一轮续子会话 |
+| `failed` | 不动 | 明确收到 RPC 错误，或 host 不支持 fork；继续旧会话，不自动重试；host 不支持时日志会提示 `scripts/patch-sdk-fork.mjs` |
+| `unknown` | 不动 | fork 超时 / 断线，可能已生效也可能没有；**保留切点**，普通下一轮仍续旧会话，只有同一张票据显式再试才重放 |
+| `pending` | 不动 | 还在做；不能当成功 |
+| `none` | 不动 | 没有撤回请求 |
+
+要点：
+
+- `unknown` / `pending` **不是成功**，不能据此换指针、不能自动重试，也不能把切点丢掉；
+- 普通下一轮不会消费保留的切点；只有显式 `rollbackTurn(同一张票据)` 才重试；
+- fork 与 `ask` 共用一条串行队列：fork 没回时新 `ask` 不会在旧会话上抢跑；同一张票据
+  重复调用不会并发第二次 fork；
+- fork 超时是 2 s（`FORK_TIMEOUT_MS`）；成功才会清撤回账本并登记 `superseded`；
+- `superseded` 清理只删 `~/.dsh/sessions` 根下、目录名正好等于 id 的那一层，且绝不删
+  当前 `openSessionId`。目录找不到就跳过，不会误删别处。**没有定时清理**：只有下一次
+  `retire` 顺手做一次。
+
+### 恢复步骤（手工，不新增自动化）
+
+1. **先停进程**，避免它在你看指针时又写一次。
+2. 只读确认指针：`cat ~/.voice-agent/session.json`（或 `$VOICE_AGENT_SESSION`）。
+3. 在 dsh 的 sessions 根下找对应目录：
+   `find ~/.dsh/sessions -maxdepth 2 -type d -name '<session-id>'`。
+4. 指针指向的 id 还在、目录也在：直接重启即可，代码会 `session/resume`。
+5. 指针坏成非 JSON、或指向已不存在的 id：旧会话目录若还在，把指针原子写回那个 id
+   （临时文件 + `mv`）；若目录也不在，只能接受开新会话。**不要**为了「清干净」删除
+   `~/.dsh/sessions`，那是在删历史。
+6. 指针写失败但进程还活着：看日志里的 `会话 id 保存失败`；修目录权限后下一轮保存会恢复，
+   旧指针在此期间仍然有效。
+7. dsh 拒绝续会话（「was recorded in X, not Y」）时，是 `--work-dir` 变了。固定
+   `--work-dir`，或接受新会话；不要靠改指针绕过 cwd 绑定。
+
+### 同机第二实例
+
+默认指针是**按用户**算的，不是按实例：两个进程共用 `~/.voice-agent/session.json` 时，
+后写的会把先写的会话 id 盖掉；会话又绑定创建目录，被盖的那个下一轮恢复失败、静默开新
+会话，历史就这么丢了。bench、探针、第二个 harness 必须：
+
+```bash
+VOICE_AGENT_SESSION=<另一份指针路径> ...
+```
+
+并把 `MIAI_ANNOUNCE_FILE` 也指到别处，否则待补播会互相串。
 
 ## 播放进度：估算 + 设备回执
 
@@ -394,11 +600,12 @@ DASHSCOPE_API_KEY=<key> node scripts/probe-omni-inject-speak.mjs
 标定口径：**放大前**的门限 = `VOICE_PEAK_DBFS − 20·log10(MIAI_MIC_GAIN)`。
 这个值才是「多大声算开口」，换增益时保持它不变。
 
-**代码默认值不是现网值**：三端共用 `src/voice-config.ts`，默认上行 `4×`、门限 `−30` dBFS
+**代码默认值不是历史部署值**：三端共用 `src/voice-config.ts`，默认上行 `4×`、门限 `−30` dBFS
 （放大前 −42.0 dBFS）。`src/main.ts` 与 `bench/eval/server.ts` 不再自写这份默认。
 web 插件 `packages/dsh-voice-web/src/driver.ts` 只把增益盖成 `1×`（浏览器已开 AGC），
-门限仍是这份 `−30`（放大前 −30.0 dBFS）。现网 `.env` 用的是下面这对
-`2 / −46`（放大前仍是 −52.0 dBFS）—— 别把源码默认值当成线上配置。
+门限仍是这份 `−30`（放大前 −30.0 dBFS）。**历史部署（2026-11-23）**的 `.env` 用的是下面
+这对 `2 / −46`（放大前仍是 −52.0 dBFS）—— 别把源码默认值当成线上配置，也别把这段历史
+当成当前部署状态。
 
 2026-11-23 从 `4 / −40`（放大前 −52.0 dBFS）改成 `2 / −46`（放大前 −52.0 dBFS）：
 

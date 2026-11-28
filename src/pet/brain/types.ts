@@ -58,14 +58,36 @@ export interface PetReply {
   readonly emotion?: Emotion;
 }
 
+/**
+ * 一次 `ask` 的取消通道。**必须一路透传到 dsh 的 `cancelTurn`**：
+ *
+ * - adapter 按自己的 dsh 票据作废请求；排队中的那条只从队列里摘掉，
+ *   **不发**会话级的 `session/cancel`；
+ * - 已经开跑的那一轮才走 `session/cancel`；
+ * - 代际对不上的迟到取消是空操作，不能误伤前序 / 后台任务。
+ *
+ * 票据由**知道 dsh 轮次的那一层**（adapter / 桥）自己发：`{no, gen}` 的唯一来源
+ * 是轮次机，宠物层不另造一套编号。
+ */
+export interface PetAskOptions {
+  /** 这一轮被放弃时 abort；adapter 收到后应尽快作废对应请求。 */
+  readonly signal?: AbortSignal;
+}
+
 /** Agent 端口：给一段结构化上下文，要一句话。 */
 export interface AgentPort {
   /**
    * @param context 结构化上下文（不是提示词！措辞归适配器）
    * @param image 先看一眼拍到的画面；`null` = 这次没有画面
    * @param source 发起方标记
+   * @param options 取消通道（abort 信号），见 {@link PetAskOptions}
    */
-  ask(context: PetContext, image: PetImage | null, source: PetSource): Promise<PetReply>;
+  ask(
+    context: PetContext,
+    image: PetImage | null,
+    source: PetSource,
+    options?: PetAskOptions,
+  ): Promise<PetReply>;
 }
 
 // ---------------------------------------------------------------- 状态机词汇

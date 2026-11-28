@@ -155,9 +155,7 @@ export class OmniShadow implements RealtimeUplinkLane {
       this.log(line);
     });
     this.control = new ControlPlane({
-      send: (payload) => {
-        this.send(payload);
-      },
+      send: (payload) => this.send(payload),
       log: (line) => {
         this.log(line);
       },
@@ -1166,12 +1164,19 @@ export class OmniShadow implements RealtimeUplinkLane {
   }
 
   private sendSessionUpdate(): void {
-    this.send(this.control.sessionPayload());
-    this.control.markSessionSynced();
+    // 首帧没写进本端 socket 就不能算同步：保留脏标记，等 `session.updated`
+    // 之后由 `control.flushReady()` 补发最新一整份 session（含动态槽、tools、
+    // turn_detection）。同一份值补发成功后才允许去重。
+    if (this.send(this.control.sessionPayload()) === true) {
+      this.control.markSessionSynced();
+      return;
+    }
+    this.control.markSessionDirty();
   }
 
-  private send(payload: object): void {
-    this.socket.send(payload);
+  /** 原样返回本端写入回执，控制面的未确认项要靠它决定是否留队。 */
+  private send(payload: object): boolean {
+    return this.socket.send(payload);
   }
 
   private onEvent(ev: ServerEvent): void {

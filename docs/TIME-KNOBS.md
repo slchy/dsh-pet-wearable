@@ -14,8 +14,8 @@
 
 | 参数 | 默认 | 时钟 | 持有者 | 被谁遮住 | 上限 |
 |:---|:---:|:---|:---|:---|:---|
-| `KEEPALIVE_MINUTES` | 180 | wall | `src/main.ts:425` | 无关首声（不在停嘴→出声路径上） | — |
-| `FAST_LANE_TIMEOUT_MS` | 1200 | wall | `src/runtime/pipeline-assembly.ts:365` | 模型段（它就是那一轮的上限） | FAST_LANE > 0 时固定；超时转 dsh |
+| `KEEPALIVE_MINUTES` | 180 | wall | `src/main.ts:439` | 无关首声（不在停嘴→出声路径上） | — |
+| `FAST_LANE_TIMEOUT_MS` | 1200 | wall | `src/runtime/pipeline-assembly.ts:375` | 模型段（它就是那一轮的上限） | FAST_LANE > 0 时固定；超时转 dsh |
 | `VOICE_COMMIT_MS` | 20（仅 手动端点） | wall（按上行包步进：眼镜 75 ms / 浏览器 20 ms） | `src/voice-config.ts:459` | 无 —— 它就是封段的那一刻，实际门槛被上行包长盖住 | 眼镜 mSBC + 手动端点下实际门槛 = 一整个上行包（75 ms）；浏览器 20 ms PCM 帧可按帧触发；服务端 VAD / 非手动端点 STT 归 0 |
 | `VOICE_STT_COMMIT_MS` | 150（glasses）/ 320（browser） | wall（按上行包步进：眼镜 75 ms / 浏览器 20 ms） | `src/voice-config.ts:460` | 无（150 ms 仍早于判停的 200–300 ms 静音门槛，解码与判停那一拍重叠） | — |
 | `VOICE_OPEN_QUIET_MS` | 300 | wall | `src/voice-config.ts:461` | ASR 已出句、等静音够了才开轮（**这段是纯等待**） | — |
@@ -35,11 +35,11 @@
 | 参数 | 默认 | 时钟 | 持有者 | 被谁遮住 | 上限 |
 |:---|:---:|:---|:---|:---|:---|
 | `COSYVOICE_PREWARM` | 1 | —（开关） | `src/cosyvoice.ts:1284` | 直接省首声（Cascade 路径：定稿→开轮间提前建 TTS task，把建连/开流藏进判停等待；关掉首块多付冷开开销；Pure Live 不走 CosyVoice） | — |
-| `FAST_LANE_SPECULATE` | 1 | —（开关） | `src/main.ts:445` | 直接省首声（Cascade 路径：快模型与 dsh 并行投机，把委派轮的快车道判定藏进 dsh 首字里；关掉退回串行，委派轮白等一次判定；Pure Live 不走） | — |
-| `PET_PROACTIVE` | 0 | —（开关） | `src/main.ts:863` | 无关首声（控制宠物主动开口，不在用户停嘴→出声路径上） | — |
-| `FAST_LANE_DELEGATE` | 0 | —（开关） | `src/runtime/pipeline-assembly.ts:355` | 直接改路径（Cascade 路径：0=纯聊天模型直答不委派；1=短句直答、复杂任务委派 dsh，开启后委派轮走慢车道；Pure Live 不走） | — |
-| `FAST_LANE_PREFETCH` | 1 | —（开关） | `src/runtime/pipeline-assembly.ts:369` | 直接省首声（Cascade 路径：ASR 定稿即提前起跑快模型，与判停静候窗重叠；关掉退回开轮才发请求，直接增加首声延迟；Pure Live 不走） | — |
-| `FAST_LANE_PARTIAL_SPECULATE` | 1 | —（开关） | `src/runtime/pipeline-assembly.ts:370` | 直接省首声（Cascade 路径：在 ASR 定稿前 100 ms 用中间结果提前发快模型，给提前合成音频腾窗口；关掉丢失这段重叠窗口；Pure Live 不走） | — |
+| `FAST_LANE_SPECULATE` | 1 | —（开关） | `src/main.ts:459` | 直接省首声（Cascade 路径：快模型与 dsh 并行投机，把委派轮的快车道判定藏进 dsh 首字里；关掉退回串行，委派轮白等一次判定；Pure Live 不走） | — |
+| `PET_PROACTIVE` | 0 | —（开关） | `src/main.ts:877` | 无关首声（控制宠物主动开口，不在用户停嘴→出声路径上） | — |
+| `FAST_LANE_DELEGATE` | 0 | —（开关） | `src/runtime/pipeline-assembly.ts:365` | 直接改路径（Cascade 路径：0=纯聊天模型直答不委派；1=短句直答、复杂任务委派 dsh，开启后委派轮走慢车道；Pure Live 不走） | — |
+| `FAST_LANE_PREFETCH` | 1 | —（开关） | `src/runtime/pipeline-assembly.ts:379` | 直接省首声（Cascade 路径：ASR 定稿即提前起跑快模型，与判停静候窗重叠；关掉退回开轮才发请求，直接增加首声延迟；Pure Live 不走） | — |
+| `FAST_LANE_PARTIAL_SPECULATE` | 1 | —（开关） | `src/runtime/pipeline-assembly.ts:380` | 直接省首声（Cascade 路径：在 ASR 定稿前 100 ms 用中间结果提前发快模型，给提前合成音频腾窗口；关掉丢失这段重叠窗口；Pure Live 不走） | — |
 
 ## 三、二级热路径内部常量（写死代码，受不变量约束）
 
@@ -90,7 +90,7 @@
 | `DEFAULT_SENTENCE_SILENCE_MS` | 200 | audio（服务端） | `src/main.ts:201` | 仅旧 NLS 路径（`--stt aliyun`）：服务端判句纯静音等待；`qwen-realtime` 与 Pure Live 不用 | — |
 | `DEFAULT_PET_TICK_MS` | 3000 | wall | `src/main.ts:204` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_PET_MIC_OPEN_TIMEOUT_MS` | 1500 | wall | `src/main.ts:206` | 无关首声（不在停嘴→出声路径上） | — |
-| `ABANDON_TIMEOUT_MS` | 3000 | wall | `src/omni-tts.ts:129` | 无关首声（只在「上一条合成已作废」时出现；正常轮等到 done 就走，不进这个循环） | — |
+| `ABANDON_TIMEOUT_MS` | 3000 | wall | `src/omni-tts.ts:142` | 无关首声（只在「上一条合成已作废」时出现；正常轮等到 done 就走，不进这个循环） | — |
 | `DEFAULT_CAPTURE_TIMEOUT_MS` | 20000 | wall | `src/photo-inbox.ts:38` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_CONFIRM_TIMEOUT_MS` | 40000 | wall | `src/photo-inbox.ts:45` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_DECODE_TIMEOUT_MS` | 8000 | wall | `src/qwen-realtime-asr.ts:48` | 无关首声（纯防卡死看门狗：正常 ASR 定稿 ~200 ms 即拆掉，只在服务端丢回包时触发解锁） | — |
@@ -98,8 +98,8 @@
 | `REFINE_MIN_DURATION_MS` | 200 | audio（门控） | `src/runtime/asr-refine.ts:22` | 无（纯判据：整句 PCM 不足 200 ms 跳过精转，不加任何延迟） | — |
 | `DEFAULT_TIMEOUT_MS` | 25000 | wall | `src/runtime/model-assets.ts:63` | 模块兜底默认（生产由 `SEMANTIC_END_TAG_BUDGET_MS` 覆写；仅直接调 `semanticEndpoint` 未传 `timeoutMs` 时生效） | — |
 | `SUPERSEDED_TTL_MS` | 7 * 24 * 60 * 60 * 1_000 | wall | `src/session/superseded.ts:10` | 无关首声（不在停嘴→出声路径上） | — |
-| `CANCEL_GRACE_MS` | 2000 | wall | `src/session.ts:84` | 无关首声（不在停嘴→出声路径上） | — |
-| `FORK_TIMEOUT_MS` | 2000 | wall | `src/session.ts:93` | 无关首声（不在停嘴→出声路径上） | — |
+| `CANCEL_GRACE_MS` | 2000 | wall | `src/session.ts:96` | 无关首声（不在停嘴→出声路径上） | — |
+| `FORK_TIMEOUT_MS` | 2000 | wall | `src/session.ts:105` | 无关首声（不在停嘴→出声路径上） | — |
 | `RECENT_MS` | 120000 | wall | `src/task-board.ts:44` | 无关首声（不在停嘴→出声路径上） | — |
 | `PLAYBACK_POLL_MS` | 100 | wall | `src/turn-runner.ts:68` | 设备播报期间（轮询，不加延迟） | — |
 | `PLAYED_GRACE_MS` | 3000 | wall | `src/turn-runner.ts:76` | 无关首声（不在停嘴→出声路径上） | — |

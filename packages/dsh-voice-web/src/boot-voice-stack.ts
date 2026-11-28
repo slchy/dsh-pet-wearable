@@ -458,6 +458,12 @@ export async function bootVoiceStack(
         ...(streaming?.shouldSkipAnnounce === undefined
           ? {}
           : { shouldSkipAnnounce: streaming.shouldSkipAnnounce }),
+        ...(streaming?.onAnnounceDropped === undefined
+          ? {}
+          : { onAnnounceDropped: streaming.onAnnounceDropped }),
+        ...(streaming?.onAnnounceFailed === undefined
+          ? {}
+          : { onAnnounceFailed: streaming.onAnnounceFailed }),
         // omni 影子旁路：默认不传 = 这条连接不会去连 DashScope，零成本
         ...(streaming?.omniShadow === undefined ? {} : { omniShadow: streaming.omniShadow }),
         ...(turnJudgeClient === null || runtime.turnJudge === undefined

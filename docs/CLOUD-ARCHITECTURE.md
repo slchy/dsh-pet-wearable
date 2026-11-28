@@ -4,7 +4,8 @@
 > 数据流、错误模型与扩展点。接线细节与部署见 [README.md](../README.md)；
 > 本文只讲**实现怎么摆**。
 >
-> **对账基准**：`src/` 当前代码 + `npm test`（部署运行时，见 §8）全绿。
+> **对账基准**：`src/` 当前代码 + `npm test`（部署运行时，见 §8）；以实际测试输出为准，
+> 本地 Node 22 runner 的已知抖动见 [TOOLS.md](./TOOLS.md)。
 > **注意**：这棵树早年放在 `cloud/src`、编排类叫 `aliyun-session`；现在路径是 `src/`，
 > 编排类是 `VoiceConnection`（实现在 `src/voice/connection.ts`，`src/voice-session.ts` 只再导出）。文中已按现行名字改写，
 > 见到旧名按这个对应关系读。文档与代码冲突时以代码为准。
@@ -79,11 +80,21 @@ live 的空窗汇报不进 respond()：
     → voice-session.setTaskReporter → DialogRuntime.flushAnnounce
          （相位 listening，且距上次人声 ≥ 800 ms）
     → LiveOrchestrator.speakBackgroundReport
-         ├─ speakFromText → TurnRunner.speakAudioAnswer
+         ├─ enqueueSpeech / speakFromText → TurnRunner.speakAudioAnswer
          │    （与 speakCanned 共用取消令牌、残句、speechChain）
          ├─ defer：车道忙或还不能说，排回队首
-         └─ fallback：逐字，或前台开不了口 → speakCanned
+         └─ fallback：车道缺失或 0 字节；live 只发文字，不调外部 TTS
 ```
+
+Pure Live 生产播报的结局都写同一份 `LiveSessionState`：`spoken` / `interrupted`
+由 `speakBackgroundReport` 或回落的 `noteFallbackAnnounceSpoken` 写；`dropped` 由
+`DialogRuntime.clearAnnounce()` 清掉的排队条目经 `onAnnounceDropped`（没有专用口时退到
+`onAnnounceSettled('dropped')`）→ `settleAnnounceDropped()` 写，连接换代时旧
+`pending` 也收成 `dropped`；用户显式取消（`task.cancelled_all` / 单任务取消）则由
+reducer 直接把仍为 `pending` 的投递写成 `dropped`。`speakAnnounce` 抛错只走 `onAnnounceFailed` /
+`noteAnnounceFailure`：**失败不是结算**，`delivered` 仍是 `pending`，条目排回队首退避重试。
+装配链是 `pipeline-assembly` 的 `onAnnounceDropped` / `onAnnounceFailed` →
+`main.ts` → `voice-session` → `DialogRuntime`，少传一层就等于没接。
 
 `src/` 是**严格无环**的：箭头只有一个方向（`app/dialog` → `session-core` →
 `dialog-fsm` → `kernel-runtime` → `kernel` → `causal`）。`dialog-fsm` 只是
@@ -190,9 +201,9 @@ live 的空窗汇报不进 respond()：
 | `qwen-realtime-asr.ts` | DashScope realtime 识别客户端。默认 `manual`：端点由我们控。`QWEN_ASR_TURN_DETECTION=vad` 改由服务端 VAD 判句，客户端封段旋钮见 `voice-config.ts` | `turn_detection: null` 时服务端不判句，由宿主在静音到点时发 `input_audio_buffer.commit`；`silence_duration_ms` 地板是 200 ms（回执接受更小值但不生效）；协议**没有** `clear`，打断只能 commit 后丢结果；空缓冲 commit 会被拒，必须有脏标记。显式 `--stt qwen-realtime`（或 `MIAI_STT`）才启用；留空走旧链路（`legacy-pipeline`） |
 | `mimo.ts` | MiMo 的 ASR 与 TTS（SSE 流式） | 上行 16 kHz、下行 **24 kHz**；TTS 是"聊天式"：风格进 `user`、正文进 `assistant`。`--tts` 留空时的默认实现 |
 | `cosyvoice.ts` | 阿里云 CosyVoice 流式合成（DashScope WebSocket，一条连接复用跑多个 task） | 默认情绪模式 `prosody`（`DEFAULT_COSYVOICE_EMOTION_MODE`）；系统音色 + v3-flash 首包 ~350 ms。`instruction` 只给复刻/设计音色吃，首包多 ~90 ms，系统音色配它会 428 |
-| `omni-tts.ts` | 把 omni 当**朗读机**：文本 → PCM16，走一条专用 realtime 连接 | 逐字忠实度实测 100%，但语速 4.0–4.4 字/秒、首块 629–781 ms、按输出 token 计费；只在显式 `--tts omni` 时用 |
+| `omni-tts.ts` | 把 omni 当**朗读机**：文本 → PCM16，走一条专用 realtime 连接 | 逐字忠实度实测 100%，但语速 4.0–4.4 字/秒、首块 629–781 ms、按输出 token 计费；只在显式 `--tts omni` 时用。`close()` 先换代；宿主或服务端 close 都会清空队列并当场唤醒挂在 `take()` 上的读协程（`endTake`），再释放单飞槽；旧连接的事件按 `wsGen` / socket 身份丢弃，下一句不会读到上一条残留，也不会白等满超时 |
 | `agent.ts` | `VoiceAgent`：拼本轮输入 → 模型 → 剥情绪标签 → 清洗成可朗读文本 → 播报出口。`cleanForSpeech` 的实现在 `emotion.ts`，这里 `export { cleanForSpeech }` 再导出，兼容旧导入 | **人设提示词不在这里**，在 `mcp/profile.cordis.yml` 的 `personaPrefix`，由 dsh 当系统提示词注入（见 AGENTS.md）。清洗是必须的：TTS 会把 markdown 原样念出来。`cosyvoice.ts` 直接从 `emotion.ts` 取 `cleanForSpeech`，不再反向依赖 `agent.ts`。清洗还去掉两类**看不见**的脏东西：零宽字符及其 HTML 实体（`&#8203;` 字面送进去会被念成符号）、以及两个中日韩字符之间的空格（那不是停顿标记，只会让合成器塞一个假停顿；英文 / 数字 / 代码段两侧的空格有语义，不动） |
-| `session.ts` | `DshSession`：把文本交给 agent 进程（NDJSON），续会话、取 usage、接住**自发轮次**。主轮相位是 `DshTurnPhase`（`idle` / `prompting_rpc` / `awaiting_idle` / `detached_running`），`isBusy()` 只看它。`procGen` 给每次 spawn 加一代，旧进程晚到的退出不能碰新进程。`openSessionId` 记住本进程已经打开的会话，同一个 id 只 `resume` 一次。`tailSwallow`（`none` / `awaiting_old_turn_start` / `awaiting_old_idle`）吞上一轮没有轮号的 `idle` 尾巴 | 单轮等待上限 60 s（`DEFAULT_TIMEOUT_MS`）；超出必须抛错**并说出来**，不许静默 |
+| `session.ts` | `DshSession`：把文本交给 agent 进程（NDJSON），续会话、取 usage、接住**自发轮次**。主轮相位是 `DshTurnPhase`（`idle` / `prompting_rpc` / `awaiting_idle` / `detached_running`），`isBusy()` 只看它。`procGen` 给每次 spawn 加一代，旧进程晚到的退出不能碰新进程。`openSessionId` 记住本进程已经打开的会话，同一个 id 只 `resume` 一次。`tailSwallow`（`none` / `awaiting_old_turn_start` / `awaiting_old_idle`）吞上一轮没有轮号的 `idle` 尾巴 | 单轮等待上限 60 s（`DEFAULT_TIMEOUT_MS`）；超出必须抛错**并说出来**，不许静默。`ask` 串行排队；同一张票在排队 / 开轮准备阶段取消只摘这一张（空答复、不落 `session/prompt`），写上 `activeTicket` 之后才走 `session/cancel`。撤回尝试与 `ask` 共用 `turnQueue`：排到队尾、同一张票只保留一次，空闲时立刻 fork，有轮次在飞时排在其后、最迟在下一轮 prompt 之前执行。`RollbackOutcome` 是 `ok` / `failed` / `unknown` / `pending` / `none`；只有 `DshError.kind` 为 `rpc` / `not_ready` 才算确定失败，`timeout` / `disconnected` 记 `unknown` 并保留切点，普通下一轮**不会**自动重放。`session.json` 用临时文件 + `fsync` + 原子 `rename`，落盘失败保留旧指针 |
 
 ### 2.5 决策层（纯逻辑）
 
@@ -208,8 +219,8 @@ live 的空窗汇报不进 respond()：
 | `session-core.ts` | 事件 → 效果：收听 / 识图 / 自助结束 / 挂断都在这里判。插话的 `audio.stop` / `invalidateTurn` / `abortEngine` **不再由这里发** —— 内核在 `bargeIn` 上声明、经 `KernelPorts` 执行唯一一份；`commitSeq` 从这里一路传进 `kernel.ts::isPreTurnCommit`（定稿与中间结果共用同一个谓词） | `SessionCore` / `CoreEvent` / `CoreEffect` |
 | `emotion.ts` | 情绪标签 → 规范化 key → TTS 风格串。`cleanForSpeech` 定义在这里，打断早先 `cosyvoice → agent` 的反向依赖；`agent.ts` 再导出同名，旧导入不用改 | `EMOTION_LABELS`（标签的单一事实来源）/ `parseEmotion` / `asEmotion` / `cleanForSpeech` |
 | `engine-contract.ts` | 四层类型契约。`FastVoiceEngine.respond()` 是 `TurnRunner` 的唯一出话泵；`live` 与 `cascade` 只在这个接口后面不同 | `AudioFrame` / `AsrSyncState` / `TurnInput` / `TurnOutcome` / `outcomeOf` / `FastVoiceEngine` / `EngineEvent` |
-| `voice-config.ts` | CLI、Web 插件、评测沙盒共用的语音运行时配置。纯函数：只读传入的 `env`，不碰 `process.env` | `buildVoiceRuntimeConfig` / `resolveOmniApiKey` / `DEFAULT_IMAGE_QUESTION`。三个入口是 `src/main.ts`、`packages/dsh-voice-web/src/driver.ts`（同步副本 `./voice/voice-config.ts`）、`bench/eval/server.ts`。`qwen-realtime` 且 `QWEN_ASR_TURN_DETECTION` 不是 `vad` 时才由客户端封段；设成 `vad`，或 STT 不是 `qwen-realtime`，就把 `commitMs` / `sttCommitMs` 收成 0，并且不传 `openQuietMs` / `openQuietShortMs`（`VOICE_COMMIT_MS` / `VOICE_STT_COMMIT_MS` / `VOICE_OPEN_QUIET_MS` 不再生效），避免客户端再 `commit()` 和服务器 VAD 各切一次。`resolveOmniApiKey`：`OMNI_API_KEY` 优先，否则 `DASHSCOPE_API_KEY`，只含空白当没配 |
-| `pipeline-mode.ts` | 启动期主管道选择。纯函数：不读 `process.env`、不做 IO。装配层把环境收成 `ResolvePipelineInput` 再进来；`resolveVoicePipelineFromEnv` 只看调用方传入的 `env` | `VoicePipelineMode`（`'live' \| 'cascade'`）/ `PipelinePlan` / `resolveVoicePipeline` / `resolveVoicePipelineFromEnv`。显式 `VOICE_PIPELINE` 优先，别的字符串直接抛错。没写时：`OMNI_SHADOW=1` 且 `OMNI_ANSWER` 不是 `off` 推断为 `live`，否则 `cascade`。`live` 且 `strict !== false`：omni key（`resolveOmniApiKey`：`OMNI_API_KEY`，否则 `DASHSCOPE_API_KEY`）为空就抛错；传了 `sttName` 且不是 `qwen-realtime` 也抛错。`live` 计划里 `useOmniPlayback` 为 true、`useCascadeFastLane` 为 false、`cascadeKey` 为空；若快车道 key 还在且没被 `FAST_LANE=0` 关掉，`notes` 记一行「不加载文本级联」。`cascade` 计划里 `useOmniPlayback` 为 false；显式 cascade 且影子开着、answer 不是 `off` 时，`notes` 记一行「忽略 `OMNI_ANSWER`，不接管发声」。`useOmniProbeOnly`：影子开、answer 为 `off`、omni key 非空、STT 未指定或是 `qwen-realtime`。`useCascadeFastLane`：`FAST_LANE` 不是 `0` 且快车道 key（`FAST_LANE_API_KEY ?? DEEPSEEK_API_KEY`）非空 |
+| `voice-config.ts` | CLI、Web 插件、评测沙盒共用的语音运行时配置。纯函数：只读传入的 `env`，不碰 `process.env` | `buildVoiceRuntimeConfig` / `resolveOmniApiKey` / `DEFAULT_IMAGE_QUESTION`。三个入口是 `src/main.ts`、`packages/dsh-voice-web/src/driver.ts`（同步副本 `./voice/voice-config.ts`）、`bench/eval/server.ts`。`isManualEndpointStt` 认得的实现（`qwen-realtime` / `openai-realtime` 等）且 `ASR_TURN_DETECTION` / `QWEN_ASR_TURN_DETECTION` 不是 `vad` 时才由客户端封段；服务端 VAD，或 STT 不支持手动封段，就把 `commitMs` / `sttCommitMs` 收成 0，并且不传 `openQuietMs` / `openQuietShortMs`（`VOICE_COMMIT_MS` / `VOICE_STT_COMMIT_MS` / `VOICE_OPEN_QUIET_MS` 不再生效），避免客户端再 `commit()` 和服务器 VAD 各切一次。`resolveLiveApiKey`（`resolveOmniApiKey` 只是别名）：`LIVE_API_KEY` > `OMNI_API_KEY` > 方言回落（OpenAI 方言/URL 用 `OPENAI_API_KEY`，其余用 `DASHSCOPE_API_KEY`），只含空白当没配 |
+| `pipeline-mode.ts` | 启动期主管道选择。纯函数：不读 `process.env`、不做 IO。装配层把环境收成 `ResolvePipelineInput` 再进来；`resolveVoicePipelineFromEnv` 只看调用方传入的 `env` | `VoicePipelineMode`（`'live' \| 'cascade'`）/ `PipelinePlan` / `resolveVoicePipeline` / `resolveVoicePipelineFromEnv`。显式 `VOICE_PIPELINE` 优先，别的字符串直接抛错。没写时：`OMNI_SHADOW=1` 且 `OMNI_ANSWER` 不是 `off` 推断为 `live`，否则 `cascade`。`live` 且 `strict !== false`：音频 key（`resolveLiveApiKey`）为空就抛错；传了 `sttName` 或 `sttSupportsManualEndpoint` 时按「是否支持客户端手动封段」判断，不支持（如 `aliyun`）就抛错。`live` 计划里 `useOmniPlayback` 为 true、`useCascadeFastLane` 为 false、`cascadeKey` 为空；若快车道 key 还在且没被 `FAST_LANE=0` 关掉，`notes` 记一行「不加载文本级联」。`cascade` 计划里 `useOmniPlayback` 为 false；显式 cascade 且影子开着、answer 不是 `off` 时，`notes` 记一行「忽略 `OMNI_ANSWER`，不接管发声」。`useOmniProbeOnly`：影子开、answer 为 `off`、音频 key 非空、STT 未指定或支持手动封段。`useCascadeFastLane`：`FAST_LANE` 不是 `0` 且快车道 key（`FAST_LANE_API_KEY ?? DEEPSEEK_API_KEY`）非空 |
 | `persona.ts` | 代码层短人设唯一导出源，与 `mcp/profile.cordis.yml` 的 `personaPrefix` 分工。omni 用 `OMNI_SHORT_INSTRUCTIONS`；级联快车道用 `FAST_LANE_PERSONA_HEADER`；Pure Live 的后台注记与空窗提示用 `LIVE_BACKEND_TASK_DIRECTIVE` / `buildLiveReportPrompt` | `PERSONA_NAME` / `OMNI_SHORT_INSTRUCTIONS` / `FAST_LANE_PERSONA_HEADER` / `LIVE_BACKEND_TASK_DIRECTIVE` / `buildLiveReportPrompt` |
 | `providers.ts` | `SttProvider` / `TtsProvider` / `AgentProvider` 三个契约 + 测试替身 | `cannedStt` / `silentTts` / `echoAgent` |
 
@@ -242,10 +253,10 @@ drop            丢弃这句话（纯噪声）
 | `engines/cascade-voice-engine.ts` | 端口版级联引擎。`ask` 的增量一出来就送 `synthesizeStream`（首包与模型生成重叠）；流式失败、或一个音频块都没有但清洗后的 `speech` 非空时，退回整段 `synthesize` | 只依赖四个端口（问 / 合成 / 转发上行 / 报告放弃投机），不 import 具体 agent。与 `CascadeAgent.toEngine()` 同一份 `FastVoiceEngine` 契约。`mode` 为 `'cascade'` |
 | `engines/agent-engine-adapter.ts` | 调用方没注入引擎时，把现有 `AgentProvider` + `TtsProvider` 收成一条 `FastVoiceEngine` 事件流。`TurnRunner` 在构造函数里包这一层 | `mode` 固定 `'cascade'`（「问 agent 再出音频」的泵）；某一轮实际走了 omni 直出时，路径写在 `meta.path` 上。带图不问 `willServeAudio`、omni 轮事先不开流式 TTS、流式失败退回整段、多步增量用 `spokenFromStream` 对账、omni 转交 dsh 时垫话留住，都收在 `respond()` 里 |
 | `engines/stream-utils.ts` | 流式引擎的公共件。Live / Cascade / 适配器以前各抄一份队列、中止门和「念出去的全文」 | `EventQueue`（文本和音频同一条到达顺序）/ `createAbortGate`（已中止立刻兑现且不挂监听；调用方在 `finally` 里 `cancel()` 摘掉监听）/ `spokenFromStream`（按全部增量剥情绪标签再 `cleanForSpeech`；多步时不能只拿最后一步的 `reply.speech`） |
-| `pipelines/live-orchestrator.ts` | `VOICE_PIPELINE=live` 的唯一前台。热路径是 `toEngine()`（`mode: 'live'`）：omni 一副嗓子；`reply()` 留给保活和无音频调用方。前台轮次与后台事实只经 `reduceLiveSession` 推进，副作用只执行它给出的 `send_tool_output` / `delete_omni_items` / `sync_omni_snapshot` | 工具调用、识图、早规则、静默记忆进 `BackgroundTaskBus`；dsh 自己的 `run_in_background` / 子代理经 `ingestExternalAnnouncement` 进同一条总线。`live_with_bg_guard` 在第一块音频交出前若 `delegateReason()` 仍空，`discard` 并不外放任何字节，改用用户原话走 `early_rule`。专名零重叠由 `entity-divergence.ts` 的 `detectSubjectHallucination` 派后台复核。空窗 `speakBackgroundReport`：`verbatim` 返回 `'fallback'`；车道缺失或没有 `speakFromText` 也是 `'fallback'`；`canSpeakBackground()` 为假或 `speakFromText` 返回 null 则 `'defer'`；开口后 0 字节且不是被打断，同样 `'fallback'`。能说则把 `buildLiveReportPrompt` 交给 `speakFromText`。真车道有 `updateDynamicContext` 时结论进单槽快照，不再 `injectAnswer`；只有没有这个方法的旧假车道才按 spoken / unspoken 回注一次。omni 接不上时才同步问 dsh。插话只停前台这一句，不取消已经答应的后台任务；显式「别查了」才 `cancelAll` |
-| `pipelines/live-session-store.ts` | Pure Live 数据面的唯一真相源。纯 `reduceLiveSession(state, event)`，没有 IO。快照只在这里投影；与 `lastSnapshot` 相同则不发 `sync_omni_snapshot` | 意图：`send_tool_output`、`delete_omni_items`、`sync_omni_snapshot`、`deliver_report`。空快照是空串。静默记忆不进快照。`[原意]` 纠偏后的用户原话以 `canonicalUser` 进已核实说法 |
+| `pipelines/live-orchestrator.ts` | `VOICE_PIPELINE=live` 的唯一前台。热路径是 `toEngine()`（`mode: 'live'`）：omni 一副嗓子；`reply()` 留给保活和无音频调用方。前台轮次与后台事实只经 `reduceLiveSession` 推进，副作用只执行它给出的 `send_tool_output` / `delete_omni_items` / `sync_omni_snapshot` | 工具调用、识图、早规则、静默记忆进 `BackgroundTaskBus`；dsh 自己的 `run_in_background` / 子代理经 `ingestExternalAnnouncement` 进同一条总线。`live_with_bg_guard` 在第一块音频交出前若 `delegateReason()` 仍空，`discard` 并不外放任何字节，改用用户原话走 `early_rule`。专名零重叠由 `entity-divergence.ts` 的 `detectSubjectHallucination` 派后台复核。空窗 `speakBackgroundReport`：优先 `enqueueSpeech`，旧车道才用 `speakFromText`；两者都没有时返回 `'fallback'`；`canSpeakBackground()` 为假或拿不到 answer 则 `'defer'`；开口后 0 字节且不是被打断，同样 `'fallback'`。`verbatim` 只写进 `buildLiveReportPrompt`，不因此改走外部 TTS（Pure Live 全链路禁 TTS）。已经 `delivered !== 'pending'` 的条目直接跳过。真车道有 `updateDynamicContext` 时结论进单槽快照，不再 `injectAnswer`；只有没有这个方法的旧假车道，才在没被打断且还没补过时按 `spoken` 回注一次；`legacyInjectedIds` / `directSpokenTaskIds` 只是旧车道的去重集合，投递结局仍只写 `LiveSessionState`。装配层把 `onAnnounceDropped` / `onAnnounceFailed` 接到 `settleAnnounceDropped()` / `noteAnnounceFailure()`，失败不写结算。omni 接不上时才同步问 dsh。插话只停前台这一句，不取消已经答应的后台任务；显式「别查了」才 `cancelAll` |
+| `pipelines/live-session-store.ts` | Pure Live 数据面的唯一真相源。纯 `reduceLiveSession(state, event)`，没有 IO。快照只在这里投影；与 `lastSnapshot` 相同则不发 `sync_omni_snapshot` | 意图：`send_tool_output`、`delete_omni_items`、`sync_omni_snapshot`、`deliver_report`。空快照是空串。静默记忆不进快照。`[原意]` 纠偏后的用户原话以 `canonicalUser` 进已核实说法。投递账只有这一份：`delivered` 只有 `pending` / `spoken` / `interrupted` / `silent` / `dropped` 五种；只有 `pending` 进未播列表，迟到的 `dropped` 不能改写已经 `spoken` / `interrupted` 的条目 |
 | `pipelines/entity-divergence.ts` | 听写在追问一个具体专名，Omni 却用对不上的实体作答 | `detectSubjectHallucination`：书名或定义句与听写核心字零重叠才返回；听清、在澄清、或不是这种问句，都是 `null` |
-| `background-task-bus.ts` | Pure Live 的后台任务总线。`dispatch` 收本轮交给 dsh 的查询，`ingestExternalAnnouncement` 收 dsh 自己跑完的播报，两条路都收成 `BackgroundTaskReport`，由唯一前台决定什么时候说 | 来源：`tool_call` / `early_rule` / `image` / `memory_silent` / `dsh_background`。工人循环一次只跑一个 `runner.execute`；循环晚一个微任务才取队列，同一同步回合里先到的 `early_rule` 和后到的 `tool_call` 合成一次调用。状态只许 `queued → running \| cancelled`、`running → completed \| failed \| cancelled`。终态之后 runner 才回来的结果丢掉。`memory_silent` 与 `silent: true` 不播报；`cancelAll` 默认也不动它们。队列上限默认 16（只数还在排队的）。同一 `turnNo` 的要播报任务去重，排队中的 `tool_call` 可以升级查询。端口、订单号、代码路径、`[VERBATIM]`、超长正文走 `verbatim`（`summary` 截到 160 个码点，全文在 `verbatim`）。`dispose` 停掉还往这条连接上送的汇报并 abort 信号，不调用 `cancelRunning`：在途 dsh 可以自己跑完，结果留给离线补播 |
+| `background-task-bus.ts` | Pure Live 的后台任务总线。`dispatch` 收本轮交给 dsh 的查询，`ingestExternalAnnouncement` 收 dsh 自己跑完的播报，两条路都收成 `BackgroundTaskReport`，由唯一前台决定什么时候说 | 来源：`tool_call` / `early_rule` / `image` / `memory_silent` / `dsh_background`。工人循环一次只跑一个 `runner.execute`；循环晚一个微任务才取队列，同一同步回合里先到的 `early_rule` 和后到的 `tool_call` 合成一次调用。状态只许 `queued → running \| cancelled`、`running → completed \| failed \| cancelled`。终态之后 runner 才回来的结果丢掉。`memory_silent` 与 `silent: true` 不播报；`cancelAll` 默认也不动它们。队列上限默认 16（只数还在排队的）。同一 `turnNo` 的要播报任务去重，排队中的 `tool_call` 可以升级查询。异步移交给 dsh 后**默认没有硬超时**：`asyncTimeoutMs` 不设、为 0 或非有限正值都不挂计时器，任务一直 `running` 等真实回调；生产装配不传它，只有显式有限正值才挂一次性上限。同一 `asyncTargetId` 的完成回调一次结清同目标全部挂起任务，只播一条；超时逐条离开 `running`，但目标级失败汇报只由最后一条发一次，目标记入有界墓碑（64 条）后迟到回调直接丢弃。端口、订单号、代码路径、`[VERBATIM]`、超长正文走 `verbatim`（`summary` 截到 160 个码点，全文在 `verbatim`）。`dispose` 停掉还往这条连接上送的汇报并 abort 信号，不调用 `cancelRunning`：在途 dsh 可以自己跑完，结果留给离线补播 |
 | `pipelines/cascade-agent.ts` | `VOICE_PIPELINE=cascade` 的唯一 agent。热路径是 `toEngine(tts)`：`reply()` 的文本增量直接送 `tts.synthesizeStream`，流式失败再退回整段 `synthesize`；没有 `synthesizeStream` 时用 `SentencePump` 逐句合成 | `FastLlmClient`（对冲、两段超时、`[[DELEGATE]]` 早退）+ `PrefetchSlot`（定稿前预跑与中间结果投机）+ dsh 投机（快模型与 dsh 同时起跑，快车道赢了就按 `cancelMode` 取消在途那一轮）。`routeTurn` 的 `live` 恒为 `'off'`，类上没有 `attachAudioLane` / `willServeAudio` / `speakFromText` 这一组方法。短闲聊走快模型，其余交给内层 dsh。`AbortSignal` 立刻停流并 `cancelTurn` + `dropPrefetch('barge_in')` |
 | `fronted-agent.ts` | 把级联文本和 omni 车道收在同一个 `AgentProvider` 装饰器里：`willServeAudio()` / `reply()` 都问 `routeTurn()`，认领 omni、投机双轨、记账 | 扁平主管道按启动期拆开，会话内只装其中一条：`live` 用 `LiveOrchestrator`，`cascade` 用 `CascadeAgent` |
 | `fast-llm-client.ts` | 文本快车道请求端（HTTP 对冲 / 首字与整句两段超时 / SSE 暗号 `[[DELEGATE]]` 早退） | `CascadeAgent` 的快模型客户端 |
@@ -253,16 +264,16 @@ drop            丢弃这句话（纯噪声）
 | `omni-shadow.ts` | 薄门面：`export { OmniShadow }` 与选项类型。实现全部在 `src/omni/`。外部 import 路径保持这一份 | 不要在这个文件里写第二份人设或工具描述 |
 | `omni/protocol.ts` | 跟服务端说话的纯定义：采样率、`composeInstructions`、唯一工具。没有连接，也没有在途回复 | `DELEGATE_TOOL`（`delegate_to_assistant`）按领域划边界：动手、读设备、明确下令的备忘/提醒、翻查长期记忆、专名追问与「你说错了」。普通闲聊与常见常识不调用。应声纪律在工具描述里（`LEAD_IN_CLAUSE` / `NO_PREVIEW_CLAUSE`），不在 `instructions`。正文只有 `persona.ts` 的 `OMNI_SHORT_INSTRUCTIONS` |
 | `omni/shadow.ts` | 车道协调：封段、认领、发声、事件分发。`VOICE_PIPELINE=live` 时挂上并发声；`cascade` 且 answer 为 `off` 时可以只做测速影子（`serve: 'off'`，`start()` 照跑，不挂车道） | `willServe` / `claim` / `discard` / `speakFromText` / `updateDynamicContext` / `sendFunctionCallOutput` / `deleteItems`。`response.output_item.added` 的 `function_call` 立刻把 `delegate` 标上，守卫轮才能在首块音频前看见。没人认领的回复停在 `readyResp`；同句再封段只删助手项，用户音频留下。`speakFromText` 只在服务端没有在途 response、本地也没有未提交用户音频时开口，否则返回 null。三条硬约束见 [`OMNI-LANE.md`](OMNI-LANE.md) |
-| `omni/control-plane.ts` | `ready` 之后积压控制帧的唯一顺序：orphans → deletes → toolOutputs → 单槽动态事实（整份 `session.update`）→ injects | `updateDynamicContext` 与当前值、已发送值都相同且没有脏标记时直接返回；忙时只保留最新一份 |
+| `omni/control-plane.ts` | `ready` 之后积压控制帧的唯一顺序：orphans → deletes → toolOutputs → 单槽动态事实（整份 `session.update`）→ injects | `updateDynamicContext` 与当前值、已发送值都相同且没有脏标记时直接返回；忙时只保留最新一份。`send` 只有返回 `true`（旧发送端返回 `void` 按已写入兼容）才算写进本端 socket；工具回执队列与回注队列各自严格 FIFO：队头没确认就停，本队列后面的条目不许越过，已确认的前缀不重发；删项/孤儿逐条尝试，成功才摘。首帧 `session.update` 写失败会 `markSessionDirty()`，下一次 `flushReady` 即使动态槽没变也补发**最新整份** session |
 | `omni/uplink-ledger.ts` | 上行音频账本（ring / held / parked / dirty）。不管连接，也不管回复相位 | `dirtyBytes = serverBufferedBytes + heldBytes`；静音期只进 ring |
-| `omni/socket.ts` | 一条 realtime WebSocket：建连、JSON 发送、解帧、协议错误计数 | 非法 JSON 丢掉。连续两次其它协议错误把连接判成 `broken` |
+| `omni/socket.ts` | 一条 realtime WebSocket：建连、JSON 发送、解帧、协议错误计数 | `send()` 的布尔只表示本端写入，不表示服务端已处理；无 socket 或底层抛错返回 `false`，异常不穿给调用方。非法 JSON 丢掉。连续两次其它协议错误把连接判成 `broken` |
 | `omni/response.ts` | 一份 `PendingResponse` 上的相位、独占读端、不跨 `next` 的 solo 流 | 不碰 socket，也不碰上行账本 |
 | `omni/types.ts` | 影子旁路的共享类型，避免把同一份字段形状再抄一份 | `OmniShadowState` / `OmniShadowOptions` |
 | `interrupted-tail.ts` | 按**已播时长**切出「被打断、没说出口」的那一段，交给下一轮当上下文 | 速率是标定值（实测 4.8 字/秒），切点优先落回上一处标点；一次性，隔一轮就丢 |
 | `photo-inbox.ts` | 「请设备拍一张」变成可等待 / 可超时 / 可取消的请求（见 §4.3） | 两种使用者：工具口等人取图；设备自己按快门时没人等就转成一轮识图 |
 | `spontaneous.ts` | 判定**没人催的轮次**（后台作业结算后自己开的一轮） | 有等待者的轮次不算；只认 `running → idle` 且没有 prompt 在飞 |
 
-仓根 `src/**/*.ts` 共 **140** 个文件。上面几处上帝对象拆开之后，旧路径仍是公开入口，新逻辑在子目录：
+仓根 `src/**/*.ts` 共 **150** 个文件。上面几处上帝对象拆开之后，旧路径仍是公开入口，新逻辑在子目录：
 
 | 目录 | 文件数 | 现在各自管什么 |
 |---|---:|---|
@@ -270,7 +281,7 @@ drop            丢弃这句话（纯噪声）
 | `src/session/` | 9 | `sdk-process.ts`、`headless.ts`、`turn-router.ts`（dsh 轮次机，不是 `src/turn-router.ts`）、`live-sideband.ts`、`rollback-ledger.ts`、`superseded.ts`、`parse-events.ts`、`usage.ts`、`types.ts`。`session.ts` 的 `DshSession` 仍是门面 |
 | `src/assembler/` | 2 | `semantic-gate.ts`、`audio-snapshot.ts`。轮次合并入口仍是 `utterance-assembler.ts` |
 | `src/app/` | 4 | `session.ts`（`AppSession`）、`dialog.ts`（`DialogRuntime`）、`announce.ts`、`clock.ts` |
-| `src/runtime/` | 7 | `pipeline-assembly.ts`、`providers-factory.ts`、`vad-bootstrap.ts`、`env-bootstrap.ts`、`asr-context.ts`、`audit-slot.ts`、`is-main.ts` |
+| `src/runtime/` | 10 | `pipeline-assembly.ts`、`providers-factory.ts`、`vad-bootstrap.ts`、`env-bootstrap.ts`、`asr-context.ts`、`asr-refine.ts`、`audit-slot.ts`、`is-main.ts`、`model-assets.ts`、`turn-judge-bootstrap.ts` |
 | `src/pipelines/` | 5 | `live-orchestrator.ts`、`live-session-store.ts`、`entity-divergence.ts`、`cascade-agent.ts`、`index.ts` |
 | `src/engines/` | 5 | `live-voice-engine.ts`、`cascade-voice-engine.ts`、`agent-engine-adapter.ts`、`stream-utils.ts`、`index.ts` |
 | `src/devices/` | 5 | 见 §2.3 |
@@ -287,7 +298,7 @@ drop            丢弃这句话（纯噪声）
 >
 > | 启动期 | 注入的 `FastVoiceEngine` | 出声 |
 > |---|---|---|
-> | `VOICE_PIPELINE=live` | `LiveOrchestrator.toEngine()`（`mode: 'live'`）。对话音频经 `LiveVoiceEngine` 认领 `OmniShadow` | Omni 直出。后台结论在 `DialogRuntime.flushAnnounce` 的空窗（相位 `listening`，且距上次人声 ≥ `ANNOUNCE_QUIET_MS` = 800 ms）经 `speakFromText` → `speakAudioAnswer`。`verbatim`、没有 `speakFromText`、或开口后 0 字节且未被打断，返回 `'fallback'`，改走 `speakCanned`。真车道把结论留在 `live-session-store` 的单槽快照里，不再 `injectAnswer`；没有 `updateDynamicContext` 的旧假车道才在念完后 `injectAnswer(..., 'spoken')`。车道正忙或 `speakFromText` 返回 null 则 `'defer'`，排回队首等下一个空窗 |
+> | `VOICE_PIPELINE=live` | `LiveOrchestrator.toEngine()`（`mode: 'live'`）。对话音频经 `LiveVoiceEngine` 认领 `OmniShadow` | Omni 直出。后台结论在 `DialogRuntime.flushAnnounce` 的空窗（相位 `listening`，且距上次人声 ≥ `ANNOUNCE_QUIET_MS` = 800 ms）经 `enqueueSpeech` / `speakFromText` → `speakAudioAnswer`。车道缺失或两个方法都没有、开口后 0 字节且未被打断，返回 `'fallback'`；`verbatim` 只进汇报提示，不改走外部 TTS（Pure Live 禁 TTS）。`onAnnounceDropped` 把 `clearAnnounce()` 清掉的条目结算为 `dropped`，`onAnnounceFailed` 只记失败、`delivered` 仍 `pending`。真车道把结论留在 `live-session-store` 的单槽快照里，不再 `injectAnswer`；没有 `updateDynamicContext` 的旧假车道才在念完后 `injectAnswer(..., 'spoken')`。车道正忙或拿不到 answer 则 `'defer'`，排回队首等下一个空窗 |
 > | `VOICE_PIPELINE=cascade` | `CascadeAgent.toEngine(tts)`（内部 `CascadeTurnEngine`，`mode: 'cascade'`） | `FastLlmClient` 的增量与 CosyVoice `synthesizeStream` 重叠。流式抛错退回 `synthesize(reply.speech, reply.emotion)`。这条管道的 `routeTurn({ live: 'off' })`，不挂 Omni 发声 |
 > | 调用方没给 `engine` | `TurnRunner` 自己 `new AgentEngineAdapter({ agent, tts, ... })` | 同一条 `respond()`。模拟器与只传 `{ agent, tts }` 的装配走这里 |
 >
@@ -315,7 +326,7 @@ drop            丢弃这句话（纯噪声）
 | 文件 | 职责 | 语义 |
 |---|---|---|
 | `archive.ts` | 一条连接一个目录：`meta.json` / `events.jsonl` / `uplink.sbc` / `uplink.pcm` / `downlink.pcm` | 事件带三路字节偏移；`writeSync` 落盘，进程被中断也不丢已收字节 |
-| `announce-store.ts` | 离线待补播队列（JSONL，上限 20） | **至少一次**：`drain()` 即取走，崩溃在播放中途会重播一句（重复比丢好） |
+| `announce-store.ts` | 离线待补播队列（JSONL，上限 20） | `claim()` **非破坏**，返回带稳定 `id` 的条目；连接层成功交给播报队列后才 `commit(ids)`，只删这些 id。`push` / `commit` 都写同目录临时文件再原子 `rename`，失败时主文件逐字节不变；主文件存在但读失败（非 ENOENT）时 `push` 返回 0、`commit` 不动文件。`drain()` 是旧的「取走」接口，生产已改用 claim/commit。**至少一次只到交接为止**：`commit` 失败或进程在 `commit` 前退出，条目仍在盘上，下次重连会再交接（可能重复）；`commit` 成功后、真正播出前崩溃，这一条会丢 —— `commit` 不是播放确认 |
 | `tool-control.ts` | 本机 HTTP 控制口（`127.0.0.1`），给 MCP 工具进程回调 | **进程/服务级常驻**：一个进程只开一个控制口，设备重连只 `setHandlers` 热切换（带所有权令牌，旧连接的迟到断开摘不掉新连接）；`close()` 只在进程退出时调，且必须 `closeAllConnections()` |
 | `scripts/calibrate.ts` · `legacy-pipeline.ts` | 离线阈值标定，以及旧的回放链路（单会话 `SileroVad` + MiMo） | `calibrate.ts` 留在 `scripts/`，扫 10 个阈值打印逐秒概率，不参与在线判人声。热路径是 `src/vad.ts` 的共享 `SileroVadModel` + `src/runtime/vad-bootstrap.ts` 的 `loadSharedVad()`。`legacy-pipeline` 仍只在 `--replay` / 无 `--stt` 的旧监听分支里**按需 `await import()`**。`main.ts` 顶层不静态引入 `onnxruntime-node`；流式路径在模型存在时由 `loadSharedVad` 动态加载，失败或 `VOICE_VAD=energy\|0\|off\|false` 退回能量门 |
 | `latency-report.ts` | **纯函数**：`events.jsonl` → 逐轮「用户说完 → 听到第一个字」分解（①判停+ASR / ②排队 / ③agent+TTS / ④播放） | 分段口径写在文件头；`null` 表示缺仪表而**不是 0**，且逐轮记下缺哪个时刻（`missing`）——缺 `tts.first` 多半是旧档案，缺 `gate.close` 多半是主动播报 |
@@ -505,7 +516,7 @@ request({id, intent, needsUser}) ── capture ──▶ WAIT ◀── deliver
  │  （播完）              │        turnEnded → kernel 结算 → listening
  │                       │
  │                       │  live 后台结论（不占这一轮的票据）：
- │                       │    空窗 speakFromText → speakAudioAnswer
+ │                       │    空窗 enqueueSpeech / speakFromText → speakAudioAnswer
  │                       │    与 speakCanned 共用取消 / 残句 / speechChain
 ```
 
@@ -515,7 +526,7 @@ request({id, intent, needsUser}) ── capture ──▶ WAIT ◀── deliver
 |---|---|
 | 主管道 | `live`：`LiveOrchestrator` + `OmniShadow` 一副嗓子，dsh 经 `BackgroundTaskBus` 异步。`cascade`：`CascadeAgent`（`FastLlmClient` + `PrefetchSlot` + dsh 投机 + CosyVoice 流式），`routeTurn` 的 `live` 恒为 `'off'` |
 | STT | `qwen-realtime`（默认端点由我们控，`turn_detection: null`；`QWEN_ASR_TURN_DETECTION=vad` 改由服务端判句，客户端封段旋钮见 `voice-config.ts`）或 `aliyun`（NLS）。`live` 要求 `--stt qwen-realtime` |
-| TTS | `cosyvoice`（流式，系统音色）。`cascade` 的正文走它。`live` 的前台不走它；短回执、`verbatim` 回落、omni 断线兜底才用。`--tts omni` 是把 omni 当朗读机，只在显式指定时用 |
+| TTS | `cosyvoice`（流式，系统音色）。`cascade` 的正文走它。`live` 前台不走它，且 `allowTtsFallback: false` 也禁掉外部 TTS；`verbatim` 只在 Omni 的汇报提示里要求逐字念，回落到外部 TTS 的那条路已不成立。`--tts omni` 是把 omni 当朗读机，只在显式指定时用 |
 | 慢车道 | `dsh`（`DshSession`，headless 或 `--dsh-sdk`）。`live` 里异步、不占前台；`cascade` 里与快模型同时起跑，快车道赢了就取消在途那一轮 |
 
 `--tts` 留空时代码回落到 `mimo`；那只是兜底，不是线上栈。
@@ -537,9 +548,10 @@ TTS首块  1.04 s
 |---|---|
 | 用户插话 | `voice-session.ts` 透传 `commitSeq` → `SessionCore` 经 `kernel.ts::isPreTurnCommit` 拦截开轮前旧段 → `DialogFsm.bargeIn(why, commitSeq)` → `KernelRuntime.dispatchAndApply()` 经 `DialogRuntime` 绑定的 `KernelPorts` 唯一执行 `stopDeviceAudio` + `invalidateTurn` + `abortEngine('barge_in')` + 当场 `settleTurn`（并按 `{no, gen}` 回写 `ConversationLedger`） |
 | 系统旁白（"请按一下快门"） | `TurnRunner.speakCanned` —— **不属于任何一轮**，不改状态机，只借同一条下行。`speakAudioAnswer` 与它共用 `canned` 取消令牌、`cannedResidue`、`speechChain` |
-| dsh 自发播报 | `SpontaneousTurn` 放行后走 `onAnnounce`。`live`：`LiveOrchestrator` 收进 `BackgroundTaskBus.ingestExternalAnnouncement`，再经 `setTaskReporter` 进空窗，`speakFromText` → `speakAudioAnswer`。`cascade`：`setAnnouncer` 原样转到内层，`enqueueAnnounce` → `speakCanned`。没连接进 `announce-store` |
+| dsh 自发播报 | `SpontaneousTurn` 放行后走 `onAnnounce`。`live`：`LiveOrchestrator` 收进 `BackgroundTaskBus.ingestExternalAnnouncement`，再经 `setTaskReporter` 进空窗，`enqueueSpeech` / `speakFromText` → `speakAudioAnswer`。`cascade`：`setAnnouncer` 原样转到内层，`enqueueAnnounce` → `speakCanned`。没连接进 `announce-store` |
 | live 前台派出去的任务 | `BackgroundTaskBus.dispatch`（`early_rule` / `tool_call` / `image` / `memory_silent`）。要播报的完成后走同一条空窗。`memory_silent` 写完不播。用户说「别查了」只取消要播报的任务 |
-| 离线补播 | 下一条连接 `start()` 时 `drain()`，播完即取走 |
+| 宠物主动开口（负票） | `VoiceConnection` 每次宠物 compose 发一张 `{no: -k, gen: 0}`；`LiveOrchestrator` / `CascadeAgent` / `FrontedAgent` 都在路由、取消词、投机与后台总线之前把负票原样交给 inner，取消也只透传同一张票。正常轮从 `{no: 1, gen: 0}` 起，两个票据域不相交，所以宠物迟到的取消不会顶掉在途正票，也不会停掉后台任务 |
+| 离线补播 | 下一条连接 `start()` 时 `claim()`；入队成功的 id 再 `commit()`，commit 失败下次重连再交接（至少一次） |
 | 原始档案 | 上行原始字节 / 放大前 PCM / 下行 PCM / 事件时间线同时写入，事后可完整重放 |
 
 ### 5.4 双轨投机的撤回（快车道赢了，但 dsh 已经答完）
@@ -561,7 +573,7 @@ dsh 的会话日志是 **append-only**，事件词表里没有任何回退/截�
 |---|---|
 | 1 | 快车道 `commit()` 时盯住输掉的 dsh promise；**resolve**（答完了）才记撤回，reject（被取消了）什么都不用做 |
 | 2 | 切点 = 那一轮 `turn/start` **之前**那条 `agent/inbox/spliced`（把话塞进收件箱）的 seq − 1。切在 `turn/start − 1` 会把这句话复制进新会话的收件箱、被**重放一遍**（探针实测：幽灵句出现 2 次） |
-| 3 | 下一轮 `askSdk` 发 prompt **之前**调 `session/fork`，拿到新 session id → 换指针 + 写进 `session.json`。不占热路径，也不和正在跑的轮次交叉 |
+| 3 | 撤回尝试排进与 `ask` 共用的 `turnQueue`：空闲就立刻 `session/fork`；有轮次在飞就排在它之后、最迟在下一轮 prompt 之前执行，不交叉。拿到新 session id 后先原子写 `session.json`，再换 `openSessionId`、清旧账本、登记 superseded |
 | 4 | 连续多轮只留**最早**那个切点，fork 一次全退掉；票据对不上（迟到 resolve）直接丢弃 |
 
 `session/fork` 不在 SDK 的 RPC 表里（只有 cancel/prompt/resume/wait），靠
@@ -569,9 +581,15 @@ dsh 的会话日志是 **append-only**，事件词表里没有任何回退/截�
 启动日志里各有一行探针会告诉你还在不在（`取消 … 可用` / `回溯 … 可用`）。
 
 失败不抛：撤回是锦上添花，fork 不可用就照旧续原会话（历史里多一条幽灵轮，
-用户听到的东西不受影响）。**但失败时上下文会自相矛盾**（dsh 历史里有它的答案、
-补上下文又给另一个），所以失败那一轮要把话说明白：补上下文的前缀从
-「没有经过你的会话」换成「你已经答完了，但用户没听到你的回答」。
+用户听到的东西不受影响）。**结果按结构分类，不按 message 猜**：`rpc` / `not_ready`
+是确定失败，清保留切点；超时 / 进程退出是 `unknown`，切点保留，只有同一张票据的
+显式重试才会重放，普通下一轮不会自动 fork；新指针落盘失败也算 `failed`，但同样
+保留切点。`unknown` / `pending` 不能当成功，也不能据此自动重试。
+
+**`failed` / `unknown` / `pending` 时上下文都可能自相矛盾**（dsh 历史里有它的答案、
+补上下文又给另一个），所以这几轮要把话说明白：补上下文的前缀从
+「没有经过你的会话」换成「你已经答完了，但用户没听到你的回答」。只有 `ok` / `none`
+不加这段说明。
 
 ### 5.5 透明化会话的生命周期
 
@@ -666,8 +684,8 @@ node src/main.ts --replay ../tmp/voice.sbc          # 离线回放一段 mSBC
 
 | 层 | 手段 |
 |---|---|
-| 部署运行时（`npm test`） | `node --test tests/*.test.ts`（128 个文件，当前 1444 通过）。`tests/deploy-boundary.test.ts` 守边界：这些测试只能引用部署清单里的路径（`src`、`mcp`、`tools`、`tests`、`scripts`，以及 `package.json` / `tsconfig.json` / `README.md` / `docs/TIME-KNOBS.md`）。`bench/` 与 `packages/` 不在清单里 |
-| 全量（`npm run test:all`） | `npm test`（1444），再加 `npm run test:bench`（24：`bench/eval/*.test.ts`、`bench/replay/*.test.ts`）和 `npm run test:web`（77：`packages/dsh-voice-web/tests/*.test.ts`）。合计 1545 |
+| 部署运行时（`npm test`） | `node --test tests/*.test.ts tests/contracts/*.test.ts`。`tests/deploy-boundary.test.ts` 守边界：这些测试只能引用部署清单里的路径（`src`、`mcp`、`tools`、`tests`、`scripts`，以及 `package.json` / `tsconfig.json` / `README.md` / `docs/TIME-KNOBS.md`）。`bench/` 与 `packages/` 不在清单里 |
+| 全量（`npm run test:all`） | `npm test`，再加 `npm run test:bench`（`bench/eval/*.test.ts`、`bench/replay/*.test.ts`）和 `npm run test:web`（`packages/dsh-voice-web/tests/*.test.ts`） |
 | 端到端（无真机） | `tools/fake-phone.ts`：假手机，可发 mSBC、收下行、按剧本触发高清照三条分支 |
 | 类型安全 | `tsc --noEmit` + **strip-only 语法检查**：Node 的类型擦除不支持参数属性这类写法，`tsc` 查不出，必须静态挑一遍 |
 | 启动自检 | 无参数跑 `node src/main.ts` 应当打印用法并以 2 退出 —— 用它当"整张依赖图能加载"的冒烟 |

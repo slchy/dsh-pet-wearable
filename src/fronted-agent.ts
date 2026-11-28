@@ -50,6 +50,7 @@ import {
   TASK_RULE_PLAIN,
 } from './persona.ts';
 import { normalizeForCompare, PrefetchSlot, SPEC_MIN_CHARS } from './prefetch-slot.ts';
+import { rollbackNeedsCompensation } from './providers.ts';
 import type { AgentAnnouncer, AgentImage, AgentProvider, AgentReplyView, DelegateReason, FastLaneAudioLane, InjectKind, TtsProvider, TurnContext } from './providers.ts';
 import {
   isCancelRequest,
@@ -925,6 +926,13 @@ export class FrontedAgent implements AgentProvider {
     note?: string,
     turn?: TurnContext,
   ): Promise<AgentReplyView> {
+    // 宠物主动开口走**负票**（`no < 0`），和正常对话不是一条域：它没有对应的
+    // 用户轮次，也不该参与当前票据 / 投机 / 快车道 / 取消词的任何判定。整轮
+    // 原样交给 inner，包装层一个字段都不动 —— 否则一次宠物回复就会把还在跑的
+    // 正常正票顶掉，之后那张正票的取消会被当成迟到票据丢弃。
+    if (turn?.ticket !== undefined && turn.ticket.no < 0) {
+      return this.inner.reply(userText, image, note, turn);
+    }
     // 本轮票据：取消上游时带回去，让 session 层按代次判断"这是不是还在跑的那一轮"。
     // 没有票据的调用（单测、保活 ping）自己发一个本地代次 —— 去重照样成立，
     // 只是 session 层没有真票据可比对，会直接照办。
@@ -1259,6 +1267,17 @@ export class FrontedAgent implements AgentProvider {
    * 结果就是「喇叭停了、dsh 还在说」。
    */
   cancelTurn(ticket?: TurnTicket): void {
+    // 负票是另一条域：只把同一张票转给 inner。它不属于当前正常轮，所以不能
+    // 走下面的票据比对（会被当成迟到取消丢掉），也不能 abort 快车道、写
+    // `cancelledKey` 或摘掉正常委派 —— 那些都只属于正票这一轮。
+    if (ticket !== undefined && ticket.no < 0) {
+      try {
+        this.inner.cancelTurn?.(ticket);
+      } catch (error) {
+        this.log(`  快车道    ✗ 取消失败：${(error as Error).message}`);
+      }
+      return;
+    }
     const current = this.currentTicket;
     if (ticket !== undefined
       && (current === null || current.no !== ticket.no || current.gen !== ticket.gen)) {
@@ -1446,10 +1465,10 @@ export class FrontedAgent implements AgentProvider {
       this.sentPending = [];
     }
     if (this.pending.length > 0) {
-      // 撤回没做成 = dsh 那一轮**已经答完且还在历史里**，而用户听到的是快车道的话。
-      // 这时候不能还说「没有经过你的会话」—— 得把「你那轮用户没听到」讲清楚，否则
-      // 上下文里同一句话有两个答案，它下次接着聊就会错。
-      const lost = this.inner.takeRollbackOutcome?.() === 'failed';
+      // failed / unknown / pending 都没有「上一轮不在 dsh 历史里」的证据：dsh 那一轮
+      // 可能已经答完且还在历史里，而用户听到的是快车道的话。这时候不能还说「没有
+      // 经过你的会话」—— 得保守地把「你那轮用户没听到」讲清楚；ok / none 才不加。
+      const lost = rollbackNeedsCompensation(this.inner.takeRollbackOutcome?.());
       blocks.push([
         lost
           ? '（下面几轮是刚才的对话。有几轮**你已经答完了，但用户没听到你的回答** ——'

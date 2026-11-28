@@ -365,6 +365,20 @@ async function main(): Promise<void> {
     process.exit(2);
   }
 
+  /**
+   * 本机控制口。**必须在 `buildAgent` 之前算好并写回环境**：dsh 的 MCP 子进程
+   * （`mcp/mcp-camera.mjs` / `mcp/mcp-session.mjs`）是懒启动的，继承的是进程启动
+   * 那一刻的环境。等走到 `runVoiceServer` 才决定端口，子进程已经拿着 8768 的默认值
+   * 去连了 —— 自定义 `--listen` 时拍照、挂断就会静默打到空端口。
+   *
+   * 显式配置的 `PHOTO_CTL_PORT` 仍然优先；只在未设置时用 `--listen + 2` 补齐，
+   * 这样 `.env` 不用为每个 `--listen` 重复配两处。
+   */
+  const controlPort = envNumber('PHOTO_CTL_PORT', listen + 2);
+  if (listen > 0 && (process.env['PHOTO_CTL_PORT'] ?? '').trim() === '') {
+    process.env['PHOTO_CTL_PORT'] = String(controlPort);
+  }
+
   let agent: AgentProvider | null = null;
   let dshSession: DshSession | null = null;
   /**
@@ -911,6 +925,14 @@ async function main(): Promise<void> {
       ...(streaming?.shouldSkipAnnounce === undefined
         ? {}
         : { shouldSkipAnnounce: streaming.shouldSkipAnnounce }),
+      // 播报结算出口（清空 dropped / 失败可观测）也要一路带到每条连接；
+      // 只装配、不传下去等于没接。
+      ...(streaming?.onAnnounceDropped === undefined
+        ? {}
+        : { onAnnounceDropped: streaming.onAnnounceDropped }),
+      ...(streaming?.onAnnounceFailed === undefined
+        ? {}
+        : { onAnnounceFailed: streaming.onAnnounceFailed }),
       // omni 影子旁路：默认不传 = 这条连接不会去连 DashScope，零成本
       ...(omniShadow === undefined ? {} : { omniShadow }),
       ...(voice.turnJudge === undefined ? {} : { turnJudge: voice.turnJudge }),
@@ -949,8 +971,8 @@ async function main(): Promise<void> {
         expected?: ((name: string, data: Record<string, unknown>) => void) | null,
       ) => { auditSlot.set(sink, expected); },
       photoDir: process.env['PHOTO_DIR'] ?? '',
-      // 默认避开 `--listen` 自己，否则两条监听撞端口（EADDRINUSE）
-      controlPort: envNumber('PHOTO_CTL_PORT', listen + 2),
+      // 与写回环境的 `PHOTO_CTL_PORT` 是同一个值（默认避开 `--listen` 自己）。
+      controlPort,
       // 拍照超时、确认超时、识图提问的默认值在 `voice-config.ts`。
       photoTimeoutMs: voice.photoTimeoutMs,
       confirmTimeoutMs: voice.confirmTimeoutMs,

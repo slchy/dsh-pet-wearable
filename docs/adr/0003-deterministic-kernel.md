@@ -132,3 +132,14 @@ DashScope 那种「discard 时还没拿到 assistantItemId，必须等 `response
   （`tests/keepalive.test.ts` 钉住 `proxy.prefetch === proxy.prefetch` 与私有字段的
   `this`）。**但自己实现 `AgentProvider` 再转发的包装层仍要逐项透传** ——
   `tests/wiring-floor-cancel.test.ts` 卡的是"生产装配真的接上了"这条。
+
+## 6 现行补充（2026-11-28）
+
+依据 `src/kernel-runtime.ts`、`src/turn-runner.ts` 与 `tests/kernel-effects-wiring.test.ts`：
+
+- `KernelRuntime.applyEffects()` 按内核声明的顺序逐条执行，单条意图抛错只写日志，
+  不阻断同批其余意图；每条声明的意图只执行一次，这个边界不变。
+- 幂等在端口侧：`TurnRunner.invalidateTurn` 用整张 `{no, gen}` 票据 + `invalidated`
+  标志只作一次；`turnEnded` 重复到达由内核 `lastSettled` 原样重述，不拿空播放区重算。
+- `turnReport` 只落 `ledger.lastReport`，不产 Effect、不受 `closed` 吸收态拦截，
+  失败轮的收尾因此仍能落账。

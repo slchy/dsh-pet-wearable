@@ -98,17 +98,30 @@ export function omniTts(options: OmniTtsOptions): TtsProvider {
   /** 上一次合成留下的 item id，下次合成前删掉 */
   let garbage: string[] = [];
   /**
-   * 有一条合成还没等到 `response.done`（调用方可能已经不要它了）。
+   * 单飞槽：一条合成从「决定由自己发」到「上一条彻底收尾」期间都占着它。
    *
-   * 为什么要有：`readOne` 是 async generator，调用方在被打断时直接 `return`，
-   * generator 停在半路 —— 但服务端还在往下推 `response.audio.delta`。那些字节
-   * 躺在本模块的单队列里，**会被下一句当成自己的音频念出去**。
+   * 为什么要占住整段，而不只是 `response.create` 之后：`waitIdle` 如果只检查
+   * 这个布尔再返回，两个协程会同时看到 false，各自往下走，结果在第一条
+   * `response.done` 之前发出两条 `response.create` —— 服务端忙时后一条会被
+   * **直接丢掉**（不排队）。
+   *
+   * 为什么还要管异常收尾：`readOne` 是 async generator，调用方在被打断时直接
+   * `return`，generator 停在半路 —— 但服务端还在往下推 `response.audio.delta`。
+   * 那些字节躺在本模块的单队列里，**会被下一句当成自己的音频念出去**。
    * 真机证据（2026-11-23 08:24 那场）：一条被放弃的长流之后，
    * 4 个字的回执合成了 **506880 B / 10.56 s**，且首块 0 ms（队列里现成的）。
    * 同一现象用 `bench/tts/reader-probe.mjs` 能稳定复现：放弃一条长流，
    * 下一条请求首块 1 ms、拿到 3.52 s 残留。
    */
   let inflight = false;
+  /**
+   * 当前槽主票；0 表示空槽。票号来自下面的 `ownerGeneration`，`releaseIdle`
+   * 只清槽主、**不回收号** —— 所以强制清场后新槽主拿到的是新号，旧协程
+   * 迟到的 `releaseIdle(旧票)` 不会把新槽主误放掉。
+   */
+  let idleOwner = 0;
+  /** 槽主票号发号器：只增不减，释放与强制清场都不重置。 */
+  let ownerGeneration = 0;
   /** 每条连接加一。旧 socket 的 message/close/error 看见代次不对就直接返回。 */
   let wsGen = 0;
   /**
@@ -165,8 +178,38 @@ export function omniTts(options: OmniTtsOptions): TtsProvider {
     }
     queue.push(ev);
   };
+  /**
+   * 这条连接不会再有事件了：清空队列并**立刻**结算挂着的 `take()`。
+   *
+   * 两条 close 路径（宿主 `close()` 与服务端/网络 `close` 事件）共用。只把
+   * `wake = null` 而不调用它的话，读取协程要白等满 `take(1000)` 的超时才会
+   * 在下一圈发现连接已经换了。
+   *
+   * 必须先摘除再调用：`wake = null` 加上清空队列之后，晚到的 `push` / 超时
+   * 回调都找不到这个 waiter，不会重复 resolve；`take` 因此拿到 `null`，
+   * 下一圈按连接代次/槽主票收尾成 done。旧 socket 的 close 回调在入口处已有
+   * `stale()` 守卫，新代次的 waiter 不会被旧连接误唤醒。
+   */
+  const endTake = (): void => {
+    const waiter = wake;
+    wake = null;
+    queue = [];
+    waiter?.();
+  };
 
-  const releaseIdle = (): void => {
+  /**
+   * 放掉单飞槽并叫醒等待者。带 `owner` 时只有当前槽主才能放 ——
+   * 旧协程在重连/超时之后迟到，不能把已经交给下一位的槽又放掉。
+   * `owner` 必须与当前票号精确相等：票号单调递增、释放不还号，旧票不会
+   * 碰巧等于新槽主的票。没有 `owner` 的是「连接没了」的强制清场，
+   * 这时才无条件唤醒全部等待者。
+   */
+  const releaseIdle = (owner?: number): void => {
+    if (owner !== undefined && owner !== idleOwner) {
+      return;
+    }
+    inflight = false;
+    idleOwner = 0;
     const waiters = idleWaiters;
     idleWaiters = [];
     for (const w of waiters) {
@@ -175,16 +218,27 @@ export function omniTts(options: OmniTtsOptions): TtsProvider {
   };
 
   /**
-   * 上一条还没收尾就等它收尾。
+   * 上一条还没收尾就等它收尾，**等到之后当场占住槽**。
+   *
+   * 先检查再置位之间不能有 `await`：两个人同时走到这里时，只有一个能
+   * 从 `while` 出来并置位，另一个继续排队。这是 `response.create`
+   * 单发的全部保证。
+   *
+   * 占槽时发一张新票。号只增不减，释放只清 `idleOwner` 不还号；否则强制
+   * 清场后下一次 `waitIdle` 会再发一次 1 号票，旧槽主迟到的释放就能放走
+   * 新槽主（A/B 槽主代次相同）。
    *
    * **不能直接发下一条**：服务端忙的时候会拒 `response.create`，而那条请求
    * 不是排队而是**永久丢失**（omni 聊天线同款坑，见 `omni-shadow.ts` 顶部）。
    */
-  const waitIdle = (): Promise<void> => {
-    if (!inflight) {
-      return Promise.resolve();
+  const waitIdle = async (): Promise<number> => {
+    while (inflight) {
+      await new Promise<void>((resolve) => { idleWaiters.push(resolve); });
     }
-    return new Promise<void>((resolve) => { idleWaiters.push(resolve); });
+    inflight = true;
+    ownerGeneration += 1;
+    idleOwner = ownerGeneration;
+    return idleOwner;
   };
 
   const send = (payload: unknown): void => {
@@ -217,8 +271,9 @@ export function omniTts(options: OmniTtsOptions): TtsProvider {
       const socket = factory(url, options.apiKey, headers);
       ws = socket;
       ready = false;
-      queue = [];
-      wake = null;
+      // 代次已经作废，旧连接的事件一律不要；旧 waiter 也在这里当场收尾，
+      // 别让它等到超时才醒（旧 socket 的 close 回调随后会因 stale 直接返回）。
+      endTake();
       const stale = (): boolean => myGen !== wsGen || ws !== socket;
       await new Promise<void>((resolve, reject) => {
         connectSettle = resolve;
@@ -273,6 +328,10 @@ export function omniTts(options: OmniTtsOptions): TtsProvider {
         log('[omni-tts] 连接关闭');
         ws = null;
         ready = false;
+        // 这条连接之后不会再有事件：清掉队列并立刻结算挂着的 take，别让旧协程
+        // 白等满超时，也别让它把下一条连接的首个事件（常是握手应答）当成
+        // 自己的吞掉。
+        endTake();
         // 连接没了就没有「还在流」这回事：不放开，下一条合成会一直等下去
         inflight = false;
         abandoned = false;
@@ -376,28 +435,47 @@ export function omniTts(options: OmniTtsOptions): TtsProvider {
     await ensure();
     // 上一条还没收尾就先等它：被放弃的那条正在被 `response.cancel` 收尾，
     // 这时候发 `response.create` 会被服务端拒掉，而且**不排队、直接丢**。
-    await waitIdle();
-    // 等待期间连接可能被上面那条超时分支弃掉：再确认一次，别把请求发进空连接
-    // （`send` 在 `ws === null` 时是静默 no-op，表现是这一句永远不出声）
-    await ensure();
-    cleanGarbage();
-    // 防御性清空：正常路径下队列此刻是空的，但重连/错误恢复之后不一定
-    queue = [];
-
-    send({
-      type: 'conversation.item.create',
-      item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: readPrompt(text) }] },
-    });
-    send(buildRealtimeResponseCreate(dialect, false));
-    inflight = true;
-    const mine = (responseGen += 1);
-
-    const deadline = Date.now() + (options.responseTimeoutMs ?? 30_000);
+    // 返回时已经占住单飞槽，直到下面的 `finally` 放行。
+    const myIdle = await waitIdle();
+    let mine = 0;
     let userItemId: string | null = null;
     let assistantId: string | null = null;
     let finished = false;
+    let sent = false;
     try {
+      // 等待期间连接可能被上面那条超时分支弃掉：再确认一次，别把请求发进空连接
+      // （`send` 在 `ws === null` 时是静默 no-op，表现是这一句永远不出声）
+      await ensure();
+      // 等连接期间如果整条连接被 `close()` 弃掉，槽位已经交给下一位了；
+      // 这一条不能再发，否则会和新的槽主同时说话。
+      if (idleOwner !== myIdle) {
+        log('[omni-tts] 等待期间连接已更换，放弃这一条');
+        return;
+      }
+      cleanGarbage();
+      // 防御性清空：正常路径下队列此刻是空的，但重连/错误恢复之后不一定
+      queue = [];
+
+      send({
+        type: 'conversation.item.create',
+        item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: readPrompt(text) }] },
+      });
+      send(buildRealtimeResponseCreate(dialect, false));
+      mine = (responseGen += 1);
+      sent = true;
+      const connGen = wsGen;
+
+      const deadline = Date.now() + (options.responseTimeoutMs ?? 30_000);
       for (;;) {
+        // 连接被替换（或槽位被强制清场）之后旧协程必须停手：新槽主已经
+        // 在这条连接上等事件了，旧协程再读队列会把别人的音频当成自己的。
+        if (wsGen !== connGen || idleOwner !== myIdle) {
+          log('[omni-tts] 合成期间连接已更换，放弃这一条');
+          // 连接被换掉时这条 response 已经不属于新连接；如果槽还挂在
+          // 自己名下就还给等待者。绝不能对**新**连接补 `response.cancel`。
+          releaseIdle(myIdle);
+          return;
+        }
         if (Date.now() > deadline) {
           log('[omni-tts] 合成超时，弃连接');
           close();
@@ -406,6 +484,11 @@ export function omniTts(options: OmniTtsOptions): TtsProvider {
         const ev = await take(1_000);
         if (ev === null) {
           continue;
+        }
+        if (wsGen !== connGen || idleOwner !== myIdle) {
+          log('[omni-tts] 合成期间连接已更换，放弃这一条');
+          releaseIdle(myIdle);
+          return;
         }
         if (
           (ev.type === 'conversation.item.created' || ev.type === 'conversation.item.added')
@@ -443,9 +526,8 @@ export function omniTts(options: OmniTtsOptions): TtsProvider {
       }
     } finally {
       if (finished) {
-        inflight = false;
-        releaseIdle();
-      } else if (inflight && responseGen === mine) {
+        releaseIdle(myIdle);
+      } else if (sent && inflight && idleOwner === myIdle && responseGen === mine) {
         // 调用方 `return` 掉了（本轮被打断 / 回执被顶掉）—— 服务端还在往下推，
         // 那些字节必须在这里拦掉，不能留给下一句。等它 `done` 再放行：
         // 只是 `cancel` 而不同步，下一条的 `response.create` 照样撞「忙」被丢。
@@ -454,23 +536,32 @@ export function omniTts(options: OmniTtsOptions): TtsProvider {
         // 再等一个已经躺在队列里的事件只会白等满超时，还会把连接一起弃掉。
         if (queue.some((e) => e.type === 'response.done' || e.type === 'error')) {
           queue = [];
-          inflight = false;
-          releaseIdle();
+          releaseIdle(myIdle);
         } else {
           abandoned = true;
           send({ type: 'response.cancel' });
           const until = Date.now() + ABANDON_TIMEOUT_MS;
-          // 条件里要带 `responseGen === mine`：放行之后下一条会立刻把 `inflight`
-          // 置回 true —— 只看 `inflight` 就会把它当成自己还没收尾，等满超时再弃连接。
-          while (inflight && responseGen === mine && Date.now() < until) {
+          // 条件里要带槽主票和 `responseGen === mine`：放行之后下一条会立刻
+          // 占回槽位并发出自己的请求 —— 只看 `inflight` 会把它当成自己还没收尾，
+          // 等满超时再弃掉**新**连接。
+          while (
+            inflight
+            && idleOwner === myIdle
+            && responseGen === mine
+            && Date.now() < until
+          ) {
             await new Promise<void>((resolve) => { setTimeout(resolve, 50); });
           }
-          if (inflight && responseGen === mine) {
+          if (inflight && idleOwner === myIdle && responseGen === mine) {
             // 取消都没人理：弃连接。重连之后队列天然干净，比留着一条流水线更安全
             log('[omni-tts] 放弃后没等到 response.done，弃连接');
             close();
           }
         }
+      } else if (!sent) {
+        // 还没发出 `response.create` 就失败了（重连/握手异常）：把槽还回去，
+        // 否则等待者会一直等一条根本没开始的 response。
+        releaseIdle(myIdle);
       }
     }
     // 这一句用过的两条 item 下次合成前删
@@ -482,8 +573,8 @@ export function omniTts(options: OmniTtsOptions): TtsProvider {
     const socket = ws;
     ws = null;
     ready = false;
-    queue = [];
-    wake = null;
+    // 代次已经作废、队列也清了；挂着的 take 必须当场醒来收尾，不能等超时。
+    endTake();
     garbage = [];
     inflight = false;
     abandoned = false;

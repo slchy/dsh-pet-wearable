@@ -313,6 +313,31 @@ export interface BackgroundTaskReport {
 }
 
 /**
+ * 上一次撤回（`session/fork`）的结果。
+ *
+ * - `ok`：撤回成功，旧的那一轮已经不在会话历史里；
+ * - `failed`：明确失败，那一轮仍在历史里；
+ * - `unknown`：没有最终回执（超时 / 进程退出），撤没撤成不知道；
+ * - `pending`：还在做，尚未定论；
+ * - `none`：没有需要撤回的轮次。
+ *
+ * `unknown` / `pending` **不是成功**，也不能据此自动重试。消费端只在 `ok` / `none`
+ * 时不加说明；其余三种都要保守地按「上一轮可能已经进了 dsh 历史、用户没听到」处理。
+ */
+export type RollbackOutcome = 'ok' | 'failed' | 'unknown' | 'pending' | 'none';
+
+/**
+ * 这一次撤回是否需要「用户没听到」的补偿说明。
+ *
+ * 只有 `ok` / `none` 能证明上一轮不在 dsh 历史里；`failed` 明确还在，
+ * `unknown` / `pending` 没有定论 —— 后三种统一走保守措辞。
+ * **`unknown` 不得被当成成功，也不得触发自动重试。**
+ */
+export function rollbackNeedsCompensation(outcome: RollbackOutcome | undefined): boolean {
+  return outcome === 'failed' || outcome === 'unknown' || outcome === 'pending';
+}
+
+/**
  * Agent（LLM）。**给定一句用户话术，返回一句话回复。**
  *
  * 内置实现：`VoiceAgent`（dsh 子进程）。替换示例：任意 HTTP LLM 客户端。
@@ -423,8 +448,11 @@ export interface AgentProvider {
    * `session/fork`（切一段前缀长出新会话）。实现必须**自己换指针**，调用方不感知。
    */
   rollbackTurn?(ticket?: TurnTicket): void;
-  /** 上一次撤回的结果（`ok` / `failed` / `none`，取一次就清）。补上下文时按它措辞。 */
-  takeRollbackOutcome?(): 'ok' | 'failed' | 'none';
+  /**
+   * 上一次撤回的结果（{@link RollbackOutcome}，取一次就清）。补上下文时按它措辞：
+   * `failed` / `unknown` / `pending` 都按「用户没听到」保守说明，`ok` / `none` 不加。
+   */
+  takeRollbackOutcome?(): RollbackOutcome;
   /**
    * 可选能力：**判停之前先问出去**。
    *

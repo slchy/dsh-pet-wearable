@@ -12,7 +12,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const src = fileURLToPath(new URL('../mcp/profile.cordis.yml', import.meta.url));
-const dst = join(homedir(), '.dsh', 'profiles', 'sdk', 'cordis.patch.yml');
+/** 部署时可指定 dsh 的 HOME（例如服务用户与部署用户不同），未设时沿用本机 `~/.dsh`。 */
+const dshHome = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh');
+const dst = join(dshHome, 'profiles', 'sdk', 'cordis.patch.yml');
 
 if (!existsSync(src)) {
   console.error(`找不到 ${src}`);

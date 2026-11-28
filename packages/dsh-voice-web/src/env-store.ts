@@ -3,13 +3,35 @@
  *
  * 保留用户已有的注释、空行与无关环境变量，仅原地更新或追加指定的键，
  * 并在写入前严格校验键名与无换行/控制字符，防止 `.env` 注入。
+ * 只有文件不存在（ENOENT）才按空配置处理；其它读错误原样上抛。
+ * 写入使用同目录临时文件 + rename 原子替换，失败时绝不回退覆盖目标文件。
  */
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 const VALID_ENV_KEY_RE = /^[A-Z][A-Z0-9_]*$/u;
 const FORBIDDEN_VALUE_RE = /[\r\n\u0000]/u;
 const NEEDS_QUOTES_RE = /[\s#'"$`\\=]/u;
+
+let tempFileSequence = 0;
+
+function isEnoent(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as NodeJS.ErrnoException).code === 'ENOENT'
+  );
+}
+
+/** 读取原始 `.env` 文本；仅 ENOENT 视为空配置，其它错误原样冒泡。 */
+function readDotEnvText(filePath: string): string {
+  try {
+    return readFileSync(filePath, 'utf8');
+  } catch (error) {
+    if (isEnoent(error)) return '';
+    throw error;
+  }
+}
 
 /** 解析 `.env` 文本为键值表（兼容可选 `export ` 前缀与单/双引号）。 */
 export function parseDotEnvText(text: string): Record<string, string> {
@@ -33,13 +55,9 @@ export function parseDotEnvText(text: string): Record<string, string> {
   return result;
 }
 
-/** 读取 `.env` 文件；文件不存在时返回空对象。 */
+/** 读取 `.env` 文件；仅文件不存在时返回空对象，其它错误原样冒出。 */
 export function readDotEnvFile(filePath: string): Record<string, string> {
-  try {
-    return parseDotEnvText(readFileSync(filePath, 'utf8'));
-  } catch {
-    return {};
-  }
+  return parseDotEnvText(readDotEnvText(filePath));
 }
 
 function formatDotEnvValue(value: string): string {
@@ -124,24 +142,31 @@ export function applyDotEnvUpdates(
   return outLines.length === 0 ? '' : `${outLines.join(eol)}${eol}`;
 }
 
-/** 原子写入更新后的 `.env`（POSIX 下设置 `0o600` 保护密钥）。 */
+/**
+ * 原子写入更新后的 `.env`：
+ * 先读旧文件（仅 ENOENT 视为空），再写同目录临时文件并 rename 替换。
+ * 任一写入/替换步骤失败都上抛原始错误，不回退直接覆盖目标；临时文件尽力清理。
+ * 新建文件使用 `0o600` 保护密钥。
+ */
 export function upsertDotEnvFile(
   filePath: string,
   updates: Readonly<Record<string, string | null | undefined>>,
 ): void {
-  let existing = '';
-  try {
-    existing = readFileSync(filePath, 'utf8');
-  } catch {
-    existing = '';
-  }
+  const existing = readDotEnvText(filePath);
   const nextText = applyDotEnvUpdates(existing, updates);
   mkdirSync(dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+
+  tempFileSequence = (tempFileSequence + 1) % Number.MAX_SAFE_INTEGER;
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${tempFileSequence}.tmp`;
   try {
-    writeFileSync(tmpPath, nextText, { encoding: 'utf8', mode: 0o600 });
+    writeFileSync(tmpPath, nextText, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     renameSync(tmpPath, filePath);
-  } catch {
-    writeFileSync(filePath, nextText, { encoding: 'utf8', mode: 0o600 });
+  } catch (error) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // 清理失败不能覆盖原始错误；错误本身只含路径，不含写入内容。
+    }
+    throw error;
   }
 }

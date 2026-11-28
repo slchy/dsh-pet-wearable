@@ -1,4 +1,4 @@
-﻿# 项目脚本标定
+# 项目脚本标定
 
 仓库里 `scripts/` `bench/` `tools/` 加起来几十个脚本，每个都只回答一个问题。
 这份文件干三件事：
@@ -54,14 +54,14 @@
 | **一场会话的全部事实**（分段 + 审计 + dsh 内部） | `scripts/observe.ts <档案目录>` | 三节输出；头部先列有哪些源可用 |
 | 一轮卡在哪、用户等了几秒 | `scripts/latency-report.ts <档案目录>` | ①②③ 分段 + 首字 p50/p90 vs 预算 |
 | **该治哪一段**（谁占大头、p90 是谁顶上去的） | `scripts/latency-attribution.ts <档案目录>` | 各段份额、③ 内部拆分、超预算轮次逐条 |
-| 这条链有没有一处不符合设计 | `scripts/fsm-trace-check.ts <档案>` | 违规列表（退出码 0/1） |
+| 这条链有没有一处不符合设计 | `scripts/fsm-trace-check.ts <档案>` | 违规列表（退出码 0/1；用法/读文件错误 2） |
 | **这条会话跑的是哪条管道、为什么快车道没接上** | 启动日志第一行（`pipeline-mode` 打出 mode 与理由）+ [`src/pipeline-mode.ts`](../src/pipeline-mode.ts) | `VOICE_PIPELINE` 是否显式、`live` 缺 key 会直接抛错；`live` 下 `FastLlmClient` 根本不建 |
 | **判定逻辑改了以后历史档案还认不认**（听到多少 / 少听没少听 / 该不该回注） | `scripts/kernel-replay.ts <events.jsonl>` | 逐轮 kernel 裁决 vs 档案里 `turn.end` 记的；有分歧退出码 1 |
-| **状态机还有没有走不到 / 走错的边** | `node tests/fsm-verify.ts` | 36 配置 / 330 转移的穷尽探索；INV1–INV10 + P1–P5 的反例序列（退出码 0/1） |
+| **状态机还有没有走不到 / 走错的边** | `npm run verify:formal`（`tests/fsm-verify.ts` + `tests/backchannel-verify.ts`） | 36 配置 / 330 转移的穷尽探索（INV1–INV10 + P1–P5）+ 22 条 `isBackchannelOnly` 用例（退出码 0/1） |
 | `dsh` 内部那几秒花在哪 | `scripts/dsh-timeline.ts <会话目录>` | Miai 档案与 dsh session log 同轴 |
 | 「开跑→首块」是模型的锅还是 TTS 的锅 | `bench/tau2/reply_breakdown.py` | `dsh_ms` vs `tts_first_ms` |
 | 改了一行代码，端到端快了没有 | `bench/replay/run.py`（同一份真机音频） | 同口径前后对比。比对器单测是 `bench/replay/baseline.test.ts`，进 `npm run test:bench`，不进 `npm test` |
-| **live 管道离线 55 轮准不准、护栏有没有破** | `bench/eval/`：`node bench/eval/score.ts --compare <基线> <候选>` | S1–S4 与首字延迟。快照 `bench/eval/baseline/20261124-live-v1-wave-ab.json`。单测 `npm run test:bench`；连同 `npm test` 与 web 用 `npm run test:all` |
+| **live 管道离线 55 轮（11 场）语料准不准、护栏有没有破** | `bench/eval/`：`node bench/eval/score.ts --compare <基线> <候选>` | S1–S4 与首字延迟。快照 `bench/eval/baseline/20261124-live-v1-wave-ab.json`。单测 `npm run test:bench`；连同 `npm test` 与 web 用 `npm run test:all` |
 | 不接眼镜、全自动跑几条话术 | `bench/e2e/run.py`（手机当喇叭+话筒） | 说完→首音 / 通过与否 |
 | 声学判停为什么不敢收 | **档案里的 `judge.decide`**（线上就有，最省事）；要离线复算才用 `bench/latency/probe-turnjudge-silence.py` | 每次决定的 `p` + 等待；② 的成因 |
 | 换个判停阈值/延长次数会怎样 | `bench/latency/probe-turnjudge-silence.py --curve START:END:STEP` | p 随尾部静音怎么变 |
@@ -73,7 +73,7 @@
 | 识别出字速度合理吗（幻觉判据） | `scripts/speed-check.py` | 字/秒（中文 3–5，>8 可疑） |
 | 判停 / VAD 阈值该取多少（底噪离人声多远） | `node scripts/calibrate.ts <a.wav> [...]` | 逐秒概率分布 + 10 个阈值下的判停点；底噪段与人声段的概率差就是余量 |
 | 上行 mSBC 损失了多少高频 | `scripts/hf-compare.py` | 对下行 24 kHz 比频谱斜率 |
-| 云端链路通不通（不碰真机） | `tools/fake-phone.ts`（v1）/ `tools/fake-v2-device.ts`（v2） | 退出码 0 = 收到下行 Audio |
+| 云端链路通不通（不碰真机） | `tools/fake-phone.ts`（v1）/ `tools/fake-v2-device.ts`（v2） | v1 退出码 0 = 收到下行 Audio 或至少 Pong/Control；v2 退出码 0 = 握手并成功回图（否则 2） |
 | τ² 任务跑得好不好 | `bench/tau2/run_voice.py` | reward + 时序审计 |
 
 ---
@@ -167,10 +167,10 @@ P90 用**线性插值**（`percentile()`），不是最近秩 —— 两者在 6
 | `scripts/fsm-trace-check.ts` | 档案 → 状态轮转违规 |
 | `scripts/dsh-timeline.ts` | Miai 档案 × dsh session log 同轴对齐（**一轮内部/工具/作业的唯一源**） |
 | **`scripts/partial-timeline.py`** | partial 时序：投机到底能提前多少。给三个覆盖口径、按句长分组，`--asks` 直接对 `agent.ask` 的实际发出账 |
-| **`scripts/silence-runs.py`** | 封段统计：句内静音段长度分布 + **当前实际门槛**（「等一整包」）作为基线，再按 75/25 ms 包长模拟各门槛会误封多少次、封段能提前多少 |
+| **`scripts/silence-runs.py`** | 封段统计：句内静音段长度分布 + **当前实际门槛**（「等一整包」）作为基线，再按 75/50/25 ms 包长模拟各门槛会误封多少次、封段能提前多少 |
 | **`python scripts/time-knobs.py --check`** | **L1 跨参数不变量**（17 条，见 `scripts/time-knobs.py` 的 `INVARIANTS`）：改一个数会不会静默让另一个模块失效。进 `npm test`（`tests/qos-invariants.test.ts`） |
 | **`python scripts/sample-size.py`** | **要多少遍回放才有显著性**：从现有回放档案量出「测试-重测噪声」，算出两侧各需几遍才能判出 Δ ms。口径见 `QOS.md` §6.4 |
-| **`npm run mutate`** | **测试有效性**：12 个定向变异体（改判据/改门槛/换分位算法），要求全杀 + 对照组存活。约 20 s。**不能与其他测试并行**（它会改写 `src/`） |
+| **`npm run mutate`** | **测试有效性**：当前清单 13 个必杀变异体 + 1 个对照组（改判据/改门槛/换分位算法；以 `python scripts/mutation-check.py --list` 为准），要求 13/13 全杀、对照组存活。**不能与其他测试并行**（它会改写 `src/`） |
 | **`python bench/replay/run.py --baseline <json>`** | **L3 回放基线**（回放 vs 回放）：超容差 exit 1。`--baseline-save` 更新基线。判据见下方 §3.1 |
 | **`scripts/time-knobs.py`** | **时间参数总表生成器**：从源码扫出所有旋钮与常量，输出 `docs/TIME-KNOBS.md`。`--write` 写回；`--prod .env` 对照线上、标出默认值差异。五列：默认值 / 时钟（音频 or 墙上）/ 持有者 / 被谁遮住 / 上限。**改了旋钮忘了重新生成会测试红灯** |
 | `bench/tau2/segment_split.py` | 客户端打点 + 档案，五段（含 ⑤TTS首块→客户端首帧） |
@@ -180,7 +180,7 @@ P90 用**线性插值**（`percentile()`），不是最近秩 —— 两者在 6
 | `bench/latency/probe-single-turn.mjs` | 起生产形态服务端跑一整轮，读档案 —— 本地没有 Smart Turn 模型时②只作参考 |
 | `bench/latency/analyze-real-archive.mjs` | 真机档案速览（含「等关门」列）。**只用于看 ②，段口径以 `latency-report.ts` 为准** |
 
-`bench/latency/` 下其余四个是 TTS 专项探针（见 §6），两个 `probe-turnjudge-*` 见 §5。
+`bench/latency/` 下其余探针按主题分见 §5（判停 / realtime ASR）、§5.2（韵律）、§6（TTS）、§9（dsh fork）。
 
 ### 3.1 延迟回归的四层闸门（实现细节）
 
@@ -227,20 +227,20 @@ P90 用**线性插值**（`percentile()`），不是最近秩 —— 两者在 6
 **边界值**轮次（①=0、②=70、合计=2000、只缺 `turn.end`）—— 是变异测试逼出来的：
 第一版所有样本都远离判据，于是四个判据改成相邻值都能通过。
 
-**`npm run mutate`** —— 定向变异，12 个变异体，**要求 11/11 全杀 + 1 个对照组存活**
+**`npm run mutate`** —— 定向变异，当前清单 **13 个必杀变异体 + 1 个对照组**（`python scripts/mutation-check.py --list` 可核对），**要求 13/13 全杀、对照组存活**
 
-2026-11-20 首跑 **7/12**。存活的五个全是真问题，其中第五个是代码 bug 不是测试漏洞：
+2026-11-20 首跑（当时清单 12 个）**7/12**。存活的五个全是真问题，其中第五个是代码 bug 不是测试漏洞：
 `usable` 过滤器原本「`firstWordMs` 有值**且** `missing` 为空」，把「只缺 `turn.end`」
 的轮次也剔出分母 —— 而 `turn.end` 不影响首字延迟，剔掉是白丢样本。
 
 > **不能进 `npm test`**：它会改写 `src/` 再跑测试，和并行执行直接冲突（首跑就这样撞了）。
-> `npm test` 里只留 `--verify`（只查匹配点，不碰源码），防止改判据后清单静默过期。
+> `npm test` 里只留 `tests/qos-mutation.test.ts` 调 `python scripts/mutation-check.py --verify`（只查匹配点，不碰源码），防止改判据后清单静默过期。
 
 **L3 回放基线** —— `python bench/replay/run.py --archive <向量> --baseline <json>`
 
 基线在 `bench/replay/baseline/`，文件名只用时间戳。比对器单测是
 `bench/replay/baseline.test.ts`（`npm run test:bench`）。基线文件本身要跑服务器，
-不进 `npm test`（那份 glob 只收 `tests/*.test.ts`）。
+不进 `npm test`（`npm test` 只收 `tests/*.test.ts` 与 `tests/contracts/*.test.ts`）。
 
 **比的是回放 vs 回放，不是回放 vs 真机。** 同一份向量：回放 ③ = 648，真机当时 543
 —— 回放**更慢**。差的 ~300 ms 在 TTS `setup`（回放 348 常数、真机 54 常数）：回放
@@ -271,7 +271,7 @@ P90 用**线性插值**（`percentile()`），不是最近秩 —— 两者在 6
 | `bench/replay/baseline.test.ts` | L3 比对器会不会漏判 / 误判。进 `npm run test:bench`，不进 `npm test` |
 | `bench/replay/client.mjs` | 线协议客户端，自报 `pcm16` 直接送解码后 PCM（回放没有 mSBC 可编） |
 | `bench/eval/server.ts` | 隔离沙盒：生产装配 + stub dsh，不碰生产端口、生产 MEMORY、生产档案 |
-| `bench/eval/runner.ts` | 按 `manifest.json` 原速推 eval-v1 的 55 轮 PCM，写出 `run-artifact.json` |
+| `bench/eval/runner.ts` | 按 `manifest.json` 原速推 eval-v1 的 11 场 55 轮 PCM，写出 `run-artifact.json` |
 | `bench/eval/score.ts` | 离线准确率 + 延迟护栏。`node bench/eval/score.ts --compare <基线> <候选>`。延迟复用 `latency-report.ts` |
 | `bench/eval/score.test.ts` | 打分口径。与 `bench/replay/baseline.test.ts` 一起由 `npm run test:bench` 跑；三套一起是 `npm run test:all` |
 | `bench/e2e/run.py` | 真机全自动：**不接眼镜**，手机当喇叭和话筒 |
@@ -479,22 +479,25 @@ P90 用**线性插值**（`percentile()`），不是最近秩 —— 两者在 6
 | `tools/fake-v2-device.ts` | 假 v2 设备：`CaptureImage` / 电量上报。`--host <服务器地址> --port <端口> --tls --token <hex>` |
 | `scripts/watch-tune.sh` | 两端日志同时抓、按时间对齐（本机或能 ssh 到 `<服务器地址>`） |
 | `scripts/env-dump.py` | 见 §7 |
-| `tests/fsm-verify.ts` | `DialogFsm` 穷尽状态空间验证：36 配置 / 330 转移 + INV1–INV10 + P1–P5。**不在 `npm test`**（那份 glob 只收 `tests/*.test.ts`），改状态机后单跑 |
+| `npm run verify:formal` | 形式验证入口：`tests/fsm-verify.ts`（`DialogFsm` 穷尽状态空间：36 配置 / 330 转移 + INV1–INV10 + P1–P5）+ `tests/backchannel-verify.ts`（22 条 `isBackchannelOnly` 用例）。**不在 `npm test`**（那份 glob 只收 `.test.ts`，含 `tests/contracts/`），改状态机或回话词后单跑 |
 
-`npm run` 入口：`start` / `pair` / `sim` / `typecheck` / `test` / `test:bench` / `test:web` / `test:all` / `mutate` / `install-profile`
-（`prepublishOnly` 是生命周期钩子，不算入口）。`npm test` 只跑 `tests/*.test.ts`。
+`npm run` 入口：`start` / `pair` / `sim` / `typecheck` / `test` / `test:bench` / `test:web` / `test:all` / `mutate` / `verify:formal` / `verify:secrets` / `verify:pack` / `verify:release` / `version:bump` / `install-profile`
+（`prepublishOnly` 是生命周期钩子，不算入口）。`npm test` 只跑 `tests/*.test.ts` 与 `tests/contracts/*.test.ts`。
 `bench/replay/baseline.test.ts` 与 `bench/eval/*.test.ts` 在 `npm run test:bench`；
 连根测试、bench、web 用 `npm run test:all`。
 其余一律直接 `node <路径>`。`.ts` / `.mts` 在 Node ≥ 22.18 上直接跑（类型擦除已默认开，
-本机 v24）；老版本要加 `--experimental-strip-types`，几个 .ts 脚本的头部注释里带着它，
-加上也无害。
+`package.json` 的 `engines.node` 也是 `>=22.18.0`）；老版本要加 `--experimental-strip-types`，
+几个 .ts 脚本的头部注释里带着它，加上也无害。
 
-**跑测试用 Node ≥ 24**（服务器 2026-11-24 已从 22.21.1 升到 24.22.3，两边同为 24 大版本）。
-22 的 test runner 会把「唯一待办是一个 `.unref()` 定时器」判成 `cancelledByParent`
-（`Promise resolution is still pending but the event loop has already resolved`）——
-`tests/omni-shadow.test.ts` 的「后台汇报途中断线、stop 或 response 超时」就是这么红的，
-升到 24 后自然转绿。这是 runner 的判定，不是代码问题，只在跑测试时出现，常驻进程不受影响
-（`unref()` 对常驻服务本来就是正确写法）。
+**全量测试用 Node 24**（CI 的 guards 与 Ubuntu/Windows 主测试矩阵）；Node 22 下限由 Ubuntu job
+用「逐文件 `node <file>`」进程隔离守住（`.github/workflows/ci.yml`，2026-11-28 核对）。
+Node 22 的 `node --test` 仍可能偶发 IPC 反序列化（`#processRawBuffer`）或定时器判定
+（`cancelledByParent`，`Promise resolution is still pending but the event loop has already resolved`）——
+`tests/omni-shadow.test.ts` 的「后台汇报途中断线、stop 或 response 超时」就是这类 runner 判定，
+Node 24 上自然转绿。这是 runner 的问题，不是代码问题，只在跑测试时出现，常驻进程不受影响
+（`unref()` 对常驻服务本来就是正确写法）。**服务器运行时 2026-11-24 起是 Node v24.22.3**
+（`docs/OPS-RECORD.md` §2，本机私有台账）；本机 2026-11-28 实测 `node -v` 为 v22.23.2，
+`node --test tests/omni-shadow.test.ts` 72/72 通过 —— Node 22 不是不能跑，只是 CI 不让它跑并发 `node --test`。
 
 ---
 
@@ -507,8 +510,8 @@ P90 用**线性插值**（`percentile()`），不是最近秩 —— 两者在 6
 > live 的离线 55 轮护栏在 `bench/eval/baseline/20261124-live-v1-wave-ab.json`，
 > 数字见 [OMNI-LANE.md](./OMNI-LANE.md) §十三。
 
-> 这里是**两场 12 轮**的样本；README「真机基准实测」用的是**另一份 13 轮同向量**
-> （`…_46019`），数字不同属正常，别把两套混着引用。
+> 这里是**两场 12 轮**的样本；另有一份 13 轮同向量（`…_46019`）的标定记录，
+> 数字不同属正常，别把两套混着引用。
 
 > **这张表里只有「闭嘴→出声」那行的 p50/p90 是项目口径**，其余都是单段中位，
 > 只用来定位，不能引用成 p50。
@@ -564,8 +567,7 @@ P90 用**线性插值**（`percentile()`），不是最近秩 —— 两者在 6
 
 第三刀（中文阈值 0.35 + 「没变就不等」）在**另一份更新的真机向量**上验的
 （`20261117-221010-…_46019`，13 轮，2026-11-17 22:10 真机）。
-**完整回放日志（两次、逐轮、含状态审计）贴在 [README 的「真机基准实测」](../README.md#真机基准实测) 里** ——
-那里是标定数据的落地处，本节只放结论：
+**当前 README 未保留逐轮回放日志（2026-11-28 核对）；下面只放两次回放的汇总：**
 
 | 同一份向量 | qwen（fast）p50 | dsh p50 | 全部 p50 |
 |---|---:|---:|---:|

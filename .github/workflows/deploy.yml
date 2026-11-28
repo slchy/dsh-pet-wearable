@@ -170,6 +170,7 @@ jobs:
           DEPLOY_HEALTH_PORT: ${{ vars.DEPLOY_HEALTH_PORT }}
           DEPLOY_KEEP_RELEASES: ${{ vars.DEPLOY_KEEP_RELEASES }}
           DEPLOY_EXTRA_SERVICES: ${{ vars.DEPLOY_EXTRA_SERVICES }}
+          DEPLOY_DSH_HOME: ${{ vars.DEPLOY_DSH_HOME }}
           SKIP_NPM_CI_INPUT: ${{ inputs.skip_npm_ci }}
         run: |
           set -euo pipefail
@@ -205,6 +206,7 @@ jobs:
           printf -v Q_DEPLOY_HEALTH_PORT '%q' "${DEPLOY_HEALTH_PORT:-}"
           printf -v Q_DEPLOY_KEEP_RELEASES '%q' "${DEPLOY_KEEP_RELEASES:-5}"
           printf -v Q_DEPLOY_EXTRA_SERVICES '%q' "${DEPLOY_EXTRA_SERVICES:-}"
+          printf -v Q_DEPLOY_DSH_HOME '%q' "${DEPLOY_DSH_HOME:-}"
           printf -v Q_SKIP_NPM_CI '%q' "${SKIP_NPM_CI_VALUE}"
 
           echo "创建远端临时目录 ${REMOTE_DIR}"
@@ -227,6 +229,7 @@ jobs:
              DEPLOY_HEALTH_PORT=${Q_DEPLOY_HEALTH_PORT} \
              DEPLOY_KEEP_RELEASES=${Q_DEPLOY_KEEP_RELEASES} \
              DEPLOY_EXTRA_SERVICES=${Q_DEPLOY_EXTRA_SERVICES} \
+             DEPLOY_DSH_HOME=${Q_DEPLOY_DSH_HOME} \
              SKIP_NPM_CI=${Q_SKIP_NPM_CI} \
              bash ${Q_REMOTE_DIR}/remote-deploy.sh"
 

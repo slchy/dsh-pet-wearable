@@ -58,7 +58,7 @@ DASHSCOPE_API_KEY=your_api_key_here
 - **与主项目同源的双管道语音栈**：构建时同步主仓 `src/` 语音栈并预编译进 `lib/`，直接复用 `assemblePipelinePlan()` / `assembleStreamingAgent()`；**Pure Live**（Omni 单前台 + 进程内无头 `dsh` 异步后台）与 **Pure Cascade**（ASR → 判停 → 级联模型 → 流式 TTS）与独立服务端逐字一致。
 - **前端三档语音引擎面板**：内置「默认 / Live / 级联」三档模式切换——默认仅需一个 `DASHSCOPE_API_KEY`；切到 `Live` 或 `级联` 后可自由填写任意 OpenAI 兼容或 Realtime 的 Base URL 与 API Key、实时拉取 `/models` 可用列表，原子写回 `.env` 且前端仅脱敏回显。
 - **全双工即时打断与进程内 ONNX**：支持 Silero v5 神经 VAD 与 Smart Turn v3.2 声学判停（进程内 ONNX，缺模型自动退回能量门 / 固定窗口，不阻断启动）；用户开口后服务端下发 `Call {"op":"audio.stop"}`，浏览器立即停播清空队列。
-- **Gemini 娘浮动桌宠与程序合成动态音效**：支持 10 套情绪立绘、说话底轴 RMS 摇摆、边缘吸附与不透明像素凸包命中；内置纯 Web Audio 三层程序合成动态音效（Starlight Pluck + Twin Spark，覆盖开麦 / 关麦 / 打断 / 深思回执 / 主动搭话 / 低电困倦 6 种情境，带静音与复古星芒开关，零 WAV 素材依赖）。
+- **Gemini 娘浮动桌宠与程序合成动态音效**：支持多套情绪立绘、说话底轴 RMS 摇摆、边缘吸附与不透明像素凸包命中；内置纯 Web Audio 三层程序合成动态音效（Starlight Pluck + Twin Spark，覆盖开麦 / 关麦 / 打断 / 深思回执 / 主动搭话 / 低电困倦等情境，带静音与复古星芒开关，零 WAV 素材依赖）。
 - **零外部代理的同源宿主挂载**：同时覆盖网页 `tapIndex` 注入与 Desktop 壳 `webserver/index-inject` 通道；有 `sessionController` 时默认走进程内 `InProcessDshAgent`，无缝绑定当前会话并同步会话标题。
 
 ---
@@ -133,8 +133,8 @@ DASHSCOPE_API_KEY=your_api_key_here
 cd packages/dsh-voice-web
 npm install
 npm run typecheck   # 先执行 sync:voice，再分别检查 Node 与浏览器类型
-npm run build       # 编译 lib/、打包 lib/browser.mjs 与 lib/widget.js
-npm test            # 运行全部 105 项插件与桌宠单元测试
+npm run build       # 编译 lib/、打包 lib/browser.mjs 与 lib/widget.js，并生成浏览器类型
+npm test            # 运行插件与桌宠单元测试
 ```
 
 将本地源码直接链接进 `dsh`（路径替换为本机绝对路径）：

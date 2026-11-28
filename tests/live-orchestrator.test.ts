@@ -1422,6 +1422,35 @@ test('decideLiveTurn 把前台分支收成显式种类', () => {
   }), 'fallback_dsh');
 });
 
+test('decideLiveTurn 让挂断/拍照指令进守卫轮，绝不静默走 live_direct', () => {
+  const base: LiveTurnFacts = {
+    text: '你好呀',
+    hasImage: false,
+    cancelActive: false,
+    photoHandOff: false,
+    laneCanAnswer: true,
+    willServe: true,
+    canTryText: true,
+  };
+  // 这两类都要调 MCP 工具（end_session / take_photo）。若被 live_direct 放过去，
+  // Omni 只会口头应一句，dsh 根本收不到工具调用 —— 连接挂着、照片没拍。
+  for (const text of [
+    '挂断',
+    '把电话挂断',
+    '挂了吧',
+    '退出对话',
+    '结束对话',
+    '不聊了',
+    '拍张照',
+    '拍照',
+    '看看前面是什么',
+    '帮我认一下',
+  ]) {
+    assert.equal(decideLiveTurn({ ...base, text }), 'live_with_bg_guard', text);
+    assert.notEqual(decideLiveTurn({ ...base, text }), 'live_direct', text);
+  }
+});
+
 test('decideLiveTurn 把纠正、核查与实时事实收进守卫轮，闲聊仍直答', () => {
   const base: LiveTurnFacts = {
     text: '你好呀',

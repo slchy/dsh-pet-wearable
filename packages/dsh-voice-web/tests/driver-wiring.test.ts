@@ -69,6 +69,8 @@ test('boot-voice-stack.ts 调用同一份配置，并直连 voice/runtime', () =
   assert.match(boot, /applyVoiceProfile\(mergedEnv,\s*config\)/u);
   assert.match(boot, /const effectiveStt = selection\.effectiveStt/u);
   assert.match(boot, /const effectiveTts = selection\.effectiveTts/u);
+  assert.match(boot, /onAnnounceDropped:\s*streaming\.onAnnounceDropped/u);
+  assert.match(boot, /onAnnounceFailed:\s*streaming\.onAnnounceFailed/u);
   assert.match(
     boot,
     /import\s*\{[^}]*\bbuildAgent\b[^}]*\bbuildStt\b[^}]*\bbuildTts\b[^}]*\}\s*from\s*'\.\/voice\/runtime\/providers-factory\.ts'/u,

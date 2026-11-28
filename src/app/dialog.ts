@@ -88,6 +88,10 @@ function pickReceipt(reason: DelegateReason): string {
   return options[Math.floor(Math.random() * options.length)] ?? options[0]!;
 }
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /** 播报时怎么开麦。设备没有 `listen.start` 就不给这个。 */
 export interface AnnounceMic {
   readonly listenStart: boolean;
@@ -227,6 +231,27 @@ export interface DialogOptions {
   readonly shouldSkipAnnounce?: (item: AnnounceItem) => boolean;
   /** 可选：插话或双击清空播报时，同步掐断正在播的自定义后台汇报（例如 Omni `cancelBackgroundSpeech()`） */
   readonly cancelAnnounce?: () => void;
+  /**
+   * 可选：条目**尚未开始**就被 `clearAnnounce()` 清掉时的结算口。
+   *
+   * 每条带 `taskId` 的排队条目恰好回调一次；正在 `speakAnnounce` 里的活动条目
+   * 不在这里结算（它由自己的播出结局结算）。与 {@link onAnnounceSettled} 的
+   * `'dropped'` 二选一：优先用这个专用口，避免同一结局走两个出口。
+   */
+  readonly onAnnounceDropped?: (item: AnnounceItem) => void;
+  /**
+   * 可选：播报结算的通用口。目前只有 `'dropped'` 会走到这里，
+   * 且仅当没有 {@link onAnnounceDropped} 时；`spoken` / `interrupted`
+   * 仍由各自的播出路径（含 `onFallbackAnnounceSpoken`）结算，不另开一份。
+   */
+  readonly onAnnounceSettled?: (
+    item: AnnounceItem,
+    outcome: 'spoken' | 'interrupted' | 'dropped',
+  ) => void;
+  /** 可选：`speakAnnounce` 抛错时的可观测出口（优先于 {@link onAnnounceError}）。 */
+  readonly onAnnounceFailed?: (item: AnnounceItem, error: Error) => void;
+  /** 可选：`speakAnnounce` 抛错时的备用可观测出口。 */
+  readonly onAnnounceError?: (item: AnnounceItem, error: Error) => void;
   /** 可选：当某条播报走回落 TTS（`verbatim` 或 `'fallback'`）播完/被打断后通知上层（用于静默回注 Omni 历史） */
   readonly onFallbackAnnounceSpoken?: (item: AnnounceItem, interrupted: boolean) => void;
   /**
@@ -274,6 +299,28 @@ export class DialogRuntime {
    * - `deferred` 让过路（前台忙，或开麦时用户说了一句），等空窗重试
    */
   private announcePhase: 'empty' | 'queued' | 'opening_mic' | 'speaking' | 'deferred' = 'empty';
+  /**
+   * `speakAnnounce` 抛错后的退避截止。失败条目排回队首，但在这一刻之前不许
+   * 重试 —— 新入队的播报会立刻叫一次 `flushAnnounce`，不能让它把失败条目
+   * 在原空窗里紧密重放。
+   */
+  private announceRetryNotBefore = Number.NEGATIVE_INFINITY;
+  /**
+   * 播报代次。`clearAnnounce()` 与首次 `dispose()` 各递增一次，作废**所有在途尝试**。
+   *
+   * 活动条目已经 `shift()` 出队、正挂在 `speakAnnounce` 里，清队时不在数组里；
+   * 它迟到的失败/推迟仍要可观测，但不能拿旧的代次再 `unshift` 回队，
+   * 也不能让清空后新入队的条目被这条旧尝试带走。
+   */
+  private announceGeneration = 0;
+  /**
+   * 仅由 `clearAnnounce()` 递增的清空代次。
+   *
+   * 区分「用户主动清空」与「连接断开 `dispose()`」：两者都要作废在途尝试，
+   * 但只有 `clearAnnounce()` 才把未出声的活动条按 `dropped` 结算；断连不是
+   * 用户放弃，不能把跨重连存活的 `LiveOrchestrator` 任务永久标成 `dropped`。
+   */
+  private announceClearGeneration = 0;
   private disposed = false;
   /** 用户最后一次开口（中间结果也算）的时刻，用来判断「他是不是还在说」。 */
   private lastUserSpeechAt = Number.NEGATIVE_INFINITY;
@@ -693,7 +740,15 @@ export class DialogRuntime {
 
   /** 清空播报队列并停掉正在播的那条（敲击关播报）。 */
   clearAnnounce(): void {
-    this.announceQueue.length = 0;
+    // 先换代：正在 `speakAnnounce` 里的活动条已经出队，稍后它的结局回来时
+    // 必须知道「这次尝试已经被用户作废」，不能把自己排回队列。
+    this.announceGeneration += 1;
+    this.announceClearGeneration += 1;
+    // 先摘下来再结算：活动条目早已 `shift()` 出去、正挂在 `speakAnnounce` 里，
+    // 不在这个数组里 —— 它由自己的播出结局结算，这里绝不按 dropped 再记一次。
+    const dropped = this.announceQueue.splice(0, this.announceQueue.length);
+    for (const item of dropped) this.settleAnnounceDropped(item);
+    this.announceRetryNotBefore = Number.NEGATIVE_INFINITY;
     this.runner.cancelCanned();
     this.options.cancelAnnounce?.();
     // 双击是明确的「别念了」：残句连"要不要补"都不该再问，直接作废
@@ -701,6 +756,53 @@ export class DialogRuntime {
     this.announceTail = null;
     if (!this.announceBusy()) {
       this.announcePhase = 'empty';
+    }
+  }
+
+  /**
+   * 一个**尚未开始**的条目被清掉。每个带 `taskId` 的条目恰好一个结算出口：
+   * 优先专用的 `onAnnounceDropped`，否则退回通用 `onAnnounceSettled`。
+   * 没有 `taskId` 的条目不参与 Live 结算。
+   */
+  private settleAnnounceDropped(item: AnnounceItem): void {
+    if (item.taskId === undefined) return;
+    const dropped = this.options.onAnnounceDropped;
+    if (dropped !== undefined) {
+      try {
+        dropped(item);
+      } catch (error) {
+        this.options.log(`  播报    结算 dropped 回调异常：${errorMessage(error)}`);
+      }
+      return;
+    }
+    try {
+      this.options.onAnnounceSettled?.(item, 'dropped');
+    } catch (error) {
+      this.options.log(`  播报    结算 dropped 回调异常：${errorMessage(error)}`);
+    }
+  }
+
+  /**
+   * `speakAnnounce` 抛错时的可观测出口。失败不算结算：条目还留在队首，
+   * 所以这里只报错（优先 `onAnnounceFailed`，否则 `onAnnounceError`），
+   * 不再额外发一个 `dropped` / `interrupted`。
+   */
+  private reportAnnounceFailure(item: AnnounceItem, error: unknown): void {
+    const err = error instanceof Error ? error : new Error(String(error));
+    this.options.log(`  播报    失败：${err.message}`);
+    const failed = this.options.onAnnounceFailed;
+    if (failed !== undefined) {
+      try {
+        failed(item, err);
+      } catch (callbackError) {
+        this.options.log(`  播报    失败回调异常：${errorMessage(callbackError)}`);
+      }
+      return;
+    }
+    try {
+      this.options.onAnnounceError?.(item, err);
+    } catch (callbackError) {
+      this.options.log(`  播报    失败回调异常：${errorMessage(callbackError)}`);
     }
   }
 
@@ -728,6 +830,16 @@ export class DialogRuntime {
         this.announcePhase = 'queued';
       }
       this.scheduleAnnounceRetry(ANNOUNCE_QUIET_MS - quietFor);
+      return;
+    }
+    // 上一次 `speakAnnounce` 抛错：队首那条失败条目必须等退避走完再试。
+    // 新入队会立刻叫一次 `flushAnnounce`，这道闸挡住它在原空窗里紧密重放。
+    const retryIn = this.announceRetryNotBefore - this.options.clock.now();
+    if (retryIn > 0) {
+      if (this.announcePhase !== 'deferred') {
+        this.announcePhase = 'deferred';
+      }
+      this.scheduleAnnounceRetry(retryIn);
       return;
     }
     // 队首可能已经被前台代播 / 已播报 / 已取消。**在通知宠物、开麦之前**清掉：
@@ -761,14 +873,29 @@ export class DialogRuntime {
         if (this.options.shouldSkipAnnounce?.(item) === true) {
           continue;
         }
+        /** 这条尝试出生时的播报代次；clear/dispose 之后它就不许再回队。 */
+        const attemptGeneration = this.announceGeneration;
+        /** 仅跟踪用户主动 `clearAnnounce()`；`dispose()` 不递增它。 */
+        const attemptClearGeneration = this.announceClearGeneration;
         // 情绪随这条播报走：闭包捕获，`speakAnnouncement` 的签名不用动。
         // `deferred` 由 `speak` 在 `'defer'` 时置位；两条开麦分支共用后面的结算。
         let deferred = false;
+        /** `speakAnnounce` 抛出的错误。失败不等于结算：条目还要排回队首。 */
+        const attempt: { failure: Error | null } = { failure: null };
         const allowTts = this.options.allowTtsFallback !== false;
         const speak = async (text: string): Promise<void> => {
           this.announcePhase = 'speaking';
           if (this.options.speakAnnounce !== undefined && (!allowTts || item.verbatim !== true)) {
-            const outcome = await this.options.speakAnnounce(item);
+            let outcome: 'spoken' | 'defer' | 'fallback';
+            try {
+              outcome = await this.options.speakAnnounce(item);
+            } catch (error) {
+              // 这里必须接住：`flushAnnounce` 一直被 `void` 调用，
+              // 漏出去就是一次 unhandledRejection，而且条目已经从队列里摘掉了。
+              attempt.failure = error instanceof Error ? error : new Error(String(error));
+              this.reportAnnounceFailure(item, attempt.failure);
+              return;
+            }
             if (outcome === 'spoken') {
               return;
             }
@@ -811,13 +938,43 @@ export class DialogRuntime {
             call: mic.call,
             awaitMicOpen: mic.awaitMicOpen,
             // 开麦窗口里用户说了一整句就不念了。只看 `sentence`/`utterance`：
-            // 一个语气词的 partial 不值得把汇报再推后一轮；同时重检未 dispose 且仍在 listening
+            // 一个语气词的 partial 不值得把汇报再推后一轮；同时重检未 dispose 且仍在 listening。
+            // 代次也在这里核对：开麦最长 1.5 s，期间用户可能已经 clear 了整队。
             shouldSpeak: () => !this.disposed
+              && attemptGeneration === this.announceGeneration
               && this.core.fsm.state === 'listening'
               && this.lastUserSentenceAt <= mark,
             speak,
           });
           spoke = result.spoke;
+        }
+        // clearAnnounce() / dispose() 在活动条挂起期间发生过：这条尝试属于旧代次。
+        // 失败已经由 `speak` 的 catch 报过一次，这里只结束它 —— 不排回队首、不设
+        // 退避、也不继续拿旧批次去碰清空后新入队的条目。推迟/让路同理。
+        if (attemptGeneration !== this.announceGeneration) {
+          // 只有用户主动 `clearAnnounce()` 才把从未出声的活动条按 `dropped` 结算：
+          // - 仅发生 `dispose()`（断连）不是用户放弃，不触发 `dropped`，与排队条一致；
+          // - `speakAnnounce` 抛错：失败不是结算（回调已经报过一次），不补 `dropped`；
+          // - 已经出声（`spoken` / 已由 fallback 路径结算）：保持原结局；
+          // - 用户清空且从未出声（开麦未完成或最终 `defer`）：恰好补一次 `dropped`
+          //   （即使清空之后紧接着发生 `dispose()`，用户显式清空仍生效）。
+          if (
+            attemptClearGeneration !== this.announceClearGeneration
+            && attempt.failure === null
+            && (deferred || !spoke)
+          ) {
+            this.settleAnnounceDropped(item);
+          }
+          break;
+        }
+        if (attempt.failure !== null) {
+          // 条目不能因为已经 `shift()` 过就消失：排回**队首**，下一个空窗再试。
+          // 先记退避截止，再让 `finishAnnounce` 按同一时长排重试。
+          this.announceRetryNotBefore = this.options.clock.now() + ANNOUNCE_QUIET_MS;
+          if (!this.disposed) this.announceQueue.unshift(item);
+          yielded = true;
+          this.options.log(`  播报    失败 → 排回队首，${ANNOUNCE_QUIET_MS} ms 后重试`);
+          break;
         }
         if (deferred) {
           // 排回**队首**：前台正忙，这条只是被推迟。不要记成出过声，
@@ -891,12 +1048,14 @@ export class DialogRuntime {
       return;
     }
     this.disposed = true;
+    this.announceGeneration += 1;
     // **不要在这里 `attachPorts(null)`**：`VoiceConnection.onClose` 的顺序是
     // `app.dispose()`（含本方法）→ `dialog.dispatch({type:'closed'})`。摘了端口，
     // `closed` 就发不出 `invalidateTurn`，在途的上游轮次会一直跑到超时才收。
     // 端口属于「这条会话的内核」，随实例一起被丢弃，不需要显式解绑。
     this.unsubscribeState();
     this.announceQueue.length = 0;
+    this.announceRetryNotBefore = Number.NEGATIVE_INFINITY;
     if (!this.announceBusy()) {
       this.announcePhase = 'empty';
     }

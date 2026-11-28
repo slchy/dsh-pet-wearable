@@ -133,7 +133,12 @@ export type LiveSessionEvent =
   | {
     readonly type: 'announce.settled';
     readonly taskId?: string;
-    readonly outcome: 'spoken' | 'interrupted';
+    /**
+     * `spoken` / `interrupted` 是播出的结局；`dropped` 是**从未开始**就被
+     * `clearAnnounce()` 清掉（或旧代次作废）的结局。三者都写同一个投递账，
+     * 不另造第二套。
+     */
+    readonly outcome: 'spoken' | 'interrupted' | 'dropped';
     readonly query?: string;
     readonly summary?: string;
   };
@@ -660,6 +665,9 @@ function applyAnnounceSettled(
     };
   }
   if (isSilentTask(existing)) return null;
+  // 已经出声（或已按取消/换代际结算）的条目不能被迟到的 `dropped` 改写：
+  // 用户听到过的结论只有一个结局，dropped 只对仍是 `pending` 的条目生效。
+  if (event.outcome === 'dropped' && existing.delivered !== 'pending') return null;
   if (existing.delivered === event.outcome) return null;
   const seq = state.seq + 1;
   const next: LiveTaskRecord = { ...existing, delivered: event.outcome, updatedSeq: seq };

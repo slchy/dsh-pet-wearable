@@ -46,6 +46,7 @@ die() {
 DEPLOY_HEALTH_PORT="${DEPLOY_HEALTH_PORT:-}"
 DEPLOY_KEEP_RELEASES="${DEPLOY_KEEP_RELEASES:-5}"
 DEPLOY_EXTRA_SERVICES="${DEPLOY_EXTRA_SERVICES:-}"
+DEPLOY_DSH_HOME="${DEPLOY_DSH_HOME:-}"
 SKIP_NPM_CI="${SKIP_NPM_CI:-0}"
 HEALTH_WAIT_SEC="${HEALTH_WAIT_SEC:-6}"
 
@@ -168,6 +169,55 @@ if [ "${SKIP_NPM_CI}" != "1" ]; then
   echo "remote-deploy: npm ci --omit=dev"
   # 服务端仅跑 CPU ONNX（Silero VAD / Smart Turn），默认跳过 onnxruntime-node 从 NuGet 拉取 CUDA/TensorRT GPU 库。
   ( cd "${RELEASE_DIR}" && ONNXRUNTIME_NODE_INSTALL="${ONNXRUNTIME_NODE_INSTALL:-skip}" npm ci --omit=dev --no-audit --no-fund )
+fi
+
+# ---------------------------------------------------------------- 相机配置与 profile patch
+
+# 相机 YAML 里的 `mcp/...` 工具声明带着设备路径。shared/ 有定制版就软链过去
+# （持久资产，部署不覆盖）；没有就把部署包模板里的占位路径换成 current。
+# 替换必须交给 node：DEPLOY_PATH 可能含 `/`、`&`、`#` 等 sed 元字符，拼进 sed
+# 表达式会静默改错或直接报错。字面替换只认整段 `/path/to/dsh-pet-wearable`。
+replace_camera_placeholder() {
+  local file="$1"
+  if command -v node >/dev/null 2>&1; then
+    node --input-type=module -e '
+      import { readFileSync, writeFileSync } from "node:fs";
+      const [file, from, to] = process.argv.slice(1);
+      if (file === undefined || from === undefined || to === undefined) process.exit(2);
+      const text = readFileSync(file, "utf8");
+      const replaced = text.split(from).join(to);
+      if (replaced !== text) writeFileSync(file, replaced);
+    ' "${file}" '/path/to/dsh-pet-wearable' "${DEPLOY_PATH}/current"
+  else
+    echo "remote-deploy: 警告：找不到 node，跳过 ${file} 的占位路径替换" >&2
+  fi
+}
+
+if [ -e "${DEPLOY_PATH}/shared/camera.yml" ] || [ -L "${DEPLOY_PATH}/shared/camera.yml" ]; then
+  rm -rf -- "${RELEASE_DIR}/mcp/camera.yml"
+  ln -sfn "${DEPLOY_PATH}/shared/camera.yml" "${RELEASE_DIR}/mcp/camera.yml"
+  echo "  shared/camera.yml → mcp/camera.yml"
+elif [ -f "${RELEASE_DIR}/mcp/camera.yml" ]; then
+  replace_camera_placeholder "${RELEASE_DIR}/mcp/camera.yml"
+fi
+
+if [ -e "${DEPLOY_PATH}/shared/camera.delegate.yml" ] || [ -L "${DEPLOY_PATH}/shared/camera.delegate.yml" ]; then
+  rm -rf -- "${RELEASE_DIR}/mcp/camera.delegate.yml"
+  ln -sfn "${DEPLOY_PATH}/shared/camera.delegate.yml" "${RELEASE_DIR}/mcp/camera.delegate.yml"
+  echo "  shared/camera.delegate.yml → mcp/camera.delegate.yml"
+elif [ -f "${RELEASE_DIR}/mcp/camera.delegate.yml" ]; then
+  replace_camera_placeholder "${RELEASE_DIR}/mcp/camera.delegate.yml"
+fi
+
+# 人设 profile patch 跟着 release 一起同步安装。尽力而为：失败只警告，
+# 不影响主部署（人设丢失比切版本失败轻得多，不能让这里回滚整个 release）。
+# DEPLOY_DSH_HOME 用于服务用户与部署用户不同（或 dsh HOME 不在默认位置）的场景。
+if [ -f "${RELEASE_DIR}/scripts/install-profile-patch.mjs" ] && command -v node >/dev/null 2>&1; then
+  if [ -n "${DEPLOY_DSH_HOME}" ]; then
+    DSH_HOME="${DEPLOY_DSH_HOME}" node "${RELEASE_DIR}/scripts/install-profile-patch.mjs" || echo "remote-deploy: 警告：安装 profile patch 失败（忽略，不影响主部署）" >&2
+  else
+    node "${RELEASE_DIR}/scripts/install-profile-patch.mjs" || echo "remote-deploy: 警告：安装 profile patch 失败（忽略，不影响主部署）" >&2
+  fi
 fi
 
 # ---------------------------------------------------------------- 切软链与回滚

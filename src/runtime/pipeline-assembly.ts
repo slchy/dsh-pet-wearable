@@ -129,15 +129,16 @@ function armLiveOfflineAnnounce(
   store: AnnounceStore | null,
   log: (line: string) => void,
 ): LiveOrchestrator {
-  const persist = (speech: string, emotion?: string): void => {
-    const pending = store?.push(speech, emotion) ?? 0;
+  const persist = (speech: string, emotion?: string, taskId?: string): void => {
+    const pending = store?.push(speech, emotion, taskId) ?? 0;
     log(`  后台    没有连接，存入待补播（积压 ${pending} 条）`);
   };
   const fallbackAnnouncer = (speech: string, emotion?: string): void => {
     persist(speech, emotion);
   };
   const fallbackReport = (report: BackgroundTaskReport): void => {
-    persist(report.verbatim ?? report.summary, report.emotion);
+    // verbatim 是精确播报的唯一来源；taskId 要一路带到补播，Live 结算才认领得回来。
+    persist(report.verbatim ?? report.summary, report.emotion, report.taskId);
   };
   orch.setAnnouncer(fallbackAnnouncer);
   orch.setTaskReporter(fallbackReport);
@@ -285,6 +286,13 @@ export interface AssembledStreamingPipeline {
   readonly cancelAnnounce?: VoiceSessionOptions['cancelAnnounce'];
   readonly shouldSkipAnnounce?: VoiceSessionOptions['shouldSkipAnnounce'];
   readonly onFallbackAnnounceSpoken?: VoiceSessionOptions['onFallbackAnnounceSpoken'];
+  /**
+   * 清空播报时的 dropped 结算口。生产链必须一路带到 `DialogRuntime`，
+   * 否则 `LiveSessionState` 的对应任务会永远停在 `pending`。
+   */
+  readonly onAnnounceDropped?: VoiceSessionOptions['onAnnounceDropped'];
+  /** `speakAnnounce` 失败的可观测口。失败保持 `pending`，不是结算。 */
+  readonly onAnnounceFailed?: VoiceSessionOptions['onAnnounceFailed'];
   readonly dispose: () => void;
 }
 
@@ -343,6 +351,8 @@ export function assembleStreamingAgent(input: AssembleStreamingAgentDeps): Assem
       onFallbackAnnounceSpoken: (item, interrupted) => {
         orch.noteFallbackAnnounceSpoken(item, interrupted);
       },
+      onAnnounceDropped: (item) => { orch.settleAnnounceDropped(item); },
+      onAnnounceFailed: (item, error) => { orch.noteAnnounceFailure(item, error); },
       dispose: () => { orch.dispose(); },
     };
   }

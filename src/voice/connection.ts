@@ -24,7 +24,7 @@ import {
   type DeviceLink,
   type V1Session,
 } from '../devices/index.ts';
-import type { DialogState } from '../dialog-fsm.ts';
+import type { DialogState, TurnTicket } from '../dialog-fsm.ts';
 import { EVENTS } from '../events.ts';
 import { UpstreamFrameType } from '../frame.ts';
 import { OmniShadow, type OmniShadowOptions } from '../omni-shadow.ts';
@@ -59,8 +59,9 @@ import { announceListenMs, MicController } from './mic-phase.ts';
 import {
   UPSTREAM_SAMPLE_RATE,
   type VoiceService,
-  type VoiceSessionOptions,
 } from './session-options.ts';
+// 公开类型在 facade 上（含播报结算出口）。这里只取类型，编译后没有运行时环。
+import type { VoiceSessionOptions } from '../voice-session.ts';
 
 /**
  * 从尾部留下不超过 `budgetBytes` 的帧，至少留 1 帧。
@@ -140,6 +141,14 @@ export class VoiceConnection {
   private readonly assemblerNow = (): number => this.clock.now();
   /** 上一次发给浮层的相位；连续相同的不重复发 */
   private lastPetPhase: PetUiPhase | null = null;
+  /**
+   * 宠物主动开口在共享 dsh 串行队列里的票号（每连接从 -1 起单调递减）。
+   *
+   * 正常 `DialogFsm` 的票是 `no >= 1`、`gen >= 0`；这里 `gen` 恒为 0、`no` 为负，
+   * 两张域永不相交 —— 宠物 end 的迟到取消只会认领自己那一张排队请求，不会误伤
+   * 在途 / 后续的正常轮。宠物层不另造编号，票据由这层适配器发。
+   */
+  private petTicketNo = 0;
   /** 上行编码由能力集决定；档案与解码都要它 */
   private readonly uplinkCodec: 'msbc' | 'pcm16';
 
@@ -365,6 +374,21 @@ export class VoiceConnection {
       ...(options.shouldSkipAnnounce === undefined
         ? {}
         : { shouldSkipAnnounce: options.shouldSkipAnnounce }),
+      // 结算/失败出口与 `speakAnnounce` 是否注入无关：只要宿主给了就必须到
+      // `DialogRuntime`。`onAnnounceDropped` 与 `onAnnounceSettled('dropped')`
+      // 由 DialogRuntime 二选一，这里原样转发，不做第二套判据。
+      ...(options.onAnnounceDropped === undefined
+        ? {}
+        : { onAnnounceDropped: options.onAnnounceDropped }),
+      ...(options.onAnnounceSettled === undefined
+        ? {}
+        : { onAnnounceSettled: options.onAnnounceSettled }),
+      ...(options.onAnnounceFailed === undefined
+        ? {}
+        : { onAnnounceFailed: options.onAnnounceFailed }),
+      ...(options.onAnnounceError === undefined
+        ? {}
+        : { onAnnounceError: options.onAnnounceError }),
       ...(options.pipelineMode === 'live' ? { allowTtsFallback: false } : {}),
     });
     // 2. 浮层钩子不进 DialogRuntime。runner 建好后再挂；缺省时 emit 都是空操作。
@@ -669,13 +693,33 @@ export class VoiceConnection {
       this.onTaskReport(report);
     });
 
-    // 上次离线期间攒下的汇报：连上就补播（旧的先播）
-    const backlog = this.options.announceStore?.drain() ?? [];
+    // 上次离线期间攒下的汇报：连上就补播（旧的先播）。
+    // 先 claim 拿租约，入队成功后按 id commit；读到一半退出、入队抛错都不会丢。
+    const store = this.options.announceStore;
+    const backlog = store?.claim() ?? [];
     if (backlog.length > 0) {
       this.archive?.event(EVENTS.announceReplay, { count: backlog.length });
       console.log(`  补播    离线期间攒了 ${backlog.length} 条后台汇报`);
+      const committed: string[] = [];
       for (const item of backlog) {
-        this.dialog.enqueueAnnounce(item.text, item.emotion);
+        try {
+          this.dialog.enqueueAnnounce({
+            speech: item.text,
+            ...(item.emotion === undefined ? {} : { emotion: item.emotion }),
+            ...(item.taskId === undefined ? {} : { taskId: item.taskId }),
+          });
+          committed.push(item.id);
+        } catch (error) {
+          console.error(`  ✗ 补播入队失败（下次重连再试）：${(error as Error).message}`);
+        }
+      }
+      if (committed.length > 0) {
+        try {
+          store?.commit(committed);
+        } catch (error) {
+          // commit 失败时条目仍在盘上；下次连上会再交接一次（至少一次）。
+          console.error(`  ✗ 补播交接标记失败（下次可能重播）：${(error as Error).message}`);
+        }
       }
     }
 
@@ -971,15 +1015,42 @@ export class VoiceConnection {
         },
       },
       agent: {
-        ask: async (context, image): Promise<PetReply> => {
-          const attachment: ImageAttachment | undefined = image === null
-            ? undefined
-            : { mimeType: image.mimeType as ImageAttachment['mimeType'], data: image.data };
-          const view = await this.options.agent.reply(petPrompt(context, image !== null), attachment);
-          const text = view.speech.trim();
-          return text === ''
-            ? { text: '' }
-            : { text, emotion: view.emotion as PetReply['emotion'] };
+        ask: async (context, image, _source, askOptions): Promise<PetReply> => {
+          // 每次宠物 compose 一张自己的票：与正常对话的票据域隔离，且只用于
+          // 在 `DshSession` 里认领这一条排队请求（执行中仍由 DshSession 决定
+          // 是否走 `session/cancel`）。
+          const ticket: TurnTicket = { no: --this.petTicketNo, gen: 0 };
+          const signal = askOptions?.signal;
+          let settled = false;
+          const cancelOnAbort = (): void => {
+            // Promise 已经落地之后才到的 abort 不许再取消任何一轮。
+            if (settled) return;
+            this.options.agent.cancelTurn?.(ticket);
+          };
+          if (signal?.aborted === true) {
+            cancelOnAbort();
+            return { text: '' };
+          }
+          signal?.addEventListener('abort', cancelOnAbort, { once: true });
+          try {
+            const attachment: ImageAttachment | undefined = image === null
+              ? undefined
+              : { mimeType: image.mimeType as ImageAttachment['mimeType'], data: image.data };
+            const view = await this.options.agent.reply(
+              petPrompt(context, image !== null),
+              attachment,
+              undefined,
+              { ticket },
+            );
+            settled = true;
+            const text = view.speech.trim();
+            return text === ''
+              ? { text: '' }
+              : { text, emotion: view.emotion as PetReply['emotion'] };
+          } finally {
+            settled = true;
+            signal?.removeEventListener('abort', cancelOnAbort);
+          }
         },
       },
       voice: {

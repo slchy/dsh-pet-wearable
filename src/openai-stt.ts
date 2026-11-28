@@ -117,6 +117,65 @@ export function openAiHttpStt(
       const controllers = new Set<AbortController>();
       let deliveryChain: Promise<void> = Promise.resolve();
 
+      const safeEmitLog = (line: string): void => {
+        try {
+          emitLog(line);
+        } catch (logError) {
+          // 日志回调自己抛错也不能毒化交付链；退到 stderr，至少不静默。
+          try {
+            console.error(line, logError);
+          } catch {
+            // 观测通道全坏了，只能放弃这一行
+          }
+        }
+      };
+
+      const asError = (error: unknown): Error => {
+        if (error instanceof Error) return error;
+        try {
+          return new OpenAiHttpSttError(String(error));
+        } catch {
+          return new OpenAiHttpSttError('未知错误');
+        }
+      };
+
+      /** 宿主回调可能返回 Promise（如 async 函数）：接住 rejection，不留未处理拒绝。 */
+      const catchReturnedRejection = (
+        returned: unknown,
+        onRejected: (error: unknown) => void,
+      ): void => {
+        if (returned === null || (typeof returned !== 'object' && typeof returned !== 'function')) {
+          return;
+        }
+        const then = (returned as { then?: unknown }).then;
+        if (typeof then !== 'function') return;
+        void Promise.resolve(returned as PromiseLike<unknown>).catch(onRejected);
+      };
+
+      /** 错误必须可观测：日志 + onError；其中任何一个再出错都不能让交付链 rejection。 */
+      const surfaceError = (where: string, error: unknown): void => {
+        const err = asError(error);
+        safeEmitLog(`OpenAI HTTP STT ${where}: ${err.message}`);
+        try {
+          catchReturnedRejection(handlers.onError?.(err), (rejection) => {
+            safeEmitLog(`OpenAI HTTP STT onError 回调失败: ${asError(rejection).message}`);
+          });
+        } catch (handlerError) {
+          safeEmitLog(`OpenAI HTTP STT onError 回调失败: ${asError(handlerError).message}`);
+        }
+      };
+
+      const invokeSentenceHandler = (text: string, index: number, myCommitSeq: number): void => {
+        try {
+          catchReturnedRejection(
+            handlers.onSentence(text, index, myCommitSeq),
+            (rejection) => { surfaceError('onSentence 回调失败', rejection); },
+          );
+        } catch (error) {
+          surfaceError('onSentence 回调失败', error);
+        }
+      };
+
       const resetBuffers = (): void => {
         hasVoiced = false;
         segmentChunks = [];
@@ -217,31 +276,38 @@ export function openAiHttpStt(
           .then((text) => ({ ok: true as const, text }))
           .catch((error: unknown) => ({ ok: false as const, error }));
 
-        // 保序交付：即使先发的长句晚于后发的短句返回，也按 commitSeq 顺序回调
-        deliveryChain = deliveryChain.then(async () => {
-          try {
-            const result = await requestPromise;
-            if (closed || myCommitSeq <= discardBeforeSeq) return;
-            if (result.ok) {
-              if (result.text !== '') {
-                sentenceSeq += 1;
-                handlers.onSentence(result.text, sentenceSeq, myCommitSeq);
+        // 保序交付：即使先发的长句晚于后发的短句返回，也按 commitSeq 顺序回调。
+        // 每条交付都必须自己收住异常（尤其是宿主 onSentence）：一旦让它变成
+        // rejected，后续 commit 的 then 永远不会执行，inFlight / decoding /
+        // whenDecoded 会一起卡死。尾部的 catch 只是兜底，不代替逐回调隔离。
+        deliveryChain = deliveryChain
+          .then(async () => {
+            try {
+              const result = await requestPromise;
+              if (closed || myCommitSeq <= discardBeforeSeq) return;
+              if (result.ok) {
+                if (result.text !== '') {
+                  sentenceSeq += 1;
+                  invokeSentenceHandler(result.text, sentenceSeq, myCommitSeq);
+                }
+              } else {
+                const rawErr = result.error instanceof Error
+                  ? result.error
+                  : controller.signal.reason instanceof Error
+                    ? controller.signal.reason
+                    : new OpenAiHttpSttError(String(result.error));
+                surfaceError('失败', rawErr);
               }
-            } else {
-              const rawErr = result.error instanceof Error
-                ? result.error
-                : controller.signal.reason instanceof Error
-                  ? controller.signal.reason
-                  : new OpenAiHttpSttError(String(result.error));
-              emitLog(`OpenAI HTTP STT 失败: ${rawErr.message}`);
-              handlers.onError?.(rawErr);
+            } finally {
+              controllers.delete(controller);
+              inFlight = Math.max(0, inFlight - 1);
+              flushDecodeWaiters();
             }
-          } finally {
-            controllers.delete(controller);
-            inFlight = Math.max(0, inFlight - 1);
-            flushDecodeWaiters();
-          }
-        });
+          })
+          .catch((error: unknown) => {
+            // 兜底：任何漏网异常都只算这一条交付失败，链本身必须继续是 fulfilled。
+            surfaceError('交付链异常', error);
+          });
       };
 
       return {

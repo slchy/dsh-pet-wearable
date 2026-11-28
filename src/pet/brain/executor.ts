@@ -219,11 +219,14 @@ export class PetExecutor {
       }
       case 'compose': {
         const ticket = this.running;
+        // 取消信号交给端口：teardown abort 时，桥按**它自己的 dsh 票据**
+        // 只摘排队中的那一条；已经开跑的那一轮才转成 `session/cancel`。
         try {
           const reply = await this.deps.agent.ask(
             intent.context,
             intent.image,
             { kind: 'pet', reason: intent.context.reason },
+            { signal: controller.signal },
           );
           if (this.sealed || this.running !== ticket || !this.deps.isLive(intent.engagementId)) {
             return;

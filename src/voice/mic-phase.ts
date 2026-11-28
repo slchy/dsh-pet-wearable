@@ -135,13 +135,18 @@ export class MicController {
   /**
    * 相位代次。每次真正迁出一格就 +1。
    *
-   * 宽限定时器和等麦超时都抓住自己登记时的代次：恢复时对不上，
+   * 宽限定时器抓住自己登记时的代次：恢复时对不上，
    * 或已经停在 `closed`，这次回调作废。
    */
   private micEpoch = 0;
   /** `end_session` 已发出、socket 还没关。这段时间拒绝 `listen.start`。 */
   private linkClosing = false;
-  /** 等首帧上行的人。参数是「麦开了没有」。 */
+  /**
+   * 等首帧上行的人。参数是「麦开了没有」。
+   *
+   * 每个 waiter 结算时（无论 true / false / 超时）都会把自己摘出这里，
+   * 不留给下一次 `listen.stop` / `absorb` / 新相位顺带清理。
+   */
   private micWaiters: Array<(opened: boolean) => void> = [];
   /**
    * 连接就绪后观察「设备到底在不在采集」的定时器。
@@ -261,31 +266,34 @@ export class MicController {
     if (this.micPhase !== 'opening') {
       return Promise.resolve(false);
     }
-    const epoch = this.micEpoch;
     return new Promise<boolean>((resolve) => {
       let settled = false;
+      let cancel: Cancel | null = null;
+      const waiter = (opened: boolean): void => {
+        // 显式叫醒以参数为准。closed 是吸收态，迟到的 true 也不许报开麦成功。
+        finish(this.micPhase === 'closed' ? false : opened);
+      };
       const finish = (opened: boolean): void => {
         if (settled) {
           return;
         }
         settled = true;
-        cancel();
+        // 只摘自己：同相位可能还有别的等待者，不能顺带清掉。
+        const index = this.micWaiters.indexOf(waiter);
+        if (index !== -1) {
+          this.micWaiters.splice(index, 1);
+        }
+        cancel?.();
         resolve(opened);
       };
-      const cancel = this.ports.clock.after(timeoutMs, () => {
-        // 成功由 noteUplinkAudio 同步叫醒并取消这个定时器。
-        // 走到这里只有两种情况，都是「这次没开成」：
-        // 代次已经离开当时那次 opening，或者还停在 opening 但等到了超时。
-        if (this.micEpoch !== epoch || this.micPhase !== 'opening') {
-          finish(false);
-          return;
-        }
+      cancel = this.ports.clock.after(timeoutMs, () => {
+        // 成功由 noteUplinkAudio / listen.stop 叫醒并取消这个定时器。
+        // 走到这里时，相位已经离开那次 opening，或者还停在 opening 但等到了超时，
+        // 都算「这次没开成」。finish 会当刻把这个 waiter 摘出 micWaiters，
+        // 后续相位结算不会再找它。
         finish(false);
       });
-      this.micWaiters.push((opened) => {
-        // 显式叫醒以参数为准。closed 是吸收态，迟到的 true 也不许报开麦成功。
-        finish(this.micPhase === 'closed' ? false : opened);
-      });
+      this.micWaiters.push(waiter);
     });
   }
 

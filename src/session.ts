@@ -1,4 +1,4 @@
-﻿/**
+/**
  * dsh 会话封装：把一段文本交给 DeepSeek Harness，拿回回复文本。
  *
  * 实测事实（2026-11-05，Oracle aarch64，dsh 0.2.1-rc.2）：
@@ -29,12 +29,23 @@
  * 顺序的管道，并重新导出原来的全部公开符号。
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import type { TurnTicket } from './dialog-fsm.ts';
 import { LIVE_TOKEN_THRESHOLD, type LiveEvent, type LiveMessage } from './live-text.ts';
+import type { RollbackOutcome } from './providers.ts';
 import { TaskBoard } from './task-board.ts';
 import { HeadlessRunner } from './session/headless.ts';
 import { LiveSideband } from './session/live-sideband.ts';
@@ -57,6 +68,7 @@ import type { TokenUsage } from './session/usage.ts';
 
 export type { AskResult, DshTurnPhase, ImageAttachment, SessionOptions } from './session/types.ts';
 export { DshError } from './session/types.ts';
+export type { DshErrorCode, DshErrorKind } from './session/types.ts';
 export type { TokenUsage } from './session/usage.ts';
 export { foldStepUsage } from './session/usage.ts';
 export { parseEvents } from './session/parse-events.ts';
@@ -92,6 +104,63 @@ const CANCEL_GRACE_MS = 2_000;
  */
 const FORK_TIMEOUT_MS = 2_000;
 
+/**
+ * 已进 `ask`、但还没开始跑的一轮。
+ *
+ * `queued` 是还在 `turnQueue` 尾巴上；`starting` 已经轮到自己、正在做
+ * `sdk.ensure` / resume / 回溯这些开轮前的异步准备。两者都还没写过 `activeTicket`，
+ * 所以 `TurnRouter.cancelTurn` 认不出来 —— 只能在门面这里按票据摘掉。
+ * 一旦 `armForeground` 写上票据，就转成 `running` 并移出本表，之后走会话级取消。
+ */
+interface PendingAsk {
+  readonly ticket: TurnTicket | undefined;
+  readonly startedAt: number;
+  state: 'queued' | 'starting' | 'running' | 'done';
+  cancelled: boolean;
+  /** 取消排队项时提前结算 `ask` 的 promise（不必等队首跑完）。 */
+  resolveCancelled: ((result: AskResult) => void) | null;
+}
+
+/**
+ * fork 没有最终回执时留下的「旧切点」。
+ *
+ * 只由**同一张票据**的显式 `rollbackTurn` 重试；普通下一轮 `ask` 只续旧会话，
+ * 不会消费它（否则超时一次就会在用户不知情时反复 fork）。
+ */
+interface RollbackRetry {
+  readonly cut: number;
+  readonly ticket: TurnTicket | undefined;
+}
+
+/**
+ * 已经排进 {@link DshSession.turnQueue}、但还没定论的一次撤回尝试。
+ *
+ * 它同时承担两件事：
+ * - **去重**：同一张票据在 fork 未回时重复调用只记一次，不并发第二次 fork；
+ * - **串行**：它和 `ask` 共用 `turnQueue`，新 prompt 只能在这个尝试结束之后发，
+ *   不会在旧会话上抢跑，也就不会被 fork 成功后换掉的 `openSessionId` 过滤到超时。
+ */
+interface RollbackAttempt {
+  readonly ticket: TurnTicket | undefined;
+}
+
+function sameTicket(a: TurnTicket | undefined, b: TurnTicket | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return a.no === b.no && a.gen === b.gen;
+}
+
+/**
+ * 撤回失败是不是**已有定论**。
+ *
+ * 只有宿主明确回了 JSON-RPC 错误、或者请求根本没发出去（`not_ready`）才算 failed；
+ * 超时 / 断线时请求可能已经在宿主侧生效，只能记 unknown 并保留切点。
+ * 判据是 `DshError` 的结构分类 —— message 里写“超时/未就绪”也不影响结果。
+ */
+function rollbackFailureIsDefinite(error: unknown): boolean {
+  return error instanceof DshError
+    && (error.kind === 'rpc' || error.kind === 'not_ready');
+}
+
 export class DshSession {
   private readonly program: string;
   private readonly workDir: string;
@@ -113,9 +182,23 @@ export class DshSession {
 
   private openSessionId: string | null = null;
   private rollbackSupported: boolean | null = null;
-  private rollbackOutcome: 'ok' | 'failed' | null = null;
+  /**
+   * `unknown` / `pending` 是公开契约的一部分：宿主对 `session/fork` 没有最终回执时
+   * 不能当成功，也不能当明确失败（见 {@link RollbackOutcome}）。
+   */
+  private rollbackOutcome: RollbackOutcome | null = null;
+  /** 待撤回切点所属票据；切点被拿到之后、fork 结束之前用它把两者绑在一起。 */
+  private rollbackTicket: TurnTicket | undefined;
+  /** fork 结果未知时保留的旧切点；只有显式重试才会消费。 */
+  private rollbackRetry: RollbackRetry | null = null;
+  /** 同一张票据已经显式要求重试；若当下有轮次在飞，留给下一次开轮前执行。 */
+  private rollbackRetryRequested = false;
+  /** 已排进轮次队列、还没定论的撤回尝试；同票重复调用在这里去重。 */
+  private rollbackAttempt: RollbackAttempt | null = null;
   /** 轮次串行队列的尾巴（`ask` 排队用） */
   private turnQueue: Promise<void> = Promise.resolve();
+  /** 还没臂上 `activeTicket` 的轮次（按入队顺序）；取消排队票据只查这里。 */
+  private readonly pendingAsks: PendingAsk[] = [];
 
   /**
    * 既有测试用类型转换读这些槽（`tests/detached-answer.test.ts`）。
@@ -237,12 +320,12 @@ export class DshSession {
     // 换会话了：账本里的 seq 和待撤回的切点都属于旧会话，一起丢掉。
     // 放手租约也是旧会话的，留着会把下一轮的文本和 idle 认成上一轮。
     this.rollback.reset();
+    this.rollbackRetry = null;
+    this.rollbackRetryRequested = false;
+    this.rollbackTicket = undefined;
+    this.rollbackOutcome = null;
     this.router.clearTurnState();
-    try {
-      if (existsSync(this.sessionFile)) writeFileSync(this.sessionFile, '{}');
-    } catch {
-      // 写不进去也不影响下次调用：readSession 失败就当没有
-    }
+    if (existsSync(this.sessionFile)) this.writeSessionAtomically('{}');
   }
 
   /**
@@ -253,16 +336,124 @@ export class DshSession {
    */
   async ask(text: string, image?: ImageAttachment, turn?: { readonly ticket: TurnTicket }): Promise<AskResult> {
     const ticket = turn?.ticket;
+    const entry: PendingAsk = {
+      ticket,
+      startedAt: Date.now(),
+      state: 'queued',
+      cancelled: false,
+      resolveCancelled: null,
+    };
+    // 不带票的请求没法被 `cancelTurn(ticket)` 精确认领，仍照原样排队。
+    if (ticket !== undefined) this.pendingAsks.push(entry);
+
     const run = this.turnQueue.then(
-      () => this.askOnce(text, image, ticket),
-      () => this.askOnce(text, image, ticket),
+      () => this.runQueuedAsk(entry, text, image, ticket),
+      () => this.runQueuedAsk(entry, text, image, ticket),
     );
     this.turnQueue = run.then(() => undefined, () => undefined);
-    return await run;
+    return await new Promise<AskResult>((resolve, reject) => {
+      entry.resolveCancelled = resolve;
+      run.then(
+        (result) => {
+          if (entry.resolveCancelled === resolve) entry.resolveCancelled = null;
+          resolve(result);
+        },
+        (error: unknown) => {
+          if (entry.resolveCancelled === resolve) entry.resolveCancelled = null;
+          reject(error);
+        },
+      );
+    });
   }
 
-  private async askOnce(text: string, image?: ImageAttachment, ticket?: TurnTicket): Promise<AskResult> {
-    if (this.mode === 'sdk') return await this.askSdk(text, image, ticket);
+  /**
+   * 队列轮到这一轮时真正开跑。
+   *
+   * 取消发生在排队/开轮准备阶段时，这里（或 {@link askSdk} 的检查点）收成空答复：
+   * **不落成 `session/prompt`**，也不占住后面的队列项。
+   */
+  private async runQueuedAsk(
+    entry: PendingAsk,
+    text: string,
+    image: ImageAttachment | undefined,
+    ticket: TurnTicket | undefined,
+  ): Promise<AskResult> {
+    if (entry.cancelled) {
+      this.forgetPendingAsk(entry);
+      return this.cancelledAskResult(entry);
+    }
+    entry.state = 'starting';
+    try {
+      return await this.askOnce(text, image, ticket, entry);
+    } finally {
+      this.forgetPendingAsk(entry);
+    }
+  }
+
+  /** 这一轮已经写上 `activeTicket`：之后的取消归 `TurnRouter`（会话级 `session/cancel`）。 */
+  private markAskRunning(entry: PendingAsk | undefined): void {
+    if (entry === undefined) return;
+    entry.state = 'running';
+    entry.resolveCancelled = null;
+    this.removePendingAsk(entry);
+  }
+
+  private forgetPendingAsk(entry: PendingAsk): void {
+    entry.state = 'done';
+    entry.resolveCancelled = null;
+    this.removePendingAsk(entry);
+  }
+
+  private removePendingAsk(entry: PendingAsk): void {
+    const index = this.pendingAsks.indexOf(entry);
+    if (index >= 0) this.pendingAsks.splice(index, 1);
+  }
+
+  private askCancelled(entry: PendingAsk | undefined): boolean {
+    return entry !== undefined && entry.cancelled;
+  }
+
+  /**
+   * 只在排队/开轮准备阶段摘掉**票据一字不差**的那一张。
+   *
+   * 返回 `false` 表示它已经写成 `activeTicket`（或根本没排过）—— 交给
+   * `TurnRouter.cancelTurn` 按执行中那一轮处理。
+   */
+  private cancelQueuedAsk(ticket: TurnTicket): boolean {
+    const entry = this.pendingAsks.find((item) =>
+      (item.state === 'queued' || item.state === 'starting')
+      && item.ticket !== undefined
+      && item.ticket.no === ticket.no
+      && item.ticket.gen === ticket.gen);
+    if (entry === undefined) return false;
+    // 同一张票重复取消是空操作；不能再落到会话级取消。
+    if (entry.cancelled) return true;
+    entry.cancelled = true;
+    const settle = entry.resolveCancelled;
+    entry.resolveCancelled = null;
+    this.log(`  取消    排队中的请求（#${ticket.no}/${ticket.gen}）→ 只摘这一张票`);
+    settle?.(this.cancelledAskResult(entry));
+    return true;
+  }
+
+  /** 被取消的排队请求：空答复、不抛错，也不冒充模型答案。 */
+  private cancelledAskResult(entry?: PendingAsk): AskResult {
+    return {
+      text: '',
+      sessionId: this.openSessionId ?? this.readSession(),
+      usage: null,
+      durationMs: entry === undefined ? 0 : Date.now() - entry.startedAt,
+      resumed: false,
+    };
+  }
+
+  private async askOnce(
+    text: string,
+    image?: ImageAttachment,
+    ticket?: TurnTicket,
+    entry?: PendingAsk,
+  ): Promise<AskResult> {
+    if (this.mode === 'sdk') return await this.askSdk(text, image, ticket, entry);
     // 带图在重试之前拒绝，避免把「模式不支持」当成会话失效清掉指针。
     if (image !== undefined) return await this.headless.run(text, null, image);
 
@@ -289,6 +480,12 @@ export class DshSession {
    * 取消是故意的：被取消的那一轮收成空答复，不抛错。
    */
   cancelTurn(ticket?: TurnTicket): void {
+    if (ticket !== undefined) {
+      const active = this.router.readTicket();
+      const activeMatches = active !== null && active.no === ticket.no && active.gen === ticket.gen;
+      // 执行中的那一轮优先走 session/cancel；只有还没臂上的排队票据才从队列里摘。
+      if (!activeMatches && this.cancelQueuedAsk(ticket)) return;
+    }
     const sessionId = this.openSessionId ?? this.readSession();
     const decision = this.router.cancelTurn({
       ticket,
@@ -383,8 +580,16 @@ export class DshSession {
    * 一轮对话：`session/prompt` 入队，等 `session.status=idle` 收尾。
    * `finally` 只把相位归回 `idle` 或 `detached_running`。
    */
-  private async askSdk(text: string, image?: ImageAttachment, ticket?: TurnTicket): Promise<AskResult> {
+  private async askSdk(
+    text: string,
+    image?: ImageAttachment,
+    ticket?: TurnTicket,
+    entry?: PendingAsk,
+  ): Promise<AskResult> {
     await this.sdk.ensure();
+    // 取消可能落在开轮准备阶段（ensure/resume/回溯）。还没写 `activeTicket`，
+    // 只能在这里收住：不往下走到 `session/prompt`。
+    if (this.askCancelled(entry)) return this.cancelledAskResult(entry);
 
     const started = Date.now();
     const stored = this.readSession();
@@ -409,7 +614,12 @@ export class DshSession {
       this.openSessionId = sessionId;
     }
 
-    sessionId = await this.applyRollback(sessionId);
+    if (this.askCancelled(entry)) return this.cancelledAskResult(entry);
+    // 只消费「已经显式要求过」的保留切点；普通下一轮不会自动重放 fork。
+    const explicitRollback = this.rollbackRetryRequested;
+    this.rollbackRetryRequested = false;
+    sessionId = await this.applyRollback(sessionId, explicitRollback);
+    if (this.askCancelled(entry)) return this.cancelledAskResult(entry);
 
     this.router.beginAsk(started);
     this.sdk.clearExitError();
@@ -420,6 +630,8 @@ export class DshSession {
     let detachedThisAsk = false;
     try {
       const idle = this.router.armForeground(ticket ?? null, text);
+      // 票据已经写上；同一同步段里移出排队表，之后的取消归 `TurnRouter`。
+      this.markAskRunning(entry);
       await this.sdk.rpc('session/prompt', {
         sessionId,
         contentBlocks: image
@@ -432,7 +644,9 @@ export class DshSession {
       this.router.markAwaitingIdle();
       const timeout = new Promise<never>((_, reject) => {
         timer = setTimeout(
-          () => reject(new DshError(`等待 turn 结束超时（${this.timeoutMs} ms）`)),
+          () => reject(new DshError(`等待 turn 结束超时（${this.timeoutMs} ms）`, {
+            kind: 'timeout',
+          })),
           this.timeoutMs,
         );
       });
@@ -448,10 +662,12 @@ export class DshSession {
     const exitReason = this.sdk.exitError;
     if (exitReason !== null) {
       this.sdk.takeExitError();
-      throw new DshError(exitReason);
+      throw new DshError(exitReason, { kind: 'disconnected' });
     }
     // 被主动取消或放手的一轮可以没有文本。除此之外空答复是失败。
-    if (answer === '' && !cancelled && !detached) throw new DshError('sdk 没有返回任何文本');
+    if (answer === '' && !cancelled && !detached) {
+      throw new DshError('sdk 没有返回任何文本', { kind: 'empty_answer' });
+    }
 
     const firstTokenMs = this.router.readFirstToken();
     return {
@@ -468,25 +684,83 @@ export class DshSession {
   /**
    * 记下「上一轮不要了」。真正的 fork 在下一轮发 prompt 之前；
    * 现在没人在跑就立刻做，好让补上下文知道该怎么措辞。
+   *
+   * fork 结果未知后，只有**同一张票据**再次显式调用才会重放保留的切点。
+   * 普通下一轮不经过这里，所以不会自动重复 fork。
+   *
+   * 这个尝试和 `ask` 共用一条串行队列：fork 还在途时，后面来的 ask 会排在它后面，
+   * 不会在旧会话上抢发 prompt；同一张票据重复调用只保留第一次，不并发第二次 fork。
    */
   rollbackTurn(ticket?: TurnTicket): void {
     if (this.mode !== 'sdk') return;
+    if (this.rollbackAttempt !== null) {
+      this.log(sameTicket(ticket, this.rollbackAttempt.ticket)
+        ? '  回溯    同一张票据的 fork 仍在途 → 不重复发起'
+        : '  回溯    已有一笔撤回在途，票据不同 → 不并发 fork');
+      return;
+    }
+    if (this.rollbackRetry !== null) {
+      if (!sameTicket(ticket, this.rollbackRetry.ticket)) {
+        this.log('  回溯    有一笔结果未知的撤回，票据不同，不自动重放');
+        return;
+      }
+      this.rollbackOutcome = 'pending';
+      this.rollbackRetryRequested = true;
+      this.log(`  回溯    显式重试保留的切点 seq=${this.rollbackRetry.cut}（开轮前撤回）`);
+      this.scheduleRollbackAttempt(ticket);
+      return;
+    }
     if (!this.rollback.claim(ticket)) return;
+    this.rollbackTicket = ticket;
+    this.rollbackRetryRequested = false;
+    this.rollbackOutcome = 'pending';
     this.log(`  回溯    记下切点 seq=${this.rollback.peek()}（开轮前撤回）`);
-    void this.tryRollbackNow();
-  }
-
-  /** 空闲时立刻撤回；有轮次在飞就留给下一轮 `askSdk`（不交叉）。 */
-  private async tryRollbackNow(): Promise<void> {
-    if (!this.sdk.ready || this.router.readTicket() !== null || this.openSessionId === null) return;
-    if (this.rollback.peek() === null) return;
-    await this.applyRollback(this.openSessionId);
+    this.scheduleRollbackAttempt(ticket);
   }
 
   /**
-   * 上次撤回的结果：`ok` 成功 / `failed` 没做成 / `none` 没撤过。**取一次就清**。
+   * 把一次撤回尝试排到轮次队列尾巴上。
+   *
+   * 不直接调用 `tryRollbackNow`：那不是「现在做」，而是「等前面在跑的轮次都结束，
+   * 再按当时的事实做」。`rollbackAttempt` 从排队那一刻就立起来，覆盖排队与在途两段，
+   * 所以重复调用能在这里被去重；它的 `finally` 只清自己那一笔（reset 后也不误伤）。
    */
-  takeRollbackOutcome(): 'ok' | 'failed' | 'none' {
+  private scheduleRollbackAttempt(ticket: TurnTicket | undefined): void {
+    const attempt: RollbackAttempt = { ticket };
+    this.rollbackAttempt = attempt;
+    const run = this.turnQueue.then(
+      () => this.runRollbackAttempt(attempt),
+      () => this.runRollbackAttempt(attempt),
+    );
+    this.turnQueue = run.then(() => undefined, () => undefined);
+  }
+
+  private async runRollbackAttempt(attempt: RollbackAttempt): Promise<void> {
+    try {
+      await this.tryRollbackNow();
+    } finally {
+      if (this.rollbackAttempt === attempt) this.rollbackAttempt = null;
+    }
+  }
+
+  /** 队列轮到撤回时：空闲就立刻做；还在轮次里就留给那一轮之后的 `askSdk`（不交叉）。 */
+  private async tryRollbackNow(): Promise<void> {
+    if (!this.sdk.ready || this.router.readTicket() !== null || this.openSessionId === null) return;
+    if (this.rollbackRetry === null && this.rollback.peek() === null) return;
+    // 只有调用方显式要求过重试，才允许消费 rollbackRetry；普通排队的尝试不自动重放。
+    const explicit = this.rollbackRetryRequested;
+    await this.applyRollback(this.openSessionId, explicit);
+  }
+
+  /**
+   * 上次撤回的结果：`ok` 成功 / `failed` 没做成 / `unknown` 结果未知 /
+   * `pending` 还在做 / `none` 没撤过。**取一次就清**。
+   *
+   * `unknown` / `pending` 不能冒充 `ok`：对 `session/fork` 没有最终回执时，调用方
+   * 必须知道这次撤回还没定；消费端对这三种都按「用户没听到」保守说明，且不得
+   * 把 `unknown` 当成功或据此自动重试。
+   */
+  takeRollbackOutcome(): RollbackOutcome {
     const outcome = this.rollbackOutcome;
     this.rollbackOutcome = null;
     return outcome ?? 'none';
@@ -495,12 +769,20 @@ export class DshSession {
   /**
    * 把待撤回的那一轮切掉，返回**接下来该用的** session id。
    * 失败不抛：撤回是锦上添花，失败就照旧续在原会话上。
+   *
+   * `explicit` 为真才允许使用 {@link rollbackRetry}；普通 `ask` 即使看到它也必须
+   * 继续旧会话。
    */
-  private async applyRollback(sessionId: string): Promise<string> {
-    const cut = this.rollback.take();
+  private async applyRollback(sessionId: string, explicit = false): Promise<string> {
+    this.rollbackRetryRequested = false;
+    const retry = explicit ? this.rollbackRetry : null;
+    const cut = retry === null ? this.rollback.take() : retry.cut;
+    const ticket = retry === null ? this.rollbackTicket : retry.ticket;
+    if (retry === null) this.rollbackTicket = undefined;
     if (cut === null) return sessionId;
     if (this.rollbackSupported === false) {
       this.rollbackOutcome = 'failed';
+      this.rollbackRetry = null;
       this.log('  回溯    ✗ 宿主运行时没有 session/fork —— 跑一次 scripts/patch-sdk-fork.mjs');
       return sessionId;
     }
@@ -512,19 +794,42 @@ export class DshSession {
         FORK_TIMEOUT_MS,
       ) as { sessionId?: unknown } | null;
       const child = typeof result?.sessionId === 'string' ? result.sessionId : '';
-      if (child === '') throw new DshError('session/fork 没有返回新会话 id');
+      if (child === '') {
+        this.rollbackOutcome = 'failed';
+        this.rollbackRetry = null;
+        this.log('  回溯    ✗ session/fork 没有返回新会话 id');
+        return sessionId;
+      }
       this.rollbackSupported = true;
-      this.rollbackOutcome = 'ok';
+      // 先落盘，再清旧账本 / 登记 superseded：指针没落盘时，旧会话仍是唯一可续的事实。
+      if (!this.saveSession(child)) {
+        this.rollbackOutcome = 'failed';
+        this.rollbackRetry = { cut, ticket };
+        this.log(`  回溯    ✗ 新会话 ${child} 的指针未能落盘，继续旧会话`);
+        return sessionId;
+      }
       this.openSessionId = child;
-      this.saveSession(child);
       // 账本里的 seq 属于旧会话，留着下次会拿无效切点去 fork 新会话
       this.rollback.reset();
-      this.superseded.retire(sessionId, this.openSessionId);
+      this.rollbackRetry = null;
+      this.rollbackOutcome = 'ok';
+      this.superseded.retire(sessionId, child);
       this.log(`  回溯    已撤回上一轮（切点 seq=${cut}，${Date.now() - startedAt} ms）→ ${child}`);
       return child;
     } catch (error) {
-      this.rollbackOutcome = 'failed';
-      this.log(`  回溯    ✗ ${(error as Error).message}`);
+      const message = (error as Error).message;
+      // 结构分类优先于文案：宿主明确回了 JSON-RPC 错误，就是 failed；
+      // 哪怕 message 里写着“超时/未就绪”也不能降级成 unknown（反之亦然）。
+      if (rollbackFailureIsDefinite(error)) {
+        this.rollbackOutcome = 'failed';
+        this.rollbackRetry = null;
+        this.log(`  回溯    ✗ ${message}`);
+      } else {
+        // 超时 / 进程退出：请求可能已经生效，也可能没有。不能当成功，也不能丢切点。
+        this.rollbackOutcome = 'unknown';
+        this.rollbackRetry = { cut, ticket };
+        this.log(`  回溯    ? ${message}；保留切点 seq=${cut}，等显式重试`);
+      }
       return sessionId;
     }
   }
@@ -641,12 +946,35 @@ export class DshSession {
     }
   }
 
-  private saveSession(id: string): void {
+  /**
+   * 指针写入：同目录临时文件 → fsync → 原子 rename。
+   *
+   * 任何一步失败都清掉临时文件并返回 false，**旧指针逐字节不变**。不能就地
+   * truncate：`session.json` 是会话历史还在不在的唯一指针，写坏一次历史就找不回来。
+   */
+  private writeSessionAtomically(payload: string): boolean {
+    const temp = `${this.sessionFile}.${process.pid}.${randomUUID()}.tmp`;
+    let fd: number | null = null;
     try {
-      writeFileSync(this.sessionFile, JSON.stringify({ id, at: new Date().toISOString() }));
+      fd = openSync(temp, 'w');
+      writeSync(fd, payload);
+      fsyncSync(fd);
+      closeSync(fd);
+      fd = null;
+      renameSync(temp, this.sessionFile);
+      return true;
     } catch (error) {
+      if (fd !== null) {
+        try { closeSync(fd); } catch { /* 已经关了 */ }
+      }
+      try { unlinkSync(temp); } catch { /* 没建出来或已经被 rename 走 */ }
       // 存不下来只是下次开新会话，不该让本轮失败
       this.log(`会话 id 保存失败：${(error as Error).message}`);
+      return false;
     }
+  }
+
+  private saveSession(id: string): boolean {
+    return this.writeSessionAtomically(JSON.stringify({ id, at: new Date().toISOString() }));
   }
 }

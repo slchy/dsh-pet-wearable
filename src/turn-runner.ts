@@ -203,6 +203,22 @@ const INTERRUPT_PRIORITY: Readonly<Record<TurnInterruptReason, number>> = {
   bargeIn: 3,
 };
 
+/** 一条旁白 / 实时音频播报的令牌。排队中与正在播的都是同一个对象。 */
+interface CannedToken {
+  text: string;
+  emotion?: string;
+  sentBytes: number;
+  /** 首块音频下发的时刻；`-1` = 还没出过声 */
+  firstChunkAt: number;
+  cancelled: boolean;
+  /** 回执（`speakCanned(..., true)`）的日志措辞用 */
+  ephemeral?: boolean;
+  /** 缺省用 TTS 采样率。实时音频流（`speakAudioAnswer`）可以不同 */
+  sampleRate?: number;
+  /** 实时音频流的当前转写（`cancelCanned` 同步读一次，避免结束后再次覆盖残句） */
+  readText?: () => string;
+}
+
 /**
  * 一轮的**现场账**：`run()` 里原先散落的十几个局部变量收成一份。
  *
@@ -260,18 +276,15 @@ export class TurnRunner {
    * 再继续，只能按已播时长把剩下的文字重新合成一遍。不记的话，用户「嗯」一声就
    * 把整条信息弄丢了 —— 后台任务的结论、高清照的引导语都属于「只说一次就没了」。
    */
-  private canned: {
-    text: string;
-    emotion?: string;
-    sentBytes: number;
-    /** 首块音频下发的时刻；`-1` = 还没出过声 */
-    firstChunkAt: number;
-    cancelled: boolean;
-    /** 缺省用 TTS 采样率。实时音频流（`speakAudioAnswer`）可以不同 */
-    sampleRate?: number;
-    /** 实时音频流的当前转写（`cancelCanned` 同步读一次，避免结束后再次覆盖残句） */
-    readText?: () => string;
-  } | null = null;
+  private canned: CannedToken | null = null;
+  /**
+   * 已经交给 `speechChain`、但还没轮到执行的播报。
+   *
+   * 所有权只在**真正开始执行**时转移：入队项不算活动令牌，`cancelCanned` 不能
+   * 拿它当正在播的那条（否则既停不掉已出声的 A，又会把 B 记成残句来源）。
+   * 取消时仍要标记它们，轮到它们时直接退出，不白调一次 TTS。
+   */
+  private readonly queuedCanned = new Set<CannedToken>();
   /** 被打断的旁白还没念完的那一段，等下一轮结束再补播。一次性。 */
   private cannedResidue: { text: string; emotion?: string } | null = null;
 
@@ -316,14 +329,27 @@ export class TurnRunner {
    *
    * **只在有在途轮次时才算数**：线协议的 `played` 没有轮次字段，绑定发生在这里 ——
    * 上一轮迟到的回执不能拿来结束这一轮。
+   *
+   * 「这一轮有没有已经产生播放事实」是归属判据：本轮首块音频之前的回执只可能
+   * 属于上一轮；但会话第一轮之前并没有任何出过声的旧轮，那时保留原来的绑定。
    */
   devicePlayed(): void {
-    if (this.playingTicket === null) {
+    // 设备没有声明 `played` 能力：回执不参与判定，估计时长仍是唯一路径。
+    if (this.options.deviceReportsPlayed !== true) {
+      return;
+    }
+    const ticket = this.playingTicket;
+    if (ticket === null) {
+      return;
+    }
+    // 本轮还没出过声，而此前已经有轮次出过声：这是上一轮的迟到回执。
+    // 不能计入本轮 `played_ms`，也不能提前结束本轮的估算 + grace。
+    if (!this.firstAudioSeen && this.anyTurnAudioSent) {
       return;
     }
     this.playedSeen = true;
     // 内核也要知道（它记的是"设备回执到的时刻"，与媒体游标拼起来才是完整的播放事实）
-    if (this.ownsPlayback(this.playingTicket)) {
+    if (this.ownsPlayback(ticket)) {
       this.feed({ type: 'devicePlayed', atMs: this.options.clock.now() });
     }
   }
@@ -378,6 +404,14 @@ export class TurnRunner {
 
   /** 本轮是否已经收到设备的 `played` */
   private playedSeen = false;
+  /**
+   * 历史上有没有任何一轮真正下发过回答音频。
+   *
+   * `played` 没有轮次号，新轮开轮后、首块音频之前收到的回执只能是上一轮的
+   * 迟到回执。但这条只在**确实有过出声的旧轮**时成立：会话第一轮之前没有
+   * 任何旧轮，保留原来的绑定（既有 `playback-played` 契约）。
+   */
+  private anyTurnAudioSent = false;
   /** 正在等的这一轮（`null` = 没有在途轮次；回执要绑在它上面） */
   private playingTicket: TurnTicket | null = null;
   /** 这一轮回执（「我看看。」）。回答一出第一个字节就掐掉 */
@@ -446,9 +480,17 @@ export class TurnRunner {
   speakCanned(text: string, emotion?: string, ephemeral = false): Promise<void> {
     // 新的一条旁白：上一条的残留作废（它已经被这条取代了，再补播就是重复）
     this.cannedResidue = null;
-    const current = { text, emotion, sentBytes: 0, firstChunkAt: -1, cancelled: false, ephemeral };
-    this.canned = current;
+    const current: CannedToken = { text, emotion, sentBytes: 0, firstChunkAt: -1, cancelled: false, ephemeral };
+    // 先登记为「排队中」；真正轮到它执行时才认领 `this.canned`。
+    // 否则后入队的一条会把正在播的那条顶出所有权（属于 A 的取消会打到 B 上）。
+    this.queuedCanned.add(current);
     const run = async (): Promise<void> => {
+      this.queuedCanned.delete(current);
+      if (current.cancelled) {
+        // 排队期间就被取消：不启动合成，也不留残句（它一个字都没发出去）。
+        return;
+      }
+      this.canned = current;
       try {
         if (!current.cancelled && this.options.fsm.state !== 'closed' && text.trim() !== '') {
           safeEmitUi(this.options.onUiEvent, {
@@ -504,7 +546,7 @@ export class TurnRunner {
   /**
    * 播放一段外部已生成的实时音频流（Pure Live 模式下 Omni 后台汇报用）。
    *
-   * 与 `speakCanned` 共用同一个 `this.canned` 取消令牌、`cannedResidue` 残句记录与
+   * 与 `speakCanned` 共用同一套活动令牌 / 排队集合、`cannedResidue` 残句记录与
    * `speechChain` 串行链 —— 插话或双击调用 `cancelCanned()` 时，两条播报路径享受
    * 完全一致的即时掐断、`audio.stop` 下发与半句续话记录。
    */
@@ -515,7 +557,7 @@ export class TurnRunner {
   }> {
     // 新的一条播报取代上一条：残留作废，否则补播会把已经盖掉的半句又说一遍
     this.cannedResidue = null;
-    const token = {
+    const token: CannedToken = {
       text: '',
       ...(emotion === undefined ? {} : { emotion }),
       sentBytes: 0,
@@ -524,12 +566,22 @@ export class TurnRunner {
       sampleRate: answer.sampleRate,
       readText: () => answer.transcript(),
     };
-    this.canned = token;
+    // 与 speakCanned 同一条所有权规则：排队中不算活动令牌，轮到执行才认领。
+    this.queuedCanned.add(token);
     const run = async (): Promise<{
       readonly spokenBytes: number;
       readonly interrupted: boolean;
       readonly transcript: string;
     }> => {
+      this.queuedCanned.delete(token);
+      if (token.cancelled) {
+        return {
+          spokenBytes: 0,
+          interrupted: true,
+          transcript: answer.transcript(),
+        };
+      }
+      this.canned = token;
       let spokenBytes = 0;
       let firstAudioAt = -1;
       try {
@@ -600,7 +652,13 @@ export class TurnRunner {
    * @returns 有没有真的开始说（`false` = 这一轮已经出声/已被作废，没必要回执）
    */
   speakReceipt(text: string): boolean {
-    if (this.receiptPlaying || this.canned !== null || this.firstAudioSeen) {
+    // 排队中的旁白还没出声，但马上就会占用同一条下行通道 —— 与活动令牌同等对待。
+    if (
+      this.receiptPlaying
+      || this.canned !== null
+      || this.queuedCanned.size > 0
+      || this.firstAudioSeen
+    ) {
       return false;
     }
     // 出声前锁存票据：`holdReceipt` 在 await 之后回来时拿这张票调 `receiptEnded`，
@@ -738,6 +796,11 @@ export class TurnRunner {
    * 严重高估 —— TTS 一次性把整段吐出来时，字节数等于全长，剩余部分就成了空串。
    */
   cancelCanned(options?: { readonly stopAudio?: boolean }): void {
+    // 排队项还没出声：没有 `audio.stop` 可发，也不能让它们轮到后继续合成 / 下发。
+    // 它们不是活动票据，不许参与下面的残句与停止判定。
+    for (const queued of this.queuedCanned) {
+      queued.cancelled = true;
+    }
     const current = this.canned;
     if (current === null || current.cancelled) {
       return;
@@ -1262,6 +1325,11 @@ export class TurnRunner {
           this.options.onEvent?.(EVENTS.ttsFirst, { ms: trace.ttsFirstMs ?? 0 });
         }
         trace.audioBytes += chunk.length;
+        // 播放事实的历史水位：之后的新轮在首块音频之前收到 `played` 时，
+        // 才能把它判给「确实出过声的旧轮」而不是新一轮。
+        if (chunk.length > 0) {
+          this.anyTurnAudioSent = true;
+        }
         // 媒体游标：内核判"用户听到多少"只认它（不是墙钟）——`outcomeOf` 那张三把尺子的表。
         // 只在**这一轮还占着播放区**时喂：被插话当场结算之后迟到的那一块若还记进去，
         // 会写进下一轮的播放区（共享内核只有一个），结算就按错的数据算少听没少听。

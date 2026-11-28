@@ -19,7 +19,12 @@
 import type { AskResult, ImageAttachment } from './session.ts';
 import { DshSession } from './session.ts';
 import type { AnnounceStore } from './announce-store.ts';
-import type { AgentAnnouncer, AgentProvider, DelegateReason } from './providers.ts';
+import type {
+  AgentAnnouncer,
+  AgentProvider,
+  DelegateReason,
+  RollbackOutcome,
+} from './providers.ts';
 import { cleanForSpeech, parseEmotion } from './emotion.ts';
 import type { TurnTicket } from './dialog-fsm.ts';
 
@@ -194,8 +199,13 @@ export class VoiceAgent implements AgentProvider {
     this.session.rollbackTurn(ticket);
   }
 
-  /** 上一次撤回的结果（给「补上下文」决定措辞用，取一次就清）。 */
-  takeRollbackOutcome(): 'ok' | 'failed' | 'none' {
+  /**
+   * 上一次撤回的结果（给「补上下文」决定措辞用，取一次就清）。
+   *
+   * 原样转出 `unknown` / `pending`：它们没有最终回执，消费端必须保守说明，
+   * 不能在这里折成 `failed` 或 `ok`。
+   */
+  takeRollbackOutcome(): RollbackOutcome {
     return this.session.takeRollbackOutcome();
   }
 

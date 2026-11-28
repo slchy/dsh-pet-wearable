@@ -382,6 +382,40 @@ test('remote-deploy.sh 是 LF、原子切换、带回滚', () => {
   );
 });
 
+test('remote-deploy.sh 同步相机配置与 profile patch，且仍为 LF / 纯回环', () => {
+  const script = readFileSync(join(repoRoot, 'scripts', 'remote-deploy.sh'), 'utf8');
+  assert.ok(!script.includes('\r'), '不允许 CRLF');
+  for (const needle of [
+    // 相机模板里的占位路径 → 当前 release（必须用 node 字面替换，不能走 sed）
+    '/path/to/dsh-pet-wearable',
+    '${DEPLOY_PATH}/current',
+    'shared/camera.yml',
+    'shared/camera.delegate.yml',
+    'mcp/camera.yml',
+    'mcp/camera.delegate.yml',
+    'readFileSync',
+    'writeFileSync',
+    // 人设 patch 随 release 同步安装；服务用户 HOME 不同时用 DEPLOY_DSH_HOME
+    'install-profile-patch.mjs',
+    'DEPLOY_DSH_HOME',
+    'DSH_HOME="${DEPLOY_DSH_HOME}"',
+  ]) {
+    assert.ok(script.includes(needle), `缺少 ${needle}`);
+  }
+  assert.equal(
+    /\bsed\b[^\n]*dsh-pet-wearable/u.test(script),
+    false,
+    '占位路径替换不能交给 sed：DEPLOY_PATH 可能含 sed 元字符',
+  );
+
+  const ips = script.match(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g) ?? [];
+  assert.deepEqual(
+    [...new Set(ips)].filter((ip) => ip !== '127.0.0.1'),
+    [],
+    '脚本里不允许出现非回环 IPv4',
+  );
+});
+
 // ---------------------------------------------------------------- 工作流契约
 
 function readWorkflow(name: string): string {

@@ -22,6 +22,7 @@ import {
   TASK_RULE_PLAIN,
 } from '../persona.ts';
 import { normalizeForCompare, PrefetchSlot, SPEC_MIN_CHARS } from '../prefetch-slot.ts';
+import { rollbackNeedsCompensation } from '../providers.ts';
 import type {
   AgentAnnouncer,
   AgentImage,
@@ -330,6 +331,17 @@ export class CascadeAgent implements AgentProvider {
   }
 
   cancelTurn(ticket?: TurnTicket): void {
+    // 负票是另一条域：只把同一张票转给 inner。它不属于当前正常轮，所以不能
+    // 走下面的票据比对（会被当成迟到取消丢掉），也不能写 `cancelledTicket`、
+    // abort 快车道或摘掉正常委派 —— 那些都只属于正票这一轮。
+    if (ticket !== undefined && ticket.no < 0) {
+      try {
+        this.inner.cancelTurn?.(ticket);
+      } catch (error) {
+        this.log(`  快车道    ✗ 取消失败：${(error as Error).message}`);
+      }
+      return;
+    }
     const current = this.currentTicket;
     if (ticket !== undefined
       && (current === null || current.no !== ticket.no || current.gen !== ticket.gen)) {
@@ -351,6 +363,13 @@ export class CascadeAgent implements AgentProvider {
     note?: string,
     turn?: TurnContext,
   ): Promise<AgentReplyView> {
+    // 宠物主动开口走**负票**（`no < 0`），和正常对话不是一条域：它没有对应的
+    // 用户轮次，也不该参与当前票据 / 投机 / 快车道 / 取消词的任何判定。整轮
+    // 原样交给 inner，包装层一个字段都不动 —— 否则一次宠物回复就会把还在跑的
+    // 正常正票顶掉，之后那张正票的取消会被当成迟到票据丢弃。
+    if (turn?.ticket !== undefined && turn.ticket.no < 0) {
+      return this.inner.reply(userText, image, note, turn);
+    }
     const ticket: TurnTicket = turn?.ticket ?? { no: 0, gen: (this.localGen += 1) };
     // 任何 await 之前先钉上票据，插话取消才能对上这一轮（委派轮也一样）
     this.speculateStarts = 0;
@@ -747,7 +766,9 @@ export class CascadeAgent implements AgentProvider {
       this.sentPending = [];
     }
     if (this.pending.length > 0) {
-      const lost = this.inner.takeRollbackOutcome?.() === 'failed';
+      // failed / unknown / pending 都没有「上一轮不在 dsh 历史里」的证据：
+      // 一律按保守措辞说明用户没听到；ok / none 才走「没有经过你的会话」。
+      const lost = rollbackNeedsCompensation(this.inner.takeRollbackOutcome?.());
       blocks.push([
         lost
           ? '（下面几轮是刚才的对话。有几轮**你已经答完了，但用户没听到你的回答** ——'

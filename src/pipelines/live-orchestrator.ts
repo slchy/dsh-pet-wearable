@@ -108,6 +108,10 @@ interface RecordedExtra {
 
 type MetaEvent = Extract<EngineEvent, { type: 'meta' }>;
 
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /**
  * `TurnInput` 的图是原始字节，dsh 要的是 base64。两边都不是对方的类型，
  * 漏转换会在 `tsc` 被拦住，所以只在这一处做。
@@ -244,6 +248,23 @@ export class LiveOrchestrator implements AgentProvider {
   private readonly legacyInjectedIds = new Set<string>();
   private readonly directSpokenTaskIds = new Set<string>();
 
+  /**
+   * 外部效果各自的提交账本。
+   *
+   * `reduceLiveSession` 只给出「期望外部变成什么」（desired）；这里分开记
+   * 「已经确认送达」与「失败待补投」。单项失败只记自己那一类，下一批 effect
+   * 不会被它挡住，也不整批重放；换代际时整本清掉，旧连接的失败值不会泄进新车道。
+   */
+  private confirmedSnapshot: string | null = null;
+  private pendingSnapshot: { readonly snapshot: string; readonly epoch: number } | null = null;
+  private readonly confirmedCallIds = new Set<string>();
+  private readonly pendingToolOutputs = new Map<string, string>();
+  private readonly confirmedDeleteIds = new Set<string>();
+  private readonly pendingDeleteIds = new Set<string>();
+  private readonly pendingReports = new Map<string, BackgroundTaskReport>();
+  /** 补投过程中可能同步触发新的 apply（announcer → 总线），防止递归重放。 */
+  private flushingPending = false;
+
   private audioLane: LiveAudioLane | null = null;
   private taskReporter: ((report: BackgroundTaskReport) => void) | null = null;
   private announcer: AgentAnnouncer | null = null;
@@ -332,6 +353,12 @@ export class LiveOrchestrator implements AgentProvider {
     note?: string,
     turn?: TurnContext,
   ): Promise<AgentReplyView> {
+    // 宠物环自己铸的票是 `{ no: < 0, gen: 0 }`，正常对话永远铸不出这个坐标。
+    // 它不是用户前台轮：必须在取消词判定与后台总线之前**原样**交给 inner，
+    // 否则宠物提示词会被吞成「好，不查了」，或者被当成用户取消去停后台任务。
+    if (turn?.ticket !== undefined && turn.ticket.no < 0) {
+      return this.inner.reply(userText, image, note, turn);
+    }
     if (isCancelRequest(userText) && this.bus.hasActiveReportable()) {
       this.cancelReportable();
       return { text: CANCEL_LINE, speech: CANCEL_LINE, path: 'omni' };
@@ -355,7 +382,17 @@ export class LiveOrchestrator implements AgentProvider {
     this.bus.resetSession();
     this.legacyInjectedIds.clear();
     this.directSpokenTaskIds.clear();
+    // 第一次挂车道、且此前没有任何外部投递时，新会话本来就是空的，不必额外
+    // 发一条空快照。真正换代际（epoch 已越过第一代），或挂上来之前已经有过
+    // 投递（例如断线期间只更新了本地状态），当前 desired 必须在新车道重投一次。
+    const mustSync = this.state.epoch > 1
+      || this.confirmedSnapshot !== null
+      || this.pendingSnapshot !== null;
+    // 旧连接上的工具回执 / 删项 / 汇报 / 失败快照都到不了新连接：
+    // 失败值只能留在旧代际，不能借补投泄进新车道。
+    this.resetEffectCommit();
     this.apply({ type: 'lane.replaced' });
+    if (mustSync) this.syncDesiredSnapshot();
   }
 
   /** 纯健康事实，不做路由。宿主用来决定要不要预开一条用不上的合成。 */
@@ -382,7 +419,15 @@ export class LiveOrchestrator implements AgentProvider {
    * 而且票据必须对上正在等的那一次。
    */
   cancelTurn(ticket?: TurnTicket): void {
-    if (this.disposed || !this.foregroundActive) return;
+    if (this.disposed) return;
+    // 宠物负票不是前台轮：即使 `foregroundActive === false`（宠物 compose 的
+    // abort 发生在用户开口之前），也必须原票交给 inner 摘掉队列里那一张。
+    // 正票语义原样保留：只取消当前前台轮，轮末之后不再透传。
+    if (ticket !== undefined && ticket.no < 0) {
+      this.inner.cancelTurn?.(ticket);
+      return;
+    }
+    if (!this.foregroundActive) return;
     const active = this.activeForegroundTicket;
     if (ticket !== undefined && (active === null || active.no !== ticket.no || active.gen !== ticket.gen)) {
       return;
@@ -542,6 +587,38 @@ export class LiveOrchestrator implements AgentProvider {
     this.audioLane?.injectAnswer?.(item.query ?? '后台任务', item.speech, 'spoken');
   }
 
+  /**
+   * 一条后台汇报**从未开始**就被用户清掉（`DialogRuntime.clearAnnounce()`）。
+   *
+   * 这是 dropped 的唯一真实结算入口：走同一份 `LiveSessionState` / reducer，
+   * 把 `pending → dropped`，刷新单槽快照；之后 `shouldSkipBackgroundReport()`
+   * 自然返回真，不会再排进下一轮。已经 `spoken` / `interrupted` 的条目由
+   * reducer 挡掉，不会被迟到的 dropped 改写。
+   */
+  settleAnnounceDropped(item: { readonly taskId?: string; readonly query?: string; readonly speech: string }): void {
+    if (this.disposed || item.taskId === undefined) return;
+    this.apply({
+      type: 'announce.settled',
+      taskId: item.taskId,
+      outcome: 'dropped',
+      ...(item.query === undefined ? {} : { query: item.query }),
+      summary: item.speech,
+    });
+  }
+
+  /**
+   * `speakAnnounce` 失败只做可观测记录：失败**不是结算**，任务仍是 `pending`，
+   * 由播报队列退避重试。这里绝不写 `announce.settled`，也不冒充 dropped/spoken。
+   */
+  noteAnnounceFailure(
+    item: { readonly taskId?: string; readonly speech: string },
+    error: unknown,
+  ): void {
+    if (this.disposed) return;
+    const which = item.taskId === undefined ? '' : ` ${item.taskId}`;
+    this.writeLog(`  播报    失败${which}：${describeError(error)}（保持待播，等待重试）`);
+  }
+
   cancelBackgroundSpeech(): void {
     this.audioLane?.cancelBackgroundSpeech?.();
   }
@@ -554,6 +631,7 @@ export class LiveOrchestrator implements AgentProvider {
     this.bus.dispose();
     this.legacyInjectedIds.clear();
     this.directSpokenTaskIds.clear();
+    this.resetEffectCommit();
   }
 
   /**
@@ -577,25 +655,175 @@ export class LiveOrchestrator implements AgentProvider {
   private runEffect(effect: LiveSessionEffect): void {
     switch (effect.type) {
       case 'send_tool_output':
-        this.audioLane?.sendFunctionCallOutput?.(effect.callId, effect.output);
+        this.commitToolOutput(effect.callId, effect.output);
         return;
       case 'delete_omni_items':
-        if (effect.itemIds.length > 0) this.audioLane?.deleteItems?.(effect.itemIds);
+        if (effect.itemIds.length > 0) this.commitDelete(effect.itemIds);
         return;
       case 'sync_omni_snapshot':
-        this.audioLane?.updateDynamicContext?.(effect.snapshot);
+        this.commitSnapshot(effect.snapshot);
         return;
       case 'emit_ui_asr_replace':
         // 纠偏字幕已经附在 deliver_report 上，交给 taskReporter，这里不再单发。
         return;
       case 'deliver_report':
-        this.deliverReport(this.reportForDelivery(effect));
+        this.commitReport(this.reportForDelivery(effect));
         return;
       default: {
         const neverEffect: never = effect;
         return neverEffect;
       }
     }
+  }
+
+  /** 一次补投尝试：只补失败的那几类，已经成功的同值不再发。 */
+  private flushPendingEffects(): void {
+    if (this.disposed || this.flushingPending) return;
+    this.flushingPending = true;
+    try {
+      const snapshot = this.pendingSnapshot;
+      if (snapshot !== null) {
+        if (snapshot.epoch !== this.state.epoch) {
+          // 上一代际的失败值已经不可达；新车道由 `lane.replaced` 自己对齐。
+          this.pendingSnapshot = null;
+        } else {
+          this.commitSnapshot(snapshot.snapshot);
+        }
+      }
+      for (const [callId, output] of [...this.pendingToolOutputs]) {
+        this.commitToolOutput(callId, output);
+      }
+      if (this.pendingDeleteIds.size > 0) {
+        this.commitDelete([...this.pendingDeleteIds]);
+      }
+      for (const report of [...this.pendingReports.values()]) {
+        this.commitReport(report);
+      }
+    } finally {
+      this.flushingPending = false;
+    }
+  }
+
+  /**
+   * 快照的提交边界：`reduceLiveSession` 已经把它记成 desired（`lastSnapshot`），
+   * 只有车道真的收下才算「确认送达」。失败只留这一份最新值，下一次外部意图
+   * （用户开口 / 后台生命周期）补投一次；同值已经送达的直接跳过。
+   */
+  private commitSnapshot(snapshot: string): void {
+    if (this.disposed) return;
+    if (snapshot === this.confirmedSnapshot) {
+      this.pendingSnapshot = null;
+      return;
+    }
+    const lane = this.audioLane;
+    if (lane === null || typeof lane.updateDynamicContext !== 'function') {
+      // 旧假车道没有控制面：没有可失败的投递；真车道挂上来时按代际重投。
+      this.confirmedSnapshot = snapshot;
+      this.pendingSnapshot = null;
+      return;
+    }
+    try {
+      lane.updateDynamicContext(snapshot);
+      this.confirmedSnapshot = snapshot;
+      this.pendingSnapshot = null;
+    } catch (error) {
+      this.pendingSnapshot = { snapshot, epoch: this.state.epoch };
+      this.writeLog(`  快照    投递失败（${describeError(error)}），留待下一次意图补投`);
+    }
+  }
+
+  /**
+   * 工具回执按 `callId` 去重：同一个 callId 只成功一次，失败不记账。
+   * 换 callId 照发；失败的那条留在待补投表里，同批其它 effect 继续跑。
+   */
+  private commitToolOutput(callId: string, output: string): void {
+    if (this.disposed) return;
+    if (this.confirmedCallIds.has(callId)) {
+      this.pendingToolOutputs.delete(callId);
+      return;
+    }
+    const lane = this.audioLane;
+    if (lane === null || typeof lane.sendFunctionCallOutput !== 'function') {
+      this.confirmedCallIds.add(callId);
+      this.pendingToolOutputs.delete(callId);
+      return;
+    }
+    try {
+      lane.sendFunctionCallOutput(callId, output);
+      this.confirmedCallIds.add(callId);
+      this.pendingToolOutputs.delete(callId);
+    } catch (error) {
+      this.pendingToolOutputs.set(callId, output);
+      this.writeLog(`  工具    回执投递失败 ${callId}（${describeError(error)}），留待下一次意图补投`);
+    }
+  }
+
+  /** 删项失败不能永久记成已清空：同一批 id 留在待补投里，成功后才记账。 */
+  private commitDelete(itemIds: readonly string[]): void {
+    if (this.disposed) return;
+    const fresh: string[] = [];
+    for (const id of itemIds) {
+      if (id === '') continue;
+      if (this.confirmedDeleteIds.has(id)) {
+        this.pendingDeleteIds.delete(id);
+        continue;
+      }
+      fresh.push(id);
+    }
+    if (fresh.length === 0) return;
+    const lane = this.audioLane;
+    if (lane === null || typeof lane.deleteItems !== 'function') {
+      for (const id of fresh) {
+        this.confirmedDeleteIds.add(id);
+        this.pendingDeleteIds.delete(id);
+      }
+      return;
+    }
+    try {
+      lane.deleteItems(fresh);
+      for (const id of fresh) {
+        this.confirmedDeleteIds.add(id);
+        this.pendingDeleteIds.delete(id);
+      }
+    } catch (error) {
+      for (const id of fresh) this.pendingDeleteIds.add(id);
+      this.writeLog(`  删除    失败（${describeError(error)}），留待下一次意图补投`);
+    }
+  }
+
+  /** 汇报投递失败留在待补投里；成功一次后同 taskId 不再重复。 */
+  private commitReport(report: BackgroundTaskReport): void {
+    if (this.disposed) return;
+    const pending = this.pendingReports.get(report.taskId) ?? report;
+    try {
+      this.deliverReport(pending);
+      this.pendingReports.delete(report.taskId);
+    } catch (error) {
+      this.pendingReports.set(report.taskId, pending);
+      this.writeLog(`  汇报    投递失败 ${report.taskId}（${describeError(error)}），留待下一次意图补投`);
+    }
+  }
+
+  private resetEffectCommit(): void {
+    this.confirmedSnapshot = null;
+    this.pendingSnapshot = null;
+    this.confirmedCallIds.clear();
+    this.pendingToolOutputs.clear();
+    this.confirmedDeleteIds.clear();
+    this.pendingDeleteIds.clear();
+    this.pendingReports.clear();
+  }
+
+  /**
+   * 新车道没有旧连接的控制面上下文：把当前 desired 快照重投一次。
+   * 文本和旧车道最后确认的一样也要发 —— 收下的是**另一条连接**。
+   */
+  private syncDesiredSnapshot(): void {
+    if (this.disposed) return;
+    const lane = this.audioLane;
+    if (lane === null || typeof lane.updateDynamicContext !== 'function') return;
+    if (this.state.lastSnapshot === this.confirmedSnapshot) return;
+    this.commitSnapshot(this.state.lastSnapshot);
   }
 
   private reportForDelivery(
@@ -620,6 +848,9 @@ export class LiveOrchestrator implements AgentProvider {
   }
 
   private onBusLifecycle(ev: BackgroundTaskLifecycleEvent): void {
+    // 后台生命周期也是一个新的外部意图：先补投上一批失败的 effect，
+    // 再处理这一条（补投自身失败不会挡住下面的状态推进）。
+    this.flushPendingEffects();
     switch (ev.type) {
       case 'queued':
       case 'upgraded':
@@ -1169,6 +1400,9 @@ export class LiveOrchestrator implements AgentProvider {
 
   private async *respond(turn: TurnInput, signal: AbortSignal): AsyncGenerator<EngineEvent> {
     if (this.disposed || signal.aborted) return;
+    // 用户开口是一个新的外部意图：上一次失败的快照 / 回执 / 删项 / 汇报在这里补投。
+    // 补投只认各自失败的那一类，不会重放已经成功的项。
+    this.flushPendingEffects();
     this.flushUnspoken();
     if (this.disposed || signal.aborted) return;
 

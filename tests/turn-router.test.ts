@@ -129,6 +129,33 @@ test('真实指令仍命中动作表，叙述句不再因关掉进 dsh', () => {
   assert.equal(routeTurn('电影里主角把门关掉那段真紧张。', base).lane, 'live');
 });
 
+test('挂断与拍照这类设备/会话控制动作走 dsh，叙述句与道别口语仍放行', () => {
+  // 挂断和拍照都是**有副作用**的 MCP 工具调用（end_session / take_photo）：
+  // 交给只会说话的快车道，结果就是「好的，拜拜」之后连接还挂着。
+  for (const text of [
+    '挂断',
+    '把电话挂断',
+    '挂了吧',
+    '退出对话',
+    '结束对话',
+    '不聊了',
+    '拍张照',
+    '拍照',
+    '看看前面是什么',
+    '帮我认一下',
+  ]) {
+    assert.equal(isActionRequest(text), true, `「${text}」应当算动作`);
+    assert.deepEqual(routeTurn(text, base), { lane: 'dsh', why: 'action' }, text);
+  }
+
+  // 叙述里的「挂断」是别人的动作；「拜拜呀」「晚安呀」只是道别口语，
+  // 不能因为放宽动作表被误派给 dsh（见 tests/cascade-agent.test.ts:1286）。
+  for (const text of ['电影里主角把电话挂断那段真紧张', '拜拜呀', '晚安呀']) {
+    assert.equal(isActionRequest(text), false, `「${text}」不是动作请求`);
+    assert.equal(routeTurn(text, base).lane, 'live', text);
+  }
+});
+
 test('isClockTimeRequest 只认此刻钟点与今天日期', () => {
   for (const text of [
     '现在几点',

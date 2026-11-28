@@ -9,12 +9,27 @@
  *
  * <h2>语义</h2>
  *
- * - **至少一次**：`drain()` 会把文件删掉，崩溃在播放中途会导致重复播一次 ——
- *   对语音提示来说可以接受（重复一句比丢一句好）。
+ * - **读不是取走**：`claim()` 只返回带稳定 `id` 的条目，不删文件。连接层把条目
+ *   成功交给播报队列之后才 `commit(ids)`，只删这些 id。读到一半进程退出、入队抛错、
+ *   或者 `commit` 没写成功，条目都还在，下次连上可以重新交接。
+ * - **失败不覆盖**：`push` / `commit` 都先写同目录临时文件，再 `rename` 原子替换主文件。
+ *   任何一步失败都返回 0（或保持原队列），主文件逐字节不变。**读失败不是空队列**：
+ *   主文件存在但读不出来（非 ENOENT）时，`push` 直接返回 0、`commit` 不动文件。
+ * - **至少一次**：`commit` 成功但播报中途崩溃会重复播一次 —— 对语音提示来说可以接受
+ *   （重复一句比丢一句好）。
  * - **有上限**：只保留最近 `maxItems` 条，防止长时间离线堆成山。
  * - **同步写**：连接断开时进程可能马上退出，异步写会丢。
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  accessSync,
+  constants as fsConstants,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname } from 'node:path';
 
 export interface AnnounceStoreOptions {
@@ -33,17 +48,72 @@ export interface AnnounceStoreOptions {
  */
 export const DEFAULT_ANNOUNCE_MAX = 20;
 
-interface Entry {
+/** 一条待补播。`id` 供交接成功后精确 `commit`，跨重启稳定。 */
+export interface AnnounceEntry {
+  readonly id: string;
   readonly t: number;
   readonly text: string;
   /** 情绪 key。旧文件没有这个字段，读出来按「没有」处理 */
   readonly emotion?: string;
+  /** 后台任务标识；同一 taskId 重放不会变成两条 */
+  readonly taskId?: string;
+}
+
+/** `drain()` 的旧返回形状：它保留"取走"语义，只给旧调用方/测试用。 */
+export interface DrainedAnnounce {
+  readonly text: string;
+  readonly emotion?: string;
+}
+
+interface Entry extends AnnounceEntry {}
+
+/** 进程内序号只用来避免同一毫秒内生成相同 id；落盘后以文件里的 id 为准。 */
+let nextEntrySeq = 0;
+
+/** 旧行没有 id 时用它派生；同一份文件、同一位置、同一内容跨重启得到同一个值。 */
+function stableHash(value: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function derivedId(index: number, entry: Omit<Entry, 'id'>): string {
+  return `legacy-${index.toString(36)}-${stableHash(JSON.stringify([
+    entry.t,
+    entry.text,
+    entry.emotion ?? '',
+    entry.taskId ?? '',
+  ]))}`;
+}
+
+function serialize(entries: readonly Entry[]): string {
+  if (entries.length === 0) {
+    return '';
+  }
+  return `${entries.map((entry) => JSON.stringify(entry)).join('\n')}\n`;
+}
+
+function optionalText(value: unknown): string | undefined {
+  return typeof value === 'string' && value !== '' ? value : undefined;
+}
+
+/** 只有 ENOENT 是「文件还没有」；权限、目录、锁都不是空队列。 */
+function isEnoent(error: unknown): boolean {
+  return typeof error === 'object'
+    && error !== null
+    && 'code' in error
+    && (error as { code: unknown }).code === 'ENOENT';
 }
 
 export class AnnounceStore {
   private readonly file: string;
   private readonly maxItems: number;
   private readonly log: (line: string) => void;
+  /** 临时文件名序号：同一进程里多次写不能撞上同一个临时文件。 */
+  private tmpSeq = 0;
 
   /** 路径为空时返回 null（调用方按"没有补播能力"处理） */
   static open(options: AnnounceStoreOptions): AnnounceStore | null {
@@ -67,29 +137,87 @@ export class AnnounceStore {
   /**
    * 存一条；返回当前积压条数。
    *
+   * 同一 `taskId` 重放是幂等的：后台任务回报可能因重连/重试再来一次，但用户只需要
+   * 听一遍。没有 `taskId` 的播报仍按次追加（同一句话可能确实要播两次）。
+   *
    * 写失败时这次入队作废（磁盘上的旧队列不动），返回 0。
+   * 读失败时同样返回 0 且不写盘：读不出来不等于队列为空，不能拿「只有新条目的
+   * 队列」覆盖旧文件。
    * 不能把没写上的条目算进返回值，否则调用方会以为积压里有一条其实不在的汇报。
    */
-  push(text: string, emotion?: string): number {
+  push(text: string, emotion?: string, taskId?: string): number {
     const next = this.read();
-    next.push(emotion === undefined ? { t: Date.now(), text } : { t: Date.now(), text, emotion });
+    if (next === null) {
+      return 0;
+    }
+    const task = optionalText(taskId);
+    // 同一个后台任务的重复回执只保留第一条；返回积压条数，不虚增。
+    if (task !== undefined && next.some((entry) => entry.taskId === task)) {
+      return next.length;
+    }
+    const taken = new Set(next.map((entry) => entry.id));
+    let id = '';
+    do {
+      id = `ann-${Date.now().toString(36)}-${(nextEntrySeq++).toString(36)}`;
+    } while (taken.has(id));
+    const mood = optionalText(emotion);
+    const entry: Entry = {
+      id,
+      t: Date.now(),
+      text,
+      ...(mood === undefined ? {} : { emotion: mood }),
+      ...(task === undefined ? {} : { taskId: task }),
+    };
+    next.push(entry);
     while (next.length > this.maxItems) {
       next.shift();
     }
-    try {
-      writeFileSync(this.file, next.map((e) => JSON.stringify(e)).join('\n') + '\n');
-    } catch (error) {
-      this.log(`  ✗ 待补播写入失败：${(error as Error).message}`);
+    if (!this.replace(next)) {
       // `next` 只是这次读出来的副本，随函数返回丢掉，等于撤回这次入队。
       return 0;
     }
     return next.length;
   }
 
-  /** 取走全部并清空（至少一次：清不掉就下次再播一次）。 */
-  drain(): Array<{ text: string; emotion?: string }> {
+  /**
+   * 读取待交接条目（**非破坏**）。
+   *
+   * 只发租约，不删文件：同一进程重复调用、进程重启后再调用，拿到的 `id` 与内容
+   * 都一样。删除只发生在 {@link commit}。
+   *
+   * 读失败时返回空：调用方因此不会 commit 任何条目，旧文件原样留下，下次重连再读。
+   */
+  claim(): AnnounceEntry[] {
+    return this.read() ?? [];
+  }
+
+  /**
+   * 成功交接之后按 id 提交：只删这些 id，其余条目原样留下。
+   *
+   * 幂等：已经不在队列里的 id 再提交一次是 no-op。写盘失败时保持整份旧队列，
+   * 条目不会被"先删后写"弄丢。读失败时同样不动文件：认不出哪些 id 还在，
+   * 就不能重写，留给下次重连重试。
+   */
+  commit(ids: readonly string[]): void {
+    if (ids.length === 0) {
+      return;
+    }
+    const wanted = new Set(ids);
+    const current = this.read();
+    if (current === null) {
+      return;
+    }
+    const kept = current.filter((entry) => !wanted.has(entry.id));
+    if (kept.length === current.length) {
+      return;
+    }
+    this.replace(kept);
+  }
+
+  /** 取走全部并清空（至少一次：清不掉就下次再播一次）。旧接口，连接层已改用 claim/commit。 */
+  drain(): DrainedAnnounce[] {
     const items = this.read();
-    if (items.length === 0) {
+    if (items === null || items.length === 0) {
       return [];
     }
     try {
@@ -99,17 +227,51 @@ export class AnnounceStore {
     }
     // 情绪要跟着一起取走：只存文本的话，离线攒下的「[开心]跑完了」补播时
     // 又变回平静语气 —— 和 provider 接口截断 emotion 是同一类漏接。
-    return items.map((e) => (e.emotion === undefined
-      ? { text: e.text }
-      : { text: e.text, emotion: e.emotion }));
+    return items.map((entry) => (entry.emotion === undefined
+      ? { text: entry.text }
+      : { text: entry.text, emotion: entry.emotion }));
   }
 
-  /** 当前积压条数（只读） */
+  /** 当前积压条数（只读）；读失败时按 0 报，不冒充真实条目 */
   get size(): number {
-    return this.read().length;
+    return this.read()?.length ?? 0;
   }
 
-  private read(): Entry[] {
+  /**
+   * 用临时文件 + 原子 rename 替换主文件。
+   *
+   * 主文件只读时显式失败：POSIX 上只要目录可写，rename 就能盖掉一个 0444 文件，
+   * 那会让"队列写不进去"悄悄变成"旧队列被新队列替换"。这里保持 push 的
+   * 「写失败返回 0、旧队列不动」语义。
+   */
+  private replace(entries: readonly Entry[]): boolean {
+    const tmp = `${this.file}.tmp-${process.pid}-${this.tmpSeq++}`;
+    try {
+      writeFileSync(tmp, serialize(entries), 'utf8');
+      if (existsSync(this.file)) {
+        accessSync(this.file, fsConstants.W_OK);
+      }
+      renameSync(tmp, this.file);
+      return true;
+    } catch (error) {
+      try {
+        rmSync(tmp, { force: true });
+      } catch {
+        // 临时文件清不掉也不影响主文件；下次用新名字。
+      }
+      this.log(`  ✗ 待补播写入失败：${(error as Error).message}`);
+      return false;
+    }
+  }
+
+  /**
+   * 读取队列；`null` = 主文件存在但读不出来（权限/IO 等非 ENOENT）。
+   *
+   * 必须和真空队列（`[]`）分开：调用方拿到 `null` 时不能写盘，否则会拿一份
+   * 读丢了的「空队列」覆盖磁盘上的旧条目。文件不存在、或 `existsSync` 之后
+   * 被删掉（ENOENT），才是真正的空队列。
+   */
+  private read(): Entry[] | null {
     if (!existsSync(this.file)) {
       return [];
     }
@@ -121,20 +283,43 @@ export class AnnounceStore {
           continue;
         }
         try {
-          const e = JSON.parse(s) as Partial<Entry>;
-          if (typeof e.text === 'string' && e.text) {
-            out.push({
-              t: typeof e.t === 'number' ? e.t : 0,
-              text: e.text,
-              ...(typeof e.emotion === 'string' && e.emotion ? { emotion: e.emotion } : {}),
-            });
+          const raw = JSON.parse(s) as {
+            readonly id?: unknown;
+            readonly t?: unknown;
+            readonly text?: unknown;
+            readonly speech?: unknown;
+            readonly emotion?: unknown;
+            readonly taskId?: unknown;
+          };
+          const text = typeof raw.text === 'string' && raw.text !== ''
+            ? raw.text
+            : typeof raw.speech === 'string' ? raw.speech : '';
+          if (!text) {
+            continue;
           }
+          const emotion = optionalText(raw.emotion);
+          const taskId = optionalText(raw.taskId);
+          const base = {
+            t: typeof raw.t === 'number' ? raw.t : 0,
+            text,
+            ...(emotion === undefined ? {} : { emotion }),
+            ...(taskId === undefined ? {} : { taskId }),
+          };
+          // 旧行没有 id：按「位置 + 内容」稳定派生。任何一次 push/commit 重写
+          // 都会把这个 id 落盘，之后即使前面的条目被删掉也不会漂。
+          const id = optionalText(raw.id) ?? derivedId(out.length, base);
+          out.push({ id, ...base });
         } catch {
           // 坏行直接跳过：一句提示不值得让整个队列失效
         }
       }
     } catch (error) {
+      if (isEnoent(error)) {
+        // existsSync 与 readFileSync 之间文件被删：就是空队列。
+        return [];
+      }
       this.log(`  ✗ 待补播读取失败：${(error as Error).message}`);
+      return null;
     }
     return out;
   }

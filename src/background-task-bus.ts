@@ -11,12 +11,20 @@
  * `tool_call` 能合成一次调用，而不是打成两轮。
  */
 import { cleanForSpeech } from './agent.ts';
+import { SystemClock, type Cancel, type Clock } from './app/clock.ts';
 import { asEmotion, DEFAULT_EMOTION, parseEmotion } from './emotion.ts';
 import type { AgentImage, BackgroundTaskReport, BackgroundTaskSource } from './providers.ts';
 
 /** 给前台的逐字稿超过这个长度时，`summary` 只留这么多码点，全文在 `verbatim`。 */
 const SUMMARY_LIMIT = 160;
 const DEFAULT_MAX_QUEUE = 16;
+/**
+ * 记住多少个已超时/取消的异步目标，用来丢掉迟到回调。
+ *
+ * 注意：这里没有「等待上限的默认值」。缺省不设硬上限，长任务一直 `running`
+ * 等 dsh 真实回调；只有显式有限正值才挂计时器（见 `BackgroundTaskBusOptions`）。
+ */
+const MAX_EXPIRED_ASYNC_TARGETS = 64;
 const FAILURE_SUMMARY = '刚才那个任务没跑成，稍后可以再让我试一次。';
 
 const VERBATIM_TAG = /[\[【]\s*VERBATIM\s*[\]】]/;
@@ -241,8 +249,21 @@ export interface BackgroundTaskBusOptions {
   readonly onReport: (report: BackgroundTaskReport) => void;
   /** 状态迁移通知。抛错只记日志，不影响入队、执行和播报。 */
   readonly onLifecycle?: (event: BackgroundTaskLifecycleEvent) => void;
+  /**
+   * 等待上限使用的时钟。缺省 `SystemClock`；测试可注入手工时钟，
+   * 让 `asyncTimeoutMs` 完全由推进时钟触发。
+   */
+  readonly clock?: Clock;
   readonly now?: () => number;
   readonly log?: (line: string) => void;
+  /**
+   * `asyncDispatched` 后等 dsh 回调的上限（毫秒）。缺省**不设上限**。
+   *
+   * 只有有限正值才挂一次性计时器；0、负数、NaN/Infinity 与缺省同义，
+   * 任务一直 `running`，等 dsh 的真实回调。只约束 `asyncPending`，
+   * 不影响 `maxQueue` 的排队语义。
+   */
+  readonly asyncTimeoutMs?: number;
   /** 队列上限（防异常洪峰，默认 16）。只数还在排队的，不算正在跑的那条。 */
   readonly maxQueue?: number;
 }
@@ -262,6 +283,8 @@ interface TaskRecord {
   controller: AbortController | null;
   /** 异步移交的目标 id：回调带同一个 id 时一次结清同目标的全部挂起任务。 */
   asyncTargetId?: string;
+  /** 等待 dsh 回调的一次性上限；正常结算/取消时清掉。 */
+  asyncTimer?: Cancel;
 }
 
 interface Spoken {
@@ -393,9 +416,12 @@ export class BackgroundTaskBus {
   private readonly runner: BackgroundTaskRunner;
   private readonly onReport: (report: BackgroundTaskReport) => void;
   private readonly onLifecycle: ((event: BackgroundTaskLifecycleEvent) => void) | undefined;
+  private readonly clock: Clock;
   private readonly now: () => number;
   private readonly log: (line: string) => void;
   private readonly maxQueue: number;
+  /** 只有显式有限正值才挂计时器；`undefined` = 不设硬上限。 */
+  private readonly asyncTimeoutMs: number | undefined;
 
   /**
    * 工人循环相位。三个平级布尔收成这一份，避免「已释放但仍在排空」。
@@ -417,6 +443,14 @@ export class BackgroundTaskBus {
    */
   private readonly asyncPending: TaskRecord[] = [];
   /**
+   * 已超时/取消的异步目标 id。迟到回调通常还带着目标 id，命中就直接丢掉，
+   * 不复活终态、不再造一条 `dsh_background` 汇报。
+   *
+   * 有界：只为迟到回调留一小段记忆，满了淘汰最早的一条；`resetSession` /
+   * `dispose` 会清空。
+   */
+  private readonly expiredAsyncTargets = new Set<string>();
+  /**
    * 要播报的任务按 turnNo 留到 completed，失败和取消会摘掉，同一会话里才能再派。
    * 进程级总线跨重连还在，轮次却从 1 重新编号；`resetSession()` 必须把这里清掉。
    */
@@ -428,10 +462,17 @@ export class BackgroundTaskBus {
     this.runner = options.runner;
     this.onReport = options.onReport;
     this.onLifecycle = options.onLifecycle;
+    this.clock = options.clock ?? new SystemClock();
     this.now = options.now ?? (() => Date.now());
     this.log = options.log ?? (() => {});
     const requested = options.maxQueue;
     this.maxQueue = requested !== undefined && requested > 0 ? requested : DEFAULT_MAX_QUEUE;
+    const requestedAsyncTimeout = options.asyncTimeoutMs;
+    this.asyncTimeoutMs = requestedAsyncTimeout !== undefined
+      && Number.isFinite(requestedAsyncTimeout)
+      && requestedAsyncTimeout > 0
+      ? requestedAsyncTimeout
+      : undefined;
   }
 
   dispatch(req: BackgroundTaskRequest): BackgroundTaskHandle {
@@ -497,6 +538,11 @@ export class BackgroundTaskBus {
     const normalizedTarget = typeof targetId === 'string' ? targetId.trim() : '';
     if (normalizedTarget !== '') {
       if (this.settleByTarget(normalizedTarget, spoken)) return;
+      // 目标已经因超时/取消结算过：回调迟到时不能再走「未知来源公告」那条路。
+      if (this.expiredAsyncTargets.has(normalizedTarget)) {
+        this.writeLog(`  后台    迟到回调 ${normalizedTarget} 已结算，忽略`);
+        return;
+      }
     }
     if (this.asyncPending.length > 0) {
       const task = this.takeMatchingAsyncPending(
@@ -563,6 +609,7 @@ export class BackgroundTaskBus {
     if (matched.length === 0) return matched;
     this.asyncPending.length = 0;
     this.asyncPending.push(...keep);
+    for (const task of matched) this.clearAsyncTimer(task);
     return matched;
   }
 
@@ -611,6 +658,7 @@ export class BackgroundTaskBus {
   private removeAsyncPending(task: TaskRecord): void {
     const index = this.asyncPending.indexOf(task);
     if (index >= 0) this.asyncPending.splice(index, 1);
+    this.clearAsyncTimer(task);
   }
 
   /** 正在跑的或还在排队的里面，有没有要向用户汇报的任务。 */
@@ -660,6 +708,7 @@ export class BackgroundTaskBus {
    */
   resetSession(): void {
     this.byTurn.clear();
+    this.expiredAsyncTargets.clear();
     this.sessionEpoch += 1;
   }
 
@@ -673,6 +722,7 @@ export class BackgroundTaskBus {
   dispose(): void {
     if (!this.movePhase('disposed')) return;
     this.stopTasks('dispose', true, false);
+    this.expiredAsyncTargets.clear();
     this.writeLog('  后台    已释放');
   }
 
@@ -854,7 +904,11 @@ export class BackgroundTaskBus {
   private handoffAsync(task: TaskRecord, asyncTargetId: string | undefined): void {
     if (this.isDisposed() || task.state !== 'running') return;
     task.controller = null;
-    if (asyncTargetId !== undefined) task.asyncTargetId = asyncTargetId;
+    if (asyncTargetId !== undefined) {
+      task.asyncTargetId = asyncTargetId;
+      // 同一个目标被重新派单时，旧的「已超时」墓碑不能挡住新回调。
+      this.expiredAsyncTargets.delete(asyncTargetId);
+    }
     // 静默记忆写入不需要等外部播报回调结算，也不得占用播报任务的回调配对槽。
     if (task.silent) {
       if (!move(task, 'completed')) return;
@@ -864,7 +918,105 @@ export class BackgroundTaskBus {
       return;
     }
     this.asyncPending.push(task);
+    // 一次性上限，不轮询、不重试；正常回调/取消会把它清掉。
+    this.armAsyncTimeout(task);
     this.writeLog(`  后台    异步移交 ${task.taskId}（等待 dsh 后台回调）`);
+  }
+
+  /**
+   * 把等待上限挂到注入时钟上；到点只做一次结算。
+   *
+   * 缺省 / 0 / 非法值不挂计时器：任务一直 `running`，等真实回调。
+   */
+  private armAsyncTimeout(task: TaskRecord): void {
+    const timeoutMs = this.asyncTimeoutMs;
+    if (timeoutMs === undefined) return;
+    let fired = false;
+    let cancel: Cancel;
+    try {
+      cancel = this.clock.after(timeoutMs, () => {
+        if (fired) return;
+        fired = true;
+        task.asyncTimer = undefined;
+        this.expireAsync(task);
+      });
+    } catch (err) {
+      this.writeLog(`  后台    异步等待计时器挂载失败：${errorText(err)}`);
+      return;
+    }
+    // 时钟若在 after() 里同步触发，任务已经结算，不能留下取消句柄。
+    if (fired) {
+      try {
+        cancel();
+      } catch (err) {
+        this.writeLog(`  后台    异步等待计时器取消失败：${errorText(err)}`);
+      }
+      return;
+    }
+    task.asyncTimer = () => {
+      if (fired) return;
+      fired = true;
+      cancel();
+    };
+  }
+
+  /** 取消一次性上限；重复调用无副作用。 */
+  private clearAsyncTimer(task: TaskRecord): void {
+    const cancel = task.asyncTimer;
+    task.asyncTimer = undefined;
+    if (cancel === undefined) return;
+    try {
+      cancel();
+    } catch (err) {
+      this.writeLog(`  后台    异步等待计时器取消失败：${errorText(err)}`);
+    }
+  }
+
+  /**
+   * 等待上限到期：先离开 `asyncPending`，再按失败结算一次。
+   *
+   * 同一 `asyncTargetId` 的多条任务各按自己的期限结算（各自离开 `running`、
+   * 各发一次 `failed` 生命周期），但**目标级失败汇报只发一次**：还有同目标
+   * 同伴在 `asyncPending` 里等回调时，这条既不发 `FAILURE_SUMMARY`，也不把
+   * 目标记进墓碑 —— 否则仍在等的同伴会被提前挡住。
+   *
+   * 最后一条到期时目标已无 running/pending 同伴，才记墓碑并汇报一次。
+   * 迟到的 dsh 回调会在 `ingestExternalAnnouncement` 入口被丢掉，不会复活
+   * 终态、二次汇报或重跑。
+   */
+  private expireAsync(task: TaskRecord): void {
+    if (this.phase === 'disposed' || task.state !== 'running') return;
+    const index = this.asyncPending.indexOf(task);
+    if (index < 0) return;
+    this.asyncPending.splice(index, 1);
+    this.clearAsyncTimer(task);
+    const timeoutMs = this.asyncTimeoutMs ?? 0;
+    const error = new Error(`等待 dsh 后台回调超时（${timeoutMs} ms）`);
+    const target = task.asyncTargetId;
+    if (target !== undefined && this.hasRunningAsyncPeer(target)) {
+      this.finishErr(task, error, { report: false });
+      return;
+    }
+    this.rememberExpiredTarget(task);
+    this.finishErr(task, error);
+  }
+
+  /** 同一目标是否还有别的任务挂在 `asyncPending` 里等回调。 */
+  private hasRunningAsyncPeer(targetId: string): boolean {
+    return this.asyncPending.some(
+      (task) => task.asyncTargetId === targetId && task.state === 'running',
+    );
+  }
+
+  /** 目标 id 进有界墓碑；没有目标 id 的等待本来就无法和迟到回调对号。 */
+  private rememberExpiredTarget(task: TaskRecord): void {
+    const target = task.asyncTargetId;
+    if (target === undefined) return;
+    this.expiredAsyncTargets.delete(target);
+    this.expiredAsyncTargets.add(target);
+    if (this.expiredAsyncTargets.size <= MAX_EXPIRED_ASYNC_TARGETS) return;
+    const oldest = this.expiredAsyncTargets.values().next().value;
+    if (oldest !== undefined) this.expiredAsyncTargets.delete(oldest);
   }
 
   private finishOk(task: TaskRecord, result: unknown): void {
@@ -903,12 +1055,17 @@ export class BackgroundTaskBus {
     this.emitLifecycle({ type: 'cancelled', ...this.taskLifecycle(task), reason });
   }
 
-  private finishErr(task: TaskRecord, err: unknown): void {
+  private finishErr(
+    task: TaskRecord,
+    err: unknown,
+    options?: { readonly report?: boolean },
+  ): void {
     if (task.state !== 'running' || this.phase === 'disposed') return;
     if (!move(task, 'failed')) return;
     this.dropTurn(task);
     const error = errorText(err);
-    const report = task.silent ? undefined : this.failureReport(task);
+    // 同目标还有同伴时，任务照常离开 running，但目标级失败汇报留到最后一条。
+    const report = task.silent || options?.report === false ? undefined : this.failureReport(task);
     if (task.silent) {
       this.writeLog(`  后台    静默失败 ${task.taskId}：${error}（不播报）`);
     } else {
@@ -1052,6 +1209,8 @@ export class BackgroundTaskBus {
         keep.push(task);
         continue;
       }
+      this.clearAsyncTimer(task);
+      this.rememberExpiredTarget(task);
       this.dropTurn(task);
       this.emitLifecycle({ type: 'cancelled', ...this.taskLifecycle(task), reason });
       total += 1;

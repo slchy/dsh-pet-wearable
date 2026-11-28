@@ -28,7 +28,7 @@
 - **统一单泵与确定性内核**：`TurnRunner` 仅消费 `FastVoiceEngine.respond()` 事件流；相位、打断与结算唯一归口纯函数 [kernel.ts](https://github.com/slchy/dsh-pet-wearable/blob/main/src/kernel.ts)（因果序号 `commitSeq` / `{no, gen}` + 媒体时间尺子），所有副作用经 `KernelRuntime.dispatchAndApply()` 唯一执行。
 - **全双工即时打断与话筒仲裁**：Silero v5 神经 VAD（缺模型或 `VOICE_VAD=energy|0|off|false` 时自动退回能量门）+ TurnJudge（进程内 ONNX）声学判停免唤醒切句，文本语义补判（END 标签）可选；用户开口立刻下发 `audio.stop` 并抢占话筒（`user > reply > announce / pet > reflex`）。
 - **硬件无关线协议**：`src/devices/` 仅定义 6 个下行指令与 6 个上行事件，握手期按能力集动态降级，接入新设备（如[雷鸟 X3 Pro](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/devices/RAYNEO-X3-PRO.md)）不改核心状态机。
-- **零密钥本地闭环与虚拟时间仿真**：内置 `canned / silent / echo` 离线桩、`npm run sim` 纯虚拟时间模拟器、330 转移穷尽状态验证。当前 `npm run test:all` 为 **1715**（根 1586 含契约套件 + bench 24 + web 105）。
+- **零密钥本地闭环与虚拟时间仿真**：内置 `canned / silent / echo` 离线桩、`npm run sim` 纯虚拟时间模拟器与 DialogFsm 穷尽状态验证。测试按归属拆分：根运行时/契约、bench、Web 包分别由 `npm test` / `npm run test:bench` / `npm run test:web` 覆盖，`npm run test:all` 一次跑完。
 
 ---
 
@@ -64,7 +64,7 @@
                                   └──► KernelRuntime.dispatchAndApply() → KernelPorts
 ```
 
-**运行形态**：独立进程 [src/main.ts](https://github.com/slchy/dsh-pet-wearable/blob/main/src/main.ts) 是穿戴/服务端生产入口。Web 插件 [packages/dsh-voice-web](https://github.com/slchy/dsh-pet-wearable/blob/main/packages/dsh-voice-web/README.md) 已作为即插即用包发布至 npm（`dsh plugin --profile web add dsh-voice-web`），其 `src/driver.ts` 把同一套语音栈挂进 dsh 宿主（`/dsh-voice/*` 与 `/dsh-voice/ws`、进程内 `InProcessDshAgent`、前端三档语音配置面板与程序合成动态音效、未设 `MIAI_ARCHIVE_DIR` 时档案落 `~/.voice-agent/archives`）。包内 `src/voice/` 由 `scripts/sync-voice.mjs` 从仓根 `src/` 生成，不进 git。仓根 [src/driver.ts](https://github.com/slchy/dsh-pet-wearable/blob/main/src/driver.ts) 仍是 0.0.1 配置骨架，不建监听。
+**运行形态**：独立进程 [src/main.ts](https://github.com/slchy/dsh-pet-wearable/blob/main/src/main.ts) 是穿戴/服务端生产入口。Web 插件 [packages/dsh-voice-web](https://github.com/slchy/dsh-pet-wearable/blob/main/packages/dsh-voice-web/README.md) 已作为即插即用包发布至 npm（`dsh plugin --profile web add dsh-voice-web`），其 `src/driver.ts` 把同一套语音栈挂进 dsh 宿主（`/dsh-voice/*` 与 `/dsh-voice/ws`、进程内 `InProcessDshAgent`、前端三档语音配置面板与程序合成动态音效、未设 `MIAI_ARCHIVE_DIR` 时档案落 `~/.voice-agent/archives`）。包内 `src/voice/` 由包内 `scripts/sync-voice.mjs` 从仓根 `src/` 生成，不进 git，`typecheck` / `prepack` 时自动刷新。仓根 [src/driver.ts](https://github.com/slchy/dsh-pet-wearable/blob/main/src/driver.ts) 仍是配置骨架（`apply()` 只做配置校验与绑定安全检查），不建监听；即插即用入口在 Web 包。
 
 ---
 
@@ -87,7 +87,7 @@ node tools/fake-phone.ts --port 8766 --sbc tmp/voice.sbc
 ### 2. 纯虚拟时间仿真（无网络 / 无密钥）
 
 ```bash
-npm run sim                          # 40 个预设声明式场景
+npm run sim                          # 预设声明式场景
 npm run sim -- --explore --runs 500  # 随机状态探索 + 不变量检查
 ```
 
@@ -120,7 +120,7 @@ VOICE_PIPELINE=cascade node src/main.ts --listen 8766 --stt qwen-realtime --tts 
 
 ## 核心配置
 
-完整 72 项时间旋钮见 [docs/TIME-KNOBS.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/TIME-KNOBS.md)（`scripts/time-knobs.py` 守 17 条不变量），部署与 TLS 运维细节见 [docs/OPERATIONS.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/OPERATIONS.md)。
+完整时间旋钮见 [docs/TIME-KNOBS.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/TIME-KNOBS.md)（`scripts/time-knobs.py` 守同一套不变量），部署与 TLS 运维细节见 [docs/OPERATIONS.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/OPERATIONS.md)。
 
 > **可选 ONNX 模型放哪**（`silero_vad.onnx` / `smart-turn-v3.2-cpu.onnx`）：
 > - 默认查找 `models/` 与 `~/.voice-agent/models/`（可用 `VOICE_MODELS_DIR` / `VOICE_VAD_MODEL` / `TURN_JUDGE_MODEL` 覆盖）；
@@ -132,9 +132,9 @@ VOICE_PIPELINE=cascade node src/main.ts --listen 8766 --stt qwen-realtime --tts 
 | `VOICE_PIPELINE` | （未设则推断） | `live` 或 `cascade`（显式值优先，非法值启动即拒；未设时 `OMNI_SHADOW=1` 且 `OMNI_ANSWER!=off` 推断为 `live`） |
 | `VOICE_VAD` | `auto` | `energy` / `0` / `off` / `false` 关闭神经 VAD。缺 `models/silero_vad.onnx`、加载失败同样退回能量门，不阻断启动。模型路径用 `VOICE_VAD_MODEL` |
 | `TURN_JUDGE` | `auto` | 声学判停（Smart Turn v3.2，**进程内 ONNX**）。`0` / `off` / `false` 关闭；缺 `models/smart-turn-v3.2-cpu.onnx` 或加载失败退回固定合并窗口。模型路径用 `TURN_JUDGE_MODEL`（兼容旧名 `SMART_TURN_MODEL`），**不需要 Python** |
-| `MIAI_STT` / `--stt` | `(空)` | `qwen-realtime`（`live` 必选）/ `aliyun` / `canned` / `noop` |
-| `MIAI_TTS` / `--tts` | `(空)` | `cosyvoice`（线上默认）/ `omni`（单音色逐字朗读）/ `silent` |
-| `OMNI_API_KEY` / `DASHSCOPE_API_KEY` | - | `live` 必配；`cascade` 下配合 `OMNI_SHADOW=1` + `OMNI_ANSWER=off` 可挂只读测速探针 |
+| `MIAI_STT` / `--stt` | `(空)` | `qwen-realtime` / `openai-realtime`（`live` 需手动封段）/ `aliyun` / `canned` / `noop`，也可给模块路径 |
+| `MIAI_TTS` / `--tts` | `mimo`（未显式指定时） | `cosyvoice` / `omni`（单音色逐字朗读）/ `mimo` / `openai` / `silent`，也可给模块路径 |
+| `LIVE_API_KEY` / `OMNI_API_KEY` / `DASHSCOPE_API_KEY` / `OPENAI_API_KEY` | - | `live` 按 `LIVE_API_KEY` > `OMNI_API_KEY` > 方言回落（OpenAI 方言用 `OPENAI_API_KEY`，其余 `DASHSCOPE_API_KEY`）取音频 key；`cascade` 下配合 `OMNI_SHADOW=1` + `OMNI_ANSWER=off` 可挂只读测速探针 |
 | `FAST_LANE_API_KEY` / `FAST_LANE_MODEL` | - / `qwen-flash` | 仅 `cascade` 生效；`live` 不加载 `FastLlmClient` |
 | `FAST_LANE_SPECULATE` / `FAST_LANE_DELEGATE` | `1` / `0` | 仅 `cascade`：快慢双发投机开关 / `[[DELEGATE]]` 委派开关 |
 | `MIAI_TOKENS` / `MIAI_TLS_KEY` / `MIAI_TLS_CERT` | - | 绑定非本机地址时强制要求鉴权 Token 与 TLS 证书 |
@@ -145,13 +145,13 @@ VOICE_PIPELINE=cascade node src/main.ts --listen 8766 --stt qwen-realtime --tts 
 ## 开发与验证
 
 ```bash
-npm test                                          # 云端运行时与契约测试（1586，含 tests/contracts/*.test.ts）
-npm run test:bench                                # bench/eval 与 bench/replay（24）
-npm run test:web                                  # packages/dsh-voice-web（105）
-npm run test:all                                  # 全仓：1586 根 + 24 bench + 105 web = 1715
+npm test                                          # 云端运行时与契约测试（tests/*.test.ts + tests/contracts/*.test.ts）
+npm run test:bench                                # bench/eval 与 bench/replay
+npm run test:web                                  # packages/dsh-voice-web
+npm run test:all                                  # 根 + bench + web 全跑
 npm run typecheck                                 # TypeScript 严格检查
-npm run sim                                       # 40 场景虚拟时间仿真
-node --experimental-strip-types tests/fsm-verify.ts  # DialogFsm 穷尽状态验证（330 转移）
+npm run sim                                       # 虚拟时间仿真
+node --experimental-strip-types tests/fsm-verify.ts  # DialogFsm 穷尽状态验证
 npm run verify:formal                             # 形式验证入口：DialogFsm + 回话词穷尽检查
 npm run verify:secrets                            # 公开仓防泄漏扫描（禁入路径 + 高置信度密钥/公网 IPv4）
 npm run verify:pack                               # 两个包的 npm pack --dry-run（发包内容体检）
@@ -169,9 +169,9 @@ node scripts/probe-omni-inject-speak.mjs          # 真 DashScope 后台同嗓�
 
 `.github/workflows/` 下共有四个工作流：
 
-- `ci.yml`：`guards`（防泄漏扫描、两端 typecheck、时间参数不变量、形式验证、变异检查）与 `test-matrix`（Linux Node 22/24 + Windows Node 24 跑 `npm run test:all` 与 `verify:pack`）。
+- `ci.yml`：`guards`（防泄漏扫描、两端 typecheck、时间参数不变量、形式验证、变异检查）与 `test-matrix`（Linux Node 22 逐文件隔离，Linux Node 24 与 Windows Node 24 跑 `npm run test:all`；Linux Node 24 另跑 `verify:pack`）。
 - `model-parity.yml`：只在 VAD / 判停 / 特征相关文件变动时拉取两个 ONNX 模型，按 SHA256 校验后跑真模型单测，并断言 `skipped 0`、`fail 0`（防止静默跳过假绿）。
-- `release.yml`：推送 `vX.Y.Z` tag 或手动 `dry_run` 时执行全量闸门、净室打包冒烟、自动以 OIDC Trusted Publishing（或 `NPM_TOKEN`）发布 `dsh-voice-web` 至 npm、创建 GitHub Release 并附双包与 `SHA256SUMS.txt`，随后调用 `deploy.yml`。
+- `release.yml`：推送 `vX.Y.Z` tag 或手动触发时执行全量闸门与净室打包冒烟；非 `dry_run` 时以 OIDC Trusted Publishing（或 `NPM_TOKEN`）发布 `dsh-voice-web` 至 npm、创建 GitHub Release 并附双包与 `SHA256SUMS.txt`，随后调用 `deploy.yml`（可跳过 npm 或部署）。
 - `deploy.yml`：将干净服务端部署包通过严格 `known_hosts` SSH 上传至生产主机，由 `scripts/remote-deploy.sh` 完成 `releases/<id> + shared/ + current` 原子切换、探活与失败自动回滚（完整配置见 [docs/CD.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/CD.md)）。
 
 ---
@@ -179,24 +179,25 @@ node scripts/probe-omni-inject-speak.mjs          # 真 DashScope 后台同嗓�
 ## 目录速览
 
 ```text
-├── src/                                                 # 仓根 *.ts 共 142 个
+├── src/                                                 # 云端语音栈、设备协议与运行时装配
 │   ├── main.ts · pipeline-mode.ts · vad.ts              # CLI 装配、管道切换、共享 SileroVadModel
-│   ├── voice-session.ts · omni-shadow.ts · session.ts   # 薄再导出；实现在 voice/ · omni/ · session/
+│   ├── voice-session.ts · omni-shadow.ts                # 薄再导出；实现在 voice/ · omni/
+│   ├── session.ts                                       # dsh 会话主管道；轮次/传输拆在 session/
 │   ├── kernel.ts · kernel-runtime.ts · causal.ts        # 确定性控制内核（纯 step + 因果时间）
 │   ├── turn-runner.ts · turn-router.ts · session-core.ts# 统一单泵、路由、会话决策
-│   ├── voice/          (8)                              # VoiceConnection、握手、ASR 前端、开麦相位
-│   ├── omni/           (7)                              # protocol / shadow / control-plane / socket / …
-│   ├── session/        (9)                              # dsh 传输、轮次机、headless、侧通道
-│   ├── pipelines/      (5)                              # live-orchestrator、live-session-store、entity-divergence、cascade
-│   ├── engines/        (5)                              # live / cascade / adapter（FastVoiceEngine）
-│   ├── runtime/        (8)                              # 装配、provider 工厂、vad / turn-judge bootstrap
-│   ├── assembler/      (2) · app/ (4) · devices/ (5)    # 语义闸与音频窗、应用层、v1/v2 协议
+│   ├── voice/                                           # VoiceConnection、握手、ASR 前端、开麦相位
+│   ├── omni/                                            # protocol / shadow / control-plane / socket / …
+│   ├── session/                                         # dsh 传输、轮次机、headless、侧通道
+│   ├── pipelines/                                       # live-orchestrator、live-session-store、entity-divergence、cascade
+│   ├── engines/                                         # live / cascade / adapter（FastVoiceEngine）
+│   ├── runtime/                                         # 装配、provider 工厂、vad / turn-judge bootstrap
+│   ├── assembler/ · app/ · devices/                     # 语义闸与音频窗、应用层、v1/v2 协议
 │   ├── pet/                                             # 穿戴侧主动开口、brain 与虚拟时间仿真
 │   └── background-task-bus.ts · uplink-pipeline.ts      # 后台总线；32 ms 帧对齐的上行
 ├── packages/dsh-voice-web/                              # 桌宠插件：host-* 安全边界与 WS 桥，browser/pet-* 立绘
 │   └── src/voice/                                       # sync-voice.mjs 生成，不进 git
-├── scripts/ · bench/ · tools/                           # 观测归因、回放探针、设备模拟器；bench/eval/ 为 55 轮离线护栏
-├── docs/ · tests/                                       # 架构/QoS/ADR；根 tests/*.test.ts 共 128 个文件
+├── scripts/ · bench/ · tools/                           # 观测归因、回放探针、设备模拟器；bench/eval/ 为离线评测护栏
+├── docs/ · tests/                                       # 架构/QoS/ADR 与根测试
 ```
 
 ---
@@ -208,7 +209,7 @@ node scripts/probe-omni-inject-speak.mjs          # 真 DashScope 后台同嗓�
 | **架构与决策** | [CLOUD-ARCHITECTURE.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/CLOUD-ARCHITECTURE.md) | 模块分层、单向依赖图与并发模型 |
 | | [ADR-0003](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/adr/0003-deterministic-kernel.md) · [ADR-0004](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/adr/0004-flattened-pipelines.md) | 确定性内核（三把尺子）与双管道拍扁决策 |
 | **状态机** | [state-machines.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/state-machines.md) | 对话、话筒、后台总线与空窗播报状态转移真值表 |
-| **QoS 与实时车道** | [QOS.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/QOS.md) · [TIME-KNOBS.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/TIME-KNOBS.md) | 延迟口径、六条原则、四层回归闸门与 72 项时间旋钮 |
+| **QoS 与实时车道** | [QOS.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/QOS.md) · [TIME-KNOBS.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/TIME-KNOBS.md) | 延迟口径、六条原则、四层回归闸门与时间旋钮 |
 | | [OMNI-LANE.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/OMNI-LANE.md) | Omni 音频车道协议实测、延迟账与排障手册 |
 | **协议与运维** | [device-protocol.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/device-protocol.md) · [OPERATIONS.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/OPERATIONS.md) · [CD.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/CD.md) | 穿戴端线协议、生产部署、证书轮换与自动发版 CD 手册 |
 | **工具索引** | [TOOLS.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/TOOLS.md) | 观测、归因、回放与变异检查脚本手册 |

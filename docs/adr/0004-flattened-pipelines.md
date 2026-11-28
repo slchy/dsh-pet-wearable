@@ -125,6 +125,36 @@ Realtime 的 key 时才开口。没有 key 不建连。同一条连接上三轮�
 | `tests/fast-voice-engine.test.ts` | `LiveVoiceEngine` / `CascadeVoiceEngine` 都只从 `respond()` 吐 `EngineEvent` |
 | `tests/background-task-bus.test.ts` | 每任务转移、`early_rule` 与 `tool_call` 去重并升级查询、静默优先让路、取消后迟到结果不发、逐字稿 |
 | `tests/live-orchestrator.test.ts` | 单泵 omni、非阻塞 `tool_call`、插话不取消后台、「别查了」才取消、`spoken` / `defer` / `fallback` |
-| `tests/dialog-live-announce.test.ts` | `flushAnnounce` 的三态、`defer` 排回队首、逐字绕过 `speakFromText`、插话调用 `cancelAnnounce` |
+| `tests/dialog-live-announce.test.ts` | `flushAnnounce` 的三态、`defer` 排回队首、默认 `allowTtsFallback` 下逐字绕过 `speakFromText`、插话调用 `cancelAnnounce`；另钉住 `allowTtsFallback=false`（Pure Live）时逐字仍走 `speakAnnounce`、fallback 不调外部 TTS |
 | `tests/cascade-agent.test.ts` | 纯级联不选 live、快车道与 dsh 回落、委派轮的放手和显式取消 |
-| `tests/pipeline-integration.test.ts` | 真实 `DialogRuntime` + 内核 + `TurnRunner` 单泵。Live：同一副嗓子汇报、插话不取消 dsh、忙时 defer、逐字 TTS 加 spoken 回注。Cascade：没有 omni 车道 |
+| `tests/pipeline-integration.test.ts` | 真实 `DialogRuntime` + 内核 + `TurnRunner` 单泵。Live：同一副嗓子汇报、插话不取消 dsh、忙时 defer；逐字用例走旧 TTS 合同并 spoken 回注（该装配未设 `allowTtsFallback: false`，不代表生产 Pure Live）。Cascade：没有 omni 车道 |
+
+## 6 现行补充（2026-11-28）
+
+依据 `src/app/dialog.ts`、`src/pipelines/live-orchestrator.ts`、
+`src/runtime/pipeline-assembly.ts`、`src/voice/connection.ts` 与
+`tests/dialog-announce-*.test.ts`、`tests/live-effect-commit-recovery.test.ts`：
+
+- 播报结算在 `spoken` / `interrupted` 之外补了 `dropped`：`announce.settled` 的
+  `dropped` 只由 `clearAnnounce()` 清掉、且**尚未出声**的条目写入；已经出声的条目仍由
+  自己的播出结局结算。排队条目在 clear 当场结算，活动条目在自己的旧代次恢复时补一次；
+  断连 `dispose()` 不写 `dropped`。`speakAnnounce` 失败不是结算，只走可观测回调并保持
+  `pending`，按 800 ms 退避重试。生产装配已把 `onAnnounceDropped` / `onAnnounceFailed` 经
+  `assembleStreamingAgent()` → `VoiceConnection` → `DialogRuntime` 接到编排器
+  （之前只装配、没往下传）。
+- `lane.replaced` / `task.cancelled_all`（以及单任务取消）是另一个入口：reducer 直接把
+  仍是 `pending` 的投递写成 `dropped`，不经过 `announce.settled`；已经 `spoken` /
+  `interrupted` 的条目不会被改写。
+- 正文 §2.3 / §3 的 `fallback`（含 `verbatim`）走旁白 TTS、念完后
+  `injectAnswer(..., 'spoken')` 描述的是 `allowTtsFallback` 仍为 true 的旧投递。现行
+  `VOICE_PIPELINE=live` 在 `DialogRuntime` 上设 `allowTtsFallback: false`：`verbatim`
+  也进 `speakAnnounce()` 由 omni 念，`fallback` 只展示文字，不调用外部 TTS；
+  `injectAnswer` 只留给没有 `updateDynamicContext` 的旧假车道。
+- Live 的 `LiveSessionEffect` 是 desired；编排器按 effect 分别记「已确认」与「失败待补投」，
+  一条失败不挡同批其它 effect，补投只补失败项；`lane.replaced` 清空旧账并重投当前代际的
+  desired 快照。控制面的 `send` 回执只代表本端写入，见 `state-machines.md` §5.6、§5.7。
+- 宠物负票（`ticket.no < 0`）不是前台轮：`reply()` 在取消词 / 后台总线之前、
+  `cancelTurn()` 在 `foregroundActive` 检查之前原样透传。
+
+正文 §2.3 的 `spoken` / `defer` / `fallback` 三态仍是前台开口判定；`dropped` 是队列
+清空时的**投递结算**，不是第四种开口结果。

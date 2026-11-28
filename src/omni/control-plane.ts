@@ -5,6 +5,14 @@
  * 只在 `state === 'ready' && resp === null && socketOpen` 时冲刷。
  * 发声队列另走 `takeSpeech`：announce 见脏音频退回队头并停，ack 不看脏音频，
  * 占到一条就返回，不连发第二条 `response.create`。
+ *
+ * 控制帧的发送回执只说明「写进了本端 socket」：`send` 返回 `true` 才结算该项，
+ * `false` 或抛错都留队等下次冲刷。旧的 `void` 发送端没有回执，按已写入兼容。
+ * 这不等于服务端已处理 —— 只是本地写入确认。
+ *
+ * 工具回执与回注是**有序队列**：队头没确认就立刻停，后面的条目不许越过它先发。
+ * 否则一次写失败会让后一条先到服务端，下次补发又落到它后面 —— 顺序永久错位。
+ * 失败项及后续原样留队，下次从首个未确认项开始补发；已确认的前缀不重发。
  */
 import { isSettled } from './response.ts';
 import type {
@@ -32,7 +40,13 @@ export interface ControlGate {
 }
 
 export interface ControlPlaneDeps {
-  readonly send: (payload: object) => void;
+  /**
+   * 写一帧到本端 socket。
+   *
+   * 返回 `true` = 已写入；`false` = 明确没写进去；省略返回值 = 旧发送端，
+   * 按已写入兼容。只代表本地写入，不代表服务端已处理。
+   */
+  readonly send: (payload: object) => boolean | void;
   readonly log: (line: string) => void;
   /** 用当前动态事实拼整份 `session.update`（含 `turn_detection: null` 与 tools）。 */
   readonly sessionUpdate: (dynamicContext: string) => Record<string, unknown>;
@@ -77,23 +91,51 @@ export class ControlPlane {
     if (list.length === 0) {
       return;
     }
+    const deferred: OrphanRecord[] = [];
+    let cleared = 0;
     for (const one of list) {
+      const assistant: string[] = [];
       for (const id of one.assistant) {
-        this.deps.send({ type: 'conversation.item.delete', item_id: id });
+        if (!this.writeFrame({ type: 'conversation.item.delete', item_id: id })) {
+          assistant.push(id);
+        }
       }
-      if (one.user !== null) {
-        this.deps.send({ type: 'conversation.item.delete', item_id: one.user });
+      let user: string | null = null;
+      if (one.user !== null
+        && !this.writeFrame({ type: 'conversation.item.delete', item_id: one.user })) {
+        user = one.user;
+      }
+      if (assistant.length > 0 || user !== null) {
+        deferred.push({ assistant, user });
+      } else {
+        cleared += 1;
       }
     }
-    this.deps.log(`[omni] 清掉 ${list.length} 份没人认领的回复（用户没听过）`);
+    // 没写进去的留在队头，下次仍按原顺序补发；写成功的那几项不再重发。
+    this.orphans.unshift(...deferred);
+    if (cleared > 0) {
+      this.deps.log(`[omni] 清掉 ${cleared} 份没人认领的回复（用户没听过）`);
+    }
+    if (deferred.length > 0) {
+      this.deps.log(`[omni] ${deferred.length} 份孤儿删除未写入，留队重试`);
+    }
   }
 
   flushDeletes(): void {
     if (!this.canSendControl()) {
       return;
     }
-    for (const id of this.pendingDeletes.splice(0)) {
-      this.deps.send({ type: 'conversation.item.delete', item_id: id });
+    let index = 0;
+    while (index < this.pendingDeletes.length) {
+      const id = this.pendingDeletes[index];
+      if (id === undefined) {
+        break;
+      }
+      if (this.writeFrame({ type: 'conversation.item.delete', item_id: id })) {
+        this.pendingDeletes.splice(index, 1);
+      } else {
+        index += 1;
+      }
     }
   }
 
@@ -101,11 +143,21 @@ export class ControlPlane {
     if (!this.canSendControl()) {
       return;
     }
-    for (const entry of this.pendingToolOutputs.splice(0)) {
-      this.deps.send({
+    while (this.pendingToolOutputs.length > 0) {
+      const entry = this.pendingToolOutputs[0];
+      if (entry === undefined) {
+        break;
+      }
+      const written = this.writeFrame({
         type: 'conversation.item.create',
         item: { type: 'function_call_output', call_id: entry.callId, output: entry.output },
       });
+      if (!written) {
+        // 队头没写进去：本轮到此为止，后面的一条都不许越过它先发。
+        // 循环里已经 shift 掉的前缀是已确认项，不会重发。
+        return;
+      }
+      this.pendingToolOutputs.shift();
     }
   }
 
@@ -117,8 +169,13 @@ export class ControlPlane {
     if (!this.canSendControl() || !this.dynamicContextDirty) {
       return;
     }
-    this.deps.send(this.sessionPayload());
-    this.markSessionSynced();
+    const snapshot = this.dynamicContext;
+    if (!this.writeFrame(this.sessionPayload())) {
+      return;
+    }
+    // 只结算这一次写出去的快照；写失败则脏标记原样保留。
+    this.sentDynamicContext = snapshot;
+    this.dynamicContextDirty = this.dynamicContext !== snapshot;
   }
 
   /** 只有 `ready` 才发。不看 `resp`：调用点要么还没占槽，要么本来就在 ready。 */
@@ -126,11 +183,20 @@ export class ControlPlane {
     if (this.deps.gate().state !== 'ready' || this.injects.length === 0) {
       return;
     }
-    for (const text of this.injects.splice(0)) {
-      this.deps.send({
+    while (this.injects.length > 0) {
+      const text = this.injects[0];
+      if (text === undefined) {
+        break;
+      }
+      const written = this.writeFrame({
         type: 'conversation.item.create',
         item: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] },
       });
+      if (!written) {
+        // 同工具回执：未确认的旁注是队头，后续旁注不许先发。
+        return;
+      }
+      this.injects.shift();
     }
   }
 
@@ -138,10 +204,19 @@ export class ControlPlane {
     return this.deps.sessionUpdate(this.dynamicContext);
   }
 
-  /** 握手或动态事实刷新把当前槽标成已发出。 */
+  /** 握手或动态事实刷新把当前槽标成已发出（只在本地写入确认后调用）。 */
   markSessionSynced(): void {
     this.sentDynamicContext = this.dynamicContext;
     this.dynamicContextDirty = false;
+  }
+
+  /**
+   * 首帧 `session.update` 没写进去：标脏，让下一次 `flushReady` 补发
+   * **最新一整份** session。会话本身没同步成功，哪怕动态槽是空的也要重发，
+   * 不能因为「值和已发送值相同」就跳过。
+   */
+  markSessionDirty(): void {
+    this.dynamicContextDirty = true;
   }
 
   countInject(): void {
@@ -287,6 +362,20 @@ export class ControlPlane {
     this.pendingToolOutputs.length = 0;
     this.pendingDeletes.length = 0;
     this.dynamicContextDirty = false;
+  }
+
+  /**
+   * 本地写入适配。只有明确的 `false` 或抛错算未写入；`true` 与旧发送端的
+   * `void` 都按已写入处理。底层异常在这里收口，不穿给调用方。
+   */
+  private writeFrame(payload: object): boolean {
+    try {
+      return this.deps.send(payload) !== false;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.deps.log(`[omni] 控制帧写入异常：${message}（留队重试）`);
+      return false;
+    }
   }
 
   private canSendControl(): boolean {
