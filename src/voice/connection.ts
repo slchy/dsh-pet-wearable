@@ -128,10 +128,10 @@ export class VoiceConnection {
   /**
    * 本连接唯一的时钟。
    *
-   * 一轮对话的等待、拍照的兜底超时、宠物心跳、开麦宽限全走它 ——
+   * 一轮对话的等待、拍照的兜底超时、宠物心跳、播报开麦的等首帧全走它 ——
    * 生产是 `SystemClock`，模拟器换成 `VirtualClock`。**不要在这里再直接 `Date.now()`**。
    */
-  private readonly clock: Clock = new SystemClock();
+  private readonly clock: Clock;
   /**
    * 装配器与插话闸**共用**的时刻源。
    *
@@ -218,6 +218,7 @@ export class VoiceConnection {
     this.conn = conn;
     this.options = options;
     this.service = service;
+    this.clock = options.clock ?? new SystemClock();
 
     const log = (line: string): void => { console.log(line); };
     // 版本与能力在握手时定好；往下全是能力
@@ -238,20 +239,17 @@ export class VoiceConnection {
     const proactive = options.proactive;
     this.micOpenTimeoutMs = proactive?.params?.micOpenTimeoutMs ?? DEFAULT_PET_PARAMS.micOpenTimeoutMs;
 
-    // 麦和设备互相指着对方：宽限回调发 `listen.start`，设备把字节交出去之后才改相位。
-    // 两个闭包在构造期都不调用，等 `start` / 对话层之后才走。
-    let device!: DeviceReading;
+    // 开麦相位只记录**显式发出**的 `listen.start`：连接就绪不再自动开麦。
+    // 闭包在构造期不调用：`archive` / `app` / `dialog` 都要等 `start` 之后才齐。
     const mic = new MicController({
       clock: this.clock,
-      wearing: () => device.wearing,
       connClosed: () => this.conn.isClosed,
-      sendCall: (call) => device.sendCall(call),
       onOpened: () => {
         this.archive?.event(EVENTS.micOpened);
         this.app?.micOpened();
       },
     });
-    device = new DeviceReading({
+    const device = new DeviceReading({
       conn,
       link,
       caps: this.caps,
@@ -260,7 +258,14 @@ export class VoiceConnection {
       pipelineMode: () => this.options.pipelineMode,
       archive: (name, fields) => { this.archive?.event(name, fields); },
       onCapture: (event) => this.photos.onEvent(event),
-      appDevice: (event) => { this.app?.deviceEvent(event); },
+      appDevice: (event) => {
+        // 佩戴事件先到对话层：未佩戴时暂缓播报、戴回时补播都在那里判。
+        // 必须无条件执行 —— 宠物开关关掉（`proactive: null`）时 `app` 是 `null`。
+        if (event.kind === 'presence') {
+          this.dialog.onPresenceChanged(event.wearing);
+        }
+        this.app?.deviceEvent(event);
+      },
       enqueueAnnounce: (speech) => { this.dialog.enqueueAnnounce(speech); },
       speakCanned: (speech) => { void this.runner.speakCanned(speech); },
       devicePlayed: () => { this.runner.devicePlayed(); },
@@ -283,6 +288,8 @@ export class VoiceConnection {
       downlink: conn,
       // 旧连接被顶掉之后，`dispose()` 不许摘新连接的回执钩子（见 DialogOptions）
       isActiveOwner: () => this.isActiveOwner(),
+      // 设备当前佩戴状态：播报门控读它（设备不报 presence 时为空/未知，不拦）
+      isWearing: () => this.device.wearing,
       imageQuestion: options.imageQuestion,
       photoDir: options.photoDir,
       photoTimeoutMs: options.photoTimeoutMs,
@@ -311,7 +318,7 @@ export class VoiceConnection {
         //
         // 延迟关闭是给控制串留出发出去 + App 读线程处理的时间（它收到就置位，不再重连）。
         end: () => {
-          // 从这一刻起就是「正在关」：宽限期内的 listen.start 必须拒绝，
+          // 从这一刻起就是「正在关」：收尾窗内的 listen.start 必须拒绝，
           // 不能在告别的 250 ms 里再把麦打开。
           this.mic.beginClose();
           this.conn.sendControl('end_session');
@@ -660,9 +667,9 @@ export class VoiceConnection {
 
   /**
    * @param first 握手前先到的那一帧（v1 没发 `Hello` 时可能有）
-   * @param resumed 这是**自动重连**，不是用户主动开的通道（见 `HelloInfo.resumed`）
+   * @param _resumed 保留第二参数以兼容调用方；连接就绪自动开麦已拆除，不再读它
    */
-  start(first?: { type: number; payload: Buffer }, resumed = false): void {
+  start(first?: { type: number; payload: Buffer }, _resumed = false): void {
     console.log(`已连接 ${this.conn.remote}\n`);
     console.log(
       `  设备    ${this.link.label}（v${this.link.proto}）：${describeCapabilities(this.caps)}`,
@@ -732,13 +739,8 @@ export class VoiceConnection {
       this.onFrame(first.type, first.payload);
     }
     // 心跳由 AppSession 自己开（clock.every），这里不再 setInterval
-
-    // 连接就绪时**不立刻开麦**，而是先看设备是不是已经在采集。
-    // 判据是最本质的那条：**有没有上行音频**。设备在推流就什么都不做；
-    // 一段时间内一帧都没有，才说明需要把它拉起来。
-    if (this.caps.listenStart && backlog.length === 0) {
-      this.mic.armCaptureWatch(resumed);
-    }
+    // 连接就绪**不自动开麦**：只认对话层显式发出的 `listen.start`
+    // （播报前开麦，见 `DialogRuntime` 的 `announceMic`）。
 
     const detail = captureMode(this.caps, 'detail');
     const handlers: ToolControlHandlers = {
@@ -884,7 +886,7 @@ export class VoiceConnection {
   }
 
   private onClose(): void {
-    // 立刻吸收开麦：不等宽限、也不等 micOpenTimeoutMs。等麦的人拿到 false。
+    // 立刻吸收开麦：不等 micOpenTimeoutMs。等麦的人拿到 false。
     this.mic.beginClose();
     this.mic.absorb();
     this.clearEndSessionTimer();
@@ -911,6 +913,12 @@ export class VoiceConnection {
     this.assembler.dispose();
     this.utteranceAudio.clear();
     this.app?.close();
+    // 断连时把尚未出声的播报回灌离线队列（下一条连接戴着后再补播）。
+    // 必须在 `app.dispose()` / `dialog.dispose()` 之前取：之后队列已作废。
+    // `push` 保留 emotion 与 taskId，补播时语气和任务关联都不丢。
+    for (const item of this.dialog.drainUnsentAnnounces()) {
+      this.options.announceStore?.push(item.speech, item.emotion, item.taskId);
+    }
     this.app?.dispose();
     this.omni?.stop();
     this.stt.close();

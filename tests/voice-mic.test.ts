@@ -1,106 +1,88 @@
 /**
- * `MicController` 的宽限与等麦。时间走 `VirtualClock`，不必真等 1.5 s。
+ * `MicController` 的显式开麦与等麦。时间走 `VirtualClock`，不依赖连接就绪宽限。
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { SystemClock } from '../src/app/clock.ts';
-import type { DeviceCall } from '../src/devices/primitives.ts';
 import { VirtualClock } from '../src/pet/sim/clock.ts';
-import {
-  CAPTURE_GRACE_MS,
-  INITIAL_LISTEN_MS,
-  MicController,
-  type MicPorts,
-} from '../src/voice/mic-phase.ts';
+import { MicController, type MicPorts } from '../src/voice/mic-phase.ts';
 
 interface MicHarness {
   readonly clock: VirtualClock;
   readonly mic: MicController;
-  readonly calls: DeviceCall[];
   readonly opened: () => number;
-  setWearing(wearing: boolean | null): void;
-  setClosed(closed: boolean): void;
 }
 
-/** `sendCall` 模拟设备层：字节交出去之后才 `noteListenSent`。 */
-function harness(wearing: boolean | null = null): MicHarness {
+/** 生产端口只有三格；开麦必须由调用方显式 `noteListenSent`。 */
+function harness(): MicHarness {
   const clock = new VirtualClock();
-  const calls: DeviceCall[] = [];
   let opened = 0;
-  let worn = wearing;
-  let closed = false;
-  let mic!: MicController;
   const ports: MicPorts = {
     clock,
-    wearing: () => worn,
-    connClosed: () => closed,
-    sendCall: (call) => {
-      calls.push(call);
-      mic.noteListenSent(call);
-      return true;
-    },
+    connClosed: () => false,
     onOpened: () => { opened += 1; },
   };
-  mic = new MicController(ports);
-  return {
-    clock,
-    mic,
-    calls,
-    opened: () => opened,
-    setWearing: (next) => { worn = next; },
-    setClosed: (next) => { closed = next; },
-  };
+  const mic = new MicController(ports);
+  return { clock, mic, opened: () => opened };
 }
 
-test('CAPTURE_GRACE_MS 到期才发 listen.start', async () => {
-  const { clock, mic, calls } = harness(null);
-  mic.armCaptureWatch(false);
-  await clock.runUntil(CAPTURE_GRACE_MS - 1);
-  assert.equal(calls.length, 0, '宽限期没走完不能唤醒');
-  await clock.runUntil(CAPTURE_GRACE_MS);
-  assert.deepEqual(calls, [{ op: 'listen.start', maxMs: INITIAL_LISTEN_MS }]);
+test('显式 noteListenSent 进入 opening；首帧上行进入 open 并触发 onOpened', async () => {
+  const { clock, mic, opened } = harness();
+
+  // 没有显式 listen.start 时，连接就绪的推流不是「开麦成功」的证据。
+  mic.noteUplinkAudio();
+  assert.equal(mic.phase, 'idle', '禁止 idle → open');
+  assert.equal(opened(), 0);
+
+  mic.noteListenSent({ op: 'listen.start', maxMs: 8_000 });
   assert.equal(mic.phase, 'opening');
+
+  const waiting = mic.awaitMicOpen(60_000);
+  assert.equal(clock.pending, 1);
+  mic.noteUplinkAudio();
+
+  assert.equal(mic.phase, 'open');
+  assert.equal(await waiting, true);
+  assert.equal(opened(), 1, '首帧上行进入 open 时触发一次 onOpened');
+  assert.equal(clock.pending, 0, '首帧到达必须取消等麦超时');
 });
 
-test('宽限期内有音频帧就取消唤醒', async () => {
-  const { clock, mic, calls, opened } = harness(null);
-  mic.armCaptureWatch(false);
-  assert.equal(clock.pending, 1);
+test('open → idle：listen.stop 后尾包不再翻回 open', () => {
+  const { mic, opened } = harness();
+  mic.noteListenSent({ op: 'listen.start', maxMs: 8_000 });
   mic.noteUplinkAudio();
   assert.equal(mic.phase, 'open');
   assert.equal(opened(), 1);
-  assert.equal(clock.pending, 0, '首帧必须取消宽限定时器');
-  await clock.runUntil(CAPTURE_GRACE_MS);
-  assert.equal(calls.length, 0);
+
+  mic.noteListenSent({ op: 'listen.stop' });
+  assert.equal(mic.phase, 'idle');
+
+  mic.noteUplinkAudio();
+  assert.equal(mic.phase, 'idle', '回到 idle 后的尾包必须保持 idle');
+  assert.equal(opened(), 1, '回到 idle 后的尾包不许再触发 onOpened');
 });
 
-test('wearing === false 到期也不唤醒', async () => {
-  const { clock, mic, calls } = harness(false);
-  mic.armCaptureWatch(false);
-  await clock.runUntil(CAPTURE_GRACE_MS);
-  assert.equal(calls.length, 0);
-  assert.equal(mic.phase, 'watching');
-});
+test('beginClose() 拒绝后续 listen.start', () => {
+  const { mic } = harness();
+  mic.noteListenSent({ op: 'listen.start', maxMs: 8_000 });
+  assert.equal(mic.phase, 'opening');
 
-test('beginClose() 挡住 listen.start', async () => {
-  const { clock, mic, calls } = harness(true);
-  mic.armCaptureWatch(false);
   mic.beginClose();
   assert.equal(mic.listenStartBlocked(), true);
-  await clock.runUntil(CAPTURE_GRACE_MS);
-  assert.equal(calls.length, 0, '正在关的连接不能再开麦');
+  // closing 期间重复的 listen.start 不许把相位推进到 open，也不许重开一次。
+  mic.noteListenSent({ op: 'listen.start', maxMs: 8_000 });
+  assert.equal(mic.phase, 'opening');
 
-  const blocked = harness(true);
-  blocked.mic.beginClose();
-  blocked.mic.armCaptureWatch(false);
-  assert.equal(blocked.mic.phase, 'idle');
-  assert.equal(blocked.clock.pending, 0);
+  // 还没开麦的连接在 closing 之后收到 listen.start，连 opening 都不许进。
+  const fresh = harness();
+  fresh.mic.beginClose();
+  fresh.mic.noteListenSent({ op: 'listen.start', maxMs: 8_000 });
+  assert.equal(fresh.mic.phase, 'idle');
 });
 
 test('absorb() 立刻以 false 叫醒等麦的人', { timeout: 1_000 }, async () => {
-  const { clock, mic } = harness(null);
-  mic.noteListenSent({ op: 'listen.start', maxMs: INITIAL_LISTEN_MS });
+  const { clock, mic } = harness();
+  mic.noteListenSent({ op: 'listen.start', maxMs: 8_000 });
   assert.equal(mic.phase, 'opening');
   const pending = mic.awaitMicOpen(60_000);
   assert.equal(clock.pending, 1);
@@ -108,39 +90,4 @@ test('absorb() 立刻以 false 叫醒等麦的人', { timeout: 1_000 }, async ()
   assert.equal(mic.phase, 'closed');
   assert.equal(await pending, false);
   assert.equal(clock.pending, 0, '吸收态必须取消等麦超时');
-});
-
-test('SystemClock 下 absorb 清掉宽限定时器', () => {
-  // SystemClock.after 会 unref，getActiveResourcesInfo 看不到这只句柄。
-  // 包一层全局定时器，确认 absorb 真的 clearTimeout，而不是把回调留到 1.5 s 后。
-  const armed = new Set<unknown>();
-  const origSet = globalThis.setTimeout;
-  const origClear = globalThis.clearTimeout;
-  globalThis.setTimeout = ((fn: () => void, ms?: number) => {
-    const timer = origSet(fn, ms);
-    armed.add(timer);
-    return timer;
-  }) as typeof setTimeout;
-  globalThis.clearTimeout = ((timer?: Parameters<typeof clearTimeout>[0]) => {
-    armed.delete(timer);
-    return origClear(timer);
-  }) as typeof clearTimeout;
-  try {
-    const clock = new SystemClock();
-    const mic = new MicController({
-      clock,
-      wearing: () => null,
-      connClosed: () => false,
-      sendCall: () => true,
-      onOpened: () => {},
-    });
-    const before = armed.size;
-    mic.armCaptureWatch(false);
-    assert.equal(armed.size, before + 1);
-    mic.absorb();
-    assert.equal(armed.size, before, 'onClose 路径必须 clearTimeout，不能留下 1.5 s 句柄');
-  } finally {
-    globalThis.setTimeout = origSet;
-    globalThis.clearTimeout = origClear;
-  }
 });

@@ -3,6 +3,7 @@
  *
  * 浏览器宿主、CLI、评测服务都从这里拿同一份选项形状。
  */
+import type { Clock } from '../app/clock.ts';
 import type { AnnounceItem } from '../app/dialog.ts';
 import type { AnnounceStore } from '../announce-store.ts';
 import type { FastVoiceEngine } from '../engine-contract.ts';
@@ -289,6 +290,8 @@ export interface VoiceSessionOptions {
   readonly imageQuestion: string;
   /** 离线时的后台汇报队列（null / 不给 = 不持久化） */
   readonly announceStore?: AnnounceStore | null;
+  /** 可选时钟注入（缺省为 SystemClock；测试与模拟器可注入 VirtualClock） */
+  readonly clock?: Clock;
 
   /**
    * 宠物环：主动开口（打招呼 / 搭话 /「看你所看」）。**不给就不主动开口**。

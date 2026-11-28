@@ -50,10 +50,7 @@ export {
 } from './voice/endpoint-wire.ts';
 export type { EndpointDetector } from './voice/endpoint-wire.ts';
 
-export {
-  announceListenMs,
-  shouldWakeOnReady,
-} from './voice/mic-phase.ts';
+export { announceListenMs } from './voice/mic-phase.ts';
 export type { MicPhase } from './voice/mic-phase.ts';
 
 export { mergePowerReading } from './voice/device-io.ts';

@@ -705,15 +705,7 @@ test('onClose 以 false 立刻叫醒等麦的人，不再等开麦超时', async
   });
 });
 
-test('宽限期内已有上行音频就不再发 listen.start', async () => {
-  await withMic(v2ListenLink(), async ({ fake }) => {
-    fake.frame(UpstreamFrameType.Audio, Buffer.alloc(320, 1));
-    await delay(1_700);
-    assert.equal(countOp(fake.calls, 'listen.start'), 0);
-  });
-});
-
-test('end_session 之后的宽限期拒绝 listen.start；onClose 取消 250ms 延迟关闭', async () => {
+test('连接就绪不发 listen.start；end_session 后仍等 250ms 关闭，onClose 会取消它', async () => {
   const control = startToolControl({ port: 0, photoTimeoutMs: 1_000, handlers: null });
   const port = await listeningPort(control);
   const { agent } = fakeAgent();
@@ -726,6 +718,10 @@ test('end_session 之后的宽限期拒绝 listen.start；onClose 取消 250ms �
   service.activeSlot.current = connClosing;
   try {
     connClosing.start();
+    // 超过原 1.5 s 宽限期：连接就绪现在零自动开麦。
+    await delay(1_700);
+    assert.equal(countOp(closing.calls, 'listen.start'), 0, '连接就绪不再自动发 listen.start');
+
     const end = await fetch(`http://127.0.0.1:${port}/end_session`, { method: 'POST' });
     assert.equal(end.status, 200);
     assert.ok(closing.controls.includes('end_session'));

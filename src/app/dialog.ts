@@ -53,6 +53,12 @@ const TAIL_TTL_MS = 120_000;
 const ANNOUNCE_QUIET_MS = 800;
 
 /**
+ * 声明了 `caps.presence` 的设备刚建连、尚未报出首帧 `presence`（`isWearing() === null`）时，
+ * 首次播报前短等这么多毫秒，避免把放在盒子里的离线眼镜在 `t = 0` 抢跑开麦。
+ */
+export const PRESENCE_GRACE_MS = 500;
+
+/**
  * 交给慢车道时给用户的一句回执。
  *
  * 真机实测（2026-11-16，v2 设备）：交给 dsh 的轮次从停嘴到出声 1.8–2.9 s，中间
@@ -184,6 +190,8 @@ export interface DialogOptions {
    * 它再也不说『我看看』」）。
    */
   readonly isActiveOwner?: () => boolean;
+  /** 设备当前佩戴状态（`true` 戴着、`false` 摘下、`null` 未知）。未传时不做佩戴门控。 */
+  readonly isWearing?: () => boolean | null;
   readonly agent: AgentProvider;
   readonly tts: TtsProvider;
   readonly downlink: DownlinkSink;
@@ -289,6 +297,17 @@ export class DialogRuntime {
   private queued = 0;
 
   private readonly announceQueue: AnnounceItem[] = [];
+  /** 本会话建立时刻：首帧 `presence` 未到时的静候窗从这里起算。 */
+  private readonly createdAt: number;
+  /** 是否收到过设备明确上报的佩戴状态；`null`（未知）不算。 */
+  private presenceKnown = false;
+  /**
+   * 正在 `opening_mic` 里、**还没出声**的那一条。
+   *
+   * 它已经 `shift()` 出队，断连回灌时不在 `announceQueue` 里，只能单独记着。
+   * `speak()` 一开口就清空：已经出声的条目不回灌，避免下次连接重念。
+   */
+  private activeOpeningAnnounce: AnnounceItem | null = null;
   /**
    * 播报协程的唯一相位。队列是货，这个枚举是「现在在干什么」。
    *
@@ -296,7 +315,7 @@ export class DialogRuntime {
    * - `queued` 有货，在等正题结束或用户安静
    * - `opening_mic` 开麦窗口
    * - `speaking` 正在念
-   * - `deferred` 让过路（前台忙，或开麦时用户说了一句），等空窗重试
+   * - `deferred` 让过路（前台忙、开麦时用户说了一句，或未佩戴 / 首帧静候），等空窗重试
    */
   private announcePhase: 'empty' | 'queued' | 'opening_mic' | 'speaking' | 'deferred' = 'empty';
   /**
@@ -306,7 +325,8 @@ export class DialogRuntime {
    */
   private announceRetryNotBefore = Number.NEGATIVE_INFINITY;
   /**
-   * 播报代次。`clearAnnounce()` 与首次 `dispose()` 各递增一次，作废**所有在途尝试**。
+   * 播报代次。`clearAnnounce()`、`drainUnsentAnnounces()` 与首次 `dispose()`
+   * 各递增一次，作废**所有在途尝试**。
    *
    * 活动条目已经 `shift()` 出队、正挂在 `speakAnnounce` 里，清队时不在数组里；
    * 它迟到的失败/推迟仍要可观测，但不能拿旧的代次再 `unshift` 回队，
@@ -332,7 +352,7 @@ export class DialogRuntime {
    * 一个语气词的 partial 不该把一条汇报又推后 800 ms。
    */
   private lastUserSentenceAt = Number.NEGATIVE_INFINITY;
-  /** 因为用户还在说话而推迟的那次播报检查。同一时刻只排一个。 */
+  /** 待触发的播报检查（安静窗、失败退避、首帧静候）。同一时刻只留一个。 */
   private announceRetry: Cancel | null = null;
   /**
    * 上一轮被打断、**没念出口**的那一段（一次性）。
@@ -351,6 +371,7 @@ export class DialogRuntime {
 
   constructor(options: DialogOptions) {
     this.options = options;
+    this.createdAt = this.options.clock.now();
 
     // **一个会话只有一份 `KernelState`**：这里种好它（含「上一轮谁答的」），
     // `SessionCore` / `DialogFsm` / `TurnRunner` 拿到的是同一个实例。
@@ -542,19 +563,27 @@ export class DialogRuntime {
   }
 
   /**
-   * 用户还在说话：稍后再看一次播报队列。
+   * 用户还在说话 / 退避未到 / 首帧静候窗未到时，稍后再看一次播报队列。
    *
-   * 只排一个 —— `flushAnnounce` 会在每次入队、每轮结束时被反复调用，
-   * 每次都排一个定时器的话，用户说半分钟就能攒下几十个待触发的回调。
+   * 同一时刻只留一个定时器；重复调用会**替换**旧的那个 —— 先排的 800 ms 空窗
+   * 不能把之后更短的等待拖长，也不会因为每次入队都叫 `flushAnnounce` 就攒下
+   * 几十个待触发回调。
    */
   private scheduleAnnounceRetry(ms: number): void {
-    if (this.announceRetry !== null || this.disposed) {
+    if (this.disposed) {
       return;
     }
+    this.cancelAnnounceRetry();
     this.announceRetry = this.options.clock.after(Math.max(1, ms), () => {
       this.announceRetry = null;
       void this.flushAnnounce();
     });
+  }
+
+  /** 撤掉尚未触发的播报重试（重复调用无副作用）。 */
+  private cancelAnnounceRetry(): void {
+    this.announceRetry?.();
+    this.announceRetry = null;
   }
 
   /** 轮次队列空，且播报不在开麦/出声。排队与推迟重试不算占着协程。 */
@@ -748,6 +777,9 @@ export class DialogRuntime {
     // 不在这个数组里 —— 它由自己的播出结局结算，这里绝不按 dropped 再记一次。
     const dropped = this.announceQueue.splice(0, this.announceQueue.length);
     for (const item of dropped) this.settleAnnounceDropped(item);
+    // 活动条不在队列里，由它自己的旧代次结局结算；这里只摘引用 ——
+    // 否则紧接着的 `drainUnsentAnnounces()` 会把用户刚清掉的条目又回灌到离线队列。
+    this.activeOpeningAnnounce = null;
     this.announceRetryNotBefore = Number.NEGATIVE_INFINITY;
     this.runner.cancelCanned();
     this.options.cancelAnnounce?.();
@@ -757,6 +789,86 @@ export class DialogRuntime {
     if (!this.announceBusy()) {
       this.announcePhase = 'empty';
     }
+  }
+
+  /**
+   * 设备上报佩戴状态（`null` = 未知）。
+   *
+   * - `false`：立刻撤掉播报重试并进入暂缓 —— 摘下后不许每 800 ms 空转定时器；
+   * - `true`：撤掉静候/退避定时器并立刻补播（仍受对话相位与安静窗约束）；
+   * - `null`：仍是未知，不松开静候窗，也不动已有定时器。
+   */
+  onPresenceChanged(wearing: boolean | null): void {
+    if (this.disposed) {
+      return;
+    }
+    if (wearing !== null) {
+      this.presenceKnown = true;
+    }
+    if (wearing === false) {
+      this.cancelAnnounceRetry();
+      if (!this.announceBusy() && this.announceQueue.length > 0) {
+        this.announcePhase = 'deferred';
+      }
+      return;
+    }
+    if (wearing === true) {
+      this.cancelAnnounceRetry();
+      void this.flushAnnounce();
+    }
+  }
+
+  /**
+   * 取出**尚未出声**的排队 / 开麦中播报条目，供断连回灌 `announceStore`。
+   *
+   * 与 `clearAnnounce()` 的关键区别：断连不是用户放弃，所以只作废在途尝试、
+   * **不递增** `announceClearGeneration`，不会触发 `onAnnounceDropped`。
+   * 返回顺序是「开麦中的活动条 → 排队条」，并跳过 `shouldSkipAnnounce` 命中项。
+   */
+  drainUnsentAnnounces(): AnnounceItem[] {
+    this.announceGeneration += 1;
+    this.cancelAnnounceRetry();
+    const unsent: AnnounceItem[] = [];
+    if (this.activeOpeningAnnounce !== null) {
+      unsent.push(this.activeOpeningAnnounce);
+      this.activeOpeningAnnounce = null;
+    }
+    unsent.push(...this.announceQueue.splice(0, this.announceQueue.length));
+    const drained = unsent.filter(
+      (item) => this.options.shouldSkipAnnounce?.(item) !== true,
+    );
+    if (!this.announceBusy()) {
+      this.announcePhase = 'empty';
+    }
+    return drained;
+  }
+
+  /**
+   * 佩戴门控结论：
+   *
+   * - `allow`：设备不声明 `presence` / 宿主没接 `isWearing`，或明确戴着，
+   *   或首帧静候窗已过仍未知（按未知放行，不永久卡死）；
+   * - `not_wearing`：明确摘下，暂缓一切播报；
+   * - `grace`：刚建连、首帧 `presence` 还没到，先短等 `PRESENCE_GRACE_MS`。
+   */
+  private wearGateState(): 'allow' | 'not_wearing' | 'grace' {
+    if (!this.options.caps.presence || this.options.isWearing === undefined) {
+      return 'allow';
+    }
+    const wearing = this.options.isWearing();
+    if (wearing === false) {
+      return 'not_wearing';
+    }
+    if (wearing === true) {
+      return 'allow';
+    }
+    if (
+      !this.presenceKnown
+      && (this.options.clock.now() - this.createdAt) < PRESENCE_GRACE_MS
+    ) {
+      return 'grace';
+    }
+    return 'allow';
   }
 
   /**
@@ -812,6 +924,27 @@ export class DialogRuntime {
     }
     if (this.announceQueue.length === 0) {
       this.announcePhase = 'empty';
+      return;
+    }
+    // 佩戴门控要在通知宠物 / 开麦之前：否则会先 `onAnnounce(true, false)`
+    // 让宠物让位、甚至对盒子里的眼镜 `listen.start`，然后才发现不该说。
+    const wearGate = this.wearGateState();
+    if (wearGate !== 'allow') {
+      if (wearGate === 'not_wearing') {
+        // 明确摘下：不消费队列、不排重试，等 `onPresenceChanged(true)` 再补播。
+        this.cancelAnnounceRetry();
+        this.announcePhase = 'deferred';
+        return;
+      }
+      // 首帧 `presence` 未到：短等静候窗到期（生产与测试都只走注入的 clock）。
+      // 先撤旧定时器再排，避免之前的 800 ms 空窗把这段等待拖长。
+      const remaining = Math.max(
+        1,
+        PRESENCE_GRACE_MS - (this.options.clock.now() - this.createdAt),
+      );
+      this.announcePhase = 'deferred';
+      this.cancelAnnounceRetry();
+      this.scheduleAnnounceRetry(remaining);
       return;
     }
     if (this.core.phase !== 'listening') {
@@ -873,6 +1006,12 @@ export class DialogRuntime {
         if (this.options.shouldSkipAnnounce?.(item) === true) {
           continue;
         }
+        // 开麦/出声期间被摘下：这条还没出声，排回队首，等戴回再续播。
+        if (this.wearGateState() === 'not_wearing') {
+          this.announceQueue.unshift(item);
+          yielded = true;
+          break;
+        }
         /** 这条尝试出生时的播报代次；clear/dispose 之后它就不许再回队。 */
         const attemptGeneration = this.announceGeneration;
         /** 仅跟踪用户主动 `clearAnnounce()`；`dispose()` 不递增它。 */
@@ -884,6 +1023,8 @@ export class DialogRuntime {
         const attempt: { failure: Error | null } = { failure: null };
         const allowTts = this.options.allowTtsFallback !== false;
         const speak = async (text: string): Promise<void> => {
+          // 一开口就不再是「尚未出声」：断连回灌不能把已经念过的条目再送一遍。
+          this.activeOpeningAnnounce = null;
           this.announcePhase = 'speaking';
           if (this.options.speakAnnounce !== undefined && (!allowTts || item.verbatim !== true)) {
             let outcome: 'spoken' | 'defer' | 'fallback';
@@ -930,23 +1071,34 @@ export class DialogRuntime {
           await speak(item.speech);
         } else {
           this.announcePhase = 'opening_mic';
-          // 设备能开麦就先开：播报一开口就能被插话（ADR-0001 §6）。超时照播。
-          const result = await speakAnnouncement(item.speech, {
-            listenStart: mic.listenStart,
-            micOpenTimeoutMs: mic.micOpenTimeoutMs,
-            listenMs: mic.listenMs,
-            call: mic.call,
-            awaitMicOpen: mic.awaitMicOpen,
-            // 开麦窗口里用户说了一整句就不念了。只看 `sentence`/`utterance`：
-            // 一个语气词的 partial 不值得把汇报再推后一轮；同时重检未 dispose 且仍在 listening。
-            // 代次也在这里核对：开麦最长 1.5 s，期间用户可能已经 clear 了整队。
-            shouldSpeak: () => !this.disposed
-              && attemptGeneration === this.announceGeneration
-              && this.core.fsm.state === 'listening'
-              && this.lastUserSentenceAt <= mark,
-            speak,
-          });
-          spoke = result.spoke;
+          // 先认领活动条：它已经出队，断连回灌只能从这里取到。
+          this.activeOpeningAnnounce = item;
+          try {
+            // 设备能开麦就先开：播报一开口就能被插话（ADR-0001 §6）。超时照播。
+            const result = await speakAnnouncement(item.speech, {
+              listenStart: mic.listenStart,
+              micOpenTimeoutMs: mic.micOpenTimeoutMs,
+              listenMs: mic.listenMs,
+              call: mic.call,
+              awaitMicOpen: mic.awaitMicOpen,
+              // 开麦窗口里用户说了一整句就不念了。只看 `sentence`/`utterance`：
+              // 一个语气词的 partial 不值得把汇报再推后一轮；同时重检未 dispose 且仍在 listening。
+              // 代次也在这里核对：开麦最长 1.5 s，期间用户可能已经 clear 了整队。
+              // 佩戴同理：开麦窗口里摘下，也不许再开口（条目会走下面的 `!spoke` 排回队首）。
+              shouldSpeak: () => !this.disposed
+                && attemptGeneration === this.announceGeneration
+                && this.wearGateState() !== 'not_wearing'
+                && this.core.fsm.state === 'listening'
+                && this.lastUserSentenceAt <= mark,
+              speak,
+            });
+            spoke = result.spoke;
+          } finally {
+            // `speak()` 一开口就清过一次；没走到 `speak`（让路 / 超时 / 抛错）时在这里兜底。
+            if (this.activeOpeningAnnounce === item) {
+              this.activeOpeningAnnounce = null;
+            }
+          }
         }
         // clearAnnounce() / dispose() 在活动条挂起期间发生过：这条尝试属于旧代次。
         // 失败已经由 `speak` 的 catch 报过一次，这里只结束它 —— 不排回队首、不设
@@ -1027,17 +1179,26 @@ export class DialogRuntime {
     const foreground = this.core.phase === 'thinking'
       || this.core.phase === 'speaking'
       || this.core.phase === 'awaiting_shot';
+    const notWearing = pending && this.wearGateState() === 'not_wearing';
     if (!pending) {
       this.announcePhase = 'empty';
-    } else if (yielded || foreground) {
+    } else if (notWearing || yielded || foreground) {
       this.announcePhase = 'deferred';
     } else {
       this.announcePhase = 'queued';
     }
     // 队列里还有货（播报期间又来了新的，或被让路推迟了）得自己再排一次检查，
     // 否则那一条会一直躺着等下一轮。`onTurnFinished` 也会再叫一次。
-    if (pending) {
-      this.scheduleAnnounceRetry(ANNOUNCE_QUIET_MS);
+    //
+    // 但摘下时**不能**排 800 ms 重试：那是空转，且会让 `clock.pending`
+    // 一直非零；戴回时由 `onPresenceChanged(true)` 立刻补播。
+    // `dispose()` 之后同样不再排任何定时器，只把相位收干净。
+    if (!this.disposed && pending) {
+      if (notWearing) {
+        this.cancelAnnounceRetry();
+      } else {
+        this.scheduleAnnounceRetry(ANNOUNCE_QUIET_MS);
+      }
     }
     // `spoken: true`：播报出声算「最近出过声」，由 minGap 推迟下一次搭话（ADR-0001 §6）
     this.options.env.onAnnounce?.(pending, spokeAny);
@@ -1055,12 +1216,12 @@ export class DialogRuntime {
     // 端口属于「这条会话的内核」，随实例一起被丢弃，不需要显式解绑。
     this.unsubscribeState();
     this.announceQueue.length = 0;
+    this.activeOpeningAnnounce = null;
     this.announceRetryNotBefore = Number.NEGATIVE_INFINITY;
     if (!this.announceBusy()) {
       this.announcePhase = 'empty';
     }
-    this.announceRetry?.();
-    this.announceRetry = null;
+    this.cancelAnnounceRetry();
     this.runner.cancelCanned({ stopAudio: false });
     this.photos.dispose();
     // 回执钩子是**进程级 agent 上的一个槽**：只有「我还是当前那条连接」时才摘。

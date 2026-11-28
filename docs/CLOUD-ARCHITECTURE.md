@@ -452,13 +452,14 @@ request({id, intent, needsUser}) ── capture ──▶ WAIT ◀── deliver
 等快门期间相机顺手回的低清图不属于任何请求（收件箱吃掉）；取消 `detail` 后迟到的那一帧
 归已作废的 id（同样吃掉，不回落成识图轮），这个残留会一直留到那一帧到达或设备报 `hq_failed`。
 
-### 4.4 开麦相位（`MicPhase`，`voice-session.ts`）
+### 4.4 开麦相位（`MicPhase`，`src/voice/mic-phase.ts`）
 
-一条连接的开麦相位是 `idle` → `watching`（宽限期内看设备是不是已经在采集）或
-`opening`（`listen.start` 已经发出，等首帧）→ `open`（看到有效上行）→ `closed`。
-只许 `VoiceConnection.enterMic` 迁移；`closed` 是吸收态。`listen.start` 只有字节
-真的交出去才进 `opening`，发送失败不会把相位留在「正在开」。`listen.stop` 成功且
-还在等首帧时，从 `opening` 回到 `idle`。
+一条连接的开麦相位是 `idle` → `opening`（显式 `listen.start` 已发出，等首帧）→ `open`（看到有效上行）
+→ `idle` / `closed`。连接就绪**不再自动开麦**，也没有「先观察 1.5 s」的宽限期；`listen.start`
+只由播报 / 宠物显式发起。只许 `MicController.enterMic` 迁移；`closed` 是吸收态。`listen.start`
+只有字节真的交出去才进 `opening`，发送失败不会把相位留在「正在开」。`listen.stop` 成功时从
+`opening` / `open` 回到 `idle`；回到 `idle` 后的尾包不改相位。未佩戴时后台播报暂缓
+（`deferred`）不自动开麦，戴回后补播；断连时未出声的播报回灌 `announceStore`，下次戴着可补。
 
 ---
 

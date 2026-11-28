@@ -13,7 +13,7 @@
 | 上行 | 3 | `Wake` | 唤醒事件 |
 | 上行 | 4 | `Ping` | — |
 | 上行 | 5 | `Status` | UTF-8 JSON，见下 |
-| 上行 | 6 | `Hello` | UTF-8 JSON `{proto, deviceId, token, capabilities?, resumed?}` |
+| 上行 | 6 | `Hello` | UTF-8 JSON `{proto, deviceId, token, capabilities?, resumed?}`（`resumed` 仅为向后兼容解析，不再影响开麦） |
 | 上行 | 7 | `Event` | v2：UTF-8 JSON `DeviceEvent` |
 | 上行 | 8 | `CaptureImage` | v2：`[idLen:u8][id:UTF-8][JPEG]` |
 | 下行 | 1 | `Audio` | PCM16 单声道小端 |
@@ -111,22 +111,20 @@ v1 手机不会说 `say`，由垫片按 `reason` 代说（见 [`src/devices/xiao
 能力位 `listenStart: false` 的设备（雷鸟能装自己的 APK，麦克风随开随用）不会收到这条命令，
 服务端直接开口。
 
-### `Hello.resumed`：别把重连当成「用户想说话」
+### `Hello.resumed`：向后兼容，不再影响开麦
 
-连接就绪时服务端会主动发一次 `listen.start`，把因为设备侧会话自毁而停掉的采集拉回来
-（见上，这修的是「未响应」）。但手机端的 supervisor 在网络抖动、云端重启、心跳超时时
-会**自己重连** —— 那种重连不该开麦，否则每次抖一下眼镜都会被唤醒（亮灯、耗电、提示音）。
-
-所以设备在 `Hello` 里带 `resumed: true` 表示「这条是自动重连，不是用户主动开的通道」，
-服务端看到就跳过那次 `listen.start`。
+连接就绪后服务端**不再自动发** `listen.start`；开麦只由播报 / 宠物显式发起（见上）。
+所以 `resumed` 已经不影响任何开麦行为。服务端仍按原语义解析这个字段（合法布尔值才采信），
+老 App 带着它不会出错；新 App 也不必再为「自动重连」单独计数。
 
 | 情况 | `resumed` | 服务端 |
 |---|---|---|
-| 用户点开通道 / App 启动后第一次连 | 不带（或 `false`） | 发 `listen.start` |
-| supervisor 自动重连（第 2 次及以后） | `true` | 不发，日志记「自动重连 → 不主动唤醒设备」 |
-| 老 App（不认识这个字段） | 不带 | 发 —— 保持老行为，免得变成「点开了却没声音」 |
+| 用户点开通道 / App 启动后第一次连 | 不带（或 `false`） | 照常解析，不开麦 |
+| supervisor 自动重连 | `true` | 照常解析，不开麦 |
+| 老 App（不认识这个字段） | 不带 | 按 `false` 解析，不影响握手 |
 
-用户**手动关掉再打开**是新的连接实例，计数从 0 开始，所以仍然会开麦。
+设备上报 `presence: false`（未佩戴）时，后台播报不自动开麦也不出声，条目留在队列里；
+收到 `presence: true`（戴回）后补播。
 
 ## v2（向下兼容）
 

@@ -46,9 +46,7 @@ function reading(link: DeviceLink, caps: DeviceCapabilities = link.capabilities)
   } as Connection;
   const mic = new MicController({
     clock: new VirtualClock(),
-    wearing: () => null,
     connClosed: () => false,
-    sendCall: () => true,
     onOpened: () => {},
   });
   const ports: DeviceReadingPorts = {

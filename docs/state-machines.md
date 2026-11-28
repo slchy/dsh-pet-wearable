@@ -69,7 +69,6 @@
 | 票据 `{no, gen, baseCommitSeq?}` | 内核 `dialog.ticket` | 上一轮迟到回调；插话作废排队轮 |
 | `commitSeq` | 内核 `input` | 开轮前旧段（`isPreTurnCommit`） |
 | `evalEpoch` + `seq` | `UtteranceAssembler` | 挂起的 `evaluate` / `rearmFromSpeakingMore` |
-| `micEpoch` | `VoiceConnection` | 开麦宽限与等麦超时 |
 | `wsGen` | `QwenRealtimeAsr` / `AliyunAsr` / `OmniTts` | 旧 socket 的 open / message / close |
 | `startGen` | 浏览器 `VoiceClient` | `start()` 里还停在 `await` 的那一次 |
 | `sessionEpoch` | `BackgroundTaskBus` | 重连后的同号后台任务 |
@@ -666,6 +665,18 @@ Pure Live（`VOICE_PIPELINE=live`）过了这四道闸之后不直接合成：�
 只是在等空窗，不占协程。开麦窗口的 `shouldSpeak` 除了 `disposed`、相位仍是 `listening`、
 `lastUserSentenceAt <= mark`，还要核对本次尝试的 `announceGeneration` —— 开麦最长 1.5 s，
 期间用户可能已经清空了整队。
+
+**佩戴门控**（只对 `caps.presence === true` 的设备；未传 `isWearing` 或 `caps.presence === false`
+时不设门控）：`isWearing()` 返回 `false` 时，`enqueueAnnounce()` / `flushAnnounce()` 不开麦、
+不调 `speakAnnounce` / `speakCanned`，队列原样保留，`announcePhase` 收成 `deferred`，也不排
+800 ms 重试定时器（摘下时零空转）。建连首帧还没报出佩戴（`isWearing() === null`）时，首次播报
+先等 `PRESENCE_GRACE_MS`（500 ms）防抢跑：`t = 0` 不出声；期间报来 `presence: true` 立刻取消
+静候窗开播，报来 `false` 转入暂缓，满 500 ms 仍未报则按未知放行。`VoiceConnection` 收到 v2
+`presence` 事件时**无条件**调 `dialog.onPresenceChanged(wearing)`（宠物关闭也生效），
+`onPresenceChanged(true)` 取消暂缓并立刻补播队首。`onClose()` 在 `dispose()` 之前调
+`drainUnsentAnnounces()`，把尚未出声的排队条目与 `opening_mic` 活动条（跳过 `shouldSkipAnnounce`）
+逐条回灌 `announceStore.push(speech, emotion, taskId)`，不触发 `onAnnounceDropped`；下次建连
+戴着后可补播。
 
 **清空与失败是两个不同结局**：
 
@@ -1480,40 +1491,42 @@ stateDiagram-v2
 
 ## 8 VoiceConnection —— 开麦 `MicPhase`
 
-**持有**：`VoiceConnection`（`src/voice-session.ts`）。唯一写入点是 `enterMic`。
-非法迁移打日志并保持原状。每次真正迁出一格，`micEpoch++`。宽限定时器和等麦超时抓住登记时的代次。
+**持有**：`VoiceConnection` 的 `MicController`（`src/voice/mic-phase.ts`）。唯一写入点是
+`enterMic`；非法迁移打日志并保持原状。连接就绪**不再自动开麦**，没有 1.5 s 宽限观察窗，
+也不再有宽限定时器。
 
 | 状态 | 含义 |
 |---|---|
-| `idle` | 还没开始等设备推流 |
-| `watching` | `armCaptureWatch` 已武装，宽限期内看设备是不是已经在采集 |
-| `opening` | `listen.start` **已经发出去**，在等首帧 |
-| `open` | 看到了非空上行音频 |
-| `closed` | 吸收态。`onClose` 进入，等麦的人一律 `false` |
+| `idle` | 没在等设备开麦（连接就绪、或 `listen.stop` 已收回） |
+| `opening` | 显式 `listen.start` **已经发出去**，在等第一帧非空上行 |
+| `open` | 看到了非空上行音频，麦确实在采集 |
+| `closed` | 吸收态。`onClose` / `absorb()` 进入，等麦的人一律 `false` |
 
-`canEnterMic`：任意状态都可以进 `closed`；`closed` 不能再出去。
-`idle → watching | opening`，`watching → opening | open`，`opening → open | idle`，
-`open → opening`。宽限到期但不该唤醒时留在 `watching`，不另开一条回 `idle` 的边。
+`canEnterMic`：`idle → opening`，`opening → open | idle`，`open → opening | idle`，
+任意状态 → `closed`；`closed` 不能再出去。**没有 `idle → open`**：连接就绪后设备自己推流
+不算「开麦成功」，那些帧不推进相位，也不触发 `onOpened()`。
 
-`sendListenStart` 只负责调用 `sendCall`。`listen.start` 的字节真交出去之后，
-`noteListenSent` 才 `enterMic('opening')`。发送失败留在原相位。
-`listen.stop` 成功且当时是 `opening` 才回到 `idle`，并放开等麦的人。
-`closing`（`linkClosing`）或连接已关时，`listenStartBlocked` 拒绝再发 `listen.start`。
+`listen.start` 只由播报 / 宠物显式发起。设备层把字节真交出去之后才调
+`noteListenSent({ op: 'listen.start' })` 进入 `opening`；发送失败留在原相位。
+`noteUplinkAudio()` 只在 `opening` 时进入 `open`、叫醒 `awaitMicOpen` 并触发 `onOpened()`。
+`listen.stop` 成功且当时是 `opening` / `open` 时回到 `idle`，并放开等麦的人；回到 `idle`
+后的尾包不得把相位翻回 `open`。
+
+`closing`（`linkClosing`）或连接已关时，`listenStartBlocked` 拒绝再发 `listen.start`，
+`noteListenSent` 也不再推进相位。`beginClose()` 只挡后续开麦；`absorb()` 进入 `closed`，
+清掉等麦超时并立刻以 `false` 结算全部等待者。
 
 ```mermaid
 stateDiagram-v2
     [*] --> idle
-    idle --> watching : armCaptureWatch
-    idle --> opening : listen.start 已发出
-    watching --> open : 首帧非空上行
-    watching --> opening : 宽限到期且应当唤醒，listen.start 已发出
+    idle --> opening : 显式 listen.start 已发出
     opening --> open : 首帧非空上行
     opening --> idle : listen.stop 已发出
-    open --> opening : 再次 listen.start 已发出
-    idle --> closed : onClose
-    watching --> closed : onClose
-    opening --> closed : onClose
-    open --> closed : onClose
+    open --> idle : listen.stop 已发出
+    open --> opening : 再次显式 listen.start 已发出
+    idle --> closed : onClose / absorb
+    opening --> closed : onClose / absorb
+    open --> closed : onClose / absorb
 ```
 
 ## 9 ASR / TTS —— `wsGen`

@@ -1,9 +1,7 @@
 /**
  * `MicController` 等麦 waiter 的清理契约。
  *
- * 现行 `awaitMicOpen` 超时只 `finish(false)`，已结算的 waiter 仍留在
- * `micWaiters` 里，要等下一次 `listen.stop` / `absorb` / 新相位才被顺带摘掉。
- * 本文件把要求钉在行为上（第一组用例因此在当前实现上是 RED）：
+ * 本文件把要求钉在行为上：
  *
  * - 超时当刻就从 `micWaiters` 移除自己的 waiter，而不是只把 Promise resolve；
  * - `finish(false)` 只发生一次；
@@ -13,40 +11,26 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import type { DeviceCall } from '../src/devices/primitives.ts';
 import { VirtualClock } from '../src/pet/sim/clock.ts';
-import {
-  INITIAL_LISTEN_MS,
-  MicController,
-  type MicPorts,
-} from '../src/voice/mic-phase.ts';
+import { MicController, type MicPorts } from '../src/voice/mic-phase.ts';
 
 interface MicHarness {
   readonly clock: VirtualClock;
   readonly mic: MicController;
-  readonly calls: DeviceCall[];
   readonly opened: () => number;
 }
 
-/** 与生产一致的端口；`sendCall` 真的交出去之后才 `noteListenSent`。 */
+/** 与生产一致的端口；开麦由调用方显式 `noteListenSent` 记录。 */
 function harness(): MicHarness {
   const clock = new VirtualClock();
-  const calls: DeviceCall[] = [];
   let opened = 0;
-  let mic!: MicController;
   const ports: MicPorts = {
     clock,
-    wearing: () => null,
     connClosed: () => false,
-    sendCall: (call) => {
-      calls.push(call);
-      mic.noteListenSent(call);
-      return true;
-    },
     onOpened: () => { opened += 1; },
   };
-  mic = new MicController(ports);
-  return { clock, mic, calls, opened: () => opened };
+  const mic = new MicController(ports);
+  return { clock, mic, opened: () => opened };
 }
 
 type Waiter = (opened: boolean) => void;
@@ -68,7 +52,7 @@ function flush(): Promise<void> {
 }
 
 function startListening(mic: MicController): void {
-  mic.noteListenSent({ op: 'listen.start', maxMs: INITIAL_LISTEN_MS });
+  mic.noteListenSent({ op: 'listen.start', maxMs: 8_000 });
   assert.equal(mic.phase, 'opening');
 }
 
