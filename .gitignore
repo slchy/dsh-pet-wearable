@@ -50,3 +50,7 @@ docs/OPS-RECORD.md
 
 # 本地辅助工具的工作目录（不属于本项目）
 .workbuddy/
+
+# caslatch 多 Agent 治理目录与动态状态（仅本地使用，不入库）
+.dsh/
+agents/
