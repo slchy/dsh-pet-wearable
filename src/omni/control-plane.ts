@@ -27,11 +27,11 @@ const MAX_PENDING_INJECTS = 4;
 /** 忙时积压的工具回执上限。再多说明闭环没人收，丢掉最早的 */
 const MAX_PENDING_TOOL_OUTPUTS = 8;
 /** 忙时积压的 `conversation.item.delete` 上限（去重后）。再多丢掉最早的 */
-const MAX_PENDING_DELETES = 32;
+export const MAX_PENDING_DELETES = 64;
 /** 文本提示发声队列上限（防异常堆积，超出丢最早一条并唤醒其读端） */
 const MAX_SPEECH_QUEUE = 8;
 /** 「没人认领的回复」最多记几份再一次性清。多了说明上游一直没出整句 */
-const MAX_ORPHANS = 8;
+export const MAX_ORPHANS = 16;
 
 export interface ControlGate {
   readonly state: OmniShadowState;
@@ -52,6 +52,11 @@ export interface ControlPlaneDeps {
   readonly sessionUpdate: (dynamicContext: string) => Record<string, unknown>;
   readonly gate: () => ControlGate;
   readonly onAbortQueued: (entry: QueuedSpeech) => void;
+  readonly onHistoryOverflow?: (info: {
+    readonly kind: 'delete' | 'orphan';
+    readonly droppedId?: string;
+    readonly droppedCount: number;
+  }) => void;
 }
 
 export class ControlPlane {
@@ -64,7 +69,13 @@ export class ControlPlane {
   dynamicContext = '';
   sentDynamicContext = '';
   dynamicContextDirty = false;
+  droppedDeletes = 0;
+  droppedOrphans = 0;
   private readonly deps: ControlPlaneDeps;
+
+  get historyTainted(): boolean {
+    return this.droppedDeletes > 0 || this.droppedOrphans > 0;
+  }
 
   constructor(deps: ControlPlaneDeps) {
     this.deps = deps;
@@ -271,7 +282,19 @@ export class ControlPlane {
       }
       this.pendingDeletes.push(id);
       if (this.pendingDeletes.length > MAX_PENDING_DELETES) {
-        this.pendingDeletes.shift();
+        const droppedId = this.pendingDeletes.shift();
+        if (droppedId !== undefined) {
+          this.droppedDeletes += 1;
+          this.deps.log(
+            `[omni] 待删队列超限（上限 ${MAX_PENDING_DELETES}），`
+            + `丢弃最早删除项 ${droppedId}（累计 ${this.droppedDeletes}）`,
+          );
+          this.deps.onHistoryOverflow?.({
+            kind: 'delete',
+            droppedId,
+            droppedCount: this.droppedDeletes,
+          });
+        }
       }
     }
     if (gate.state === 'ready' && !gate.hasResp) {
@@ -282,7 +305,15 @@ export class ControlPlane {
   rememberOrphan(one: OrphanRecord): void {
     this.orphans.push(one);
     if (this.orphans.length > MAX_ORPHANS) {
-      this.orphans.shift();
+      const dropped = this.orphans.shift();
+      if (dropped !== undefined) {
+        this.droppedOrphans += 1;
+        this.deps.log(
+          `[omni] 孤儿队列超限（上限 ${MAX_ORPHANS}），`
+          + `丢弃最早记录（累计 ${this.droppedOrphans}）`,
+        );
+        this.deps.onHistoryOverflow?.({ kind: 'orphan', droppedCount: this.droppedOrphans });
+      }
     }
   }
 

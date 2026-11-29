@@ -14,9 +14,9 @@ import { createServer as createTlsServer } from 'node:tls';
 import { checkBindSafety } from './bind-policy.ts';
 import {
   DownstreamFrameType,
+  FRAME_HEADER_BYTES,
   FRAME_MAX_BYTES,
   FrameDecoder,
-  FrameWriter,
   UNAUTH_FRAME_MAX_BYTES,
   UpstreamFrameType,
 } from './frame.ts';
@@ -83,9 +83,13 @@ export interface ConnectionHandlers {
 }
 
 /** 业务层往设备发东西只需要这两个动作；`Connection` 天然满足它。 */
+/** 单连接下行音频待写积压默认上限（512 KiB）。 */
+export const DEFAULT_MAX_AUDIO_BACKLOG_BYTES = 512 * 1024;
+
 export interface DownlinkSink {
   sendAudio(pcm: Buffer): void;
   sendControl(text: string): void;
+  clearAudioQueue?(): void;
 }
 
 /** 一条已建立的连接。业务层只碰这个接口，不碰 socket。 */
@@ -94,13 +98,20 @@ export class Connection {
 
   private authDeviceId?: string;
   private readonly socket: Socket;
-  private readonly frames: FrameWriter;
   private readonly decoder: FrameDecoder;
   private readonly log: (line: string) => void;
   private readonly authenticate?: (hello: HelloInfo) => boolean;
   private readonly idleTimeoutMs: number;
   private readonly authTimeoutMs?: number;
   private readonly onAuthenticated?: () => boolean | void;
+  private readonly maxAudioBacklogBytes: number;
+  private readonly audioQueue: Buffer[] = [];
+  private audioQueueBytes = 0;
+  private audioDraining = false;
+  private _droppedAudioFrames = 0;
+  private droppedAudioWarned = false;
+  private drainPollTimer: NodeJS.Timeout | null = null;
+  private readonly onSocketDrain = (): void => { this.flushAudioQueue(); };
 
   private handlers: ConnectionHandlers | null = null;
   private readonly onClosed?: () => void;
@@ -128,6 +139,7 @@ export class Connection {
     onClosed?: () => void,
     authTimeoutMs?: number,
     onAuthenticated?: () => boolean | void,
+    maxAudioBacklogBytes?: number,
   ) {
     this.socket = socket;
     this.log = log;
@@ -135,9 +147,12 @@ export class Connection {
     this.idleTimeoutMs = idleTimeoutMs;
     this.authTimeoutMs = authenticate === undefined ? undefined : authTimeoutMs;
     this.onAuthenticated = onAuthenticated;
+    this.maxAudioBacklogBytes =
+      maxAudioBacklogBytes !== undefined && Number.isFinite(maxAudioBacklogBytes)
+        ? Math.max(1, Math.floor(maxAudioBacklogBytes))
+        : DEFAULT_MAX_AUDIO_BACKLOG_BYTES;
     this.onClosed = onClosed;
     this.remote = `${socket.remoteAddress}:${socket.remotePort}`;
-    this.frames = new FrameWriter(socket);
     this.decoder = new FrameDecoder(
       (message) => {
         log(`  ✗ ${message}`);
@@ -189,31 +204,79 @@ export class Connection {
     return this.closed;
   }
 
+  get droppedAudioFrames(): number {
+    return this._droppedAudioFrames;
+  }
+
+  get queuedAudioBytes(): number {
+    return this.audioQueueBytes;
+  }
+
+  clearAudioQueue(): void {
+    this.audioQueue.length = 0;
+    this.audioQueueBytes = 0;
+  }
+
   /** 下行音频（PCM16）。 */
   sendAudio(pcm: Buffer): void {
-    if (!this.closed && !this.closing) {
-      this.frames.write(DownstreamFrameType.Audio, pcm);
+    if (pcm.length === 0 || this.closed || this.closing || this.socket.destroyed) {
+      return;
     }
+    if (
+      !this.audioDraining
+      && this.audioQueue.length === 0
+      && this.socket.writableLength < this.maxAudioBacklogBytes
+    ) {
+      const ok = this.writeFrameAtomic(DownstreamFrameType.Audio, pcm);
+      if (!ok) {
+        this.armDrain();
+      }
+      return;
+    }
+    if (this.socket.writableLength + this.audioQueueBytes + pcm.length > this.maxAudioBacklogBytes) {
+      this._droppedAudioFrames += 1;
+      if (!this.droppedAudioWarned || this._droppedAudioFrames % 100 === 0) {
+        this.droppedAudioWarned = true;
+        this.log(`  下行    音频积压超限（已丢弃 ${this._droppedAudioFrames} 帧）`);
+      }
+      return;
+    }
+    this.audioQueue.push(pcm);
+    this.audioQueueBytes += pcm.length;
+    this.armDrain();
   }
 
   /** 下行控制串：`take_photo` / `stop` / `end_session` / `auth_*`。 */
   sendControl(text: string): void {
-    if (!this.closed && !this.closing) {
-      this.frames.writeText(DownstreamFrameType.Control, text);
+    if (this.closed || this.closing) {
+      return;
     }
+    if (text === 'stop' || text === 'end_session') {
+      this.clearAudioQueue();
+    }
+    this.writeFrameAtomic(DownstreamFrameType.Control, Buffer.from(text, 'utf8'));
   }
 
   /** v2：下行一个原语操作（UTF-8 JSON）。只该在发过 `Welcome` 之后用。 */
   sendCall(json: string): void {
-    if (!this.closed && !this.closing) {
-      this.frames.writeText(DownstreamFrameType.Call, json);
+    if (this.closed || this.closing) {
+      return;
     }
+    try {
+      const parsed = JSON.parse(json) as { readonly op?: unknown } | null;
+      if (parsed?.op === 'audio.stop') {
+        this.clearAudioQueue();
+      }
+    } catch {
+      // 非 JSON 的调用帧照常下发，是否合法由设备侧判断。
+    }
+    this.writeFrameAtomic(DownstreamFrameType.Call, Buffer.from(json, 'utf8'));
   }
 
   /** v2：接受 v2 的回执。 */
   sendWelcome(json: string): void {
     if (!this.closed && !this.closing) {
-      this.frames.writeText(DownstreamFrameType.Welcome, json);
+      this.writeFrameAtomic(DownstreamFrameType.Welcome, Buffer.from(json, 'utf8'));
     }
   }
 
@@ -224,6 +287,8 @@ export class Connection {
   }
 
   end(): void {
+    this.clearAudioQueue();
+    this.clearDrainWait();
     // 半关之后再 end 一次只会再挂一只 5 秒强拆，对端真正关掉时谁也清不掉。
     if (this.closing || this.closed) {
       return;
@@ -293,7 +358,7 @@ export class Connection {
     if (type === UpstreamFrameType.Ping) {
       // 已鉴权：心跳照常回，它确实不携带信息
       if (!this.closed) {
-        this.frames.write(DownstreamFrameType.Pong, Buffer.alloc(0));
+        this.writeFrameAtomic(DownstreamFrameType.Pong, Buffer.alloc(0));
       }
       return;
     }
@@ -366,7 +431,70 @@ export class Connection {
     }
   }
 
+  private clearDrainWait(): void {
+    this.socket.removeListener('drain', this.onSocketDrain);
+    this.audioDraining = false;
+    if (this.drainPollTimer !== null) {
+      clearTimeout(this.drainPollTimer);
+      this.drainPollTimer = null;
+    }
+  }
+
+  private armDrain(): void {
+    if (!this.audioDraining) {
+      this.audioDraining = true;
+      this.socket.once('drain', this.onSocketDrain);
+    }
+    // 当 maxAudioBacklogBytes 低于 socket highWaterMark 时，write() 可能返回 true（Node 不欠 drain 事件）。
+    // 挂一只 unref 兜底短定时器，防止剩余音频永久搁浅；真正收到 drain 或清空时立即撤掉。
+    const needDrain = (this.socket as unknown as { readonly writableNeedDrain?: boolean }).writableNeedDrain;
+    if (needDrain !== true && this.drainPollTimer === null) {
+      this.drainPollTimer = setTimeout(() => {
+        this.drainPollTimer = null;
+        if (this.audioQueue.length > 0 && !this.closed && !this.closing && !this.socket.destroyed) {
+          this.flushAudioQueue();
+        }
+      }, 15);
+      this.drainPollTimer.unref?.();
+    }
+  }
+
+  private flushAudioQueue(): void {
+    this.clearDrainWait();
+    this.droppedAudioWarned = false;
+    if (this.closed || this.closing || this.socket.destroyed) {
+      this.clearAudioQueue();
+      return;
+    }
+    while (this.audioQueue.length > 0) {
+      if (this.socket.writableLength >= this.maxAudioBacklogBytes) {
+        this.armDrain();
+        return;
+      }
+      const pcm = this.audioQueue.shift()!;
+      this.audioQueueBytes -= pcm.length;
+      const ok = this.writeFrameAtomic(DownstreamFrameType.Audio, pcm);
+      if (!ok) {
+        this.armDrain();
+        return;
+      }
+    }
+  }
+
+  private writeFrameAtomic(type: number, payload: Buffer): boolean {
+    if (this.socket.destroyed) {
+      return true;
+    }
+    const frame = Buffer.allocUnsafe(FRAME_HEADER_BYTES + payload.length);
+    frame[0] = type;
+    frame.writeUInt32LE(payload.length, 1);
+    payload.copy(frame, FRAME_HEADER_BYTES);
+    return this.socket.write(frame);
+  }
+
   private finish(reason: string): void {
+    this.clearAudioQueue();
+    this.clearDrainWait();
     if (this.closed) {
       return;
     }
@@ -400,6 +528,8 @@ export interface TransportOptions {
   readonly idleTimeoutMs?: number;
   /** 鉴权绝对截止时间（毫秒，默认 10 s；仅配置 `authenticate` 时生效，不被慢速字节刷新）。 */
   readonly authTimeoutMs?: number;
+  /** 单连接下行音频积压上限（字节，默认 {@link DEFAULT_MAX_AUDIO_BACKLOG_BYTES}）。 */
+  readonly maxAudioBacklogBytes?: number;
   /**
    * 单设备模式（默认 true）：只接一条连接，连接结束就关监听、返回退出码。
    *
@@ -550,6 +680,7 @@ export async function runTransport(options: TransportOptions): Promise<number> {
             return true;
           }
           : undefined,
+        options.maxAudioBacklogBytes,
       );
       if (single && needsAuth) {
         pendingAuthConns.add(conn);

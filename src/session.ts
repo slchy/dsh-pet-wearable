@@ -166,6 +166,8 @@ export class DshSession {
   private readonly workDir: string;
   private readonly sessionFile: string;
   private readonly timeoutMs: number;
+  /** 取消在途轮后等 idle 的宽限期；`cancelGraceMs === 0` 表示不优雅等，直接换代。 */
+  private readonly cancelGraceMs: number;
   private readonly patch: string | undefined;
   private readonly log: (line: string) => void;
   private readonly mode: 'headless' | 'sdk';
@@ -195,6 +197,8 @@ export class DshSession {
   private rollbackRetryRequested = false;
   /** 已排进轮次队列、还没定论的撤回尝试；同票重复调用在这里去重。 */
   private rollbackAttempt: RollbackAttempt | null = null;
+  /** 超时宽限期专用的真 SDK idle 等待者（只由主会话 `session.status=idle` 触发，不认 detach/releaseGrace）。 */
+  private sdkIdleWaiter: (() => void) | null = null;
   /** 轮次串行队列的尾巴（`ask` 排队用） */
   private turnQueue: Promise<void> = Promise.resolve();
   /** 还没臂上 `activeTicket` 的轮次（按入队顺序）；取消排队票据只查这里。 */
@@ -261,6 +265,10 @@ export class DshSession {
     this.sessionFile = opts.sessionFile
       ?? (fromEnv !== undefined && fromEnv !== '' ? fromEnv : join(homedir(), '.voice-agent', 'session.json'));
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const rawGrace = opts.cancelGraceMs;
+    this.cancelGraceMs = rawGrace !== undefined && Number.isFinite(rawGrace)
+      ? Math.max(0, rawGrace)
+      : CANCEL_GRACE_MS;
     this.log = opts.log ?? (() => {});
     this.mode = opts.mode ?? 'headless';
     this.provider = opts.provider ?? 'deepseek-official';
@@ -577,6 +585,16 @@ export class DshSession {
   }
 
   /**
+   * 超时且等不到旧轮 idle：立刻回收子进程，绝不把旧轮留在进程里继续占着 `turnQueue` 后面的轮次。
+   * 子进程确实被停掉时才作废 `openSessionId`（下一轮会重新握手并 resume）。
+   */
+  private stopForce(expectedGen?: number): void {
+    if (expectedGen !== undefined && this.sdk.generation !== expectedGen) return;
+    this.router.clearTurnState();
+    if (this.sdk.stop({ force: true })) this.openSessionId = null;
+  }
+
+  /**
    * 一轮对话：`session/prompt` 入队，等 `session.status=idle` 收尾。
    * `finally` 只把相位归回 `idle` 或 `detached_running`。
    */
@@ -609,6 +627,13 @@ export class DshSession {
         resumed = false;
         this.saveSession(sessionId);
         this.openSessionId = sessionId;
+        // 旧会话的切点与撤回结果都不能带进新会话，否则下一轮会拿旧 seq 去 fork 新会话。
+        this.rollback.reset();
+        this.rollbackRetry = null;
+        this.rollbackRetryRequested = false;
+        this.rollbackTicket = undefined;
+        this.rollbackOutcome = null;
+        this.rollbackAttempt = null;
       }
     } else if (!resumed) {
       this.openSessionId = sessionId;
@@ -626,21 +651,28 @@ export class DshSession {
     // 放在臂等待者之前、且中间没有 await：idle 不可能插进这个窗口。
     this.router.prepareIncomingPrompt();
 
+    const promptGen = this.sdk.generation;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let detachedThisAsk = false;
     try {
       const idle = this.router.armForeground(ticket ?? null, text);
       // 票据已经写上；同一同步段里移出排队表，之后的取消归 `TurnRouter`。
       this.markAskRunning(entry);
-      await this.sdk.rpc('session/prompt', {
-        sessionId,
-        contentBlocks: image
-          ? [
-              { type: 'text', text },
-              { type: 'image', mimeType: image.mimeType, data: image.data },
-            ]
-          : [{ type: 'text', text }],
-      });
+      try {
+        await this.sdk.rpc('session/prompt', {
+          sessionId,
+          contentBlocks: image
+            ? [
+                { type: 'text', text },
+                { type: 'image', mimeType: image.mimeType, data: image.data },
+              ]
+            : [{ type: 'text', text }],
+        });
+      } catch (error) {
+        // prompt 回执都没回来：没有可等的 idle，旧轮不能继续占着子进程（按代次防误杀新一代）。
+        if (error instanceof DshError && error.kind === 'timeout') this.stopForce(promptGen);
+        throw error;
+      }
       this.router.markAwaitingIdle();
       const timeout = new Promise<never>((_, reject) => {
         timer = setTimeout(
@@ -650,7 +682,45 @@ export class DshSession {
           this.timeoutMs,
         );
       });
-      await Promise.race([idle, timeout]);
+      try {
+        await Promise.race([idle, timeout]);
+      } catch (error) {
+        if (!(error instanceof DshError) || error.kind !== 'timeout') throw error;
+        // 超时：先请求取消，只认主会话真正的 session.status=idle（不认 detachTurn/releaseGrace 的假落定）；
+        // 等不到再按代次强杀换代，最后才让出 turnQueue。
+        clearTimeout(timer);
+        if (
+          this.sdk.ready
+          && this.sdk.generation === promptGen
+          && this.sdk.cancelSupported === true
+          && this.cancelGraceMs > 0
+        ) {
+          void this.sdk.rpc('session/cancel', { sessionId }, this.cancelGraceMs).catch(() => {});
+          let settledInGrace = false;
+          let graceTimer: ReturnType<typeof setTimeout> | undefined;
+          const waitSdkIdle = new Promise<void>((resolve) => {
+            this.sdkIdleWaiter = () => {
+              settledInGrace = true;
+              resolve();
+            };
+          });
+          const grace = new Promise<void>((resolve) => {
+            graceTimer = setTimeout(resolve, this.cancelGraceMs);
+          });
+          try {
+            await Promise.race([waitSdkIdle, grace]);
+          } finally {
+            this.sdkIdleWaiter = null;
+            clearTimeout(graceTimer);
+          }
+          if (!settledInGrace || !this.sdk.ready || this.sdk.generation !== promptGen) {
+            this.stopForce(promptGen);
+          }
+        } else {
+          this.stopForce(promptGen);
+        }
+        throw error;
+      }
     } finally {
       clearTimeout(timer);
       detachedThisAsk = this.router.finishForeground();
@@ -872,6 +942,11 @@ export class DshSession {
         frame.sessionId,
         this.openSessionId,
       ));
+      if (frame.status === 'idle' && this.sdkIdleWaiter !== null) {
+        const wake = this.sdkIdleWaiter;
+        this.sdkIdleWaiter = null;
+        wake();
+      }
       return null;
     }
     if (frame.type !== 'assistant/message') {

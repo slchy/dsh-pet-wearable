@@ -177,6 +177,8 @@ export class SdkProcess {
    * 握手在 spawn 成功后走这里；单测直接把假进程装上来，不必跑 initialize。
    */
   arm(proc: DshChild): number {
+    // 上一代可能留下半行 JSON；新进程的首行绝不能和它拼在一起。
+    this.buf = '';
     this.procGen += 1;
     const myGen = this.procGen;
     this.proc = proc;
@@ -195,18 +197,38 @@ export class SdkProcess {
   }
 
   /** 关掉常驻进程。没有进程时返回 false，调用方不要据此清掉别的状态。 */
-  stop(): boolean {
+  stop(options?: { readonly force?: boolean }): boolean {
     const proc = this.proc;
     if (proc === null) return false;
     const myGen = this.procGen;
     this.proc = null;
     this.sdkReady = false;
+    this.buf = '';
     try {
       proc.stdin?.write(
         `${JSON.stringify({ jsonrpc: '2.0', id: this.nextId++, method: 'shutdown', params: {} })}\n`,
       );
     } catch {
       // 已经退了
+    }
+    if (options?.force === true) {
+      // 强制停机：先关 stdin（确保 Windows .cmd 子进程也立即收到 EOF 退出）再 kill，最后拒绝全部在途请求。
+      try {
+        proc.stdin?.end('', 'utf8');
+      } catch {
+        // stdin 已关闭
+      }
+      try {
+        proc.kill();
+      } catch {
+        // 已经退了
+      }
+      const pending = [...this.pending.values()];
+      this.pending.clear();
+      for (const slot of pending) {
+        slot.reject(new DshError('sdk 进程已停止', { kind: 'disconnected' }));
+      }
+      return true;
     }
     // 给 shutdown 一点时间优雅退出，超时就强杀。
     // 代次已经往前走（新的 spawn 起来了）就绝不能再杀：定时器抓住的是这一代。
@@ -317,7 +339,12 @@ export class SdkProcess {
   }
 
   private wire(proc: DshChild, myGen: number): void {
-    proc.stdout?.on('data', (chunk: Buffer) => { this.handleData(chunk); });
+    proc.stdin?.on('error', () => {});
+    proc.stdout?.on('data', (chunk: Buffer) => {
+      // 停机后或旧代次子进程的迟到 stdout：既不进 this.buf，也不污染新代次通知。
+      if (myGen !== this.procGen || this.proc !== proc) return;
+      this.handleData(chunk);
+    });
     proc.stderr?.on('data', (chunk: Buffer) => {
       const text = chunk.toString().trim();
       // SDK profile 把诊断写 stderr，stdout 专用于协议帧

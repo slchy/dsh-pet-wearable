@@ -4,6 +4,7 @@
  * - `dirtyBytes = serverBufferedBytes + heldBytes`（parked 不进脏账）
  * - 静音期只进 `ring`
  * - `parkSegment()` 划走活账后 `dirtyBytes === 0`
+ * - `takeSegmentForSeal()` 把活账原子划给一份 seal（忙时多段排队各拿各的）
  * - 溢出优先丢 `parkedHeld`
  * - `discard()` 把 `parkedServerBytes` 归还 `serverBufferedBytes`，不发 commit
  * - `clearLocal()` 不清服务端缓冲计数
@@ -13,6 +14,12 @@ import { BYTES_PER_MILLISECOND, DEFAULT_RING_MS } from './protocol.ts';
 
 /** 生成期最多暂存多少音频（一份回答通常 2–4 s；8 s 是防挂死的上限） */
 export const MAX_HELD_BYTES = BYTES_PER_MILLISECOND * 8000;
+
+export interface ParkedSegment {
+  frames: Buffer[];
+  bytes: number;
+  serverBytes: number;
+}
 
 export class UplinkLedger {
   muted = true;
@@ -125,6 +132,30 @@ export class UplinkLedger {
     this.held = [];
     this.heldBytes = 0;
     this.trimLocalAudio();
+  }
+
+  /**
+   * 把当前活账本原子划给这一次 `seal`：本地帧、本地字节数、服务端缓冲字节数
+   * 都归这一份独享。划走后 `dirtyBytes === 0`，之后新到的音频另算下一段。
+   *
+   * 与 {@link parkSegment} 的差别：不经 `parkedHeld`，忙时多段排队时互不混叠。
+   */
+  takeSegmentForSeal(): ParkedSegment {
+    const segment: ParkedSegment = {
+      frames: this.held.splice(0),
+      bytes: this.heldBytes,
+      serverBytes: this.serverBufferedBytes,
+    };
+    this.heldBytes = 0;
+    this.serverBufferedBytes = 0;
+    return segment;
+  }
+
+  /** 归还划走时记在身上的服务端字节（restart / discard / 队满淘汰时用）。 */
+  returnParkedServer(serverBytes: number): void {
+    if (serverBytes > 0) {
+      this.serverBufferedBytes += serverBytes;
+    }
   }
 
   /** 本地暂存（含已划进 seal、还没 append 的）全部丢掉。不动服务端账。 */

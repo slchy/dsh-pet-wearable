@@ -82,7 +82,10 @@ import type {
   SealMeta,
   ServerEvent,
 } from './types.ts';
-import { UplinkLedger } from './uplink-ledger.ts';
+import { UplinkLedger, type ParkedSegment } from './uplink-ledger.ts';
+
+/** 忙时排队封段 FIFO 上限，防异常堆积。 */
+export const MAX_PENDING_SEALS = 8;
 
 export class OmniShadow implements RealtimeUplinkLane {
   private readonly opts: OmniShadowOptions;
@@ -97,7 +100,11 @@ export class OmniShadow implements RealtimeUplinkLane {
   private state: OmniShadowState = 'idle';
   /** 最近一份回复的相位。`resp` 在 `response.done` 后会被清掉，档案和测试还要能看到 `done`。 */
   private observedPhase: ResponsePhase | null = null;
-  private pending: SealMeta | null = null;
+  /**
+   * 忙时排队的封段。每段自带独立 `ParkedSegment`：后到的段既不覆盖前段元数据，
+   * 也不和前段的音频混成一次 commit。FIFO，上限 {@link MAX_PENDING_SEALS}。
+   */
+  private pendingSeals: Array<{ readonly meta: SealMeta; readonly segment: ParkedSegment }> = [];
   private resp: PendingResponse | null = null;
 
   private connectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -188,6 +195,11 @@ export class OmniShadow implements RealtimeUplinkLane {
     return this.state;
   }
 
+  /** 还有没有排队的封段。`willServe()` / 控制面门控都看它。 */
+  private get hasPendingSeal(): boolean {
+    return this.pendingSeals.length > 0;
+  }
+
   /** 本端端口：长尾时可以用 `ss -ti` 直接区分「厂商慢」和「公网丢包」 */
   get localPort(): number {
     const socket = (this.socket.ws as unknown as { _socket?: { localPort?: number } } | null)?._socket;
@@ -265,7 +277,13 @@ export class OmniShadow implements RealtimeUplinkLane {
       }
     }
     this.control.clearSpeech();
-    this.pending = null;
+    // 排队段的本地帧直接丢；已经进服务端缓冲的字节归还账本，
+    // 让下面的 `restartSnapshot()` 一次裸 commit 把服务端残留全部冲掉。
+    let queuedServerBytes = 0;
+    for (const entry of this.pendingSeals.splice(0)) {
+      queuedServerBytes += entry.segment.serverBytes;
+    }
+    this.uplink.returnParkedServer(queuedServerBytes);
     this.turnSeqs = [];
     // 新一轮开口：上一轮预留的那份不再属于任何人
     this.turnEpoch += 1;
@@ -327,7 +345,7 @@ export class OmniShadow implements RealtimeUplinkLane {
       this.emitSkipped(seq, 'connecting');
       return;
     }
-    this.uplink.parkSegment();
+    const segment = this.uplink.takeSegmentForSeal();
     this.turnSeqs.push(seq);
     const meta: SealMeta = {
       seq,
@@ -340,27 +358,48 @@ export class OmniShadow implements RealtimeUplinkLane {
     this.control.clearSpeech();
     // 同句再封段、中间没有 restart：只删上一段助手项，用户音频留给这一段。
     this.demoteReadyResp(false);
-    if (this.resp !== null) {
-      // 忙时 create 会被服务端拒掉且永久丢失（实测），所以先 cancel 再排队。
-      // 标 `superseded`：这是**同一轮的下一段**，不是新一轮 —— 认领要跟过去（见 `sendSeal`）。
-      const current = this.resp;
-      current.superseded = true;
-      this.supersededPrev = current;
-      if (current.origin === 'announce') {
-        // 后台汇报被用户封段顶掉：掐掉它，排队的 seal 等它 done 再发。
-        // 读端只绑自己那份，这里叫醒它，免得它挂到 done 才退出、中途去追 next。
-        this.cancelAnnounce(current);
-      } else {
-        // 一个字节音频都没出过的那份没人听过，删掉；出过的留着（用户可能听到了）
-        if (current.claimed && current.firstAudioAt === null) {
-          current.deleteOnDone = true;
+    const entry = { meta, segment };
+    if (this.resp !== null || this.hasPendingSeal) {
+      if (this.resp !== null) {
+        // 忙时 create 会被服务端拒掉且永久丢失（实测），所以先 cancel 再排队。
+        // 标 `superseded`：这是**同一轮的下一段**，不是新一轮 —— 认领要跟过去（见 `sendSeal`）。
+        const current = this.resp;
+        current.superseded = true;
+        this.supersededPrev = current;
+        if (current.origin === 'announce') {
+          // 后台汇报被用户封段顶掉：掐掉它，排队的 seal 等它 done 再发。
+          // 读端只绑自己那份，这里叫醒它，免得它挂到 done 才退出、中途去追 next。
+          this.cancelAnnounce(current);
+        } else {
+          // 一个字节音频都没出过的那份没人听过，删掉；出过的留着（用户可能听到了）
+          if (current.claimed && current.firstAudioAt === null) {
+            current.deleteOnDone = true;
+          }
+          this.cancelCurrent();
         }
-        this.cancelCurrent();
       }
-      this.pending = meta;
+      let evictedSeq: number | null = null;
+      if (this.pendingSeals.length >= MAX_PENDING_SEALS) {
+        const evicted = this.pendingSeals.shift()!;
+        evictedSeq = evicted.meta.seq;
+        if (evicted.segment.serverBytes > 0) {
+          if (this.pendingSeals.length > 0) {
+            this.pendingSeals[0]!.segment.serverBytes += evicted.segment.serverBytes;
+          } else {
+            this.uplink.returnParkedServer(evicted.segment.serverBytes);
+          }
+        }
+        this.log(`[omni] 待发封段队列满，丢弃最早一段 seq=${evicted.meta.seq}`);
+      }
+      // 先入队再回调 emitSkipped：回调若同步重入 break()/restart()/seal()，
+      // 能正确清理或按 FIFO 排在 entry 之后，绝不复活已拆队列或乱序。
+      this.pendingSeals.push(entry);
+      if (evictedSeq !== null) {
+        this.emitSkipped(evictedSeq, 'queue_full');
+      }
       return;
     }
-    this.sendSeal(meta);
+    this.sendSeal(entry);
   }
 
   // ---------------------------------------------------------------- 车道接口
@@ -384,7 +423,7 @@ export class OmniShadow implements RealtimeUplinkLane {
       return true;
     }
     // 手里没有可用的一份：只有「已经有一份在排队」才算能答
-    return this.pending !== null;
+    return this.hasPendingSeal;
   }
 
   /**
@@ -486,7 +525,7 @@ export class OmniShadow implements RealtimeUplinkLane {
             if (yielded === 0 && active.superseded
               && self.claimEpoch === me && self.turnEpoch === me) {
               let next = active.next;
-              if (next === null && self.pending !== null) {
+              if (next === null && self.hasPendingSeal) {
                 // 排队那份还没建出来（finish() 先收尾上一份、再补发）：等它
                 await self.waitLive();
                 next = active.next;
@@ -538,7 +577,13 @@ export class OmniShadow implements RealtimeUplinkLane {
       this.cancelCurrent();
       wakeAudio(resp);
     }
-    this.pending = null;
+    // 排队段的本地帧丢掉；已经进服务端缓冲的字节归还账本（不发 commit，
+    // 留给下一次 restart 一起冲）。归还必须在 `uplink.discard()` 之前完成。
+    let queuedServerBytes = 0;
+    for (const entry of this.pendingSeals.splice(0)) {
+      queuedServerBytes += entry.segment.serverBytes;
+    }
+    this.uplink.returnParkedServer(queuedServerBytes);
     // 预留作废，并且把可能挂在 `waitLive()` 上的读端叫起来
     this.claimReserved = false;
     this.claimedResp = null;
@@ -592,7 +637,7 @@ export class OmniShadow implements RealtimeUplinkLane {
     }
     return this.state === 'ready'
       && this.resp === null
-      && this.pending === null
+      && !this.hasPendingSeal
       && this.control.speechQueue.length === 0
       && this.uplink.dirtyBytes === 0;
   }
@@ -611,7 +656,7 @@ export class OmniShadow implements RealtimeUplinkLane {
     }
     return this.state === 'ready'
       && this.resp === null
-      && this.pending === null;
+      && !this.hasPendingSeal;
   }
 
   /**
@@ -916,7 +961,7 @@ export class OmniShadow implements RealtimeUplinkLane {
       phase: resp?.phase ?? this.observedPhase,
       claimed: resp?.claimed ?? null,
       // 有一份在排队 —— `willServe()` 在「手里那份被顶掉」时靠它才敢说能答
-      pending: this.pending !== null,
+      pending: this.hasPendingSeal,
       // 本次 gate 窗口内封了几段（`restart()` 清零）。**不等于**这一轮并了几段：
       // 插话时门不关、`restart()` 不跑，计数会跨轮累积。
       turn_seqs: this.turnSeqs.length,
@@ -930,7 +975,7 @@ export class OmniShadow implements RealtimeUplinkLane {
   }
 
   private drainSpeechQueue(): void {
-    const next = this.control.takeSpeech(this.uplink.dirtyBytes, this.pending !== null);
+    const next = this.control.takeSpeech(this.uplink.dirtyBytes, this.hasPendingSeal);
     if (next === null) {
       return;
     }
@@ -1020,16 +1065,20 @@ export class OmniShadow implements RealtimeUplinkLane {
 
   // ---------------------------------------------------------------- 内部
 
-  private sendSeal(meta: SealMeta): void {
-    // 划给这份 seal 的本地帧必须先 append，再 commit。已经在服务端的字节
-    // （`parkedServerBytes`）跟着同一次 commit 清掉。
-    this.flushParkedAudio();
-    this.uplink.forgetParkedServer();
+  private sendSeal(entry: { readonly meta: SealMeta; readonly segment: ParkedSegment }): void {
+    // 只 append 这一份 seal 自己的帧：排队段的音频在 `seal()` 时就已隔离出来，
+    // 当前 live held 属于下一段，都不能混进这次 commit。
+    if (entry.segment.frames.length > 0) {
+      for (const pcm of entry.segment.frames) {
+        this.sendAudioAppend(pcm);
+      }
+      this.log(`[omni] 补推生成期暂存的 ${entry.segment.frames.length} 帧`);
+    }
     this.control.flushReady();
     const sentAt = this.now();
     this.send({ type: 'input_audio_buffer.commit' });
     this.send(buildRealtimeResponseCreate(this.dialect, false));
-    this.resp = blankPending(meta, 'user', sentAt);
+    this.resp = blankPending(entry.meta, 'user', sentAt);
     // 接上「谁顶掉了谁」：读端要靠它跟到真正那份答案（见 claim() 的 chunks）
     if (this.supersededPrev !== null) {
       this.supersededPrev.next = this.resp;
@@ -1111,7 +1160,7 @@ export class OmniShadow implements RealtimeUplinkLane {
     }
     // 生成期 append 服务端会直接丢掉；connecting 时会话格式还没确认，
     // 同样先留在本地。`seal()` 用 `dirtyBytes`（服务端缓冲 + held）算 `seal_s`。
-    if (this.resp !== null || this.state === 'connecting') {
+    if (this.resp !== null || this.hasPendingSeal || this.state === 'connecting') {
       this.uplink.hold(pcm);
       return;
     }
@@ -1125,21 +1174,6 @@ export class OmniShadow implements RealtimeUplinkLane {
       ? pcm
       : resamplePcm16Mono(pcm, UPSTREAM_RATE, this.inputRate);
     this.send({ type: 'input_audio_buffer.append', audio: wire.toString('base64') });
-  }
-
-  /**
-   * 把划进 seal 的本地帧 append 出去。调用方紧接着 commit。
-   * 不改 `serverBufferedBytes`：这些字节马上会被 commit 清掉。
-   */
-  private flushParkedAudio(): void {
-    const frames = this.uplink.takeParkedFrames();
-    if (frames.length === 0) {
-      return;
-    }
-    for (const pcm of frames) {
-      this.sendAudioAppend(pcm);
-    }
-    this.log(`[omni] 补推生成期暂存的 ${frames.length} 帧`);
   }
 
   /**
@@ -1357,7 +1391,7 @@ export class OmniShadow implements RealtimeUplinkLane {
         && !resp.claimed
         && !resp.deleteOnDone
         && !isCancelled(resp)
-        && this.pending === null
+        && !this.hasPendingSeal
         && this.state !== 'broken';
       if (parkReady) {
         if (this.readyResp !== null) {
@@ -1379,7 +1413,7 @@ export class OmniShadow implements RealtimeUplinkLane {
           }
         }
       } else if (!resp.claimed) {
-        const sameSentence = this.pending !== null && resp.origin === 'user';
+        const sameSentence = this.hasPendingSeal && resp.origin === 'user';
         freshOrphan = {
           assistant: [...ids],
           // 临时提示的 user 项下面马上删，不要再排进孤儿里删第二次。
@@ -1435,20 +1469,19 @@ export class OmniShadow implements RealtimeUplinkLane {
       this.uplink.droppedBytes = 0;
     }
 
-    // 排队中的那一份 seal（撞 busy 时的）。
-    // 注意用 `pending.bytes`：那段音频的长度在 `seal()` 时就已经记下来了，
-    // 之后新到的音频属于**下一段**，不能算进这一份（所以不能重读 `dirtyBytes`）。
-    const pending = this.pending;
-    if (pending !== null) {
-      this.pending = null;
-      if (this.state === 'broken') {
-        this.uplink.releaseAllBuffered();
-        this.emitSkipped(pending.seq, 'broken');
-      } else {
-        // 划进这份 seal 的本地帧由 sendSeal 在 commit 前推上去。
-        // 封段之后新到的 held 留下，属于下一段，不能混进这次 commit。
-        this.sendSeal(pending);
+    // 排队中的封段（撞 busy 时按 FIFO 排）。
+    // 每段的长度与音频在 `seal()` 时就已隔离，之后新到的音频属于**下一段**，
+    // 不能算进这一份（所以不能重读 `dirtyBytes`）。
+    if (this.state === 'broken') {
+      // 收尾途中可能又被断线打断（`emit()` 里同步 close）：残留段一段都不能少报。
+      for (const entry of this.pendingSeals.splice(0)) {
+        this.emitSkipped(entry.meta.seq, 'broken');
       }
+      this.uplink.releaseAllBuffered();
+    } else if (this.pendingSeals.length > 0) {
+      // 只出队队首：它的帧由 sendSeal 在 commit 前推上去；后面几段继续排队。
+      const next = this.pendingSeals.shift()!;
+      this.sendSeal(next);
     } else {
       // 没有排队的段：攒下的音频留在服务端缓冲里等下一次 commit
       this.flushHeldToServer();
@@ -1475,10 +1508,12 @@ export class OmniShadow implements RealtimeUplinkLane {
     this.clearTimers();
     const ws = this.socket.detach();
     this.state = 'broken';
+    // 先摘出排队封段：`emitSkipped` 的消费端可能在回调里同步 close，
+    // 那时已经进了吸收态，再想补报就没有队列了。
+    const droppedSeals = this.pendingSeals.splice(0);
     const resp = this.resp;
     this.resp = null;
     this.readyResp = null;
-    this.pending = null;
     this.claimReserved = false;
     this.claimedResp = null;
     this.uplink.releaseAllBuffered();
@@ -1500,6 +1535,10 @@ export class OmniShadow implements RealtimeUplinkLane {
       return;
     }
     this.log(`[omni] 影子停用：${reason}`);
+    // 队列里还没发出去的封段逐段补一条 broken，再落总的「从这里没数据」记录。
+    for (const entry of droppedSeals) {
+      this.emitSkipped(entry.meta.seq, 'broken');
+    }
     // 落一条可见记录：档案里能看出「从这里开始没有 omni 数据」
     this.opts.emit({ seq: null, skipped: 'broken', why: reason.slice(0, 120) });
   }

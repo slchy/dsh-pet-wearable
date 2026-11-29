@@ -75,6 +75,53 @@ const PLAYBACK_POLL_MS = 100;
  */
 const PLAYED_GRACE_MS = 3_000;
 
+/** 可中止的 `iterator.next()` 在取消时返回的哨兵。 */
+const CANNED_ABORTED = Symbol('turn-runner.canned.aborted');
+
+function nextWithAbort<T>(
+  iterator: AsyncIterator<T>,
+  signal: AbortSignal,
+): Promise<IteratorResult<T> | typeof CANNED_ABORTED> {
+  if (signal.aborted) {
+    return Promise.resolve(CANNED_ABORTED);
+  }
+  return new Promise<IteratorResult<T> | typeof CANNED_ABORTED>((resolve, reject) => {
+    let settled = false;
+    const settle = (value: IteratorResult<T> | typeof CANNED_ABORTED): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      resolve(value);
+    };
+    function onAbort(): void {
+      settle(CANNED_ABORTED);
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    let pending: PromiseLike<IteratorResult<T>>;
+    try {
+      pending = iterator.next();
+    } catch (error) {
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      reject(error);
+      return;
+    }
+    void Promise.resolve(pending).then(
+      (result) => { settle(result); },
+      (error: unknown) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 /**
  * 会话层的图片附件（base64）收成引擎契约的字节快照。
  *
@@ -211,6 +258,8 @@ interface CannedToken {
   /** 首块音频下发的时刻；`-1` = 还没出过声 */
   firstChunkAt: number;
   cancelled: boolean;
+  /** 取消时立刻唤醒挂起的上游 `next()`。 */
+  readonly abort: AbortController;
   /** 回执（`speakCanned(..., true)`）的日志措辞用 */
   ephemeral?: boolean;
   /** 缺省用 TTS 采样率。实时音频流（`speakAudioAnswer`）可以不同 */
@@ -480,7 +529,15 @@ export class TurnRunner {
   speakCanned(text: string, emotion?: string, ephemeral = false): Promise<void> {
     // 新的一条旁白：上一条的残留作废（它已经被这条取代了，再补播就是重复）
     this.cannedResidue = null;
-    const current: CannedToken = { text, emotion, sentBytes: 0, firstChunkAt: -1, cancelled: false, ephemeral };
+    const current: CannedToken = {
+      text,
+      emotion,
+      sentBytes: 0,
+      firstChunkAt: -1,
+      cancelled: false,
+      abort: new AbortController(),
+      ephemeral,
+    };
     // 先登记为「排队中」；真正轮到它执行时才认领 `this.canned`。
     // 否则后入队的一条会把正在播的那条顶出所有权（属于 A 的取消会打到 B 上）。
     this.queuedCanned.add(current);
@@ -491,6 +548,8 @@ export class TurnRunner {
         return;
       }
       this.canned = current;
+      let iter: AsyncIterator<Buffer> | undefined;
+      let iterDone = false;
       try {
         if (!current.cancelled && this.options.fsm.state !== 'closed' && text.trim() !== '') {
           safeEmitUi(this.options.onUiEvent, {
@@ -501,8 +560,10 @@ export class TurnRunner {
         }
         const startedAt = this.options.clock.now();
         let firstChunkAtMs = -1;
-        for await (const chunk of this.options.tts.synthesize(text, emotion)) {
-          if (current.cancelled || this.options.fsm.state === 'closed') {
+        iter = this.options.tts.synthesize(text, emotion)[Symbol.asyncIterator]();
+        for (;;) {
+          const next = await nextWithAbort(iter, current.abort.signal);
+          if (next === CANNED_ABORTED || current.cancelled || this.isClosed()) {
             if (current.cancelled) {
               this.log(ephemeral ? '  回执    被正式回答顶掉，停止下发' : '  旁白    被打断，停止下发');
             } else {
@@ -510,13 +571,23 @@ export class TurnRunner {
             }
             return;
           }
+          if (next.done === true) {
+            iterDone = true;
+            break;
+          }
+          const chunk = next.value;
           if (firstChunkAtMs < 0) {
             firstChunkAtMs = this.options.clock.now() - startedAt;
             current.firstChunkAt = this.options.clock.now();
           }
           current.sentBytes += chunk.length;
           this.options.onDownlinkChunk?.(chunk);
-          this.options.downlink.sendAudio(pcm16Gain(chunk, this.options.ttsGain ?? 1));
+          if (!current.cancelled && !this.isClosed()) {
+            this.options.downlink.sendAudio(pcm16Gain(chunk, this.options.ttsGain ?? 1));
+          }
+          if (current.cancelled || this.isClosed()) {
+            return;
+          }
         }
         const seconds = pcm16DurationMs(current.sentBytes, this.options.tts.sampleRate) / 1000;
         this.log(
@@ -528,11 +599,18 @@ export class TurnRunner {
         while (
           this.options.clock.now() < until
           && !current.cancelled
-          && this.options.fsm.state !== 'closed'
+          && !this.isClosed()
         ) {
           await this.wait(PLAYBACK_POLL_MS);
         }
       } finally {
+        if (!iterDone) {
+          try {
+            void iter?.return?.().catch(() => {});
+          } catch {
+            // 上游同步抛错不得阻断活动令牌清理
+          }
+        }
         if (this.canned === current) {
           this.canned = null;
         }
@@ -563,6 +641,7 @@ export class TurnRunner {
       sentBytes: 0,
       firstChunkAt: -1,
       cancelled: false,
+      abort: new AbortController(),
       sampleRate: answer.sampleRate,
       readText: () => answer.transcript(),
     };
@@ -584,9 +663,21 @@ export class TurnRunner {
       this.canned = token;
       let spokenBytes = 0;
       let firstAudioAt = -1;
+      let iter: AsyncIterator<Buffer> | undefined;
+      let iterDone = false;
       try {
-        for await (const chunk of answer.chunks) {
-          if (token.cancelled || this.options.fsm.state === 'closed') {
+        iter = answer.chunks[Symbol.asyncIterator]();
+        for (;;) {
+          const next = await nextWithAbort(iter, token.abort.signal);
+          if (next === CANNED_ABORTED || token.cancelled || this.isClosed()) {
+            break;
+          }
+          if (next.done === true) {
+            iterDone = true;
+            break;
+          }
+          const chunk = next.value;
+          if (token.cancelled || this.isClosed()) {
             break;
           }
           if (firstAudioAt < 0) {
@@ -597,7 +688,20 @@ export class TurnRunner {
           token.sentBytes = spokenBytes;
           token.text = answer.transcript();
           this.options.onDownlinkChunk?.(chunk);
-          this.options.downlink.sendAudio(pcm16Gain(chunk, this.options.ttsGain ?? 1));
+          if (!token.cancelled && !this.isClosed()) {
+            this.options.downlink.sendAudio(pcm16Gain(chunk, this.options.ttsGain ?? 1));
+          }
+          if (token.cancelled || this.isClosed()) {
+            break;
+          }
+        }
+        // 取消 / 关闭跳出循环：不补播报气泡，也不等剩下的播放尾巴。
+        if (token.cancelled || this.isClosed()) {
+          return {
+            spokenBytes,
+            interrupted: token.cancelled,
+            transcript: answer.transcript(),
+          };
         }
         // 流式块收齐且没被打断时立刻推浮层气泡，不等整段播放等待结束；
         // 一个字节都没播（调用方会退回 speakCanned）或已被打断时不再补播报气泡。
@@ -618,7 +722,7 @@ export class TurnRunner {
           while (
             this.options.clock.now() < until
             && !token.cancelled
-            && this.options.fsm.state !== 'closed'
+            && !this.isClosed()
           ) {
             await this.wait(PLAYBACK_POLL_MS);
           }
@@ -629,6 +733,13 @@ export class TurnRunner {
           transcript: answer.transcript(),
         };
       } finally {
+        if (!iterDone) {
+          try {
+            void iter?.return?.().catch(() => {});
+          } catch {
+            // 上游同步抛错不得阻断活动令牌清理
+          }
+        }
         if (this.canned === token) {
           this.canned = null;
         }
@@ -879,6 +990,10 @@ export class TurnRunner {
    * `isStale` 只看代次（插话），`isCurrent` 只看轮次号。`thinking → thinking`
    * 的吸收窗口不推进代次，只把 `no` +1 —— 两个都要看，否则旧轮还会往下发音频。
    */
+  private isClosed(): boolean {
+    return this.options.fsm.state === 'closed';
+  }
+
   private isTurnDead(ticket: TurnTicket): boolean {
     const fsm = this.options.fsm;
     return fsm.isStale(ticket) || !fsm.isCurrent(ticket);
@@ -899,12 +1014,15 @@ export class TurnRunner {
     // 它们不是活动票据，不许参与下面的残句与停止判定。
     for (const queued of this.queuedCanned) {
       queued.cancelled = true;
+      queued.abort.abort();
     }
     const current = this.canned;
     if (current === null || current.cancelled) {
       return;
     }
     current.cancelled = true;
+    // 即使一个字节都还没下发，也要先唤醒可能挂起的 `iterator.next()`。
+    current.abort.abort();
     const sentMs = pcm16DurationMs(
       current.sentBytes,
       current.sampleRate ?? this.options.tts.sampleRate,
@@ -921,6 +1039,7 @@ export class TurnRunner {
     // 音频常以 4–6 倍速提前灌进设备/浏览器缓冲；光停服务端循环挡不住已经排进播放器的那十几秒，
     // 必须立刻下发 audio.stop 清缓冲（旁白不占状态机，KernelPorts.stopDeviceAudio 不会替它发）。
     if (options?.stopAudio !== false && this.options.fsm.state !== 'closed') {
+      this.options.downlink.clearAudioQueue?.();
       this.options.sendCall?.({ op: 'audio.stop' });
     }
     const fullText = current.readText?.() ?? current.text;

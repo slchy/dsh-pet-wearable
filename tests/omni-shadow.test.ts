@@ -2268,14 +2268,14 @@ test('deleteItems：忙时排队，ready 时删除；discard 删得掉 function_
   capped.ready();
   capped.shadow.restart([Buffer.alloc(MS * 20)]);
   capped.shadow.seal(1, 5);
-  capped.shadow.deleteItems(Array.from({ length: 33 }, (_, i) => `id_${i}`));
+  capped.shadow.deleteItems(Array.from({ length: 65 }, (_, i) => `id_${i}`));
   capped.socket.message({ type: 'response.done', response: { status: 'completed' } });
   const deletedIds = capped.socket.sent
     .filter((frame) => frame.type === 'conversation.item.delete')
     .map((frame) => frame.item_id);
-  assert.equal(deletedIds.length, 32);
+  assert.equal(deletedIds.length, 64);
   assert.equal(deletedIds[0], 'id_1');
-  assert.equal(deletedIds.at(-1), 'id_32');
+  assert.equal(deletedIds.at(-1), 'id_64');
 
   const dead = make('full');
   dead.ready();

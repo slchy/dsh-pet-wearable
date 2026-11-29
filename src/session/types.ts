@@ -50,6 +50,8 @@ export interface SessionOptions {
    */
   sessionFile?: string;
   timeoutMs?: number;
+  /** 超时后取消在途轮并等待 idle 的宽限期（毫秒，缺省 2000 ms）。 */
+  readonly cancelGraceMs?: number;
   /** 额外的 profile patch 文件（用于挂 MCP 工具等） */
   patch?: string;
   log?: (line: string) => void;
