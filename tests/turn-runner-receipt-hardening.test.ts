@@ -29,7 +29,18 @@ const SHORT_CHUNK = Buffer.alloc(480, 1);
 /** 100 ms @ 24 kHz PCM16：给「首块之后立刻 speaking」留出可观测窗口 */
 const RECEIPT_CHUNK = Buffer.alloc(4_800, 1);
 
-const clock = new SystemClock();
+/**
+ * 独立 `node <file>` 运行（如 Node 22 矩阵）时，`SystemClock.after` 的 `unref()`
+ * 会让事件循环在 `TurnRunner` 的播放轮询计时器到点前提前退出；单测使用保活版时钟。
+ */
+class TestClock extends SystemClock {
+  override after(ms: number, fn: () => void): () => void {
+    const timer = setTimeout(fn, ms);
+    return () => { clearTimeout(timer); };
+  }
+}
+
+const clock = new TestClock();
 
 const tick = (): Promise<void> => new Promise((resolve) => { setImmediate(resolve); });
 const wait = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms); });

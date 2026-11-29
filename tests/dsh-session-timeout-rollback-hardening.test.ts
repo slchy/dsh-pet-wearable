@@ -34,6 +34,17 @@ async function within<T>(promise: Promise<T>, label: string): Promise<T> {
   }
 }
 
+async function waitUntil(predicate: () => boolean, label: string): Promise<void> {
+  await within(
+    (async () => {
+      while (!predicate()) {
+        await new Promise<void>((resolve) => { wallSetTimeout(resolve, 5); });
+      }
+    })(),
+    label,
+  );
+}
+
 function assertDshError(error: unknown, kind: DshErrorKind): void {
   assert.ok(error instanceof DshError, `期望 DshError，实际为 ${String(error)}`);
   assert.equal(error.kind, kind);
@@ -269,6 +280,14 @@ async function checkQueuedTimeout(
       const both = Promise.allSettled([first, session.ask(nextText)] as const);
 
       await within(firstPromptReady, '首轮 prompt');
+      if (!acknowledge) {
+        // 无回执分支里 ready() 在父进程写出 stdin 即触发；等假 SDK 子进程实际读入并落盘后再推进超时，
+        // 避免高负载下在子进程写 trace 前就强制回收。
+        await waitUntil(
+          () => trace().some((entry) => entry.method === 'session/prompt' && entry.text === slowText),
+          '首轮 prompt 落盘',
+        );
+      }
       // 让 prompt 回执的继续执行先注册等待 idle 的计时器。
       await nextImmediate();
       const sessionId = session.currentSessionId;
