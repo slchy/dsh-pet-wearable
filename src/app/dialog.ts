@@ -153,6 +153,10 @@ export interface DialogOptions {
   readonly isActiveOwner?: () => boolean;
   /** 设备当前佩戴状态（`true` 戴着、`false` 摘下、`null` 未知）。未传时不做佩戴门控。 */
   readonly isWearing?: () => boolean | null;
+  /** 话筒此刻是否允许后台播报开口（例如宠物或前台正在占麦时返回 `false`）。 */
+  readonly isFloorAvailable?: () => boolean;
+  /** 后台播报队列容量上限（默认 `DEFAULT_MAX_ANNOUNCE_QUEUE = 64`）。 */
+  readonly maxAnnounceQueue?: number;
   readonly agent: AgentProvider;
   readonly tts: TtsProvider;
   readonly downlink: DownlinkSink;
@@ -256,6 +260,8 @@ export class DialogRuntime {
   private serialChain: Promise<void> = Promise.resolve();
   /** 串行队列里还没跑完的任务数 */
   private queued = 0;
+  /** 拍照代数令牌：每次新拍照 / capture.cancel / dispose 递增，防止旧拍照顶掉同票替换拍照 */
+  private captureSeq = 0;
 
   /**
    * 后台播报的调度与状态机（排队、开麦窗口、佩戴门控、失败退避、结算）。
@@ -265,6 +271,14 @@ export class DialogRuntime {
    */
   private readonly announcer: AnnounceScheduler;
   private disposed = false;
+  /**
+   * 已经对过账的票据（键 `${no}:${gen}`，有界集合：上限 64，超限淘汰最旧项）。
+   *
+   * 同一票据的内核结算可能被**重述**（`bargeIn` 当场结算 + 迟到的 `turnEnded`），
+   * `TurnRunner.acceptSettlement` 要每次收下，但 `reconcileTurnOutcome` 对同一张票
+   * 只该调用一次 —— 否则外部账本会重复记账。
+   */
+  private readonly reconciledTickets = new Set<string>();
   /**
    * 上一轮被打断、**没念出口**的那一段（一次性）。
    *
@@ -345,6 +359,12 @@ export class DialogRuntime {
       clock: options.clock,
       presence: options.caps.presence,
       isWearing: options.isWearing,
+      ...(options.isFloorAvailable === undefined
+        ? {}
+        : { isFloorAvailable: options.isFloorAvailable }),
+      ...(options.maxAnnounceQueue === undefined
+        ? {}
+        : { maxQueue: options.maxAnnounceQueue }),
       announceMic: options.env.announceMic,
       onAnnounce: options.env.onAnnounce,
       foregroundPhase: () => this.core.phase,
@@ -392,6 +412,19 @@ export class DialogRuntime {
         // `TurnRunner` 拿它结算这一轮；账本（`ConversationLedger`）按同一张票据
         // 补上「用户到底听全没有」—— 两份账必须同源，否则路由按哪份都错。
         this.runner.acceptSettlement(turn);
+        // 内核可能对同一票据重述结算（`bargeIn` + 迟到 `turnEnded`）：runner 每次都收，
+        // 但外部账本只对一次。键带上代次，插话后的新轮不会被旧轮的去重误伤。
+        const key = `${turn.ticket.no}:${turn.ticket.gen}`;
+        if (this.reconciledTickets.has(key)) {
+          return;
+        }
+        if (this.reconciledTickets.size >= 64) {
+          const oldest = this.reconciledTickets.values().next().value;
+          if (oldest !== undefined) {
+            this.reconciledTickets.delete(oldest);
+          }
+        }
+        this.reconciledTickets.add(key);
         options.agent.reconcileTurnOutcome?.({
           ticket: turn.ticket,
           truncated: turn.truncated,
@@ -493,9 +526,9 @@ export class DialogRuntime {
     this.options.log(`  播报    被打断，剩 ${[...residue.text].length} 字没念完 → 交给下一轮`);
   }
 
-  /** 轮次队列空，且播报不在开麦/出声。排队与推迟重试不算占着协程。 */
+  /** 轮次队列空，且播报不在开麦/出声；销毁后同步视为已空闲（排队任务入场即早退）。 */
   get idle(): boolean {
-    return this.queued === 0 && !this.announcer.busy;
+    return this.disposed || (this.queued === 0 && !this.announcer.busy);
   }
 
   // ---------------------------------------------------------------- 效果
@@ -517,6 +550,7 @@ export class DialogRuntime {
           break;
         case 'call':
           if (effect.call.op === 'capture.cancel') {
+            this.captureSeq += 1;
             this.runner.cancelCanned();
             this.options.cancelAnnounce?.();
             this.photos.cancel('用户改主意或收尾');
@@ -628,10 +662,11 @@ export class DialogRuntime {
    * `capture.cancel` 让这里立刻返回，所以不会把后面的句子卡住）。
    */
   private enqueueCapture(request: CaptureRequest, ticket: TurnTicket): void {
+    const captureToken = ++this.captureSeq;
     this.queued += 1;
     this.serialChain = this.serialChain.then(async () => {
-      if (this.disposed || this.core.fsm.state === 'closed') {
-        this.options.log('  （丢弃：连接已关闭，不再拍照）');
+      if (this.disposed || this.core.fsm.state === 'closed' || captureToken !== this.captureSeq) {
+        this.options.log('  （丢弃：连接已关闭或拍照已被替换，不再拍照）');
         return;
       }
       if (this.core.fsm.isStale(ticket)) {
@@ -640,6 +675,17 @@ export class DialogRuntime {
       }
       const outcome = await this.photos.request(request);
       this.options.env.forget?.(request.id);
+      // 拍照是几十秒的异步等待：返回时连接可能已关、用户可能已插话开新轮、或已取消重拍。
+      // 这里必须重检一次，否则晚到的 `shotResult` 会注入新轮次或污染替换拍照。
+      if (
+        this.disposed
+        || this.core.phase === 'closed'
+        || this.core.fsm.isStale(ticket)
+        || captureToken !== this.captureSeq
+      ) {
+        this.options.log('  （丢弃：拍照返回时轮次已过时、已被替换或连接已关闭）');
+        return;
+      }
       this.execute(this.core.dispatch(
         outcome.ok
           ? { type: 'shotResult', ok: true, jpeg: outcome.jpeg }
@@ -715,6 +761,7 @@ export class DialogRuntime {
       return;
     }
     this.disposed = true;
+    this.captureSeq += 1;
     // **不要在这里 `attachPorts(null)`**：`VoiceConnection.onClose` 的顺序是
     // `app.dispose()`（含本方法）→ `dialog.dispatch({type:'closed'})`。摘了端口，
     // `closed` 就发不出 `invalidateTurn`，在途的上游轮次会一直跑到超时才收。

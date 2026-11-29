@@ -97,11 +97,17 @@ export class AppSession {
    */
   private dialogPhase: DialogState = 'listening';
   private closed = false;
+  /** 宠物 / 前台放麦后是否已经排了一个唤醒微任务（同一批释放只换一次 flush）。 */
+  private floorWakePending = false;
+  /** 孤立 userPartial 的话筒租约兜底：无定稿到达时自动放麦，防播报与宠物永久饿死。 */
+  private userFloorLease: (() => void) | null = null;
 
   constructor(options: AppSessionOptions) {
     this.clock = options.clock;
     this.dialog = options.dialog ?? null;
-    this.floor = new FloorArbiter();
+    this.floor = new FloorArbiter((owner, previous) => {
+      this.onFloorChange(owner, previous);
+    });
     this.pet = options.pet === false
       ? null
       : new PetSession({
@@ -135,7 +141,9 @@ export class AppSession {
       return;
     }
     this.pet?.userPartial();
-    this.claim('user');
+    if (this.claim('user')) {
+      this.armUserFloorLease();
+    }
   }
 
   /** 一句话定稿。话筒**移交**给"应答"（`reply` 抢不动 `user`，只能由 `user` 交出来）。 */
@@ -143,6 +151,7 @@ export class AppSession {
     if (this.closed) {
       return;
     }
+    this.clearUserFloorLease();
     this.pet?.userFinal(text);
     this.handToReply();
   }
@@ -228,10 +237,16 @@ export class AppSession {
    * 移交时 `from` 已经不对就返回 `false`。
    */
   turnStart(): void {
+    if (this.closed) {
+      return;
+    }
     this.handToReply();
   }
 
   turnEnd(): void {
+    if (this.closed) {
+      return;
+    }
     this.release('reply');
   }
 
@@ -268,10 +283,16 @@ export class AppSession {
 
   /** 快反射之类的短音占用。 */
   reflexStart(): void {
+    if (this.closed) {
+      return;
+    }
     this.claim('reflex');
   }
 
   reflexEnd(): void {
+    if (this.closed) {
+      return;
+    }
     this.release('reflex');
   }
 
@@ -280,6 +301,7 @@ export class AppSession {
       return;
     }
     this.closed = true;
+    this.clearUserFloorLease();
     this.stopHeartbeat();
     // 宠物在的时候由它同步收口：清同一个仲裁器、把 `closed` 记进大脑、当场 `listen.stop`。
     // 这里再 `clear` 一次，覆盖没装宠物的配置。
@@ -289,12 +311,19 @@ export class AppSession {
 
   dispose(): void {
     this.closed = true;
+    this.clearUserFloorLease();
     this.stopHeartbeat();
     // 吸收态在 `PetSession.dispose` 里同步置上。麦若还开着，那里会先停再拆，
     // 不把 `listen.stop` 留到微任务。
     this.pet?.dispose();
     this.dialog?.dispose();
     this.floor.clear();
+  }
+
+  /** 后台播报此刻能否拿到话筒（不修改仲裁器状态）。 */
+  canAnnounceSpeak(): boolean {
+    // 关掉之后麦克风已经收回，任何晚到的 flush 都不许再把它放出去。
+    return !this.closed && this.floor.canAcquire('announce');
   }
 
   /** 排队空且没有在途动作。没有宠物时恒为"安静"。 */
@@ -320,12 +349,62 @@ export class AppSession {
   // ---------------------------------------------------------------- 话筒
 
   /**
+   * 话筒归属变了。只关心「别人 → 空」：那是宠物 / 前台把麦放出来的空窗，
+   * 必须立刻叫一次 {@link DialogRuntime.flushAnnounce}，否则暂缓的播报要等
+   * 800 ms 重试才醒。
+   *
+   * - `owner !== null`：直接换了人（移交 / 抢占），不是空窗；
+   * - `previous === 'announce'`：播报自己说完，`finishAnnounce` 会收尾；
+   * - 微任务去重：同一次释放可能伴随多个同步转移，但空窗只需看一次；
+   * - 微任务里先清标记再复查，保证这一轮结束后新的释放还能再调度。
+   */
+  private armUserFloorLease(): void {
+    this.clearUserFloorLease();
+    // 5 s 内无新 partial 或定稿，视为孤立噪声片段，释放 user 话筒并唤醒暂缓播报。
+    this.userFloorLease = this.clock.after(5_000, () => {
+      this.userFloorLease = null;
+      if (!this.closed && this.currentOwner() === 'user') {
+        this.release('user');
+      }
+    });
+  }
+
+  private clearUserFloorLease(): void {
+    this.userFloorLease?.();
+    this.userFloorLease = null;
+  }
+
+  private onFloorChange(owner: FloorOwner | null, previous: FloorOwner | null): void {
+    if (owner !== 'user') {
+      this.clearUserFloorLease();
+    }
+    if (this.closed || owner !== null || previous === null || previous === 'announce') {
+      return;
+    }
+    if (this.floorWakePending) {
+      return;
+    }
+    this.floorWakePending = true;
+    queueMicrotask(() => {
+      this.floorWakePending = false;
+      if (this.closed || this.currentOwner() !== null) {
+        return;
+      }
+      void this.dialog?.flushAnnounce();
+    });
+  }
+
+  /**
    * 申请（会走抢占表）。宠物在的时候经它转一手，好让它看到 `floorBusy` 变化。
    *
    * @returns 拿到话筒没有。失败必须交还给调用方 —— 吞掉的话，思考期申请
    * `reply` 失败后播报一释放，话筒就是 `null`，宠物会叠着抢话。
    */
   private claim(owner: FloorOwner): boolean {
+    // 收尾之后麦克风已经收回：晚到的状态机转移 / 定稿不许再把麦占回去。
+    if (this.closed) {
+      return false;
+    }
     if (this.pet === null) {
       return this.floor.acquire(owner);
     }
@@ -333,6 +412,9 @@ export class AppSession {
   }
 
   private release(owner: FloorOwner): void {
+    if (this.closed) {
+      return;
+    }
     if (this.pet === null) {
       this.floor.release(owner);
       return;
@@ -342,6 +424,9 @@ export class AppSession {
 
   /** `from` 主动交给 `to`，不走抢占表，中间不经过 `null`。 */
   private transfer(from: FloorOwner, to: FloorOwner): boolean {
+    if (this.closed) {
+      return false;
+    }
     if (this.pet === null) {
       return this.floor.handoff(from, to);
     }

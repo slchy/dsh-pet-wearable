@@ -491,6 +491,16 @@ function recordSettle(
   };
 }
 
+/**
+ * `a` 是否严格早于 `b`（`no` 优先，其次 `gen`）。
+ *
+ * `isStaleTicket` 只判「是不是同一张票」（不相等即 true），**没有先后**；
+ * 拒绝迟到结算覆盖新账本时必须再比一次顺序，否则正常的新轮结算也会被当成"过期"。
+ */
+function isOlderTicket(a: TurnTicket, b: TurnTicket): boolean {
+  return a.no < b.no || (a.no === b.no && a.gen < b.gen);
+}
+
 /** 铸一张票。可选字段**不写空键**：`'baseCommitSeq' in t` 是装配层判断有没有注入的方式 */
 function mintTicket(
   no: number,
@@ -765,9 +775,21 @@ function stepPlayback(state: KernelState, event: PlaybackKernelEvent): [KernelSt
         ];
       }
       const stale = isStaleTicket(state.dialog.ticket, event.ticket);
+      // 播放区是否仍归这条迟到的 `turnEnded`：只有 `playback.ticket` 就是本票时才能清。
+      // 否则（例如 A 的 `turnEnded` 迟到时播放区已归 C）必须原样保留，不能把后续轮次
+      // 的媒体事实抹掉。
+      const ownsPlayback = state.playback.ticket !== null
+        && !isStaleTicket(state.playback.ticket, event.ticket);
       // 播放记录属于哪一轮就结算哪一轮：迟到的 `turnEnded` 不能把新一轮的媒体算进来
-      const playback = state.playback.ticket !== null
-        && !isStaleTicket(state.playback.ticket, event.ticket)
+      // 已结算过更新的轮次且播放区早已不属于本票：不再为旧轮捏造一份零媒体结算，
+      // 既不抹除后续轮次播放区，也不覆盖新账本或向执行层发出假结算。
+      const olderThanSettled = settled !== null
+        && isStaleTicket(settled.ticket, event.ticket)
+        && isOlderTicket(event.ticket, settled.ticket);
+      if (olderThanSettled && !ownsPlayback) {
+        return [state, []];
+      }
+      const playback = ownsPlayback
         ? state.playback
         : { ...state.playback, ticket: event.ticket, sentMediaMs: 0, firstAudioAtMs: null };
       const effect = settle(playback, event.ticket, event.atMs, stale, state.ledger.lastLane);
@@ -777,16 +799,20 @@ function stepPlayback(state: KernelState, event: PlaybackKernelEvent): [KernelSt
       return [
         {
           ...state,
-          playback: {
-            ...state.playback,
-            ticket: null,
-            firstAudioAtMs: null,
-            sentMediaMs: 0,
-            // 上一轮的回执时刻不能残留在空播放区里：`turn-end` 之后读它的人
-            // 会以为「这一轮播完了」，而实际只是账清空了。
-            playedAtMs: null,
-          },
-          ledger: { ...recordSettle(state.ledger, effect), lastAnsweredAtMs: event.atMs },
+          playback: ownsPlayback
+            ? {
+              ...state.playback,
+              ticket: null,
+              firstAudioAtMs: null,
+              sentMediaMs: 0,
+              // 上一轮的回执时刻不能残留在空播放区里：`turn-end` 之后读它的人
+              // 会以为「这一轮播完了」，而实际只是账清空了。
+              playedAtMs: null,
+            }
+            : state.playback,
+          ledger: olderThanSettled
+            ? state.ledger
+            : { ...recordSettle(state.ledger, effect), lastAnsweredAtMs: event.atMs },
         },
         [effect],
       ];

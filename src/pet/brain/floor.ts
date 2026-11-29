@@ -37,8 +37,15 @@ function canPreempt(incoming: FloorOwner, current: FloorOwner): boolean {
   }
 }
 
+export type FloorChangeListener = (owner: FloorOwner | null, previous: FloorOwner | null) => void;
+
 export class FloorArbiter {
   private currentOwner: FloorOwner | null = null;
+  private readonly onChange?: FloorChangeListener;
+
+  constructor(onChange?: FloorChangeListener) {
+    this.onChange = onChange;
+  }
 
   /** 当前占用者；`null` = 话筒空着。 */
   get owner(): FloorOwner | null {
@@ -51,20 +58,35 @@ export class FloorArbiter {
   }
 
   /**
+   * 只读探针：`who` 此刻能否拿到话筒（不修改状态、不触发 `onChange`）。
+   *
+   * 复用唯一的抢占表 {@link canPreempt}，空话筒和「本来就是我」都算拿得到 ——
+   * 与 {@link acquire} 的判据完全同源，别在这里另写一份表。
+   */
+  canAcquire(who: FloorOwner): boolean {
+    const current = this.currentOwner;
+    return current === null || current === who || canPreempt(who, current);
+  }
+
+  /**
    * 申请话筒。
    *
    * @returns 拿到 `true`；被拒 `false`（调用方按 `floorTaken` 处理）
    */
   acquire(who: FloorOwner): boolean {
-    const current = this.currentOwner;
-    if (current === null || current === who) {
-      this.currentOwner = who;
+    const previous = this.currentOwner;
+    if (previous === null || previous === who) {
+      if (previous !== who) {
+        this.currentOwner = who;
+        this.onChange?.(who, previous);
+      }
       return true;
     }
-    if (!canPreempt(who, current)) {
+    if (!canPreempt(who, previous)) {
       return false;
     }
     this.currentOwner = who;
+    this.onChange?.(who, previous);
     return true;
   }
 
@@ -87,21 +109,32 @@ export class FloorArbiter {
     if (this.currentOwner !== from) {
       return false;
     }
-    this.currentOwner = to;
+    // `from === to` 是合法移交，但归属没有变化 —— 不回调。
+    if (from !== to) {
+      this.currentOwner = to;
+      this.onChange?.(to, from);
+    }
     return true;
   }
 
   /** 释放。只有持有者能释放 —— 别人的释放是过期通知，忽略。 */
   release(who: FloorOwner): boolean {
-    if (this.currentOwner !== who) {
+    const previous = this.currentOwner;
+    if (previous !== who) {
       return false;
     }
     this.currentOwner = null;
+    this.onChange?.(null, previous);
     return true;
   }
 
-  /** 重置（连接关闭）。 */
+  /** 重置（连接关闭）。空话筒重复重置不回调。 */
   clear(): void {
+    const previous = this.currentOwner;
+    if (previous === null) {
+      return;
+    }
     this.currentOwner = null;
+    this.onChange?.(null, previous);
   }
 }

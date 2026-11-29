@@ -290,6 +290,8 @@ export class VoiceConnection {
       isActiveOwner: () => this.isActiveOwner(),
       // 设备当前佩戴状态：播报门控读它（设备不报 presence 时为空/未知，不拦）
       isWearing: () => this.device.wearing,
+      // 话筒空着才让播报开口：宠物 / 前台占着时暂缓，由 `AppSession` 放麦唤醒。
+      isFloorAvailable: () => this.app?.canAnnounceSpeak() ?? true,
       imageQuestion: options.imageQuestion,
       photoDir: options.photoDir,
       photoTimeoutMs: options.photoTimeoutMs,

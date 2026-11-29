@@ -544,29 +544,32 @@ for (const disposed of COMBOS) {
       for (const wearGate of WEAR_GATES) {
         for (const graceRemainingMs of GRACE_REMAINING_MS) {
           for (const foregroundListening of COMBOS) {
-            for (const quietRemainingMs of QUIET_REMAINING_MS) {
-              for (const backoffRemainingMs of BACKOFF_REMAINING_MS) {
-                flushCombos += 1;
+            for (const floorAvailable of COMBOS) {
+              for (const quietRemainingMs of QUIET_REMAINING_MS) {
+                for (const backoffRemainingMs of BACKOFF_REMAINING_MS) {
+                  flushCombos += 1;
 
-                const input = {
-                  disposed,
-                  phase,
-                  queueLength,
-                  wearGate,
-                  graceRemainingMs,
-                  foregroundListening,
-                  quietRemainingMs,
-                  backoffRemainingMs,
-                };
-                const decision = decideAnnounceFlush(input);
-                const context = `flush(${JSON.stringify(input)}) → ${JSON.stringify(decision)}`;
-                const busy = isBusyPhase(phase);
-                const queueHasItem = queueLength > 0;
-                const gateOpen = !disposed
-                  && !busy
-                  && queueHasItem
-                  && wearGate === 'allow'
-                  && foregroundListening;
+                  const input = {
+                    disposed,
+                    phase,
+                    queueLength,
+                    wearGate,
+                    graceRemainingMs,
+                    foregroundListening,
+                    floorAvailable,
+                    quietRemainingMs,
+                    backoffRemainingMs,
+                  };
+                  const decision = decideAnnounceFlush(input);
+                  const context = `flush(${JSON.stringify(input)}) → ${JSON.stringify(decision)}`;
+                  const busy = isBusyPhase(phase);
+                  const queueHasItem = queueLength > 0;
+                  const gateOpen = !disposed
+                    && !busy
+                    && queueHasItem
+                    && wearGate === 'allow'
+                    && foregroundListening
+                    && floorAvailable;
 
                 // INV-A1：销毁后一律 noop，且不得再带重试时间。
                 if (disposed) {
@@ -676,6 +679,36 @@ for (const disposed of COMBOS) {
                   );
                 }
 
+                // INV-A4-FLOOR：前台在听，但话筒被宠物 / 用户 / 应答占着 ——
+                // 只能等放麦，相位落到 deferred，且不占用重试时间。
+                if (
+                  !disposed
+                  && !busy
+                  && queueHasItem
+                  && wearGate === 'allow'
+                  && foregroundListening
+                  && !floorAvailable
+                ) {
+                  check(
+                    'INV-A4-FLOOR',
+                    decision.action === 'wait_foreground',
+                    `话筒不可用时返回 '${decision.action}'，应为 'wait_foreground'`,
+                    context,
+                  );
+                  check(
+                    'INV-A4-FLOOR',
+                    decision.nextPhase === 'deferred',
+                    `话筒不可用时 nextPhase='${decision.nextPhase}'，应为 'deferred'`,
+                    context,
+                  );
+                  check(
+                    'INV-A4-FLOOR',
+                    decision.retryMs === undefined,
+                    `话筒不可用时仍返回 retryMs=${String(decision.retryMs)}，不应空转`,
+                    context,
+                  );
+                }
+
                 // 静默窗未满：等，且重试时间必须为正数。
                 if (gateOpen && quietRemainingMs > 0) {
                   check(
@@ -724,6 +757,7 @@ for (const disposed of COMBOS) {
                   );
                 }
               }
+            }
             }
           }
         }

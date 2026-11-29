@@ -130,6 +130,23 @@ export class KernelRuntime {
   private _ports: KernelPorts | null;
   /** 订阅者用快照遍历：回调里退订/再订阅不会漏发或跳发 */
   private readonly listeners: KernelListener[] = [];
+  /**
+   * 待派发的转移通知（FIFO）。
+   *
+   * 观察者可以在回调里**同步重入** `dispatch` / `dispatchAndApply`；若直接递归派发，
+   * 后面的观察者会先看到重入的那条转移（LIFO 倒序）。这里一律先入队，由最外层的
+   * `notifyListeners` 按入队顺序取完。
+   */
+  private readonly pendingNotifications: Array<{
+    readonly prev: KernelState;
+    readonly next: KernelState;
+    readonly event: KernelEvent;
+    readonly effects: readonly Effect[];
+  }> = [];
+  /** 是否已有外层正在派发通知（守卫同步重入） */
+  private notifying = false;
+  /** 正在执行 `applyEffects` 的嵌套深度：端口内同步重入时推迟通知直到外层副作用全部落地 */
+  private applyDepth = 0;
 
   constructor(state: KernelState = initialKernelState(), ports: KernelPorts | null = null) {
     this._state = state;
@@ -163,14 +180,7 @@ export class KernelRuntime {
     const prev = this._state;
     const [next, effects] = step(prev, event);
     this._state = next;
-    // 观察者出错不许影响内核推进：它只读，坏了是它自己的事
-    for (const listener of [...this.listeners]) {
-      try {
-        listener(prev, next, event, effects);
-      } catch {
-        // 静默：日志由订阅者自己负责，内核不反向依赖它
-      }
-    }
+    this.notifyListeners(prev, next, event, effects);
     return effects;
   }
 
@@ -180,17 +190,76 @@ export class KernelRuntime {
    * 装配层（`DialogRuntime`）先 `attachPorts(...)` 绑好端口，之后每一条事件都走这里：
    * 停音频、作废轮次、结算回注都真的落到外部世界。
    *
+   * 顺序是**先副作用、后通知观察者**：观察者回调里同步重入事件 B 时，A 的
+   * `stopDeviceAudio` / `invalidateTurn` / `abortEngine` / `settleTurn` 必须已经
+   * 全部落地，不能倒挂到 B 之后。
+   *
    * @param ports 不传就用 {@link attachPorts} 绑定的那一份；显式传 `null` 表示这次不执行
    */
   dispatchAndApply(
     event: KernelEvent,
     ports: KernelPorts | null = this._ports,
   ): readonly Effect[] {
-    const effects = this.dispatch(event);
-    if (ports !== null) {
-      applyEffects(effects, ports);
+    const prev = this._state;
+    const [next, effects] = step(prev, event);
+    this._state = next;
+    // 先把外层转移按因果顺序压入 FIFO 通知队列，再执行端口副作用：
+    // 即使某个端口同步重入 `dispatch` / `dispatchAndApply`，所有外层副作用仍会先执行完毕，
+    // 随后观察者严格按 FIFO 顺序先看到外层转移、再看到嵌套转移。
+    this.pendingNotifications.push({ prev, next, event, effects });
+    this.applyDepth += 1;
+    try {
+      if (ports !== null) {
+        applyEffects(effects, ports);
+      }
+    } finally {
+      this.applyDepth -= 1;
+    }
+    if (this.applyDepth === 0) {
+      this.flushNotifications();
     }
     return effects;
+  }
+
+  /**
+   * 把一次转移交给观察者：先入 FIFO 队列，只有最外层（且无在途端口副作用）负责派发。
+   *
+   * 每个观察者单独 `try/catch`：一个观察者坏了不许影响内核推进或其它观察者。
+   */
+  private notifyListeners(
+    prev: KernelState,
+    next: KernelState,
+    event: KernelEvent,
+    effects: readonly Effect[],
+  ): void {
+    this.pendingNotifications.push({ prev, next, event, effects });
+    if (this.applyDepth === 0) {
+      this.flushNotifications();
+    }
+  }
+
+  private flushNotifications(): void {
+    if (this.notifying) {
+      return;
+    }
+    this.notifying = true;
+    try {
+      for (
+        let notification = this.pendingNotifications.shift();
+        notification !== undefined;
+        notification = this.pendingNotifications.shift()
+      ) {
+        for (const listener of [...this.listeners]) {
+          try {
+            listener(notification.prev, notification.next, notification.event, notification.effects);
+          } catch {
+            // 静默：日志由订阅者自己负责，内核不反向依赖它
+          }
+        }
+      }
+    } finally {
+      this.notifying = false;
+    }
   }
 
   /**

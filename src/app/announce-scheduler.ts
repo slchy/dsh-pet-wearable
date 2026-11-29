@@ -31,6 +31,9 @@ export const ANNOUNCE_QUIET_MS = 800;
  */
 export const PRESENCE_GRACE_MS = 500;
 
+/** 后台播报队列默认容量上限；超限时淘汰最旧条目并按 dropped 结算。 */
+export const DEFAULT_MAX_ANNOUNCE_QUEUE = 64;
+
 /**
  * 播报协程的唯一相位。
  *
@@ -106,6 +109,10 @@ export interface AnnounceSchedulerOptions {
   readonly onAnnounce?: (pending: boolean, spoken: boolean) => void;
   /** 前台对话相位；只有 `'listening'` 时才能抢话筒 */
   readonly foregroundPhase: () => string;
+  /** 话筒此刻是否允许后台播报开口（缺省视为允许） */
+  readonly isFloorAvailable?: () => boolean;
+  /** 后台播报队列容量上限（默认 `DEFAULT_MAX_ANNOUNCE_QUEUE`） */
+  readonly maxQueue?: number;
   /** 自定义后台播报播放口（Pure Live 的 Omni 同嗓子汇报） */
   readonly speakAnnounce?: (item: AnnounceItem) => Promise<'spoken' | 'defer' | 'fallback'>;
   /** 是否允许播报退回外部 TTS；默认 `true`（Cascade），Pure Live 必须传 `false` */
@@ -159,7 +166,7 @@ function errorMessage(error: unknown): string {
  *
  * 判定顺序就是优先级，**不能调换**：
  * 销毁 → 单协程互斥 → 空队列 → 明确摘下 → 首帧静候 → 前台没在听 →
- * 用户还没安静够 → 失败退避 → 可以开播。
+ * 话筒被占 → 用户还没安静够 → 失败退避 → 可以开播。
  *
  * 佩戴门控必须排在通知宠物 / 开麦之前：否则会先 `onAnnounce(true, false)`
  * 让宠物让位、甚至对盒子里的眼镜 `listen.start`，然后才发现不该说。
@@ -171,6 +178,7 @@ export function decideAnnounceFlush(input: {
   readonly wearGate: WearGateState;
   readonly graceRemainingMs: number;
   readonly foregroundListening: boolean;
+  readonly floorAvailable?: boolean;
   readonly quietRemainingMs: number;
   readonly backoffRemainingMs: number;
 }): AnnounceFlushDecision {
@@ -203,6 +211,11 @@ export function decideAnnounceFlush(input: {
   if (!input.foregroundListening) {
     // 等本轮结束（`onTurnFinished` 会再叫一次 flush）。
     return { action: 'wait_foreground', nextPhase: waitingPhase };
+  }
+  if (input.floorAvailable === false) {
+    // 话筒被宠物 / 前台占着：这不是靠时间来解的，不排重试；放麦时
+    // `AppSession` 的释放微任务会再叫一次 flush。相位落 `deferred`。
+    return { action: 'wait_foreground', nextPhase: 'deferred' };
   }
   if (input.quietRemainingMs > 0) {
     // 用户还在说话（partial 也算）：状态机仍是 listening，只能靠时间戳判断。
@@ -372,10 +385,18 @@ export class AnnounceScheduler {
   private readonly queue: AnnounceItem[] = [];
   /** 本会话建立时刻：首帧 `presence` 未到时的静候窗从这里起算。 */
   private readonly createdAt: number;
+  /** 队列硬上限（至少 1）：超限时淘汰队首最旧条目并按 `dropped` 结算。 */
+  private readonly maxQueue: number;
   /** 是否收到过设备明确上报的佩戴状态；`null`（未知）不算。 */
   private presenceKnown = false;
-  /** 正在 `opening_mic` 里、**还没出声**的那一条。 */
-  private activeOpeningAnnounce: AnnounceItem | null = null;
+  /**
+   * 已经取出、但**尚未确认出声**的那一条尝试（`opening_mic` 或 `await speakAnnounce`
+   * 期间）。`drained` 记录该条是否已被 `drainUnsent()` 交接给离线存储，避免后续
+   * `clear()` 误把它按 `dropped` 再结算一次。
+   */
+  private activeAttempt: { readonly item: AnnounceItem; drained: boolean } | null = null;
+  /** 是否已经向 `onAnnounce(true, ...)` 发过「有货」信号（非忙态 `clear()` 据此释放）。 */
+  private announceSignaled = false;
   /**
    * `speakAnnounce` 抛错后的退避截止。失败条目排回队首，但在这一刻之前不许
    * 重试 —— 新入队的播报会立刻叫一次 `flush()`，不能让它把失败条目
@@ -392,6 +413,8 @@ export class AnnounceScheduler {
   constructor(options: AnnounceSchedulerOptions) {
     this.options = options;
     this.createdAt = options.clock.now();
+    // 0 / 负数都钳到 1：队列至少要能放下刚入队的那一条。
+    this.maxQueue = Math.max(1, Math.floor(options.maxQueue ?? DEFAULT_MAX_ANNOUNCE_QUEUE));
   }
 
   get phase(): AnnouncePhase {
@@ -433,6 +456,7 @@ export class AnnounceScheduler {
       ? { speech: speechOrItem, ...(emotion === undefined ? {} : { emotion }) }
       : speechOrItem;
     this.queue.push(item);
+    this.trimQueueToLimit();
     if (this.wearGateState() !== 'allow') {
       // 明确摘下或首帧静候窗内：直接落进 deferred，不先翻成 queued，
       // 也不提前 onAnnounce(true, false) 让宠物让位（戴回或静候期满进入 flush 再通知）。
@@ -446,7 +470,7 @@ export class AnnounceScheduler {
       this.moveTo('queued');
     }
     // 有货就要让上层知道：它在「让位」闸门里等着这条。
-    this.options.onAnnounce?.(true, false);
+    this.notifyAnnounce(true, false);
     void this.flush();
   }
 
@@ -466,6 +490,7 @@ export class AnnounceScheduler {
       wearGate: this.wearGateState(),
       graceRemainingMs: Math.max(0, PRESENCE_GRACE_MS - (now - this.createdAt)),
       foregroundListening: this.options.foregroundPhase() === 'listening',
+      floorAvailable: this.options.isFloorAvailable?.() ?? true,
       quietRemainingMs: Math.max(0, ANNOUNCE_QUIET_MS - (now - this.lastUserSpeechAt)),
       backoffRemainingMs: Math.max(0, this.announceRetryNotBefore - now),
     });
@@ -522,7 +547,7 @@ export class AnnounceScheduler {
     /** 这一条被排回队首（车道忙或开麦时用户说了一句），不是被丢掉。 */
     let yielded = false;
     // 播报占的是 `announce`，不是 `reply`：它是后台汇报，不是对话层的一轮。
-    this.options.onAnnounce?.(true, false);
+    this.notifyAnnounce(true, false);
 
     try {
       while (this.queue.length > 0) {
@@ -536,7 +561,14 @@ export class AnnounceScheduler {
         }
         // 开麦 / 出声期间被摘下：这条还没出声，排回队首，等戴回再续播。
         if (this.wearGateState() === 'not_wearing') {
-          this.queue.unshift(item);
+          this.requeueAtHead(item);
+          yielded = true;
+          break;
+        }
+        // 批内话筒被宠物 / 前台拿走了：这条还没开始，排回队首等空窗。
+        // 不排 800 ms 重试 —— `AppSession` 在放麦的微任务里会再叫一次 flush。
+        if (this.options.isFloorAvailable?.() === false) {
+          this.requeueAtHead(item);
           yielded = true;
           break;
         }
@@ -545,15 +577,15 @@ export class AnnounceScheduler {
         const attemptGeneration = this.fsm.generation;
         /** 仅跟踪用户主动 `clear()`；`dispose()` / `drainUnsent()` 不递增它。 */
         const attemptClearGeneration = this.fsm.clearGeneration;
+        const attemptRecord = { item, drained: false };
         // `deferred` 由 `speak` 在 `'defer'` 时置位；两条开麦分支共用后面的结算。
         let deferred = false;
         /** `speakAnnounce` 抛出的错误。失败不等于结算：条目还要排回队首。 */
         const attempt: { failure: Error | null } = { failure: null };
         const allowTts = this.options.allowTtsFallback !== false;
         const speak = async (text: string): Promise<void> => {
-          // 一开口就不再是「尚未出声」：断连回灌不能把已经念过的条目再送一遍。
-          this.activeOpeningAnnounce = null;
           this.moveTo('speaking');
+          let viaFallback = false;
           if (this.options.speakAnnounce !== undefined && (!allowTts || item.verbatim !== true)) {
             let outcome: 'spoken' | 'defer' | 'fallback';
             try {
@@ -566,27 +598,60 @@ export class AnnounceScheduler {
               return;
             }
             if (outcome === 'spoken') {
+              // 已确认出声：在途槽可以放手（后续 dropped 判定以 `spoke` 为准）。
+              this.clearActiveUnconfirmed(attemptRecord);
               return;
             }
             if (outcome === 'defer') {
+              // 先记 deferred：若期间 `clear()` 过，这条仍按未出声结算 dropped。
               deferred = true;
               return;
             }
-            if (!allowTts) {
-              this.options.log('  播报    live 路径禁用外部 TTS，仅展示文字不降级朗读');
-              this.options.emitAnnounceText(text, item.emotion);
-              this.options.onFallbackAnnounceSpoken?.(item, true);
-              return;
-            }
-            // 'fallback' → 仅非 live 路径落到下面走 `speakCanned`
+            // 'fallback' → 落到下面的过期与话筒重检，再决定是否推迟或降级。
+            viaFallback = true;
           }
+          // 直接出声（无 `speakAnnounce` 或 verbatim）或回落后即将出声：先重检代次。
+          // clear / drain / dispose 之后旧尝试绝不许复活 fallback 或文字输出。
+          if (this.fsm.disposed || attemptGeneration !== this.fsm.generation) {
+            spoke = false;
+            return;
+          }
+          // `speakAnnounce` 异步返回 `'fallback'` 期间，前台 / 宠物 / 佩戴状态可能已变化：
+          // 此时必须让路排回队首，绝不在用户或宠物持麦时硬开外部 TTS / 降级文字。
+          if (
+            viaFallback
+            && (
+              this.options.foregroundPhase() !== 'listening'
+              || this.options.isFloorAvailable?.() === false
+              || this.wearGateState() === 'not_wearing'
+            )
+          ) {
+            deferred = true;
+            return;
+          }
+          // 校验通过、马上要真的出声：从此不再算「未确认在途」。
+          this.clearActiveUnconfirmed(attemptRecord);
           if (!allowTts) {
-            this.options.log('  播报    live 路径禁用外部 TTS，跳过外部合成');
+            this.options.log(viaFallback
+              ? '  播报    live 路径禁用外部 TTS，仅展示文字不降级朗读'
+              : '  播报    live 路径禁用外部 TTS，跳过外部合成');
             this.options.emitAnnounceText(text, item.emotion);
             this.options.onFallbackAnnounceSpoken?.(item, true);
             return;
           }
-          await this.options.speakCanned(text, item.emotion);
+          try {
+            await this.options.speakCanned(text, item.emotion);
+          } catch (error) {
+            // 同 `speakAnnounce`：兜住异常、记录失败并让外层排回队首；
+            // 失败后不补 `onFallbackAnnounceSpoken`，也不漏出 unhandledRejection。
+            attempt.failure = error instanceof Error ? error : new Error(String(error));
+            this.reportAnnounceFailure(item, attempt.failure);
+            return;
+          }
+          // `speakCanned` 期间若已被 clear / drain / dispose，则不得再回注完成历史。
+          if (this.fsm.disposed || attemptGeneration !== this.fsm.generation) {
+            return;
+          }
           const interrupted = this.options.foregroundPhase() !== 'listening'
             || this.options.clock.now() - this.lastUserSpeechAt < ANNOUNCE_QUIET_MS;
           this.options.onFallbackAnnounceSpoken?.(item, interrupted);
@@ -595,14 +660,15 @@ export class AnnounceScheduler {
         // 开麦这一段是异步的（最长 1.5 s），期间的整句记录用来判断要不要让路。
         const mark = this.options.clock.now();
         let spoke = true;
-        if (mic === undefined) {
-          this.moveTo('speaking');
-          await speak(item.speech);
-        } else {
-          this.moveTo('opening_mic');
-          // 先认领活动条：它已经出队，断连回灌只能从这里取到。
-          this.activeOpeningAnnounce = item;
-          try {
+        // 取出就算在途：断连回灌在 `opening_mic` 与 `await speakAnnounce` 期间
+        // 必须能取回这条，不能只在开麦窗口里认领。
+        this.activeAttempt = attemptRecord;
+        try {
+          if (mic === undefined) {
+            this.moveTo('speaking');
+            await speak(item.speech);
+          } else {
+            this.moveTo('opening_mic');
             // 设备能开麦就先开：播报一开口就能被插话（ADR-0001 §6）。超时照播。
             const result = await speakAnnouncement(item.speech, {
               listenStart: mic.listenStart,
@@ -612,35 +678,40 @@ export class AnnounceScheduler {
               awaitMicOpen: mic.awaitMicOpen,
               // 开麦窗口里用户说了一整句就不念了。只看 `sentence` / `utterance`：
               // 一个语气词的 partial 不值得把汇报再推后一轮；同时重检未 dispose、
-              // 仍在 listening、佩戴没被摘下。代次也在这里核对：开麦最长 1.5 s，
-              // 期间用户可能已经 clear 了整队。
+              // 仍在 listening、佩戴没被摘下、话筒还在自己手里。代次也在这里核对：
+              // 开麦最长 1.5 s，期间用户可能已经 clear 了整队。
               shouldSpeak: () => !this.fsm.disposed
                 && attemptGeneration === this.fsm.generation
+                && this.options.isFloorAvailable?.() !== false
                 && this.wearGateState() !== 'not_wearing'
                 && this.options.foregroundPhase() === 'listening'
                 && this.lastUserSentenceAt <= mark,
               speak,
             });
-            spoke = result.spoke;
-          } finally {
-            // `speak()` 一开口就清过一次；没走到 `speak`（让路 / 超时 / 抛错）时在这里兜底。
-            if (this.activeOpeningAnnounce === item) {
-              this.activeOpeningAnnounce = null;
+            // `speak()` 判定过期时已把 `spoke` 置 false，不能被上层的 true 覆盖。
+            if (spoke) {
+              spoke = result.spoke;
             }
           }
+        } finally {
+          // 这条尝试结束（含让路 / 超时 / 抛错）：在途槽让开。
+          this.clearActiveUnconfirmed(attemptRecord);
         }
 
         // clear / drain / dispose 在活动条挂起期间发生过：这条尝试属于旧代次。
-        // 失败已经由 `speak` 的 catch 报过一次，这里只结束它 —— 不排回队首、不设
-        // 退避、也不继续拿旧批次去碰清空后新入队的条目。
+        // 失败已经由 `speak` 的 catch 报过一次；若已在 `drainUnsent()` 中交接给
+        // 离线队列，则即使后续又调用了 `clear()` 也不得补结算为 `dropped`。
         if (attemptGeneration !== this.fsm.generation) {
-          if (this.fsm.shouldSettleActiveDropped(
-            attemptGeneration,
-            attemptClearGeneration,
-            attempt.failure !== null,
-            deferred,
-            spoke,
-          )) {
+          if (
+            !attemptRecord.drained
+            && this.fsm.shouldSettleActiveDropped(
+              attemptGeneration,
+              attemptClearGeneration,
+              attempt.failure !== null,
+              deferred,
+              spoke,
+            )
+          ) {
             this.settleAnnounceDropped(item);
           }
           break;
@@ -650,7 +721,7 @@ export class AnnounceScheduler {
           // 先记退避截止，再让 `finishAnnounce` 按同一时长排重试。
           this.announceRetryNotBefore = this.options.clock.now() + ANNOUNCE_QUIET_MS;
           if (!this.fsm.disposed) {
-            this.queue.unshift(item);
+            this.requeueAtHead(item);
           }
           yielded = true;
           this.options.log(`  播报    失败 → 排回队首，${ANNOUNCE_QUIET_MS} ms 后重试`);
@@ -659,14 +730,14 @@ export class AnnounceScheduler {
         if (deferred) {
           // 排回**队首**：前台正忙，这条只是被推迟。不要记成出过声，
           // `finishAnnounce` 看到队列非空会自己排 `ANNOUNCE_QUIET_MS` 后再试。
-          this.queue.unshift(item);
+          this.requeueAtHead(item);
           yielded = true;
           this.options.log('  播报    前台车道正忙 → 排回队首，等空窗重试');
           break;
         }
         if (mic !== undefined && !spoke) {
           // 排回**队首**：这条只是被推迟，不是被丢掉。
-          this.queue.unshift(item);
+          this.requeueAtHead(item);
           yielded = true;
           this.options.log('  播报    开麦期间用户说了一句 → 排回队首，等安静');
           break;
@@ -705,11 +776,16 @@ export class AnnounceScheduler {
     }
     // 活动条不在队列里，由它自己的旧代次结局结算；这里只摘引用 ——
     // 否则紧接着的 `drainUnsent()` 会把用户刚清掉的条目又回灌到离线队列。
-    this.activeOpeningAnnounce = null;
+    this.activeAttempt = null;
     this.announceRetryNotBefore = Number.NEGATIVE_INFINITY;
     this.cancelAnnounceRetry();
     if (!this.fsm.busy) {
       this.moveTo('empty');
+      if (this.announceSignaled) {
+        // 非忙态没有 `finishAnnounce` 来收尾：必须在这里同步释放话筒与
+        // `announcePending`。忙态保持原样，由该条迟到的结局统一通知。
+        this.notifyAnnounce(false, false);
+      }
     }
   }
 
@@ -754,9 +830,11 @@ export class AnnounceScheduler {
     this.fsm.beginDrain();
     this.cancelAnnounceRetry();
     const unsent: AnnounceItem[] = [];
-    if (this.activeOpeningAnnounce !== null) {
-      unsent.push(this.activeOpeningAnnounce);
-      this.activeOpeningAnnounce = null;
+    // 在途槽覆盖 `opening_mic` 与 `await speakAnnounce`；取回顺序在排队条之前。
+    if (this.activeAttempt !== null) {
+      this.activeAttempt.drained = true;
+      unsent.push(this.activeAttempt.item);
+      this.activeAttempt = null;
     }
     unsent.push(...this.queue.splice(0, this.queue.length));
     const drained = unsent.filter(
@@ -775,12 +853,14 @@ export class AnnounceScheduler {
     }
     this.fsm.dispose();
     this.queue.length = 0;
-    this.activeOpeningAnnounce = null;
+    this.activeAttempt = null;
+    // 断连收尾不再发新的播报信号；先清标记，迟到的结局也不会再释放一次。
+    this.announceSignaled = false;
     this.announceRetryNotBefore = Number.NEGATIVE_INFINITY;
     this.cancelAnnounceRetry();
-    if (!this.fsm.busy) {
-      this.moveTo('empty');
-    }
+    // 无条件收敛：即使正处在 `opening_mic` / `speaking`，`phase` 与 `busy`
+    // 也必须同步落到空态（`DialogRuntime.idle` 不等迟到的结局）。
+    this.moveTo('empty');
   }
 
   // ---------------------------------------------------------------- 内部
@@ -847,6 +927,49 @@ export class AnnounceScheduler {
   private cancelAnnounceRetry(): void {
     this.announceRetry?.();
     this.announceRetry = null;
+  }
+
+  /**
+   * 队列有界：断连 / 长时间未佩戴 / 退避回插时都不能超过 `maxQueue`。
+   * 超限时淘汰队首最旧条目，并按「尚未开始」结算（`taskId` 恰好一次 dropped）。
+   */
+  private trimQueueToLimit(): void {
+    while (this.queue.length > this.maxQueue) {
+      const evicted = this.queue.shift();
+      if (evicted === undefined) {
+        break;
+      }
+      this.options.log(`  播报    队列超过上限 ${this.maxQueue}，淘汰最旧条目`);
+      this.settleAnnounceDropped(evicted);
+    }
+  }
+
+  /** 将未出声条目排回队首，同时维持 `queue.length <= maxQueue` 硬上限。 */
+  private requeueAtHead(item: AnnounceItem): void {
+    this.queue.unshift(item);
+    this.trimQueueToLimit();
+  }
+
+  /**
+   * 这条尝试已经确认要出声 / 确认出过声：它不再是「未确认在途」。
+   * 只清自己那一槽，避免迟到的旧尝试误伤新入队的条目。
+   */
+  private clearActiveUnconfirmed(
+    record: { readonly item: AnnounceItem; drained: boolean },
+  ): void {
+    if (this.activeAttempt === record) {
+      this.activeAttempt = null;
+    }
+  }
+
+  /**
+   * `onAnnounce` 的唯一出口：同时维护「是否已发出待播信号」。
+   * `clear()` 在非忙态据此补一次 `(false, false)`，把话筒与宠物 `announcePending`
+   * 同步放掉；`finishAnnounce` 与入队 / 开播共用这一份标记。
+   */
+  private notifyAnnounce(pending: boolean, spoken: boolean): void {
+    this.announceSignaled = pending;
+    this.options.onAnnounce?.(pending, spoken);
   }
 
   /**
@@ -927,7 +1050,11 @@ export class AnnounceScheduler {
     if (decision.scheduleRetry) {
       this.scheduleAnnounceRetry(ANNOUNCE_QUIET_MS);
     }
+    if (this.fsm.disposed) {
+      // 销毁是同步收敛：迟到的旧尝试不得再发出新的 `onAnnounce`。
+      return;
+    }
     // `spoken: true`：播报出声算「最近出过声」，由 minGap 推迟下一次搭话（ADR-0001 §6）。
-    this.options.onAnnounce?.(pending, spokeAny);
+    this.notifyAnnounce(pending, spokeAny);
   }
 }
