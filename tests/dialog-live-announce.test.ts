@@ -628,8 +628,11 @@ test('shouldSkipAnnounce 在通知宠物和开麦之前清掉队首已代播条�
     );
     assert.deepEqual(
       r.announces,
-      [{ pending: true, spoken: false }],
-      '只保留入队时那一次「有货」通知；排空时不得再通知宠物让位',
+      [
+        { pending: true, spoken: false },
+        { pending: false, spoken: false },
+      ],
+      '入队占下 announce 话筒后全跳过排空，必须发出释麦信号避免饿死宠物',
     );
     assert.equal(r.runtime.idle, true);
   } finally {

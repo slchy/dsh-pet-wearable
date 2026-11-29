@@ -122,6 +122,8 @@ export class Connection {
   private idleTimer: NodeJS.Timeout | null = null;
   /** 绝对鉴权截止时间；只从连接建立起算，不被任何上行字节刷新。 */
   private authTimer: NodeJS.Timeout | null = null;
+  /** 绝对鉴权截止墙钟时刻（毫秒）；事件循环延迟或同步鉴权跨过它时也必须拒绝 Hello。 */
+  private readonly authDeadlineAt: number | null;
   /** `end()` 已调用但 'close' 还没来 —— 这期间必须停止收发。 */
   private closing = false;
   private closed = false;
@@ -140,12 +142,16 @@ export class Connection {
     authTimeoutMs?: number,
     onAuthenticated?: () => boolean | void,
     maxAudioBacklogBytes?: number,
+    authDeadlineAt?: number,
   ) {
     this.socket = socket;
     this.log = log;
     this.authenticate = authenticate;
     this.idleTimeoutMs = idleTimeoutMs;
     this.authTimeoutMs = authenticate === undefined ? undefined : authTimeoutMs;
+    this.authDeadlineAt = this.authTimeoutMs === undefined
+      ? null
+      : (authDeadlineAt ?? (Date.now() + this.authTimeoutMs));
     this.onAuthenticated = onAuthenticated;
     this.maxAudioBacklogBytes =
       maxAudioBacklogBytes !== undefined && Number.isFinite(maxAudioBacklogBytes)
@@ -281,15 +287,15 @@ export class Connection {
   }
 
   /** 回一条控制串再关（鉴权失败等）。 */
-  closeWith(reason: string): void {
+  closeWith(reason: string, forceCloseMs?: number): void {
     this.sendControl(reason);
-    this.end();
+    this.end(forceCloseMs);
   }
 
-  end(): void {
+  end(forceCloseMs = 5_000): void {
     this.clearAudioQueue();
     this.clearDrainWait();
-    // 半关之后再 end 一次只会再挂一只 5 秒强拆，对端真正关掉时谁也清不掉。
+    // 半关之后再 end 一次只会再挂一只强拆，对端真正关掉时谁也清不掉。
     if (this.closing || this.closed) {
       return;
     }
@@ -306,13 +312,13 @@ export class Connection {
       return;
     }
     // 先挂上强拆再 half-close。对端若在 `socket.end()` 里同步关掉，
-    // `finish()` 看得到这只定时器并清掉，不会等 5 秒再 destroy 一次。
+    // `finish()` 看得到这只定时器并清掉，不会等超时再 destroy 一次。
     // `end()` 只是半关，真正的 `close` 要等对端也发 FIN。看门狗已经停了，
     // 所以碰到不配合的对端（尤其被我们主动踢掉的）这条连接会一直挂着占 fd。
     this.forceCloseTimer = setTimeout(() => {
       this.forceCloseTimer = null;
       this.destroy();
-    }, 5_000);
+    }, forceCloseMs);
     this.forceCloseTimer.unref();
     this.socket.end();
   }
@@ -383,9 +389,18 @@ export class Connection {
     if (this.authed) {
       return;
     }
+    if (this.authDeadlineAt !== null && Date.now() >= this.authDeadlineAt) {
+      this.onAuthTimeout();
+      return;
+    }
     if (!hello || !this.authenticate(hello)) {
       this.log(`  鉴权    拒绝（deviceId=${sanitizeLogId(hello?.deviceId)}）`);
       this.closeWith('auth_failed');
+      return;
+    }
+    // 同步鉴权回调执行后再次复核绝对截止时间，防止事件循环卡顿或慢鉴权跨过截止线后抢占单连接名额。
+    if (this.authDeadlineAt !== null && Date.now() >= this.authDeadlineAt) {
+      this.onAuthTimeout();
       return;
     }
     this.clearAuthTimer();
@@ -408,7 +423,8 @@ export class Connection {
       return;
     }
     this.log('  鉴权    超时：截止前未完成 Hello 鉴权，断开');
-    this.closeWith('auth_timeout');
+    // 下发控制帧后短窗强拆（50 ms），避免不配合的对端保持写端开启多占位 5 秒。
+    this.closeWith('auth_timeout', 50);
   }
 
   private clearAuthTimer(): void {
@@ -602,6 +618,8 @@ export async function runTransport(options: TransportOptions): Promise<number> {
       }
       finished = true;
       server.close();
+      pendingHandshakeSockets.clear();
+      pendingHandshakeByTuple.clear();
       const live = [...sockets];
       sockets.clear();
       for (const socket of live) {
@@ -613,33 +631,38 @@ export async function runTransport(options: TransportOptions): Promise<number> {
     };
 
     const pendingAuthConns = new Set<Connection>();
-    const rawAcceptedAt = new WeakMap<Socket, number>();
-    const rawTlsTimers = new WeakMap<Socket, NodeJS.Timeout>();
+    /** 单连接 + 鉴权模式下，仍在 TLS 握手、尚未进入 `Connection` 的裸 socket。 */
+    const pendingHandshakeSockets = new Set<Socket>();
+    /**
+     * TLS 握手期接入时间台账，按公开 TCP 四元组索引（在途 TCP 连接的内核四元组唯一）。
+     * 绝不访问 Node 私有字段或未文档化事件。
+     */
+    const pendingHandshakeByTuple = new Map<string, Array<{
+      readonly raw: Socket;
+      readonly acceptedAt: number;
+    }>>();
 
-    const onConnection = (socket: Socket): void => {
+    const socketTupleKey = (socket: Socket): string | null => {
+      const { localAddress, localPort, remoteAddress, remotePort } = socket;
+      if (
+        localAddress === undefined
+        || localPort === undefined
+        || remoteAddress === undefined
+        || remotePort === undefined
+      ) {
+        return null;
+      }
+      return `${localAddress}:${localPort}|${remoteAddress}:${remotePort}`;
+    };
+
+    const onConnection = (
+      socket: Socket,
+      effectiveAuthTimeoutMs = authTimeoutMs,
+      authDeadlineAt?: number,
+    ): void => {
       if (finished || (single && slotClaimed)) {
         socket.destroy();
         return;
-      }
-      // 若为 TLS 连接，清掉底层裸 socket 的握手期鉴权超时并扣减已耗时间，
-      // 让 TCP 接入 → TLS 握手 → Hello 完成共用同一份 authTimeoutMs 绝对截止时间。
-      const underlying = (socket as unknown as { readonly _parent?: Socket })._parent;
-      let effectiveAuthTimeoutMs = authTimeoutMs;
-      if (underlying !== undefined) {
-        const tlsTimer = rawTlsTimers.get(underlying);
-        if (tlsTimer !== undefined) {
-          clearTimeout(tlsTimer);
-          rawTlsTimers.delete(underlying);
-        }
-        const acceptedAt = rawAcceptedAt.get(underlying);
-        if (acceptedAt !== undefined && authTimeoutMs !== undefined) {
-          const elapsed = Date.now() - acceptedAt;
-          if (needsAuth && elapsed >= authTimeoutMs) {
-            socket.destroy();
-            return;
-          }
-          effectiveAuthTimeoutMs = Math.max(1, authTimeoutMs - elapsed);
-        }
       }
       trackSocket(socket);
 
@@ -677,10 +700,16 @@ export async function runTransport(options: TransportOptions): Promise<number> {
               pendingAuthConns.delete(other);
               other.closeWith('busy');
             }
+            // 仍在 TLS 握手的候选连接还没有 `Connection`，直接拆裸 socket。
+            for (const raw of [...pendingHandshakeSockets]) {
+              pendingHandshakeSockets.delete(raw);
+              raw.destroy();
+            }
             return true;
           }
           : undefined,
         options.maxAudioBacklogBytes,
+        authDeadlineAt,
       );
       if (single && needsAuth) {
         pendingAuthConns.add(conn);
@@ -691,43 +720,113 @@ export async function runTransport(options: TransportOptions): Promise<number> {
       }
     };
 
-    // TLS 只在部署方显式给了证书时才启用 —— 两条路径是同一份代码的两种配置
-    server = options.tls
-      ? createTlsServer(
-        { key: options.tls.key, cert: options.tls.cert, minVersion: 'TLSv1.2' },
-        (socket) => { onConnection(socket as unknown as Socket); },
-      )
-      : createServer((socket) => { onConnection(socket); });
+    // TLS 只在部署方显式给了证书时才启用。全程仅使用 Node 文档化公开 API：
+    // `tls.createServer`（`handshakeTimeout` / `connection` / `secureConnection` / `tlsClientError`）
+    // 与公开 TCP 四元组关联接入时刻，零私有字段、零未文档化事件。
+    if (options.tls !== undefined) {
+      const tlsServer = createTlsServer(
+        {
+          key: options.tls.key,
+          cert: options.tls.cert,
+          minVersion: 'TLSv1.2',
+          // 开启 Hello 鉴权时与 authTimeoutMs 对齐；未开鉴权时保留 tls.Server 默认 120 s 握手超时。
+          ...(needsAuth && authTimeoutMs !== undefined ? { handshakeTimeout: authTimeoutMs } : {}),
+        },
+        (tlsSocket) => {
+          const tupleKey = socketTupleKey(tlsSocket);
+          let entry: { readonly raw: Socket; readonly acceptedAt: number } | undefined;
+          if (tupleKey !== null) {
+            const list = pendingHandshakeByTuple.get(tupleKey);
+            if (list !== undefined) {
+              entry = list.shift();
+              if (list.length === 0) {
+                pendingHandshakeByTuple.delete(tupleKey);
+              }
+            }
+          }
+          if (entry !== undefined) {
+            pendingHandshakeSockets.delete(entry.raw);
+          }
 
-    if (options.tls) {
-      // TLS 的 `'connection'` 是握手期的裸 socket；`secureConnection` 回调要等
-      // 握手成功。停机时若只跟踪后者，半握手的连接会留在进程里占 fd；同时从这里
-      // 起算 authTimeoutMs，避免慢速 TLS 握手无限延长鉴权截止时间。
-      server.on('connection', (socket) => {
-        if (finished || (single && slotClaimed)) {
-          socket.destroy();
-          return;
-        }
-        trackSocket(socket);
-        if (needsAuth && authTimeoutMs !== undefined) {
-          rawAcceptedAt.set(socket, Date.now());
-          const timer = setTimeout(() => {
-            rawTlsTimers.delete(socket);
-            if (!socket.destroyed) {
-              socket.destroy();
+          if (finished || (single && slotClaimed) || tlsSocket.destroyed) {
+            tlsSocket.destroy();
+            entry?.raw.destroy();
+            return;
+          }
+
+          if (needsAuth && authTimeoutMs !== undefined) {
+            // 缺失接入记录时 fail-closed，绝不凭空发放新的完整鉴权窗口。
+            if (entry === undefined) {
+              tlsSocket.destroy();
+              return;
             }
-          }, authTimeoutMs);
-          timer.unref();
-          rawTlsTimers.set(socket, timer);
-          socket.once('close', () => {
-            const active = rawTlsTimers.get(socket);
-            if (active !== undefined) {
-              clearTimeout(active);
-              rawTlsTimers.delete(socket);
+            const authDeadlineAt = entry.acceptedAt + authTimeoutMs;
+            const remainingMs = authDeadlineAt - Date.now();
+            if (remainingMs <= 0) {
+              tlsSocket.destroy();
+              entry.raw.destroy();
+              return;
             }
-          });
+            onConnection(tlsSocket, Math.max(1, remainingMs), authDeadlineAt);
+            return;
+          }
+          onConnection(tlsSocket);
+        },
+      );
+
+      // 非 TLS 字节、客户端中途断连或握手超时由文档化的 `tlsClientError` 兜底清理。
+      tlsServer.on('tlsClientError', (_error: Error, tlsSocket) => {
+        if (!tlsSocket.destroyed) {
+          tlsSocket.destroy();
         }
       });
+
+      // `prependListener` 早于 `tls.Server` 内部握手监听执行：名额已占时直接拒掉裸 TCP，
+      // 否则记下精确接入时刻与四元组映射。
+      tlsServer.prependListener('connection', (rawSocket: Socket) => {
+        if (finished || (single && slotClaimed)) {
+          rawSocket.destroy();
+          return;
+        }
+        trackSocket(rawSocket);
+
+        const acceptedAt = Date.now();
+        const tupleKey = socketTupleKey(rawSocket);
+        const entry = { raw: rawSocket, acceptedAt };
+        if (tupleKey !== null) {
+          const list = pendingHandshakeByTuple.get(tupleKey);
+          if (list !== undefined) {
+            list.push(entry);
+          } else {
+            pendingHandshakeByTuple.set(tupleKey, [entry]);
+          }
+        }
+        if (single && needsAuth) {
+          pendingHandshakeSockets.add(rawSocket);
+        }
+
+        rawSocket.once('close', () => {
+          pendingHandshakeSockets.delete(rawSocket);
+          if (tupleKey === null) {
+            return;
+          }
+          const list = pendingHandshakeByTuple.get(tupleKey);
+          if (list === undefined) {
+            return;
+          }
+          const idx = list.indexOf(entry);
+          if (idx >= 0) {
+            list.splice(idx, 1);
+          }
+          if (list.length === 0) {
+            pendingHandshakeByTuple.delete(tupleKey);
+          }
+        });
+      });
+
+      server = tlsServer;
+    } else {
+      server = createServer((socket) => { onConnection(socket); });
     }
 
     server.on('error', (error: Error) => {

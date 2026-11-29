@@ -5,6 +5,7 @@
  * 旧一代的 `close` / `error` / 强杀定时器看见代次变了就返回，不碰新进程的 pending。
  */
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 
 import { SingleFlight } from '../single-flight.ts';
 import { DshError, type JsonRpcNotice } from './types.ts';
@@ -340,10 +341,13 @@ export class SdkProcess {
 
   private wire(proc: DshChild, myGen: number): void {
     proc.stdin?.on('error', () => {});
+    // 每个子进程独享一个解码器：跨 chunk 的 UTF-8 字符只在本代内拼回来，
+    // 换代/退出时连解码器一起丢掉，绝不把旧进程的半个字符带进新进程首行。
+    const decoder = new StringDecoder('utf8');
     proc.stdout?.on('data', (chunk: Buffer) => {
       // 停机后或旧代次子进程的迟到 stdout：既不进 this.buf，也不污染新代次通知。
       if (myGen !== this.procGen || this.proc !== proc) return;
-      this.handleData(chunk);
+      this.handleText(decoder.write(chunk));
     });
     proc.stderr?.on('data', (chunk: Buffer) => {
       const text = chunk.toString().trim();
@@ -359,6 +363,8 @@ export class SdkProcess {
     proc.on('close', (code: number | null) => {
       // 旧一代晚到的退出：不 reject 新 pending，不写新的 exitError，也不杀新进程。
       if (myGen !== this.procGen) return;
+      // 这一代到此为止：丢弃未换行的残帧与解码器状态，绝不补派半截帧。
+      this.buf = '';
       this.sdkReady = false;
       if (this.proc === proc) this.proc = null;
       for (const slot of this.pending.values()) {
@@ -371,8 +377,8 @@ export class SdkProcess {
     });
   }
 
-  private handleData(chunk: Buffer): void {
-    this.buf += chunk.toString('utf8');
+  private handleText(text: string): void {
+    this.buf += text;
     let nl = this.buf.indexOf('\n');
     while (nl >= 0) {
       const line = this.buf.slice(0, nl).trim();

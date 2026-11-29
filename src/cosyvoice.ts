@@ -75,6 +75,9 @@ export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 /** 任务合成阶段连续无音频块且未收尾的超时默认上限（`<= 0` 关闭）。 */
 export const DEFAULT_CHUNK_TIMEOUT_MS = 15_000;
 
+/** 流式合成等待上游首批文本的默认超时上限（`<= 0` 关闭；须覆盖正常 LLM 思考/工具调用预算）。 */
+export const DEFAULT_FIRST_TEXT_TIMEOUT_MS = 60_000;
+
 /** `pump()` 音频块队列默认上限，防慢消费者导致内存无界增长。 */
 export const DEFAULT_MAX_BUFFERED_CHUNKS = 256;
 
@@ -124,6 +127,12 @@ export const EMOTION_INSTRUCTIONS: Record<Emotion, string> = {
 };
 
 export class CosyVoiceError extends Error {}
+
+/** 首批文本等待超时的内部细分错误（仍是 `CosyVoiceError`，供 `pump()` 精确识别健康空闲复用场景）。 */
+class FirstTextTimeoutError extends CosyVoiceError {}
+
+/** Node 32 位有符号定时器上限（防超大有限毫秒值回绕成 1 ms）。 */
+const NODE_TIMER_MAX = 2_147_483_647;
 
 export interface CosyVoiceOptions {
   /** DashScope 的 API key（`sk-` 开头），不是阿里云 AK/SK */
@@ -226,6 +235,8 @@ export interface CosyVoiceOptions {
   readonly connectTimeoutMs?: number;
   /** 任务活动/完成看门狗超时（毫秒，默认 {@link DEFAULT_CHUNK_TIMEOUT_MS}）；`<= 0` 关闭。 */
   readonly chunkTimeoutMs?: number;
+  /** 流式合成等待上游首批文本超时（毫秒，默认 {@link DEFAULT_FIRST_TEXT_TIMEOUT_MS}）；`<= 0` 关闭。 */
+  readonly firstTextTimeoutMs?: number;
   /** `pump()` 音频块队列上限（默认 {@link DEFAULT_MAX_BUFFERED_CHUNKS}）。 */
   readonly maxBufferedChunks?: number;
 }
@@ -467,6 +478,8 @@ class Connection {
   private readonly connectTimeoutMs: number;
   /** task 活动/完成看门狗（`<= 0` 关闭） */
   private readonly chunkTimeoutMs: number;
+  /** 等待首批文本的独立超时（`<= 0` 关闭） */
+  private readonly firstTextTimeoutMs: number;
   private connectTimer: ReturnType<typeof setTimeout> | null = null;
   private activityTimer: ReturnType<typeof setTimeout> | null = null;
   /**
@@ -618,6 +631,7 @@ class Connection {
       readonly stallProbeMs: number;
       readonly connectTimeoutMs: number;
       readonly chunkTimeoutMs: number;
+      readonly firstTextTimeoutMs: number;
     },
   ) {
     this.onTask = hooks.onTask;
@@ -626,6 +640,7 @@ class Connection {
     this.stallProbeMs = hooks.stallProbeMs;
     this.connectTimeoutMs = hooks.connectTimeoutMs;
     this.chunkTimeoutMs = hooks.chunkTimeoutMs;
+    this.firstTextTimeoutMs = hooks.firstTextTimeoutMs;
     this.ws = new WebSocket(url, { headers: { Authorization: `Bearer ${apiKey}` } });
     this.ready = new Promise((resolve, reject) => {
       let settled = false;
@@ -1184,18 +1199,47 @@ class Connection {
       } else {
         this.stopped.signal.addEventListener('abort', armDeadFirstWatch, { once: true });
       }
+      /**
+       * 等待首批文本的独立超时：与连接是否健康无关。
+       *
+       * 健康空闲连接上等不到第一段正文时，不能靠 `firstStop`（它只在断连时触发），
+       * 否则沉默的上游会把整条串行链永久挂住。到点只 abort 这一个控制器，
+       * 由下面的分支区分「调用方取消 / 首批超时 / 连接断开」。
+       */
+      const firstTextAbort = new AbortController();
+      let firstTextTimer: ReturnType<typeof setTimeout> | null = null;
+      if (this.firstTextTimeoutMs > 0) {
+        firstTextTimer = setTimeout(() => {
+          firstTextTimer = null;
+          firstTextAbort.abort();
+        }, this.firstTextTimeoutMs);
+        firstTextTimer.unref?.();
+      }
       let first: IteratorResult<string> | typeof ABORTED;
       try {
-        first = await nextWithAbort(iterator, [signal, firstStop.signal]);
+        first = await nextWithAbort(iterator, [signal, firstStop.signal, firstTextAbort.signal]);
       } finally {
         this.stopped.signal.removeEventListener('abort', armDeadFirstWatch);
         if (firstStopTimer !== null) {
           clearTimeout(firstStopTimer);
           firstStopTimer = null;
         }
+        if (firstTextTimer !== null) {
+          clearTimeout(firstTextTimer);
+          firstTextTimer = null;
+        }
       }
       if (first === ABORTED) {
         if (signal?.aborted === true) return;
+        if (firstTextAbort.signal.aborted) {
+          // 预开的空 task 不能 finish-task，只能连同连接一起回收；
+          // 健康空闲连接上根本没开过 task，保持它可复用，别误杀。
+          if (this.hasPending) {
+            this.takePending();
+            this.close();
+          }
+          throw new FirstTextTimeoutError(`等待首批文本超时（${this.firstTextTimeoutMs} ms）`);
+        }
         this.takePending();
         throw new CosyVoiceError('连接已不可用');
       }
@@ -1530,6 +1574,11 @@ export function cosyVoiceTts(options: CosyVoiceOptions = {}): TtsProvider {
   const maxBufferedChunks = rawMaxBuffered !== undefined && Number.isFinite(rawMaxBuffered)
     ? Math.max(1, Math.floor(rawMaxBuffered))
     : DEFAULT_MAX_BUFFERED_CHUNKS;
+  /** 首批文本超时（`<= 0` 关闭，非有限数回退默认，超大有限正值封顶到 Node 32 位定时器上限） */
+  const rawFirstTextTimeout = options.firstTextTimeoutMs;
+  const firstTextTimeoutMs = rawFirstTextTimeout !== undefined && Number.isFinite(rawFirstTextTimeout)
+    ? (rawFirstTextTimeout > 0 ? Math.min(rawFirstTextTimeout, NODE_TIMER_MAX) : rawFirstTextTimeout)
+    : DEFAULT_FIRST_TEXT_TIMEOUT_MS;
 
   let conn: Connection | null = null;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1568,6 +1617,7 @@ export function cosyVoiceTts(options: CosyVoiceOptions = {}): TtsProvider {
         stallProbeMs: options.stallProbeMs ?? STALL_PROBE_MS,
         connectTimeoutMs: options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
         chunkTimeoutMs: options.chunkTimeoutMs ?? DEFAULT_CHUNK_TIMEOUT_MS,
+        firstTextTimeoutMs,
       });
       try {
         await fresh.open();
@@ -1619,19 +1669,10 @@ export function cosyVoiceTts(options: CosyVoiceOptions = {}): TtsProvider {
     ) => Promise<void>,
     emotion: Emotion,
   ): AsyncGenerator<Buffer> {
-    // 预开还在路上就先等它 —— 否则这一趟会在同一个连接上再发一个 run-task，撞「连接正忙」
-    if (warming !== null) await warming;
-    // 预开的 task 把语气**定死在开 task 那一刻**。这一轮的语气不一样就不能认领，
-    // 而空 task 又不能 finish-task —— 只能弃连接重来（那 ~170 ms 落在等模型开口里）。
-    // 判据用**参数**而不是情绪名：happy 和 calm 都是 1.00/1.00，共用一条 task 完全没问题
-    // （按名字比会把 8% 的开心轮次白白弃掉，比省下的 66 ms 还亏）。
-    // instruction 模式的语气是 task 参数里的文本，必须同名。
-    if (conn?.hasPending === true) {
-      const asked = conn.pendingEmotion;
-      const reusable = asked !== null
-        && (useInstruction ? asked === emotion : sameProsody(asked, emotion));
-      if (!reusable) drop();
-    }
+    // 先捕获入队前的预开 promise（绝不等待本轮占位之后新发起的 prewarm，避免互等死锁），
+    // 再进入串行闸门：只有轮到本轮执行时才检查并决定是否丢弃不匹配的预开连接，
+    // 防止后排不同语气请求提前掐掉前一条流正在使用的预热连接。
+    const priorWarming = warming;
     const previous = chain;
     let release!: () => void;
     chain = new Promise<void>((resolve) => { release = resolve; });
@@ -1652,6 +1693,18 @@ export function cosyVoiceTts(options: CosyVoiceOptions = {}): TtsProvider {
       let notify: (() => void) | null = null;
       let overflow = false;
 
+      if (priorWarming !== null) await priorWarming;
+      // 预开的 task 把语气**定死在开 task 那一刻**。这一轮的语气不一样就不能认领，
+      // 而空 task 又不能 finish-task —— 只能弃连接重来（那 ~170 ms 落在等模型开口里）。
+      // 判据用**参数**而不是情绪名：happy 和 calm 都是 1.00/1.00，共用一条 task 完全没问题
+      // （按名字比会把 8% 的开心轮次白白弃掉，比省下的 66 ms 还亏）。
+      // instruction 模式的语气是 task 参数里的文本，必须同名。
+      if (conn?.hasPending === true) {
+        const asked = conn.pendingEmotion;
+        const reusable = asked !== null
+          && (useInstruction ? asked === emotion : sameProsody(asked, emotion));
+        if (!reusable) drop();
+      }
       const connNow = await acquire();
       live = connNow;
       clearIdle();
@@ -1680,8 +1733,16 @@ export function cosyVoiceTts(options: CosyVoiceOptions = {}): TtsProvider {
           failure = failure ?? (error instanceof Error ? error : new CosyVoiceError(String(error)));
           finished = true;
           // 只弃**自己那条**：这个回调可能来得很晚（见下面 finally），那时 `conn`
-          // 已经是下一轮新建的连接了，无条件 drop 会把人家正在跑的 task 掐掉
-          if (conn === connNow) drop();
+          // 已经是下一轮新建的连接了，无条件 drop 会把人家正在跑的 task 掐掉。
+          // 健康空闲连接（没开过 task、没挂预开）必须留下复用 —— 首批文本超时
+          // 正是这种形态，不能因为它报了错就把一条完全健康的连接扔掉。
+          const keepHealthyIdle = error instanceof FirstTextTimeoutError
+            && connNow.isUsable
+            && connNow.isIdle
+            && !connNow.hasPending;
+          if (!keepHealthyIdle) {
+            if (conn === connNow) drop();
+          }
           notify?.();
         });
 
@@ -1737,12 +1798,19 @@ export function cosyVoiceTts(options: CosyVoiceOptions = {}): TtsProvider {
       // 先取消上游再弃连接：`runFeed()` 可能正挂在沉默的文本流上，单靠关 socket
       // 叫不醒它。失败路径下 `conn` 可能已经被 drop 成 null，这里仍要 abort。
       cancelController.abort();
+      const finalFailure = failure as Error | null;
       if (live !== null && conn === live) {
         if (!finished) {
           drop();
-        } else if (failure === null && live.isUsable) {
-          // 任务已正常收尾（`task-finished`）但消费者提前退出：仍要武装空闲看门狗。
-          // 否则这条健康连接会永久挂着，既不复用也不关闭。
+        } else if (
+          live.isUsable
+          && live.isIdle
+          && !live.hasPending
+          && (finalFailure === null || finalFailure instanceof FirstTextTimeoutError)
+        ) {
+          // 任务已正常收尾（`task-finished`）但消费者提前退出，或首批文本超时后
+          // 留下的健康空闲连接：都要武装空闲看门狗。否则它会永久挂着，
+          // 既不复用也不关闭。首批超时同样走这里，不能被 `failure` 挡住。
           armIdle();
         }
       }

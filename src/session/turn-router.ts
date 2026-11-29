@@ -27,6 +27,12 @@ export interface TailSwallow {
   readonly turnNo: number | null;
 }
 
+export interface StatusOutcome {
+  readonly effects: TurnEffect[];
+  readonly swallowed: boolean;
+  readonly settledIdle: boolean;
+}
+
 export interface TurnView {
   readonly turnPhase: DshTurnPhase;
   readonly detachedLease: DetachedLease | null;
@@ -407,23 +413,55 @@ export class TurnRouter {
   }
 
   /**
-   * 主会话的 `session.status`。子会话在这里再挡一次。
-   * 吞尾、放手租约、自发轮、叫醒前台等待者，都只看这 16 个槽。
+   * 主会话的 `session.status`，带上「这次 idle 算不算数」的结论。
+   *
+   * - 子会话：什么都不过。
+   * - 被旧轮尾巴占着的 `idle`：吞掉一次，`swallowed = true`；若这条尾巴其实已被
+   *   新前台轮顶掉（`superseded`），解除保护后照常处理。
+   * - 还有未结的放手租约：照旧推进自发轮与 `onIdle`，但归属有重叠歧义，
+   *   `settledIdle = false`，超时宽限等待者不能据此提前复用子进程。
+   * - 其余有效 `idle`：`settledIdle = true`。
    */
-  consumeStatus(
+  consumeStatusOutcome(
     status: string,
     eventSessionId: unknown,
     openSessionId: string | null,
-  ): TurnEffect[] {
-    if (!isMainSession(eventSessionId, openSessionId)) return [];
+  ): StatusOutcome {
+    if (!isMainSession(eventSessionId, openSessionId)) {
+      return { effects: [], swallowed: false, settledIdle: false };
+    }
     if (status === 'idle' && this.tailSwallow !== null) {
       const bound = this.tailSwallow.turnNo;
       const superseded = this.foregroundActive
         && this.foregroundTurn !== null
         && bound !== this.foregroundTurn;
       this.tailSwallow = null;
-      if (!superseded) return [];
+      if (!superseded) {
+        // 这是被顶掉的旧轮自己的 idle，不是当前前台轮的收尾：不叫醒任何人。
+        return { effects: [], swallowed: true, settledIdle: false };
+      }
     }
+    // 在推进 `onIdle` 之前记下：租约一旦结清就不能再用来判断这次 idle 的归属。
+    const hasDetachedLease = this.detachedLease !== null;
+    const effects = this.consumeMainStatus(status);
+    return {
+      effects,
+      swallowed: false,
+      settledIdle: status === 'idle' && !hasDetachedLease,
+    };
+  }
+
+  /** 既有签名保持不变：只取效果，不暴露吞尾/结算结论。 */
+  consumeStatus(
+    status: string,
+    eventSessionId: unknown,
+    openSessionId: string | null,
+  ): TurnEffect[] {
+    return this.consumeStatusOutcome(status, eventSessionId, openSessionId).effects;
+  }
+
+  /** 已经通过会话与吞尾守卫的主会话状态。 */
+  private consumeMainStatus(status: string): TurnEffect[] {
     if (this.detachedLease !== null) {
       this.syncSpontaneous();
       if (status === 'idle' && this.onIdle !== null) {

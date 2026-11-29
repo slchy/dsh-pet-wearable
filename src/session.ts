@@ -198,7 +198,11 @@ export class DshSession {
   /** 已排进轮次队列、还没定论的撤回尝试；同票重复调用在这里去重。 */
   private rollbackAttempt: RollbackAttempt | null = null;
   /** 超时宽限期专用的真 SDK idle 等待者（只由主会话 `session.status=idle` 触发，不认 detach/releaseGrace）。 */
-  private sdkIdleWaiter: (() => void) | null = null;
+  private sdkIdleWaiter: {
+    readonly sessionId: string;
+    readonly promptGen: number;
+    readonly wake: () => void;
+  } | null = null;
   /** 轮次串行队列的尾巴（`ask` 排队用） */
   private turnQueue: Promise<void> = Promise.resolve();
   /** 还没臂上 `activeTicket` 的轮次（按入队顺序）；取消排队票据只查这里。 */
@@ -590,6 +594,8 @@ export class DshSession {
    */
   private stopForce(expectedGen?: number): void {
     if (expectedGen !== undefined && this.sdk.generation !== expectedGen) return;
+    // 进程都要回收了，宽限等待者不能再被这一代的任何迟到 idle 唤醒。
+    this.sdkIdleWaiter = null;
     this.router.clearTurnState();
     if (this.sdk.stop({ force: true })) this.openSessionId = null;
   }
@@ -699,9 +705,13 @@ export class DshSession {
           let settledInGrace = false;
           let graceTimer: ReturnType<typeof setTimeout> | undefined;
           const waitSdkIdle = new Promise<void>((resolve) => {
-            this.sdkIdleWaiter = () => {
-              settledInGrace = true;
-              resolve();
+            this.sdkIdleWaiter = {
+              sessionId,
+              promptGen,
+              wake: () => {
+                settledInGrace = true;
+                resolve();
+              },
             };
           });
           const grace = new Promise<void>((resolve) => {
@@ -937,15 +947,24 @@ export class DshSession {
   /** 非 assistant 在这一步走完。assistant 把 `data` 交给第 6 步；没有 data 时传 undefined。 */
   private stepTurn(frame: SessionFrame): Record<string, unknown> | undefined | null {
     if (frame.kind === 'status') {
-      this.applyTurnEffects(this.router.consumeStatus(
+      const outcome = this.router.consumeStatusOutcome(
         frame.status,
         frame.sessionId,
         this.openSessionId,
-      ));
-      if (frame.status === 'idle' && this.sdkIdleWaiter !== null) {
-        const wake = this.sdkIdleWaiter;
+      );
+      this.applyTurnEffects(outcome.effects);
+      // 只有「主会话、非吞尾、无放手租约歧义」的 idle，且仍然属于发起恢复的那一代，
+      // 才能提前结束宽限等待；旧轮尾巴的 idle 绝不置 settledInGrace。
+      const waiter = this.sdkIdleWaiter;
+      if (
+        outcome.settledIdle
+        && !outcome.swallowed
+        && waiter !== null
+        && frame.sessionId === waiter.sessionId
+        && this.sdk.generation === waiter.promptGen
+      ) {
         this.sdkIdleWaiter = null;
-        wake();
+        waiter.wake();
       }
       return null;
     }

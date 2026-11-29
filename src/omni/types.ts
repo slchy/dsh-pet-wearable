@@ -10,6 +10,12 @@ export type { DelegateReason, InjectKind, RealtimeDialect, RealtimeSocket, Realt
 
 export type OmniShadowState = 'idle' | 'connecting' | 'ready' | 'busy' | 'broken';
 
+export interface HistoryOverflowInfo {
+  readonly kind: 'delete' | 'orphan';
+  readonly droppedId?: string;
+  readonly droppedCount: number;
+}
+
 export interface OmniShadowOptions {
   readonly apiKey: string;
   readonly model?: string;
@@ -69,6 +75,8 @@ export interface OmniShadowOptions {
    * 留着中间态只会让「线上到底是哪一档」变成一个要记的事。
    */
   readonly serve?: 'off' | 'full';
+  /** 本地清理队列（待删项 / 孤儿记录）溢出告警（通过 microtask 异步派发，不重入状态机）。 */
+  readonly onHistoryOverflow?: (info: HistoryOverflowInfo) => void;
 }
 
 /** 一份 seal 的身份与起点 */

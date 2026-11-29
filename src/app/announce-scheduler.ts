@@ -534,7 +534,14 @@ export class AnnounceScheduler {
       this.queue.shift();
     }
     if (this.queue.length === 0) {
+      // 队首在 `shouldSkipAnnounce` 下被整队跳光：入队时已经用
+      // `onAnnounce(true, false)` 占下了 announce 话筒所有权，这里必须补一次
+      // 释放，否则 `FloorArbiter` 会一直认为播报还在持麦，饿死后续主动搭话。
+      // 先从相位上落回空态，再释放信号；若从未发过待播通知则不多发。
       this.moveTo('empty');
+      if (this.announceSignaled) {
+        this.notifyAnnounce(false, false);
+      }
       return;
     }
 

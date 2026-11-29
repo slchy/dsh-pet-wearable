@@ -70,6 +70,7 @@ import {
 } from './response.ts';
 import { OmniSocket } from './socket.ts';
 import type {
+  HistoryOverflowInfo,
   OmniShadowOptions,
   OmniShadowState,
   PendingResponse,
@@ -161,6 +162,8 @@ export class OmniShadow implements RealtimeUplinkLane {
     this.socket = new OmniSocket((line) => {
       this.log(line);
     });
+    // 构造期单次捕获回调引用，避免队列变更同步栈内重复触发宿主 options getter。
+    const onHistoryOverflow = options.onHistoryOverflow;
     this.control = new ControlPlane({
       send: (payload) => this.send(payload),
       log: (line) => {
@@ -188,11 +191,43 @@ export class OmniShadow implements RealtimeUplinkLane {
       onAbortQueued: (entry) => {
         this.abortQueuedEntry(entry);
       },
+      ...(onHistoryOverflow === undefined ? {} : {
+        onHistoryOverflow: (info: HistoryOverflowInfo): void => {
+          // 异步派发：绝不在队列变更的同步栈里重入影子状态机，也不走 emit / break；
+          // 同时隔离同步抛错与 async 回调返回的拒绝 Promise，防止 unhandledRejection。
+          queueMicrotask(() => {
+            try {
+              const maybe = onHistoryOverflow(info) as unknown;
+              if (
+                maybe !== undefined
+                && maybe !== null
+                && typeof (maybe as PromiseLike<unknown>).then === 'function'
+              ) {
+                void Promise.resolve(maybe).catch(() => {});
+              }
+            } catch {
+              // 隔离宿主回调异常，不影响影子主状态机
+            }
+          });
+        },
+      }),
     });
   }
 
   get currentState(): OmniShadowState {
     return this.state;
+  }
+
+  get historyTainted(): boolean {
+    return this.control.historyTainted;
+  }
+
+  get droppedDeletes(): number {
+    return this.control.droppedDeletes;
+  }
+
+  get droppedOrphans(): number {
+    return this.control.droppedOrphans;
   }
 
   /** 还有没有排队的封段。`willServe()` / 控制面门控都看它。 */
@@ -965,6 +1000,9 @@ export class OmniShadow implements RealtimeUplinkLane {
       // 本次 gate 窗口内封了几段（`restart()` 清零）。**不等于**这一轮并了几段：
       // 插话时门不关、`restart()` 不跑，计数会跨轮累积。
       turn_seqs: this.turnSeqs.length,
+      history_tainted: this.control.historyTainted,
+      dropped_deletes: this.control.droppedDeletes,
+      dropped_orphans: this.control.droppedOrphans,
     };
   }
 

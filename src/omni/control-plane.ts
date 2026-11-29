@@ -16,6 +16,7 @@
  */
 import { isSettled } from './response.ts';
 import type {
+  HistoryOverflowInfo,
   OmniShadowState,
   OrphanRecord,
   PendingToolOutput,
@@ -52,11 +53,7 @@ export interface ControlPlaneDeps {
   readonly sessionUpdate: (dynamicContext: string) => Record<string, unknown>;
   readonly gate: () => ControlGate;
   readonly onAbortQueued: (entry: QueuedSpeech) => void;
-  readonly onHistoryOverflow?: (info: {
-    readonly kind: 'delete' | 'orphan';
-    readonly droppedId?: string;
-    readonly droppedCount: number;
-  }) => void;
+  readonly onHistoryOverflow?: (info: HistoryOverflowInfo) => void;
 }
 
 export class ControlPlane {
