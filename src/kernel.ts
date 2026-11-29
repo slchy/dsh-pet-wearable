@@ -687,12 +687,17 @@ function stepInput(state: KernelState, event: InputKernelEvent): [KernelState, E
       ];
 
     case 'asrCommit':
+      // 逻辑因果：只有序号**严格推进**才算新的一发 commit。重复号、迟到的旧号
+      // （含 0）一律原样返回，绝不把已经解完的 `awaitingDecode` 翻回 true。
+      if (event.commitSeq <= state.input.commitSeq) {
+        return [state, []];
+      }
       return [
         {
           ...state,
           input: {
             ...state.input,
-            commitSeq: Math.max(state.input.commitSeq, event.commitSeq),
+            commitSeq: event.commitSeq,
             awaitingDecode: true,
           },
         },

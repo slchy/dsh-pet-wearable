@@ -59,14 +59,27 @@ export function handshake(
     } else if (hello?.proto !== undefined && hello.proto >= 2) {
       console.log('  握手    设备要 v2 但能力不合法 → 不回 Welcome，按 v1 走');
     }
-    const next = create(conn, options, link, service);
     // **单活**：同一时间只服务一台设备。新连接握手完成就顶掉旧的 ——
     // 手机重启 / 换机之后旧连接往往还挂着（对端已死，这边还没察觉），
     // 两条连接同时跑会让 ASR/TTS/播报互相抢，人也分不清声音来自哪一台。
+    //
+    // **先收口旧连接、再构造新连接**：新连接构造期就会往共享 `agent` / 审计槽上
+    // 写钩子，若旧连接的收尾与新连接构造交叠，这些槽会被旧连接摘掉。旧连接
+    // `evict()` 是同步幂等的，全部收口在它返回前完成。构造期间活跃槽仍指向旧连接
+    // （构造方可能据此判断所有权），`create()` 返回后立刻换成新连接再 `start()`。
     const previous = service.activeSlot.current;
     if (previous !== null) {
       console.log(`  连接    新连接接管（${conn.remote}）→ 主动断开旧连接`);
       previous.evict();
+    }
+    let next: VoiceConnection;
+    try {
+      next = create(conn, options, link, service);
+    } catch (error) {
+      if (previous !== null && service.activeSlot.current === previous) {
+        service.activeSlot.current = null;
+      }
+      throw error;
     }
     service.activeSlot.current = next;
     next.start(first, hello?.resumed === true);

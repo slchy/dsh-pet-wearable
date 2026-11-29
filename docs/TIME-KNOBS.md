@@ -34,7 +34,7 @@
 
 | 参数 | 默认 | 时钟 | 持有者 | 被谁遮住 | 上限 |
 |:---|:---:|:---|:---|:---|:---|
-| `COSYVOICE_PREWARM` | 1 | —（开关） | `src/cosyvoice.ts:1284` | 直接省首声（Cascade 路径：定稿→开轮间提前建 TTS task，把建连/开流藏进判停等待；关掉首块多付冷开开销；Pure Live 不走 CosyVoice） | — |
+| `COSYVOICE_PREWARM` | 1 | —（开关） | `src/cosyvoice.ts:1518` | 直接省首声（Cascade 路径：定稿→开轮间提前建 TTS task，把建连/开流藏进判停等待；关掉首块多付冷开开销；Pure Live 不走 CosyVoice） | — |
 | `FAST_LANE_SPECULATE` | 1 | —（开关） | `src/main.ts:459` | 直接省首声（Cascade 路径：快模型与 dsh 并行投机，把委派轮的快车道判定藏进 dsh 首字里；关掉退回串行，委派轮白等一次判定；Pure Live 不走） | — |
 | `PET_PROACTIVE` | 0 | —（开关） | `src/main.ts:877` | 无关首声（控制宠物主动开口，不在用户停嘴→出声路径上） | — |
 | `FAST_LANE_DELEGATE` | 0 | —（开关） | `src/runtime/pipeline-assembly.ts:376` | 直接改路径（Cascade 路径：0=纯聊天模型直答不委派；1=短句直答、复杂任务委派 dsh，开启后委派轮走慢车道；Pure Live 不走） | — |
@@ -49,7 +49,7 @@
 |:---|:---:|:---|:---|:---|:---|
 | `SEMANTIC_MORE_MIN_WAIT_MS` | 350 | wall | `src/assembler/semantic-gate.ts:58` | 普通静音上限下语义 `more` 的单拍下限（受 `TURN_JUDGE_MAX_OPEN_SILENCE_MS - quietNow` 与短碎片上限夹住） | — |
 | `SEMANTIC_MORE_SEQUENCE_WAIT_MS` | 550 | wall | `src/assembler/semantic-gate.ts:64` | 序列预算大于普通静音上限时语义 `more` 的单拍等待（受 `TURN_JUDGE_SEQUENCE_BUDGET_MS - quietNow` 夹住） | — |
-| `PREWARM_TTL_MS` | 3000 | wall | `src/cosyvoice.ts:414` | 定稿→开轮之间（正常 0–600 ms，用不完） | — |
+| `PREWARM_TTL_MS` | 3000 | wall | `src/cosyvoice.ts:488` | 定稿→开轮之间（正常 0–600 ms，用不完） | — |
 | `DEFAULT_RING_MS` | 150 | audio | `src/omni/protocol.ts:60` | 无（Omni 影子旁路静音期环形预卷长度，防软起音被裁，不加延迟） | — |
 | `VAD_FRAME_MS` | 32 | audio | `src/uplink-pipeline.ts:16` | 无（神经 VAD 的帧长，时间戳按它倒推，不加额外等待） | — |
 | `DEFAULT_DECODE_WAIT_MS` | 240 | wall | `src/utterance-assembler.ts:378` | 开轮前硬等在途 ASR 解码收尾上限（直接计入首声；超时按当前文本放行） | — |
@@ -69,7 +69,7 @@
 
 ## 四、三级看门狗、运维超时与离线诊断阈值（无关首声热路径）
 
-共 35 项。不在停嘴→出声路径上，改它们不动首声。
+共 37 项。不在停嘴→出声路径上，改它们不动首声。
 
 | 参数 | 默认 | 时钟 | 持有者 | 被谁遮住 | 上限 |
 |:---|:---:|:---|:---|:---|:---|
@@ -78,7 +78,9 @@
 | `TAIL_TTL_MS` | 120000 | wall | `src/app/dialog.ts:50` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_SEMANTIC_BUDGET_MS` | 300 | wall | `src/assembler/semantic-gate.ts:70` | 模块兜底默认（生产由 `SEMANTIC_END_TAG_BUDGET_MS` 覆写；仅直接调 `UtteranceAssembler` 未传 `semanticBudgetMs` 时生效） | — |
 | `CLOCK_MISMATCH_MS` | 1e9 | —（判据） | `src/barge-voicing.ts:52` | 无（纯判据：只用来发现两把时钟接错，不放慢任何东西） | — |
-| `STALL_PROBE_MS` | 600 | wall | `src/cosyvoice.ts:252` | 无（纯诊断看门狗：正常轮首块 ~350 ms 就拆掉，不产生任何等待） | — |
+| `DEFAULT_CONNECT_TIMEOUT_MS` | 10000 | wall | `src/cosyvoice.ts:73` | 无关首声（纯防卡死看门狗：ASR / CosyVoice WebSocket 握手与 session.updated 上限，正常建连即拆掉） | — |
+| `DEFAULT_CHUNK_TIMEOUT_MS` | 15000 | wall | `src/cosyvoice.ts:76` | 无关首声（纯防卡死看门狗：CosyVoice 合成期每块音频与文本批刷新，只在服务端静默永锁时触发释放） | — |
+| `STALL_PROBE_MS` | 600 | wall | `src/cosyvoice.ts:267` | 无（纯诊断看门狗：正常轮首块 ~350 ms 就拆掉，不产生任何等待） | — |
 | `TRUNCATED_EPSILON_MS` | 300 | —（判据） | `src/engine-contract.ts:161` | 无（纯判据：轮末判「用户少听了没有」，不产生任何等待） | — |
 | `DEFAULT_MAX_TURN_MS` | 45000 | wall | `src/fsm-trace.ts:71` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_MAX_STOP_TO_FIRST_MS` | 15000 | wall | `src/fsm-trace.ts:72` | 无关首声（不在停嘴→出声路径上） | — |
@@ -134,11 +136,11 @@
 语义判停明确回 `more`（`unsureAteBudget()` 豁免）；
 序列句改走 `WAIT_BUDGET_SEQUENCE_MS=1200`。
 
-**3. 总表按三层旋钮 + 独立开关节共四张表组织（合计 73 项），双检口径对齐。**
+**3. 总表按三层旋钮 + 独立开关节共四张表组织（合计 75 项），双检口径对齐。**
 
 四张表是：一级 `.env` 公开可调的运行旋钮；路径布尔开关；
 二级热路径内部常量；三级看门狗、运维超时与离线诊断阈值。
-合计 73 项，这个数由扫描结果填上，不在文里写死。
+合计 75 项，这个数由扫描结果填上，不在文里写死。
 
 `validateVoiceTiming` 守全部单配置运行时不变量，非法组合进不了会话。
 `--check` 对齐同一套，并额外守跨模块源码默认值

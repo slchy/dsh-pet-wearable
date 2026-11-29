@@ -208,6 +208,17 @@ export class VoiceConnection {
   private readonly archive: SessionArchive | null;
   /** `end_session` 之后那 250 ms 的延迟关闭。`onClose` 必须清掉，不能悬空。 */
   private endSessionTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * 已被新连接顶掉（`evict()`）。
+   *
+   * 置位后 {@link isActiveOwner} 立刻为 false：即使新连接是先构造、后调
+   * `previous.evict()` 的，旧连接的收尾也不会再去摘新连接在共享槽上的钩子。
+   */
+  private evicted = false;
+  /** 收尾只跑一次：`evict()` 与迟到的 `onClose()` 谁先到都一样。 */
+  private cleanedUp = false;
+  /** 未出声播报只回灌离线队列一次（`evict()` 与 `onClose()` 共用）。 */
+  private drainedAnnounces = false;
 
   constructor(
     conn: Connection,
@@ -516,8 +527,24 @@ export class VoiceConnection {
         // **先真发，再读号**。`commit()` 会跳过（这段没有新音频）、会延后
         // （上一段还在解码），这两种都**不占号**；宿主以前自己 `+1`，
         // 跳过时虚增、`hangup()` 时漏增，转写戴的出生证就指错了段。
-        this.stt.commit?.();
-        const seq = this.stt.commitSeq?.() ?? 0;
+        //
+        // 有 `commitSeq()` 时用「提交前后序号有没有推进」判定这一发是否真的
+        // 发出去了：没推进就既不许记 `asr.commit`，也不许向内核派发 `asrCommit`
+        // —— 否则会把这句的 `awaitingDecode` 误翻回 true（尤其是重复/迟到封段）。
+        const readCommitSeq = this.stt.commitSeq;
+        let seq: number;
+        if (readCommitSeq !== undefined) {
+          const beforeSeq = readCommitSeq.call(this.stt);
+          this.stt.commit?.();
+          seq = readCommitSeq.call(this.stt);
+          if (seq <= beforeSeq) {
+            return;
+          }
+        } else {
+          // 老实现没有序号源：保持原兜底（记为 0，内核按「未严格推进」忽略）
+          this.stt.commit?.();
+          seq = 0;
+        }
         this.archive?.event(EVENTS.asrCommit, {
           seq,
           silence_ms: Math.round(silenceMs),
@@ -529,7 +556,7 @@ export class VoiceConnection {
           // 想配对就看这一个字段，别再假设 `seq` 一样。
           lane_seq: this.asr.sealSeq,
         });
-        // 共享内核的 `input` 区域只认这一个号（`Math.max` 保护：重复不会倒着走）
+        // 共享内核的 `input` 区域只认严格推进的新号（重复 / 旧号不翻 `awaitingDecode`）
         this.core.runtime.dispatch({ type: 'asrCommit', commitSeq: seq });
       },
       onUtterance: (text) => {
@@ -861,13 +888,51 @@ export class VoiceConnection {
   }
 
   /**
-   * 被新连接顶掉：主动断开自己。
+   * 被新连接顶掉：同步、幂等地把这条连接完整收口。
    *
-   * 只 `end()` 连接，**不直接跑收尾** —— 收尾要等对端真的关（`onClose`），
-   * 那时才能保证「先断开、再清槽」的顺序；这里直接清槽会让新旧两条交叠。
+   * **先置 `evicted` 再收尾**：新连接可能是先构造（已往共享 `agent` / 审计槽写钩子）、
+   * 后调本方法的（见 `tests/voice-session-reconnect.test.ts`）。`isActiveOwner()` 一旦
+   * 为 false，`DialogRuntime.dispose()` 就不会摘新连接的回执钩子。
+   *
+   * 收尾必须同步：`handshake` 会在本方法返回后立刻构造/启动新连接，未出声播报
+   * 也必须在 `connB.start()` 的 `announceStore.claim()` 之前回灌完毕。
+   *
+   * **不许在这里动共享槽**（`attachAudioLane` / `setAnnouncer` / `setTaskReporter` /
+   * `setAudit` / `activeSlot`）：它们此刻已经归新连接。
    */
   evict(): void {
+    if (this.evicted || this.cleanedUp) {
+      return;
+    }
+    this.evicted = true;
+    this.clearEndSessionTimer();
+    // socket 还写着：先让宠物/开麦路径发出 `listen.stop`，再吸收等麦的人。
+    this.app?.close();
     this.mic.beginClose();
+    this.mic.absorb();
+    // 必须同步回灌：紧接着的 `connB.start()` 会 `announceStore.claim()`。
+    this.drainAnnouncesToStore();
+    // 控制口是服务级的：只带令牌摘自己的 handlers，不碰新连接的。
+    if (this.toolHandlers !== null) {
+      this.service.control.setHandlers(null, this.toolHandlers);
+      this.toolHandlers = null;
+    }
+    // 本地资源同步收口；`closed` 要在 `connB.start()` 之前作废旧轮次。
+    this.uplink.end();
+    this.assembler.dispose();
+    this.utteranceAudio.clear();
+    this.app?.dispose();
+    this.omni?.stop();
+    this.stt.close();
+    this.dialog.dispatch({ type: 'closed' });
+    this.dialog.dispose();
+    // 只有自己建的那份判停器才销毁（共享的由进程持有）。
+    if (this.ownsTurnJudge) {
+      this.turnJudge?.stop();
+    }
+    this.archive?.close();
+    // 先置位再半关：若 conn.end() 同步触发 onClose()，必须立刻命中早退、绝不二次清理。
+    this.cleanedUp = true;
     console.log(`  连接    被新连接接管，断开旧连接 ${this.conn.remote}`);
     this.conn.end();
   }
@@ -875,14 +940,14 @@ export class VoiceConnection {
   /**
    * 这条连接还是不是**当前活跃的那一条**。
    *
-   * 判据只有一条：服务级活跃槽里是不是自己。旧连接被顶掉之后仍要走完自己的收尾
-   * （TTS / ASR / 档案都要关），但**不许动共享槽** —— `attachAudioLane` /
-   * `setAnnouncer` / `setTaskReporter` / `setDelegateHook` / `setAudit` /
-   * `ToolControl` 此刻都归新连接。
+   * 判据两条：没被顶掉（`evicted`），且服务级活跃槽里是自己。旧连接被顶掉之后
+   * 仍要走完自己的收尾（TTS / ASR / 档案都要关），但**不许动共享槽** ——
+   * `attachAudioLane` / `setAnnouncer` / `setTaskReporter` / `setDelegateHook` /
+   * `setAudit` / `ToolControl` 此刻都归新连接。
    * 弱网重连时「旧连接晚于新连接断开」是常态，不判所有权就会把新连接的东西摘掉。
    */
   private isActiveOwner(): boolean {
-    return this.service.activeSlot.current === this;
+    return !this.evicted && this.service.activeSlot.current === this;
   }
 
   private clearEndSessionTimer(): void {
@@ -892,7 +957,39 @@ export class VoiceConnection {
     }
   }
 
+  /**
+   * 把本连接尚未出声的播报同步回灌离线队列（幂等，只跑一次）。
+   *
+   * `push` 保留 emotion / taskId / verbatim / needsConfirm / query，补播时
+   * 语气、任务关联与逐字语义都不丢。必须在 `dialog.dispose()` 之前调用。
+   */
+  private drainAnnouncesToStore(): void {
+    if (this.drainedAnnounces) {
+      return;
+    }
+    this.drainedAnnounces = true;
+    for (const item of this.dialog.drainUnsentAnnounces()) {
+      const extra = {
+        ...(item.verbatim === true ? { verbatim: true } : {}),
+        ...(item.needsConfirm === undefined ? {} : { needsConfirm: item.needsConfirm }),
+        ...(item.query === undefined ? {} : { query: item.query }),
+      };
+      try {
+        this.options.announceStore?.push(item.speech, item.emotion, item.taskId, extra);
+      } catch (error) {
+        console.error(`  播报    ✗ 离线队列回灌失败: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+
   private onClose(): void {
+    // 收尾只跑一次：被 `evict()` 收过的连接，迟到的 `onClose()` 必须是零操作；
+    // 正常连接的重复 `onClose()` 也只能清一次共享槽。
+    if (this.cleanedUp) {
+      return;
+    }
+    this.cleanedUp = true;
+
     // 立刻吸收开麦：不等 micOpenTimeoutMs。等麦的人拿到 false。
     this.mic.beginClose();
     this.mic.absorb();
@@ -906,6 +1003,7 @@ export class VoiceConnection {
     // 新连接可能已经接管了控制口（无令牌的 `null` 会让 MCP 拍照从此 503）。
     if (this.toolHandlers !== null) {
       this.service.control.setHandlers(null, this.toolHandlers);
+      this.toolHandlers = null;
     }
     // 先摘车道和播报出口：留一条死连接在上面会让下一条认领到永远不会完成的 response。
     // 但**只摘自己的**。旧连接迟到收尾不许摘新连接的。
@@ -922,16 +1020,7 @@ export class VoiceConnection {
     this.app?.close();
     // 断连时把尚未出声的播报回灌离线队列（下一条连接戴着后再补播）。
     // 必须在 `app.dispose()` / `dialog.dispose()` 之前取：之后队列已作废。
-    // `push` 保留 emotion / taskId / verbatim / needsConfirm / query，补播时
-    // 语气、任务关联与逐字语义都不丢。
-    for (const item of this.dialog.drainUnsentAnnounces()) {
-      const extra = {
-        ...(item.verbatim === true ? { verbatim: true } : {}),
-        ...(item.needsConfirm === undefined ? {} : { needsConfirm: item.needsConfirm }),
-        ...(item.query === undefined ? {} : { query: item.query }),
-      };
-      this.options.announceStore?.push(item.speech, item.emotion, item.taskId, extra);
-    }
+    this.drainAnnouncesToStore();
     this.app?.dispose();
     this.omni?.stop();
     this.stt.close();
@@ -954,17 +1043,21 @@ export class VoiceConnection {
       this.options.setAudit?.(null, this.auditSink);
     }
     this.archive?.close();
-    // **最后**才清槽；旧连接的迟到收尾走到这里时槽里已经是新连接，不动它。
+    // 先复位浮层再清槽；旧连接的迟到收尾走到这里时槽里已经是新连接，不动它。
     if (owner) {
+      this.emitPetPhase('idle');
       this.service.activeSlot.current = null;
     }
-    this.emitPetPhase('idle');
   }
 
   /**
    * 浮层相位。同一条连接上连续相同的值不发（回执那种 thinking↔speaking 仍会发）。
+   * 被顶掉的连接不再发任何相位，避免旧连接把新连接的浮层按回 idle。
    */
   private emitPetPhase(phase: PetUiPhase): void {
+    if (this.evicted || (this.cleanedUp && !this.isActiveOwner())) {
+      return;
+    }
     if (this.lastPetPhase === phase) {
       return;
     }

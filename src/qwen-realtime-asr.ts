@@ -46,6 +46,10 @@ const DEFAULT_MODEL = realtimeAsrDefaults('dashscope').model;
  * `decodeTimeoutMs <= 0` 关闭。
  */
 const DEFAULT_DECODE_TIMEOUT_MS = 8_000;
+/** WebSocket 建连与 `session.updated` 握手超时上限（`<= 0` 关闭）。 */
+export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+/** 未就绪期间 `backlog` 默认字节上限（~4 s 16 kHz PCM16）。 */
+export const DEFAULT_MAX_BACKLOG_BYTES = 32 * 4000;
 /** 解码窗口内最多暂存多少音频（正常解码 ~261 ms；2 s 是防挂死的上限） */
 const MAX_HELD_BYTES = 32 * 2000;
 /** 解码窗口内「还没开口」时保留的最近音频（150 ms，与 omni-shadow 一致） */
@@ -114,6 +118,10 @@ export interface QwenRealtimeAsrOptions {
    * `<= 0` 关闭看门狗。到点只解除等待并按解码结束冲刷，不另造一句转写。
    */
   readonly decodeTimeoutMs?: number;
+  /** WebSocket `open` 与 `session.updated` 握手超时（毫秒）；`<= 0` 关闭。 */
+  readonly connectTimeoutMs?: number;
+  /** 未就绪音频 `backlog` 字节上限（默认 {@link DEFAULT_MAX_BACKLOG_BYTES}）。 */
+  readonly maxBacklogBytes?: number;
   /**
    * 一句封段后的定稿。
    *
@@ -142,6 +150,10 @@ export class QwenRealtimeAsr {
   private readonly log: (line: string) => void;
   private readonly dialect: RealtimeDialect;
   private readonly inputSampleRate: number;
+  /** 两段握手（`open` / `session.updated`）共用的超时上限；`<= 0` 关闭。 */
+  private readonly connectTimeoutMs: number;
+  /** 未就绪 `backlog` 的字节上限；至少保留 1 字节，实际按帧淘汰时至少留最新一帧。 */
+  private readonly maxBacklogBytes: number;
   private ws: RealtimeSocket | null = null;
   /**
    * 连接相位。`isReady` 只认 `live`，不再用 ready / connecting / dropping 三处布尔。
@@ -162,6 +174,8 @@ export class QwenRealtimeAsr {
   private settleConnect: (() => void) | null = null;
   /** 未就绪时先攒着，别丢音频。`voiced` 要原样留到 `session.updated` 补推。 */
   private backlog: Array<{ pcm: Buffer; voiced: boolean }> = [];
+  /** `backlog` 的精确字节数；所有增删都必须与 {@link backlog} 同步。 */
+  private backlogBytes = 0;
   /**
    * 上次 `commit` 之后有没有**真正属于下一段**的新音频。
    *
@@ -187,6 +201,11 @@ export class QwenRealtimeAsr {
   private awaitingDecode = false;
   /** `awaitingDecode` 的一次性看门狗。`.completed` / 失败 / `drop` / `close` 都要清掉。 */
   private decodeTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * `handshaking` 阶段等 `session.updated` / `transcription_session.updated` 的看门狗。
+   * 到点即摘链，避免永久卡在 `handshaking`；收到回执 / `drop` / `close` 时清掉。
+   */
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   /**
    * **解码窗口内的 PCM 先存本地**，定稿之后再推上去。
    *
@@ -266,6 +285,11 @@ export class QwenRealtimeAsr {
     this.log = opts.log ?? (() => {});
     this.dialect = opts.dialect ?? resolveRealtimeDialect(undefined, opts.url);
     this.inputSampleRate = opts.inputSampleRate ?? realtimeAsrDefaults(this.dialect).inputRate;
+    this.connectTimeoutMs = opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    const rawMaxBacklog = opts.maxBacklogBytes;
+    this.maxBacklogBytes = rawMaxBacklog !== undefined && Number.isFinite(rawMaxBacklog)
+      ? Math.max(1, Math.floor(rawMaxBacklog))
+      : DEFAULT_MAX_BACKLOG_BYTES;
   }
 
   /**
@@ -317,20 +341,41 @@ export class QwenRealtimeAsr {
       let settle: (() => void) | null = null;
       try {
         await new Promise<void>((resolve, reject) => {
-          settle = resolve;
-          this.settleConnect = resolve;
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          const clearTimer = (): void => {
+            if (timer === null) return;
+            clearTimeout(timer);
+            timer = null;
+          };
+          // `drop()` / `close()` 通过 settleConnect 解开建连，必须在那一刻清掉看门狗。
+          const finish = (): void => {
+            clearTimer();
+            resolve();
+          };
+          settle = finish;
+          this.settleConnect = finish;
           ws.on('open', () => {
+            clearTimer();
             if (myGen !== this.wsGen || this.linkPhase === 'closed') return;
             resolve();
           });
           ws.on('error', (...args: never[]) => {
+            clearTimer();
             if (myGen !== this.wsGen || this.linkPhase === 'closed') return;
             reject(new QwenRealtimeAsrError(`WebSocket 连接失败: ${String(args[0])}`));
           });
           ws.on('close', () => {
+            clearTimer();
             if (myGen !== this.wsGen || this.linkPhase === 'closed') return;
             reject(new QwenRealtimeAsrError('连接在就绪前关闭'));
           });
+          if (this.connectTimeoutMs > 0) {
+            timer = setTimeout(() => {
+              timer = null;
+              reject(new QwenRealtimeAsrError('WebSocket 建连超时'));
+            }, this.connectTimeoutMs);
+            timer.unref?.();
+          }
         });
       } catch (e) {
         const error = e instanceof Error ? e : new QwenRealtimeAsrError(String(e));
@@ -364,7 +409,9 @@ export class QwenRealtimeAsr {
         this.drop(ws);
       });
 
-      this.startSession();
+      if (this.startSession()) {
+        this.armHandshakeWatchdog(ws, myGen);
+      }
     } finally {
       // 代次已经不是这一次时，相位归后来的 connect / close 管，这里不能改回 down。
       if (myGen === this.wsGen && this.linkIs('connecting')) this.setLink('down');
@@ -407,10 +454,14 @@ export class QwenRealtimeAsr {
    * 期间攒下的帧会在摘链时被整表丢掉。
    */
   private resetSessionState(clearBacklog: boolean): void {
-    if (clearBacklog) this.backlog = [];
+    if (clearBacklog) {
+      this.backlog = [];
+      this.backlogBytes = 0;
+    }
     this.dirty = false;
     this.awaitingDecode = false;
     this.clearDecodeWatchdog();
+    this.clearHandshakeTimer();
     this.pendingVoice = false;
     this.holdActive = false;
     this.commitDeferred = false;
@@ -424,6 +475,40 @@ export class QwenRealtimeAsr {
     this.resolveDecode();
   }
 
+  /** 追加一帧未发送音频，并按字节上限裁掉最早的帧。 */
+  private pushBacklog(item: { pcm: Buffer; voiced: boolean }): void {
+    this.backlog.push(item);
+    this.backlogBytes += item.pcm.length;
+    this.trimBacklog();
+  }
+
+  /** 把一组帧按原序放到队头（调用方保证它们因果上早于当前 backlog）。 */
+  private prependBacklog(items: ReadonlyArray<{ pcm: Buffer; voiced: boolean }>): void {
+    if (items.length === 0) return;
+    this.backlog = [...items, ...this.backlog];
+    for (const item of items) this.backlogBytes += item.pcm.length;
+    this.trimBacklog();
+  }
+
+  /**
+   * 未就绪缓冲只保留最新的 {@link maxBacklogBytes} 字节。
+   *
+   * 至少保留最新 1 帧（单帧本身超限时也不切碎它）；淘汰发生时把本次丢掉的
+   * 字节数显式记进日志，现场能直接看出音频被截了多少。
+   */
+  private trimBacklog(): void {
+    let dropped = 0;
+    while (this.backlogBytes > this.maxBacklogBytes && this.backlog.length > 1) {
+      const oldest = this.backlog.shift();
+      if (oldest === undefined) break;
+      this.backlogBytes -= oldest.pcm.length;
+      dropped += oldest.pcm.length;
+    }
+    if (dropped > 0) {
+      this.log(`[asr] 未就绪缓冲超限，截断最早音频（丢弃 ${dropped} B）`);
+    }
+  }
+
   /**
    * 建会话。
    *
@@ -431,7 +516,7 @@ export class QwenRealtimeAsr {
    * `silence_duration_ms` 的下限是 200（文档 + 实测），传 null 才拿得到「更快的封段」。
    * `turnDetection: 'vad'` 时反过来：交给服务端判，换它 139–204 ms 的 `speech_stopped`。
    */
-  private startSession(): void {
+  private startSession(): boolean {
     const vad = this.opts.turnDetection === 'vad';
     const corpus = this.opts.corpusText?.trim() ?? '';
     const lang = this.opts.language?.trim() ?? '';
@@ -441,7 +526,7 @@ export class QwenRealtimeAsr {
 
     if (this.dialect === 'openai-beta') {
       const model = this.opts.model ?? realtimeAsrDefaults('openai-beta').model;
-      this.sendRaw({
+      return this.sendSessionConfig({
         type: 'transcription_session.update',
         session: {
           input_audio_format: 'pcm16',
@@ -453,12 +538,11 @@ export class QwenRealtimeAsr {
           turn_detection: turnDetection,
         },
       });
-      return;
     }
 
     if (this.dialect === 'openai-ga') {
       const model = this.opts.model ?? realtimeAsrDefaults('openai-ga').model;
-      this.sendRaw({
+      return this.sendSessionConfig({
         type: 'session.update',
         session: {
           type: 'transcription',
@@ -475,7 +559,6 @@ export class QwenRealtimeAsr {
           },
         },
       });
-      return;
     }
 
     // DashScope：两个都空就别加键。多写一个空的 input_audio_transcription 也会让旧报文对不上。
@@ -486,7 +569,7 @@ export class QwenRealtimeAsr {
           ...(corpus !== '' ? { corpus: { text: corpus } } : {}),
         }
       : undefined;
-    this.sendRaw({
+    return this.sendSessionConfig({
       type: 'session.update',
       session: {
         modalities: ['text'],
@@ -495,6 +578,21 @@ export class QwenRealtimeAsr {
         ...(transcription ? { input_audio_transcription: transcription } : {}),
       },
     });
+  }
+
+  /**
+   * 发会话配置。写失败时立刻摘链关旧 socket，绝不留在 `handshaking` 等一个
+   * 永远不会来的 `session.updated`；下一次 `feed()` / `connect()` 再重建。
+   */
+  private sendSessionConfig(payload: unknown): boolean {
+    if (this.sendRaw(payload)) return true;
+    const dead = this.ws;
+    const pendingCommit = this.commitWhenReady;
+    this.drop(dead);
+    // `drop()` 会复位会话态；先前「未就绪也要封段」的意图要留给下一条连接。
+    if (pendingCommit) this.commitWhenReady = true;
+    try { dead?.close(); } catch { /* 已断 */ }
+    return false;
   }
 
   feed(pcm: Buffer, voiced?: boolean): void {
@@ -513,8 +611,7 @@ export class QwenRealtimeAsr {
       void this.connect().catch((e: Error) => { this.opts.onError?.(e); });
     }
     if (!this.isReady) {
-      this.backlog.push({ pcm, voiced: voiced !== false });
-      if (this.backlog.length > 200) this.backlog.shift();
+      this.pushBacklog({ pcm, voiced: voiced !== false });
       return;
     }
     this.sendAudio(pcm, voiced);
@@ -560,24 +657,43 @@ export class QwenRealtimeAsr {
       this.pushRing(pcm);
       return;
     }
-    if (voiced !== false) {
-      this.pendingVoice = true;
-    }
     // 软起音那几帧在 ring 里：开口那一刻一起带上，别把起音切掉
-    for (const part of this.ringDuringDecode.splice(0)) {
-      this.appendAudio(part);
-    }
+    const frames: Array<{ pcm: Buffer; voiced: boolean }> = this.ringDuringDecode
+      .splice(0)
+      .map((part) => ({ pcm: part, voiced: true }));
     this.ringBytes = 0;
-    this.appendAudio(pcm);
+    frames.push({ pcm, voiced: voiced !== false });
+    for (let i = 0; i < frames.length; i += 1) {
+      const frame = frames[i];
+      if (frame === undefined) continue;
+      if (this.appendAudio(frame.pcm)) continue;
+      // 写失败：从这一帧起（含它和后面没发出去的 pcm）按原序退回 backlog。
+      // 绝不置 `dirty` —— 这段音频服务端没收到，重连补发之后才算新的一段。
+      const dead = this.ws;
+      const pendingCommit = this.commitWhenReady;
+      this.drop(dead);
+      try { dead?.close(); } catch { /* 已断 */ }
+      for (let j = i; j < frames.length; j += 1) {
+        const rest = frames[j];
+        if (rest !== undefined) this.pushBacklog(rest);
+      }
+      if (pendingCommit) this.commitWhenReady = true;
+      this.log('[asr] 音频写入失败，未发送帧留给重连');
+      if (this.linkPhase === 'down') {
+        void this.connect().catch((e: Error) => { this.opts.onError?.(e); });
+      }
+      return;
+    }
+    if (voiced !== false) this.pendingVoice = true;
     this.dirty = true;
   }
 
   /** 上行固定 16 kHz，仅在远端方言要求其他采样率（如 OpenAI 24 kHz）时在发送边界重采样。 */
-  private appendAudio(pcm: Buffer): void {
+  private appendAudio(pcm: Buffer): boolean {
     const wire = this.inputSampleRate === 16_000
       ? pcm
       : resamplePcm16Mono(pcm, 16_000, this.inputSampleRate);
-    this.sendRaw({ type: 'input_audio_buffer.append', audio: wire.toString('base64') });
+    return this.sendRaw({ type: 'input_audio_buffer.append', audio: wire.toString('base64') });
   }
 
   /** 静音或软起音先进这个小环；开口那一刻再转正 */
@@ -617,8 +733,26 @@ export class QwenRealtimeAsr {
     }
     const held = this.heldDuringDecode.splice(0);
     this.heldBytes = 0;
-    for (const pcm of held) {
-      this.appendAudio(pcm);
+    let sent = 0;
+    for (; sent < held.length; sent += 1) {
+      const pcm = held[sent];
+      if (pcm === undefined) continue;
+      if (this.appendAudio(pcm)) continue;
+      // 写失败：这一帧和后面还没发出去的 held 帧退回 backlog，等新连接补发。
+      const dead = this.ws;
+      const pendingCommit = this.commitWhenReady;
+      this.drop(dead);
+      try { dead?.close(); } catch { /* 已断 */ }
+      for (let i = sent; i < held.length; i += 1) {
+        const rest = held[i];
+        if (rest !== undefined) this.pushBacklog({ pcm: rest, voiced: true });
+      }
+      if (deferred || pendingCommit) this.commitWhenReady = true;
+      this.log(`[asr] 补推解码期音频失败，${held.length - sent} 帧留给重连`);
+      if (this.linkPhase === 'down') {
+        void this.connect().catch((e: Error) => { this.opts.onError?.(e); });
+      }
+      return;
     }
     this.dirty = true;
     // 补推的是「说过话的那部分」，所以这时才算缓冲里有人声
@@ -655,7 +789,15 @@ export class QwenRealtimeAsr {
       this.log('[asr] commit 跳过：这段没有新音频');
       return;
     }
-    this.sendRaw({ type: 'input_audio_buffer.commit' });
+    const sent = this.sendRaw({ type: 'input_audio_buffer.commit' });
+    if (!sent) {
+      // 没写进去就不能占号，也不能留在 `awaitingDecode`：摘链关掉旧 socket，
+      // 未发送音频仍在 backlog 里（如果有），下一发 commit 只能等重建之后。
+      const dead = this.ws;
+      this.drop(dead);
+      try { dead?.close(); } catch { /* 已断 */ }
+      return;
+    }
     // **真正发出去了**才占号。这是全文件唯一的 +1 点：跳过、延后、
     // 「未就绪先记着」都走不到这里，`hangup()` 也复用本方法，所以不会漏。
     this._commitSeq += 1;
@@ -715,10 +857,39 @@ export class QwenRealtimeAsr {
       if (this.decodeTimer !== timer) return;
       this.decodeTimer = null;
       if (this.linkPhase === 'closed' || !this.awaitingDecode) return;
-      this.releaseInFlightDecode('解码超时，未收到定稿，解除等待');
+      this.onDecodeTimeout();
     }, ms);
     timer.unref?.();
     this.decodeTimer = timer;
+  }
+
+  /**
+   * 解码看门狗到点：这一发等不到定稿了。
+   *
+   * 必须**断开旧连接**而不是在同一条 socket 上继续补推 —— 旧链路上的迟到
+   * `.completed` / `.delta` / `close` 会污染下一发 commit 的 `decodingCommitSeq`。
+   * `drop()` 递增 `wsGen`、复位会话态并唤醒 `decodeWaiters`，旧回调因代次不符被丢弃。
+   *
+   * 窗口里暂存的有声帧移入 backlog（受字节上限约束），有延后的 commit 就等新连接
+   * 就绪后补发；没有暂存音频时保持 `down`，等下一次 `feed()` 懒重连。
+   */
+  private onDecodeTimeout(): void {
+    const held = this.heldDuringDecode.splice(0);
+    this.heldBytes = 0;
+    const hadDeferred = this.commitDeferred;
+    const dead = this.ws;
+    this.log('[asr] 解码超时，断开旧连接准备重建');
+    this.drop(dead);
+    try { dead?.close(); } catch { /* 已断 */ }
+    if (held.length === 0) {
+      this.log('[asr] 解码超时：窗口里没有暂存音频，等待下一次 feed 重连');
+      return;
+    }
+    for (const pcm of held) {
+      this.pushBacklog({ pcm, voiced: true });
+    }
+    if (hadDeferred) this.commitWhenReady = true;
+    void this.connect().catch((e: Error) => { this.opts.onError?.(e); });
   }
 
   private clearDecodeWatchdog(): void {
@@ -728,8 +899,32 @@ export class QwenRealtimeAsr {
     this.decodeTimer = null;
   }
 
+  /** 武装 `handshaking` 看门狗；`connectTimeoutMs <= 0` 时只清理旧定时器。 */
+  private armHandshakeWatchdog(ws: RealtimeSocket, gen: number): void {
+    this.clearHandshakeTimer();
+    if (!(this.connectTimeoutMs > 0) || this.linkPhase !== 'handshaking') return;
+    const timer = setTimeout(() => {
+      if (this.handshakeTimer !== timer) return;
+      this.handshakeTimer = null;
+      if (gen !== this.wsGen || this.ws !== ws || this.linkPhase !== 'handshaking') return;
+      this.clearHandshakeTimer();
+      this.drop(ws);
+      try { ws.close(); } catch { /* 已断 */ }
+      this.opts.onError?.(new QwenRealtimeAsrError('ASR 握手超时：未收到 session.updated'));
+    }, this.connectTimeoutMs);
+    timer.unref?.();
+    this.handshakeTimer = timer;
+  }
+
+  private clearHandshakeTimer(): void {
+    const timer = this.handshakeTimer;
+    if (timer === null) return;
+    clearTimeout(timer);
+    this.handshakeTimer = null;
+  }
+
   /**
-   * 这一发等不到正常定稿了（失败、服务端错误、看门狗）。
+   * 这一发等不到正常定稿了（`.failed` / 服务端 `error`）。
    *
    * 只有真的结束了一次 `awaitingDecode` 才吃 `discardLeft`：被挂断丢掉的那一发
    * 若没出 `.completed`，计数留着会把下一句真定稿吞掉。
@@ -757,20 +952,20 @@ export class QwenRealtimeAsr {
   private flushBacklog(): void {
     if (!this.isReady) return;
     const pending = this.backlog.splice(0);
-    const kept: Array<{ pcm: Buffer; voiced: boolean }> = [];
+    this.backlogBytes = 0;
     for (let i = 0; i < pending.length; i += 1) {
       const item = pending[i];
       if (item === undefined) continue;
-      if (!this.isReady) {
-        for (let j = i; j < pending.length; j += 1) {
-          const rest = pending[j];
-          if (rest !== undefined) kept.push(rest);
-        }
-        break;
-      }
       this.sendAudio(item.pcm, item.voiced);
+      if (this.isReady) continue;
+      // `sendAudio` 已把它自己那一段没发出去的帧放回 backlog；这里只补上队列里
+      // 排在它后面的帧，保持因果顺序。不推进死连接，也不再整表丢掉。
+      for (let j = i + 1; j < pending.length; j += 1) {
+        const rest = pending[j];
+        if (rest !== undefined) this.pushBacklog(rest);
+      }
+      return;
     }
-    if (kept.length > 0) this.backlog = kept.concat(this.backlog);
   }
 
   /**
@@ -797,11 +992,18 @@ export class QwenRealtimeAsr {
     }
   }
 
-  private sendRaw(payload: unknown): void {
+  /**
+   * 往当前 socket 写一条 JSON。返回是否**真的写进去了** —— 调用方（commit /
+   * append / session.update）必须据此决定是否推进因果序号或摘链，不能假设成功。
+   */
+  private sendRaw(payload: unknown): boolean {
+    if (this.ws === null || this.ws.readyState !== OPEN) return false;
     try {
-      this.ws?.send(JSON.stringify(payload));
+      this.ws.send(JSON.stringify(payload));
+      return true;
     } catch (e) {
       this.log(`[asr] 发送失败: ${(e as Error).message}`);
+      return false;
     }
   }
 
@@ -816,6 +1018,8 @@ export class QwenRealtimeAsr {
     }
 
     if (ev.type === 'session.updated' || ev.type === 'transcription_session.updated') {
+      // 收到回执即撤掉握手看门狗；即便后面的可用性检查失败，drop 也会再清一次。
+      this.clearHandshakeTimer();
       if (this.linkPhase !== 'handshaking' && this.linkPhase !== 'live') return;
       if (this.ws === null || this.ws.readyState !== OPEN) {
         this.log('[asr] session.updated 时连接已不可用，backlog 保留给重连');

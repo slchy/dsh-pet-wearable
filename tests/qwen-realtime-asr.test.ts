@@ -914,57 +914,110 @@ function waitWithin<T>(work: Promise<T>, ms = 1000): Promise<T> {
   });
 }
 
-test('awaitingDecode 超时看门狗解锁新 commit 并唤醒 whenDecoded', async () => {
-  const h = await ready({ decodeTimeoutMs: 30 });
+test('awaitingDecode 超时看门狗关断旧 socket 并唤醒 whenDecoded', async () => {
+  const sockets: FakeSocket[] = [];
+  const sentences: string[] = [];
+  const asr = new QwenRealtimeAsr({
+    apiKey: 'k',
+    decodeTimeoutMs: 30,
+    onSentence: (text) => { sentences.push(text); },
+    socketFactory: () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      return asSocket(socket);
+    },
+  });
   try {
-    h.asr.feed(Buffer.alloc(640), true);
-    h.asr.commit();
-    h.asr.discard();
-    const pending = h.asr.whenDecoded();
+    const connecting = asr.connect();
+    const first = sockets[0];
+    assert.ok(first);
+    first.open();
+    await connecting;
+    first.message({ type: 'session.updated', session: {} });
+
+    asr.feed(Buffer.alloc(640), true);
+    asr.commit();
+    asr.discard();
+    const pending = asr.whenDecoded();
     assert.ok(pending);
     let woke = false;
     const wait = pending.then(() => { woke = true; });
     await waitWithin(wait);
     assert.equal(woke, true);
-    assert.equal(h.asr.decoding(), false);
-    h.asr.feed(Buffer.alloc(640), true);
-    h.asr.commit();
+    assert.equal(asr.decoding(), false);
+    assert.equal(first.readyState, 3, '超时必须关掉旧 socket');
+
+    asr.feed(Buffer.alloc(640), true);
+    const second = sockets[1];
+    assert.ok(second, '无暂存音频时由下一次 feed 懒重连');
+    second.open();
+    await new Promise((resolve) => { setImmediate(resolve); });
+    second.message({ type: 'session.updated', session: {} });
+
+    asr.commit();
     assert.equal(
-      h.socket.types().filter((t) => t === 'input_audio_buffer.commit').length,
-      2,
-      '超时之后要能再封一段',
+      second.types().filter((t) => t === 'input_audio_buffer.commit').length,
+      1,
+      '重建之后要能重新封段',
     );
-    h.socket.message({
+    second.message({
       type: 'conversation.item.input_audio_transcription.completed',
       transcript: '超时后的下一句。',
     });
-    assert.deepEqual(h.sentences.map((s) => s.text), ['超时后的下一句。']);
+    assert.deepEqual(sentences, ['超时后的下一句。']);
   } finally {
-    h.asr.close();
+    asr.close();
   }
 });
 
-test('解码超时按结束流程冲刷暂存并补发延后的 commit', async () => {
-  const h = await ready({ decodeTimeoutMs: 30 });
+test('解码超时把暂存音频交给新 socket 并补发延后的 commit', async () => {
+  const sockets: FakeSocket[] = [];
+  const asr = new QwenRealtimeAsr({
+    apiKey: 'k',
+    decodeTimeoutMs: 30,
+    onSentence: () => {},
+    socketFactory: () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      return asSocket(socket);
+    },
+  });
   try {
-    h.asr.feed(Buffer.alloc(640), true);
-    h.asr.commit();
-    const commits = (): number => h.socket.types().filter((t) => t === 'input_audio_buffer.commit').length;
-    const appends = (): number => h.socket.types().filter((t) => t === 'input_audio_buffer.append').length;
-    const before = appends();
-    assert.equal(commits(), 1);
-    h.asr.feed(Buffer.alloc(640), true);
-    h.asr.commit();
-    assert.equal(commits(), 1, '解码期只能延后');
-    const pending = h.asr.whenDecoded();
+    const connecting = asr.connect();
+    const first = sockets[0];
+    assert.ok(first);
+    first.open();
+    await connecting;
+    first.message({ type: 'session.updated', session: {} });
+
+    const original = Buffer.alloc(640, 0x11);
+    const held = Buffer.alloc(640, 0x22);
+    asr.feed(original, true);
+    asr.commit();
+    asr.feed(held, true);
+    asr.commit();
+    assert.equal(asr.commitSeq(), 1, '解码期只能延后');
+    const pending = asr.whenDecoded();
     assert.ok(pending);
     await waitWithin(pending);
-    assert.equal(appends(), before + 1, '超时也要把窗口里的语音补推上去');
-    assert.equal(commits(), 2, '延后的 commit 要补发');
-    assert.equal(h.asr.decoding(), true, '补发的那一发重新进入等待');
+
+    assert.equal(first.readyState, 3, '超时必须关掉旧 socket');
+    const second = sockets[1];
+    assert.ok(second, '有暂存音频时超时要主动重连');
+    second.open();
+    await new Promise((resolve) => { setImmediate(resolve); });
+    second.message({ type: 'session.updated', session: {} });
+
+    assert.deepEqual(second.types(), [
+      'session.update',
+      'input_audio_buffer.append',
+      'input_audio_buffer.commit',
+    ], '暂存音频要在新 socket 上补发，延后的 commit 也要补发');
+    assert.equal(asr.commitSeq(), 2);
+    assert.equal(asr.decoding(), true, '补发的那一发重新进入等待');
   } finally {
-    h.asr.close();
-    assert.equal(h.asr.decoding(), false, 'close 清掉看门狗和等待');
+    asr.close();
+    assert.equal(asr.decoding(), false, 'close 清掉看门狗和等待');
   }
 });
 

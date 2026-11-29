@@ -69,6 +69,15 @@ export const DEFAULT_COSYVOICE_EMOTION_MODE: 'prosody' | 'instruction' = 'prosod
 /** CosyVoice 输出的 PCM16 单声道采样率（与 MiMo 相同，宿主不用改） */
 export const COSYVOICE_SAMPLE_RATE = 24_000;
 
+/** WebSocket 握手超时默认上限（`<= 0` 关闭）。 */
+export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+
+/** 任务合成阶段连续无音频块且未收尾的超时默认上限（`<= 0` 关闭）。 */
+export const DEFAULT_CHUNK_TIMEOUT_MS = 15_000;
+
+/** `pump()` 音频块队列默认上限，防慢消费者导致内存无界增长。 */
+export const DEFAULT_MAX_BUFFERED_CHUNKS = 256;
+
 /** run-task 的音量。三处开 task 共用这一份，避免各写一个 50。 */
 const DEFAULT_VOLUME = 50;
 
@@ -213,6 +222,12 @@ export interface CosyVoiceOptions {
    * 看门狗多久触发（默认 {@link STALL_PROBE_MS}）。只给测试用，线上不用调。
    */
   readonly stallProbeMs?: number;
+  /** WebSocket 握手超时（毫秒，默认 {@link DEFAULT_CONNECT_TIMEOUT_MS}）；`<= 0` 关闭。 */
+  readonly connectTimeoutMs?: number;
+  /** 任务活动/完成看门狗超时（毫秒，默认 {@link DEFAULT_CHUNK_TIMEOUT_MS}）；`<= 0` 关闭。 */
+  readonly chunkTimeoutMs?: number;
+  /** `pump()` 音频块队列上限（默认 {@link DEFAULT_MAX_BUFFERED_CHUNKS}）。 */
+  readonly maxBufferedChunks?: number;
 }
 
 /** 流式 task 里一次 `continue-task` 的送达明细（`tts.done` 的 `head` / `tail` 元素） */
@@ -253,6 +268,52 @@ const STALL_PROBE_MS = 600;
 
 /** 一批文本是否以标点结尾（决定 `FeedStep.punct`） */
 const ENDS_WITH_PUNCT = /[。，、！？；：…,.!?;:]\s*$/u;
+
+/** `nextWithAbort()` 在取消时返回的哨兵值（不是上游真的 `done`） */
+const ABORTED = Symbol('cosyvoice.aborted');
+
+/**
+ * 等上游迭代器的下一项，同时响应取消信号。
+ *
+ * 为什么不能用 `for await`：当上游的 `next()` 永远不 resolve（沉默的文本流）时，
+ * 对生成器调用 `return()` 会排在那个挂起的 `next()` 后面 —— 取消信号永远进不来。
+ * 这里把「取消」与「下一项」做成 race，取消时立刻返回 {@link ABORTED}，调用方在
+ * `finally` 里再 `return()` 上游；同时及时摘掉监听器，避免每批文本泄漏一个回调。
+ */
+function nextWithAbort<T>(
+  iterator: AsyncIterator<T>,
+  signals: readonly (AbortSignal | undefined)[],
+): Promise<IteratorResult<T> | typeof ABORTED> {
+  const live = signals.filter((item): item is AbortSignal => item !== undefined);
+  if (live.some((item) => item.aborted)) return Promise.resolve(ABORTED);
+  return new Promise<IteratorResult<T> | typeof ABORTED>((resolve, reject) => {
+    let settled = false;
+    const cleanup = (): void => {
+      for (const item of live) item.removeEventListener('abort', onAbort);
+    };
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(ABORTED);
+    };
+    for (const item of live) item.addEventListener('abort', onAbort, { once: true });
+    iterator.next().then(
+      (result) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(result);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
 
 /**
  * 一块音频是不是**数字静音**。
@@ -402,6 +463,19 @@ class Connection {
   private readonly stallProbeMs: number;
   /** 「首块迟迟不到」的看门狗；首块到达就拆 */
   private stallTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 握手超时（`<= 0` 关闭） */
+  private readonly connectTimeoutMs: number;
+  /** task 活动/完成看门狗（`<= 0` 关闭） */
+  private readonly chunkTimeoutMs: number;
+  private connectTimer: ReturnType<typeof setTimeout> | null = null;
+  private activityTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * 连接结束时 abort，让正在等沉默上游文本的 `runFeed()` 立刻醒来。
+   *
+   * 只靠 `settleWaiters` 不够：`runFeed` 可能卡在 `iterator.next()` 上，
+   * 根本走不到 `await done`。
+   */
+  private readonly stopped = new AbortController();
   /**
    * 这条连接上的唯一任务槽（idle / starting / prewarmed / running）。
    *
@@ -476,6 +550,33 @@ class Connection {
   }
 
   /**
+   * 武装/刷新任务活动看门狗。
+   *
+   * `finish-task` 之后服务端可能**一声不响地永锁**：既不出音频，也不回
+   * `task-finished`。没有这个定时器，`settleWaiters` 永不落地，串行 `chain`
+   * 就永久卡死，后面每一句 TTS 都排不上。每收到一块二进制音频就刷新一次，
+   * 所以正常连续输出不会被误杀。
+   */
+  private armActivityWatch(): void {
+    if (this.chunkTimeoutMs <= 0) return;
+    this.clearActivityWatch();
+    this.activityTimer = setTimeout(() => {
+      this.activityTimer = null;
+      if (this.connState === 'open' && this.taskState.phase === 'running') {
+        this.fail(new CosyVoiceError(`合成响应超时（${this.chunkTimeoutMs} ms）`));
+      }
+    }, this.chunkTimeoutMs);
+    this.activityTimer.unref?.();
+  }
+
+  private clearActivityWatch(): void {
+    if (this.activityTimer !== null) {
+      clearTimeout(this.activityTimer);
+      this.activityTimer = null;
+    }
+  }
+
+  /**
    * 把这一次 task 的两段耗时交给宿主（`tts.task` 事件，常开）。
    *
    * 缺时刻就报 -1，**不拿 0 冒充** —— 0 会被当成「瞬间完成」混进统计里。
@@ -515,14 +616,40 @@ class Connection {
       readonly onDone?: CosyVoiceOptions['onDone'];
       readonly onStall?: CosyVoiceOptions['onStall'];
       readonly stallProbeMs: number;
+      readonly connectTimeoutMs: number;
+      readonly chunkTimeoutMs: number;
     },
   ) {
     this.onTask = hooks.onTask;
     this.onDone = hooks.onDone;
     this.onStall = hooks.onStall;
     this.stallProbeMs = hooks.stallProbeMs;
+    this.connectTimeoutMs = hooks.connectTimeoutMs;
+    this.chunkTimeoutMs = hooks.chunkTimeoutMs;
     this.ws = new WebSocket(url, { headers: { Authorization: `Bearer ${apiKey}` } });
     this.ready = new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (error?: Error): void => {
+        if (settled) return;
+        settled = true;
+        if (this.connectTimer !== null) {
+          clearTimeout(this.connectTimer);
+          this.connectTimer = null;
+        }
+        if (error === undefined) resolve();
+        else reject(error);
+      };
+      if (this.connectTimeoutMs > 0) {
+        this.connectTimer = setTimeout(() => {
+          this.connectTimer = null;
+          // open 与超时可能落在同一轮事件循环里：已经 open 就绝不能再判死
+          if (settled) return;
+          const error = new CosyVoiceError(`连接握手超时（${this.connectTimeoutMs} ms）`);
+          this.fail(error);
+          finish(error);
+        }, this.connectTimeoutMs);
+        this.connectTimer.unref?.();
+      }
       this.ws.once('open', () => {
         this.openedAt = performance.now();
         // `ws` 不上层暴露对端地址，只能从底层 socket 拿（诊断用，取不到就算了）
@@ -530,9 +657,24 @@ class Connection {
         this.peer = socket?.remoteAddress === undefined
           ? ''
           : `${socket.remoteAddress}:${socket.remotePort ?? 0}`;
-        resolve();
+        finish();
       });
-      this.ws.once('error', (error: Error) => { reject(new CosyVoiceError(`连接失败: ${error.message}`)); });
+      this.ws.once('error', (error: Error) => {
+        // 握手完成后还有连接级 error 的话交给下面那个常驻 handler，
+        // 这里的职责只是别让 `ready` 永远挂着。
+        if (settled) return;
+        const e = new CosyVoiceError(`连接失败: ${error.message}`);
+        this.fail(e);
+        finish(e);
+      });
+      // 握手期间对端可能**不发 error 直接 close**（升级被掐、网关直接断）。
+      // 不接这个事件的话 `ready` 永远挂着，`acquire()` 的 connecting 也永不释放。
+      this.ws.once('close', () => {
+        if (settled) return;
+        const e = this.failure ?? new CosyVoiceError('连接在握手完成前关闭');
+        this.shutdown('failed', e);
+        finish(e);
+      });
     });
     // 连接级 error 在 open 之后还要继续接住，否则会变成未处理异常
     this.ws.on('error', (error: Error) => {
@@ -570,6 +712,7 @@ class Connection {
         this.wakeStarted(taskId);
       }
       if (event === 'task-finished') {
+        this.clearActivityWatch();
         this.lastFinishedAt = performance.now();
         this.finishedTasks += 1;
         if (
@@ -583,6 +726,7 @@ class Connection {
         return;
       }
       if (event === 'task-failed') {
+        this.clearActivityWatch();
         const detail = message.header?.error_message ?? message.header?.error_code ?? '未知错误';
         const error = new CosyVoiceError(`合成失败: ${detail}`);
         this.failure = error;
@@ -655,6 +799,13 @@ class Connection {
       this.sink = null;
       this.clearWarmTimer();
       this.clearStallWatch();
+      this.clearActivityWatch();
+      if (this.connectTimer !== null) {
+        clearTimeout(this.connectTimer);
+        this.connectTimer = null;
+      }
+      // 叫醒还可能挂在沉默上游文本流上的 runFeed（见 `stopped` 字段）
+      this.stopped.abort();
       this.abortStarted();
       this.settleAll(reason);
     }
@@ -891,6 +1042,8 @@ class Connection {
     this.traceFirstAt = null;
     const linkSnap = adopted?.conn ?? this.connSnapshot(this.traceSentAt);
     const probed = (chunk: Buffer): void => {
+      // 每块音频都算「任务还活着」：连续输出超过单个超时周期也不能误杀
+      this.armActivityWatch();
       if (this.traceFirstAt === null) {
         this.traceFirstAt = performance.now();
         this.clearStallWatch();
@@ -942,6 +1095,9 @@ class Connection {
       header: { action: 'finish-task', task_id: taskId, streaming: 'duplex' },
       payload: { input: {} },
     }));
+    // finish-task 之后等 `task-finished` / 最后几块音频：静默超过 chunkTimeoutMs
+    // 就判死并弃连接，释放串行 `chain`。
+    this.armActivityWatch();
 
     const error = await done;
     if (this.taskState.phase === 'running' && this.taskState.taskId === taskId) {
@@ -949,6 +1105,7 @@ class Connection {
     }
     this.sink = null;
     this.clearStallWatch();
+    this.clearActivityWatch();
     if (error) {
       // 428 = 这个音色不接受这条 instruction。上面那句报错本身不会告诉人怎么改，
       // 这里补上唯一两条出路 —— 否则下次还得再查一遍文档。
@@ -983,6 +1140,7 @@ class Connection {
     useInstruction: boolean,
     batches: AsyncIterable<string>,
     onChunk: (chunk: Buffer) => void,
+    signal?: AbortSignal,
   ): Promise<void> {
     // 同 `run()`：不能用 `isIdle`，预开的 task 正等着被认领
     await this.waitForStarting();
@@ -990,14 +1148,62 @@ class Connection {
       throw new CosyVoiceError('连接正忙');
     }
     const iterator = batches[Symbol.asyncIterator]();
-    // 先取第一段文本：取不到就**根本不开 task**（见方法注释里的空 task 问题）。
-    // 但要抛出来让调用方走兜底 —— 否则这一轮正文就是哑的。
-    // 预开的 task 也等到这里才认领：上面那个 throw 一旦发生，那条 task 不能算数。
-    const first = await iterator.next();
-    if (first.done === true) {
-      throw new CosyVoiceError('流式无正文（侧通道一个字都没放出来）');
-    }
-    const adopted = this.takePending();
+    /**
+     * 取消信号：消费者提前退出（`pump` 的 finally）或连接已经断开时，
+     * 这里不能继续挂在沉默的上游文本流上。
+     */
+    const stop = new AbortController();
+    const onStop = (): void => stop.abort();
+    signal?.addEventListener('abort', onStop, { once: true });
+    this.stopped.signal.addEventListener('abort', onStop, { once: true });
+    if (signal?.aborted === true || this.stopped.signal.aborted) stop.abort();
+    let iterDone = false;
+    let cancelled = stop.signal.aborted;
+    try {
+      // 先取第一段文本：取不到就**根本不开 task**（见方法注释里的空 task 问题）。
+      // 但要抛出来让调用方走兜底 —— 否则这一轮正文就是哑的。
+      // 预开的 task 也等到这里才认领：上面那个 throw 一旦发生，那条 task 不能算数。
+      //
+      // 等首批文本期间：
+      // - 调用方主动取消（signal）→ 立刻退出；
+      // - 连接中途断开（this.stopped）→ 立刻回收预开槽，并按 chunkTimeoutMs 设兜底上限，
+      //   若上游随后喂来首批文本照常立刻报「连接已不可用」，若上游永久沉默也在有界时间内退出不锁死串行链。
+      const firstStop = new AbortController();
+      let firstStopTimer: ReturnType<typeof setTimeout> | null = null;
+      const armDeadFirstWatch = (): void => {
+        this.takePending();
+        if (this.chunkTimeoutMs <= 0 || firstStop.signal.aborted || firstStopTimer !== null) return;
+        firstStopTimer = setTimeout(() => {
+          firstStopTimer = null;
+          firstStop.abort();
+        }, this.chunkTimeoutMs);
+        firstStopTimer.unref?.();
+      };
+      if (this.stopped.signal.aborted) {
+        armDeadFirstWatch();
+      } else {
+        this.stopped.signal.addEventListener('abort', armDeadFirstWatch, { once: true });
+      }
+      let first: IteratorResult<string> | typeof ABORTED;
+      try {
+        first = await nextWithAbort(iterator, [signal, firstStop.signal]);
+      } finally {
+        this.stopped.signal.removeEventListener('abort', armDeadFirstWatch);
+        if (firstStopTimer !== null) {
+          clearTimeout(firstStopTimer);
+          firstStopTimer = null;
+        }
+      }
+      if (first === ABORTED) {
+        if (signal?.aborted === true) return;
+        this.takePending();
+        throw new CosyVoiceError('连接已不可用');
+      }
+      if (first.done === true) {
+        iterDone = true;
+        throw new CosyVoiceError('流式无正文（侧通道一个字都没放出来）');
+      }
+      const adopted = this.takePending();
     // 等第一批文本的这段时间里连接可能已经断了。takePending 不可用时会把连接和
     // 预开槽一起关掉；这里不能当成「没有预开」再发一个新 run-task。
     if (!this.isUsable) {
@@ -1028,6 +1234,8 @@ class Connection {
     const head: FeedStep[] = [];
     let tail: FeedStep | null = null;
     this.sink = (chunk: Buffer): void => {
+      // 每块音频刷新活动看门狗：正常连续输出不触发，静默才判死
+      this.armActivityWatch();
       if (!reported) {
         reported = true;
         this.clearStallWatch();
@@ -1090,6 +1298,8 @@ class Connection {
         header: { action: 'continue-task', task_id: taskId, streaming: 'duplex' },
         payload: { input: { text } },
       }));
+      // 送出一批文本就刷新活动看门狗：模型还在出字 / 服务端还在合成
+      this.armActivityWatch();
       // 锚点 = 首批文本送出去的那一刻（流式的 run-task 是更早发的，中间夹着等模型开口）
       if (isFirst) this.armStallWatch(taskId);
     };
@@ -1121,20 +1331,35 @@ class Connection {
       }
       send(first.value);
       for (;;) {
-        const next = await iterator.next();
-        if (next.done === true) break;
+        const next = await nextWithAbort(iterator, [stop.signal]);
+        if (next === ABORTED) {
+          cancelled = true;
+          break;
+        }
+        if (next.done === true) {
+          iterDone = true;
+          break;
+        }
         send(next.value);
       }
     } catch (error) {
       feedError = error instanceof Error ? error : new CosyVoiceError(String(error));
     }
+    if (stop.signal.aborted) cancelled = true;
     const finishAt = performance.now();
-    if (this.connState === 'open' && this.ws.readyState === WebSocket.OPEN) {
+    // 已取消时**严禁**再发 finish-task：上游没取完、task 已经被丢弃，
+    // 再发一个收尾等于把「取消」变成服务端的一次正常任务。
+    if (!cancelled && this.connState === 'open' && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({
         header: { action: 'finish-task', task_id: taskId, streaming: 'duplex' },
         payload: { input: {} },
       }));
+      // finish-task 之后服务端可能静默永锁：活动看门狗兜住，别卡死串行 chain
+      this.armActivityWatch();
     }
+    // 取消时连接上的 task 还挂着。直接关掉，保证 done 同步落定、chain 立刻释放；
+    // 绝不干等一个永远不会到来的 task-finished。
+    if (cancelled) this.close();
 
     const error = await done;
     if (this.taskState.phase === 'running' && this.taskState.taskId === taskId) {
@@ -1142,6 +1367,7 @@ class Connection {
     }
     this.sink = null;
     this.clearStallWatch();
+    this.clearActivityWatch();
     // 有正文才报：一批都没送出去的 task 会把 -1 混进「首包」统计里
     if (firstTextAt !== 0) {
       if (tracing) {
@@ -1170,6 +1396,14 @@ class Connection {
     }
     if (feedError) throw feedError;
     if (error) throw error;
+    } finally {
+      // 上游尚未自然结束（取消 / 报错 / 提前 return）时必须 `return()`，
+      // 否则文本生成器会一直挂在 `await` 上，谁也回收不了。
+      this.clearActivityWatch();
+      if (!iterDone) void iterator.return?.().catch(() => { });
+      signal?.removeEventListener('abort', onStop);
+      this.stopped.signal.removeEventListener('abort', onStop);
+    }
   }
 
   close(): void {
@@ -1291,6 +1525,11 @@ export function cosyVoiceTts(options: CosyVoiceOptions = {}): TtsProvider {
    * token」那 20–35 ms。用 `COSYVOICE_FIRST_BATCH_CHARS=1` 打开实测。
    */
   const firstBatchChars = Math.max(1, Number(process.env['COSYVOICE_FIRST_BATCH_CHARS'] ?? FIRST_BATCH_CHARS));
+  /** `pump()` 的音频块缓冲硬上限（至少 1，非有限值退回默认），防止慢消费者把内存堆爆 */
+  const rawMaxBuffered = options.maxBufferedChunks;
+  const maxBufferedChunks = rawMaxBuffered !== undefined && Number.isFinite(rawMaxBuffered)
+    ? Math.max(1, Math.floor(rawMaxBuffered))
+    : DEFAULT_MAX_BUFFERED_CHUNKS;
 
   let conn: Connection | null = null;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1327,8 +1566,17 @@ export function cosyVoiceTts(options: CosyVoiceOptions = {}): TtsProvider {
         onDone: options.onDone,
         onStall: options.onStall,
         stallProbeMs: options.stallProbeMs ?? STALL_PROBE_MS,
+        connectTimeoutMs: options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+        chunkTimeoutMs: options.chunkTimeoutMs ?? DEFAULT_CHUNK_TIMEOUT_MS,
       });
-      await fresh.open();
+      try {
+        await fresh.open();
+      } catch (error) {
+        // 握手失败/超时：这条连接不会再被任何人认领，必须当场关掉，
+        // 否则底层 socket 与事件监听会残留（connecting 在 finally 里释放）。
+        fresh.close();
+        throw error;
+      }
       conn = fresh;
       return fresh;
     })();
@@ -1364,7 +1612,11 @@ export function cosyVoiceTts(options: CosyVoiceOptions = {}): TtsProvider {
    * bug 就是只修了一边。
    */
   async function* pump(
-    start: (connNow: Connection, onChunk: (chunk: Buffer) => void) => Promise<void>,
+    start: (
+      connNow: Connection,
+      onChunk: (chunk: Buffer) => void,
+      signal: AbortSignal,
+    ) => Promise<void>,
     emotion: Emotion,
   ): AsyncGenerator<Buffer> {
     // 预开还在路上就先等它 —— 否则这一趟会在同一个连接上再发一个 run-task，撞「连接正忙」
@@ -1387,20 +1639,45 @@ export function cosyVoiceTts(options: CosyVoiceOptions = {}): TtsProvider {
     /** 这个 task 占着的连接；`finished` 之前它都不空闲 */
     let live: Connection | null = null;
     let finished = false;
+    let failure: Error | null = null;
+    /**
+     * 消费者提前退出 / 缓冲超限时用它通知 `runFeed()` 停止上游文本流。
+     *
+     * 没有它的话，沉默的上游文本流会把 `runFeed` 挂在 `iterator.next()` 上，
+     * 串行 `chain` 永远等不到收尾。
+     */
+    const cancelController = new AbortController();
     try {
       const chunks: Buffer[] = [];
       let notify: (() => void) | null = null;
-      let failure: Error | null = null;
+      let overflow = false;
 
       const connNow = await acquire();
       live = connNow;
       clearIdle();
-      const run = start(connNow, (chunk) => {
+      const onChunk = (chunk: Buffer): void => {
+        // 已溢出或已收尾的迟到块直接丢：连接已经弃掉，再攒只是白占内存
+        if (finished || overflow) return;
+        if (chunks.length >= maxBufferedChunks) {
+          overflow = true;
+          const err = new CosyVoiceError(`音频缓冲超出上限（${maxBufferedChunks} 块）`);
+          failure = failure ?? err;
+          finished = true;
+          cancelController.abort();
+          // 同步掐掉生产端：服务端 task 还在这条连接上吐块，不能继续跑
+          connNow.close();
+          if (conn === connNow) drop();
+          notify?.();
+          return;
+        }
         chunks.push(chunk);
         notify?.();
-      }).then(() => { finished = true; notify?.(); })
+      };
+      const run = start(connNow, onChunk, cancelController.signal)
+        .then(() => { finished = true; notify?.(); })
         .catch((error: unknown) => {
-          failure = error instanceof Error ? error : new CosyVoiceError(String(error));
+          // 缓冲超限的错误已经先记下了：别让「连接已关闭」把它盖掉
+          failure = failure ?? (error instanceof Error ? error : new CosyVoiceError(String(error)));
           finished = true;
           // 只弃**自己那条**：这个回调可能来得很晚（见下面 finally），那时 `conn`
           // 已经是下一轮新建的连接了，无条件 drop 会把人家正在跑的 task 掐掉
@@ -1419,7 +1696,14 @@ export function cosyVoiceTts(options: CosyVoiceOptions = {}): TtsProvider {
       // 静音直接丢，之后才按上面的规则保留。
       const heldSilence: Buffer[] = [];
       let voiced = false;
+      /** 已经向消费者吐过至少一块音频（用于缓冲溢出时的收口判断） */
+      let delivered = false;
       for (;;) {
+        // 溢出：正常情况（已经出过声）立刻跳出，不再等积压吐完。
+        // 唯一例外是服务端把一串帧塞进同一个 TCP 读、溢出发生在首块送达**之前** ——
+        // 这时先让消费者拿到已缓冲的首块（只多吐这一块）再收口，否则一次真实合成
+        // 会退化成「首块即错误」，调用方连一个字节都拿不到。
+        if (overflow && delivered) break;
         if (chunks.length > 0) {
           const chunk = chunks.shift()!;
           if (isSilentChunk(chunk)) {
@@ -1427,28 +1711,41 @@ export function cosyVoiceTts(options: CosyVoiceOptions = {}): TtsProvider {
             continue;
           }
           if (heldSilence.length > 0) {
+            delivered = true;
             yield Buffer.concat(heldSilence);
             heldSilence.length = 0;
           }
           voiced = true;
+          delivered = true;
           // 第一块里常夹着开头的数字静音（服务端一块可能横跨静音与起音），块内裁掉
           yield trimLeadingSilence(chunk, sampleRate);
           continue;
         }
-        if (finished) break;
+        if (overflow || finished) break;
         await new Promise<void>((resolve) => { notify = resolve; });
         notify = null;
       }
       heldSilence.length = 0;
       await run;
       if (failure) throw failure;
-      if (conn === connNow && connNow.isUsable) armIdle();
     } finally {
-      // 调用方中途退出（插话 / 旁白被取消：for-await 里 return 或 break）时 task 还挂在
+      // 消费者中途退出（插话 / 旁白被取消：for-await 里 return 或 break）时 task 还挂在
       // 连接上 —— 服务端还在出音频，流式的话文本也没送完。这时放开闸门，下一个 task
       // 一上来就 run-task，会撞上「连接正忙」（实测：上一轮被打断后 0.46 s 开下一轮）。
       // 弃掉这条连接等于取消 task；重连那 ~170 ms 落在下一轮等模型开口的时间里。
-      if (live !== null && !finished && conn === live) drop();
+      //
+      // 先取消上游再弃连接：`runFeed()` 可能正挂在沉默的文本流上，单靠关 socket
+      // 叫不醒它。失败路径下 `conn` 可能已经被 drop 成 null，这里仍要 abort。
+      cancelController.abort();
+      if (live !== null && conn === live) {
+        if (!finished) {
+          drop();
+        } else if (failure === null && live.isUsable) {
+          // 任务已正常收尾（`task-finished`）但消费者提前退出：仍要武装空闲看门狗。
+          // 否则这条健康连接会永久挂着，既不复用也不关闭。
+          armIdle();
+        }
+      }
       release();
     }
   }
@@ -1534,7 +1831,7 @@ export function cosyVoiceTts(options: CosyVoiceOptions = {}): TtsProvider {
        * 做成生成器而不是「回调里 send」，是为了让 `runFeed` 能**先拿到第一批
        * 再决定要不要开 task** —— 一个字都没有时开 task 会被服务端判为非法输入。
        */
-      const batches = async function* (): AsyncGenerator<string> {
+      const batches = async function* (signal?: AbortSignal): AsyncGenerator<string> {
         let batch = '';
         let first = true;
         const clean = (raw: string, tail: boolean): string | null => {
@@ -1549,31 +1846,50 @@ export function cosyVoiceTts(options: CosyVoiceOptions = {}): TtsProvider {
           if (tracing) console.log(`  TTS 送批 ${JSON.stringify(text)}${tail ? '（尾）' : ''}`);
           return text;
         };
-        for await (const text of chunksIn) {
-          batch += text;
-          if (!streamBatchReady(batch, first, firstBatchChars)) continue;
-          if (first && hasUnclosedTag(batch)) continue;
-          const cut = splitStreamBatch(batch);
-          batch = cut.keep;
-          if (cut.send !== '') {
-            const ready = clean(cut.send, false);
+        /**
+         * 绝不能写成 `for await (const text of chunksIn)`：`chunksIn.next()` 挂起时，
+         * 对它调 `return()` 会排在那个挂起的 `next()` 后面，取消永远传不进上游。
+         * 这里显式拿迭代器，每次拉取都 race 取消信号，finally 再主动 `return()`。
+         */
+        const upstream = chunksIn[Symbol.asyncIterator]();
+        let upstreamDone = false;
+        try {
+          for (;;) {
+            const next = await nextWithAbort(upstream, [signal]);
+            if (next === ABORTED) break;
+            if (next.done === true) {
+              upstreamDone = true;
+              break;
+            }
+            batch += next.value;
+            if (!streamBatchReady(batch, first, firstBatchChars)) continue;
+            if (first && hasUnclosedTag(batch)) continue;
+            const cut = splitStreamBatch(batch);
+            batch = cut.keep;
+            if (cut.send !== '') {
+              const ready = clean(cut.send, false);
+              if (ready !== null) yield ready;
+            }
+          }
+          if (signal?.aborted !== true && batch !== '') {
+            const ready = clean(batch, true);
             if (ready !== null) yield ready;
           }
-        }
-        if (batch !== '') {
-          const ready = clean(batch, true);
-          if (ready !== null) yield ready;
+        } finally {
+          // 取消或消费者提前退出：上游文本生成器必须被显式收口，否则它会一直挂着
+          if (!upstreamDone) void upstream.return?.().catch(() => { });
         }
       };
       const em = asEmotion(emotion);
-      return pump((connNow, onChunk) => connNow.runFeed(
+      return pump((connNow, onChunk, signal) => connNow.runFeed(
         em,
         sampleRate,
         model,
         voice,
         useInstruction,
-        batches(),
+        batches(signal),
         onChunk,
+        signal,
       ), em);
     },
     /** 幂等：没有连接时什么都不做；下一次合成会自己重建。 */
