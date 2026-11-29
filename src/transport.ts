@@ -62,6 +62,14 @@ export function parseHello(payload: Buffer): HelloInfo | null {
   }
 }
 
+/**
+ * 远端可控的 `deviceId` 进日志前必须清洗：CR/LF 能把一行日志拆成两条，
+ * 其余控制字符可注入终端转义序列。截到 64 字符，避免超长 ID 淹没日志。
+ */
+export function sanitizeLogId(deviceId: string | undefined): string {
+  return (deviceId ?? '?').slice(0, 64).replace(/[\u0000-\u001f\u007f]/g, '?');
+}
+
 /** 业务层实现的回调。 */
 export interface ConnectionHandlers {
   /**
@@ -91,6 +99,8 @@ export class Connection {
   private readonly log: (line: string) => void;
   private readonly authenticate?: (hello: HelloInfo) => boolean;
   private readonly idleTimeoutMs: number;
+  private readonly authTimeoutMs?: number;
+  private readonly onAuthenticated?: () => boolean | void;
 
   private handlers: ConnectionHandlers | null = null;
   private readonly onClosed?: () => void;
@@ -99,6 +109,8 @@ export class Connection {
   private helloSeen = false;
   private lastRxAt = Date.now();
   private idleTimer: NodeJS.Timeout | null = null;
+  /** 绝对鉴权截止时间；只从连接建立起算，不被任何上行字节刷新。 */
+  private authTimer: NodeJS.Timeout | null = null;
   /** `end()` 已调用但 'close' 还没来 —— 这期间必须停止收发。 */
   private closing = false;
   private closed = false;
@@ -114,11 +126,15 @@ export class Connection {
     authenticate: ((hello: HelloInfo) => boolean) | undefined,
     idleTimeoutMs: number,
     onClosed?: () => void,
+    authTimeoutMs?: number,
+    onAuthenticated?: () => boolean | void,
   ) {
     this.socket = socket;
     this.log = log;
     this.authenticate = authenticate;
     this.idleTimeoutMs = idleTimeoutMs;
+    this.authTimeoutMs = authenticate === undefined ? undefined : authTimeoutMs;
+    this.onAuthenticated = onAuthenticated;
     this.onClosed = onClosed;
     this.remote = `${socket.remoteAddress}:${socket.remotePort}`;
     this.frames = new FrameWriter(socket);
@@ -142,6 +158,12 @@ export class Connection {
     socket.on('close', () => { this.finish('socket closed'); });
 
     this.idleTimer = setInterval(() => { this.checkIdle(); }, 5_000);
+    if (this.authTimeoutMs !== undefined) {
+      const timer = setTimeout(() => { this.onAuthTimeout(); }, this.authTimeoutMs);
+      this.authTimer = timer;
+      // 鉴权计时只是安全兜底，不该单独把进程挂住。
+      timer.unref();
+    }
   }
 
   /**
@@ -207,6 +229,8 @@ export class Connection {
       return;
     }
     this.closing = true;
+    // 已经决定关闭，不必再等鉴权截止时间。
+    this.clearAuthTimer();
     // 立刻停掉空闲看门狗：半关之后 `finish()` 要等对端真的关，
     // 那段时间里定时器还会继续判「无数据」，日志和 `socket.end()` 都会重复。
     if (this.idleTimer) {
@@ -238,9 +262,9 @@ export class Connection {
 
   private onData(chunk: Buffer): void {
     this.lastRxAt = Date.now();
-    for (const frame of this.decoder.push(chunk)) {
-      this.handle(frame.type, frame.payload);
-    }
+    // 必须逐帧同步处理：`Hello` 的鉴权回调会在解同一个 chunk 的途中放宽帧长上限，
+    // 后续大帧要按新上限继续解，不能先攒成数组再统一回调。
+    this.decoder.feed(chunk, (f) => this.handle(f.type, f.payload));
   }
 
   private handle(type: number, payload: Buffer): void {
@@ -295,16 +319,38 @@ export class Connection {
       return;
     }
     if (!hello || !this.authenticate(hello)) {
-      this.log(`  鉴权    拒绝（deviceId=${hello?.deviceId ?? '?'}）`);
+      this.log(`  鉴权    拒绝（deviceId=${sanitizeLogId(hello?.deviceId)}）`);
       this.closeWith('auth_failed');
+      return;
+    }
+    this.clearAuthTimer();
+    if (this.onAuthenticated?.() === false) {
+      this.log(`  鉴权    拒绝：单连接名额已被占用（deviceId=${sanitizeLogId(hello.deviceId)}）`);
+      this.closeWith('busy');
       return;
     }
     this.authed = true;
     this.authDeviceId = hello.deviceId;
     // 身份确认了，才允许大帧（图片、整段音频）
     this.decoder.setMaxBytes(FRAME_MAX_BYTES);
-    this.log(`  鉴权    通过（deviceId=${hello.deviceId ?? '?'} proto=${hello.proto ?? '?'}）`);
+    this.log(`  鉴权    通过（deviceId=${sanitizeLogId(hello.deviceId)} proto=${hello.proto ?? '?'}）`);
     this.handlers?.onHello?.(hello);
+  }
+
+  private onAuthTimeout(): void {
+    this.authTimer = null;
+    if (this.authed || this.closed || this.closing) {
+      return;
+    }
+    this.log('  鉴权    超时：截止前未完成 Hello 鉴权，断开');
+    this.closeWith('auth_timeout');
+  }
+
+  private clearAuthTimer(): void {
+    if (this.authTimer !== null) {
+      clearTimeout(this.authTimer);
+      this.authTimer = null;
+    }
   }
 
   private checkIdle(): void {
@@ -325,6 +371,7 @@ export class Connection {
       return;
     }
     this.closed = true;
+    this.clearAuthTimer();
     if (this.idleTimer) {
       clearInterval(this.idleTimer);
       this.idleTimer = null;
@@ -351,6 +398,8 @@ export interface TransportOptions {
   readonly authenticate?: (hello: HelloInfo) => boolean;
   /** 这么久没收到任何字节就断开（默认 45 s）。 */
   readonly idleTimeoutMs?: number;
+  /** 鉴权绝对截止时间（毫秒，默认 10 s；仅配置 `authenticate` 时生效，不被慢速字节刷新）。 */
+  readonly authTimeoutMs?: number;
   /**
    * 单设备模式（默认 true）：只接一条连接，连接结束就关监听、返回退出码。
    *
@@ -379,6 +428,8 @@ export async function runTransport(options: TransportOptions): Promise<number> {
   const host = options.host ?? '127.0.0.1';
   const idleTimeoutMs = options.idleTimeoutMs ?? 45_000;
   const single = options.singleConnection !== false;
+  const needsAuth = options.authenticate !== undefined;
+  const authTimeoutMs = needsAuth ? (options.authTimeoutMs ?? 10_000) : undefined;
 
   // 闸在 bind 之前：非本机地址缺 token 或 TLS 就**不监听**，而不是绑上去再打一行提示。
   const safety = checkBindSafety({
@@ -394,12 +445,26 @@ export async function runTransport(options: TransportOptions): Promise<number> {
   return await new Promise<number>((resolve) => {
     let server: Server;
     let finished = false;
+    /** 单连接名额是否已经被占；有鉴权时只有首条 Hello 通过的连接能占。 */
+    let slotClaimed = false;
     /**
      * 已建立的连接。`server.close()` 只是停止收新连接，活着的还得自己断 ——
      * 否则 `stop()` 之后监听虽然关了，连接和它们的业务对象（ASR/TTS/判停模型）
      * 仍挂在进程里。
      */
     const sockets = new Set<Socket>();
+
+    const trackSocket = (socket: Socket): void => {
+      if (finished) {
+        socket.destroy();
+        return;
+      }
+      if (sockets.has(socket)) {
+        return;
+      }
+      sockets.add(socket);
+      socket.once('close', () => { sockets.delete(socket); });
+    };
 
     const finish = (code: number): void => {
       if (finished) {
@@ -417,18 +482,80 @@ export async function runTransport(options: TransportOptions): Promise<number> {
       setImmediate(() => { resolve(code); });
     };
 
+    const pendingAuthConns = new Set<Connection>();
+    const rawAcceptedAt = new WeakMap<Socket, number>();
+    const rawTlsTimers = new WeakMap<Socket, NodeJS.Timeout>();
+
     const onConnection = (socket: Socket): void => {
-      sockets.add(socket);
-      socket.once('close', () => { sockets.delete(socket); });
+      if (finished || (single && slotClaimed)) {
+        socket.destroy();
+        return;
+      }
+      // 若为 TLS 连接，清掉底层裸 socket 的握手期鉴权超时并扣减已耗时间，
+      // 让 TCP 接入 → TLS 握手 → Hello 完成共用同一份 authTimeoutMs 绝对截止时间。
+      const underlying = (socket as unknown as { readonly _parent?: Socket })._parent;
+      let effectiveAuthTimeoutMs = authTimeoutMs;
+      if (underlying !== undefined) {
+        const tlsTimer = rawTlsTimers.get(underlying);
+        if (tlsTimer !== undefined) {
+          clearTimeout(tlsTimer);
+          rawTlsTimers.delete(underlying);
+        }
+        const acceptedAt = rawAcceptedAt.get(underlying);
+        if (acceptedAt !== undefined && authTimeoutMs !== undefined) {
+          const elapsed = Date.now() - acceptedAt;
+          if (needsAuth && elapsed >= authTimeoutMs) {
+            socket.destroy();
+            return;
+          }
+          effectiveAuthTimeoutMs = Math.max(1, authTimeoutMs - elapsed);
+        }
+      }
+      trackSocket(socket);
+
+      // 未配置鉴权时保持老行为：首连立即占名额。配置了鉴权时名额要等
+      // `Hello` 通过后才由 onAuthenticated 回调认领 —— 未鉴权的连接断掉不能收尾。
+      let ownsSlot = false;
+      if (single && !needsAuth && !slotClaimed) {
+        slotClaimed = true;
+        ownsSlot = true;
+      }
+
       const conn = new Connection(
         socket,
         options.log,
         options.authenticate,
         idleTimeoutMs,
-        single ? () => { finish(0); } : undefined,
+        () => {
+          pendingAuthConns.delete(conn);
+          if (single && ownsSlot) {
+            finish(0);
+          }
+        },
+        effectiveAuthTimeoutMs,
+        single && needsAuth
+          ? () => {
+            if (finished || slotClaimed) {
+              return false;
+            }
+            slotClaimed = true;
+            ownsSlot = true;
+            pendingAuthConns.delete(conn);
+            server.close(); // 首个 Hello 鉴权通过的连接独占名额
+            // 同步驱逐在首个连接完成 Hello 之前已经 TCP 接入的其余候选连接
+            for (const other of [...pendingAuthConns]) {
+              pendingAuthConns.delete(other);
+              other.closeWith('busy');
+            }
+            return true;
+          }
+          : undefined,
       );
+      if (single && needsAuth) {
+        pendingAuthConns.add(conn);
+      }
       options.onConnection(conn);
-      if (single) {
+      if (single && !needsAuth) {
         server.close(); // 不再收第二条
       }
     };
@@ -440,6 +567,37 @@ export async function runTransport(options: TransportOptions): Promise<number> {
         (socket) => { onConnection(socket as unknown as Socket); },
       )
       : createServer((socket) => { onConnection(socket); });
+
+    if (options.tls) {
+      // TLS 的 `'connection'` 是握手期的裸 socket；`secureConnection` 回调要等
+      // 握手成功。停机时若只跟踪后者，半握手的连接会留在进程里占 fd；同时从这里
+      // 起算 authTimeoutMs，避免慢速 TLS 握手无限延长鉴权截止时间。
+      server.on('connection', (socket) => {
+        if (finished || (single && slotClaimed)) {
+          socket.destroy();
+          return;
+        }
+        trackSocket(socket);
+        if (needsAuth && authTimeoutMs !== undefined) {
+          rawAcceptedAt.set(socket, Date.now());
+          const timer = setTimeout(() => {
+            rawTlsTimers.delete(socket);
+            if (!socket.destroyed) {
+              socket.destroy();
+            }
+          }, authTimeoutMs);
+          timer.unref();
+          rawTlsTimers.set(socket, timer);
+          socket.once('close', () => {
+            const active = rawTlsTimers.get(socket);
+            if (active !== undefined) {
+              clearTimeout(active);
+              rawTlsTimers.delete(socket);
+            }
+          });
+        }
+      });
+    }
 
     server.on('error', (error: Error) => {
       options.log(`监听失败: ${error.message}`);

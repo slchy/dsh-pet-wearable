@@ -649,7 +649,8 @@ export class TurnRunner {
    *   「刚才那条汇报只念了一半」的假注记
    * - 回答一来就掐断，并且先给设备发 `audio.stop` 清掉缓冲，避免两句叠在一起
    *
-   * @returns 有没有真的开始说（`false` = 这一轮已经出声/已被作废，没必要回执）
+   * @returns 有没有被接受（缓存命中 = 已开始说；未命中 = 已排入合成，首个非空
+   *   音频块到达才真正出声）。`false` = 这一轮已经出声 / 已被作废，没必要回执。
    */
   speakReceipt(text: string): boolean {
     // 排队中的旁白还没出声，但马上就会占用同一条下行通道 —— 与活动令牌同等对待。
@@ -664,20 +665,19 @@ export class TurnRunner {
     // 出声前锁存票据：`holdReceipt` 在 await 之后回来时拿这张票调 `receiptEnded`，
     // 过期票是空操作，不会把下一轮的回执打回 thinking。
     const receiptTicket = this.options.fsm.ticket();
-    // 回执是真出声：状态进 `speaking`，用户这时开口才算插话（见 DialogFsm.receiptStarted）。
-    // 进不去说明这一轮已经不在等答案（被插话作废 / 已收尾 / 票据过期）—— 那就别出声了。
-    if (!this.options.fsm.receiptStarted(receiptTicket)) {
-      return false;
-    }
-    // 立刻通知：档案要记下这段 `speaking`，话筒归属也别等下一帧才对齐
-    this.options.onState?.();
-    // 回执是**用户听到的第一句**，但它不属于任何 `turn.end`（不排 `speechChain`、
-    // 不留残句）—— 不单独记，审计「他到底听到了什么」就少一段。
-    this.options.onEvent?.(EVENTS.receipt, { text, chars: [...text].length });
     const rate = this.options.tts.sampleRate;
     const cached = this.receiptCache.get(text);
     if (cached !== undefined && cached.rate === rate) {
-      // 命中：立刻整句下发，不等服务端。首块 0 ms —— 这是缓存的意义所在。
+      // 命中：整句已经在本地，可以**同步**进 speaking 并立刻下发（首块 0 ms）。
+      // 进不去说明这一轮已经不在等答案（被插话作废 / 已收尾 / 票据过期）—— 别出声。
+      if (!this.options.fsm.receiptStarted(receiptTicket)) {
+        return false;
+      }
+      // 立刻通知：档案要记下这段 `speaking`，话筒归属也别等下一帧才对齐
+      this.options.onState?.();
+      // 回执是**用户听到的第一句**，但它不属于任何 `turn.end`（不排 `speechChain`、
+      // 不留残句）—— 不单独记，审计「他到底听到了什么」就少一段。
+      this.options.onEvent?.(EVENTS.receipt, { text, chars: [...text].length });
       this.log(`  回执    ${JSON.stringify(text)}（缓存）`);
       this.receiptPlaying = true;
       const current = { text, sentBytes: 0, firstChunkAt: 0, cancelled: false, ephemeral: true };
@@ -690,38 +690,128 @@ export class TurnRunner {
       void this.holdReceipt(current, receiptTicket);
       return true;
     }
+    // 未命中时不能先调 `receiptStarted`：合成还没出任何一个字节，提前进 speaking
+    // 会让用户在回执还没响时开口被误判成插话。
+    if (this.options.fsm.state !== 'thinking' || this.isTurnDead(receiptTicket)) {
+      return false;
+    }
     this.log(`  回执    ${JSON.stringify(text)}`);
+    // 先占住「回执在途」，但**不出声也不算 speaking**：合成可能慢、可能失败、
+    // 也可能被正式回答顶掉。首个非空音频块才是真正的「开始说」。
     this.receiptPlaying = true;
     const current = { text, sentBytes: 0, firstChunkAt: -1, cancelled: false, ephemeral: true };
     this.receipt = current;
     void (async () => {
-      const startedAt = this.options.clock.now();
+      let startedAt = 0;
       let firstChunkAtMs = -1;
+      let started = false;
+      let failed = false;
+      let stopped = false;
       const collected: Buffer[] = [];
-      for await (const chunk of this.options.tts.synthesize(text)) {
-        if (current.cancelled) {
-          this.log('  回执    被正式回答顶掉，停止下发');
-          return;
+      try {
+        startedAt = this.options.clock.now();
+        for await (const chunk of this.options.tts.synthesize(text)) {
+          if (
+            current.cancelled
+            || this.isTurnDead(receiptTicket)
+            || this.options.fsm.state === 'closed'
+          ) {
+            if (current.cancelled) {
+              this.log('  回执    被正式回答顶掉，停止下发');
+            } else if (this.options.fsm.state === 'closed') {
+              this.log('  回执    连接已关闭，停止下发');
+            } else {
+              this.log('  回执    本轮已作废，停止下发');
+            }
+            stopped = true;
+            break;
+          }
+          // 空块不是「出声」：不推进相位、不下发，也不进缓存。
+          if (chunk.length === 0) {
+            continue;
+          }
+          if (!started) {
+            // 正式回答的首块已经先到了：回执没有意义，静默丢掉。
+            if (this.firstAudioSeen) {
+              stopped = true;
+              break;
+            }
+            // 首个非空块到达的**同一刻**才进 speaking：从这一刻起用户开口才是插话。
+            // 进不去说明这一轮已经不在等答案 —— 一个字节都不许下发。
+            if (!this.options.fsm.receiptStarted(receiptTicket)) {
+              stopped = true;
+              break;
+            }
+            started = true;
+            firstChunkAtMs = this.options.clock.now() - startedAt;
+            current.firstChunkAt = this.options.clock.now();
+            // 立刻通知：档案要记下这段 `speaking`，话筒归属也别等下一帧才对齐
+            this.options.onState?.();
+            // 回执是**用户听到的第一句**，但它不属于任何 `turn.end`（不排 `speechChain`、
+            // 不留残句）—— 不单独记，审计「他到底听到了什么」就少一段。
+            this.options.onEvent?.(EVENTS.receipt, { text, chars: [...text].length });
+          }
+          collected.push(chunk);
+          current.sentBytes += chunk.length;
+          this.options.onDownlinkChunk?.(chunk);
+          this.options.downlink.sendAudio(pcm16Gain(chunk, this.options.ttsGain ?? 1));
         }
-        if (firstChunkAtMs < 0) {
-          firstChunkAtMs = this.options.clock.now() - startedAt;
-          current.firstChunkAt = this.options.clock.now();
+        // 合成成功才进缓存：中途被顶掉 / 只吐了空块的那次是残缺的，不能存。
+        if (!stopped && !current.cancelled && collected.length > 0) {
+          this.receiptCache.set(text, { rate, chunks: collected });
         }
-        collected.push(chunk);
-        current.sentBytes += chunk.length;
-        this.options.onDownlinkChunk?.(chunk);
-        this.options.downlink.sendAudio(pcm16Gain(chunk, this.options.ttsGain ?? 1));
+        const seconds = pcm16DurationMs(current.sentBytes, rate) / 1000;
+        this.log(
+          `  回执    ${JSON.stringify(text)} ${current.sentBytes} B / ${seconds.toFixed(2)} s`
+          + `（首块 ${firstChunkAtMs < 0 ? '—' : `${Math.round(firstChunkAtMs)}ms`}）`,
+        );
+        // 播完才回 thinking。`false` = 结束相位交给 finally 统一做，保证失败 / 取消
+        // 也只走一次 `receiptEnded`。
+        if (started && !stopped && !current.cancelled) {
+          await this.holdReceipt(current, receiptTicket, false);
+        }
+      } catch (error) {
+        // 合成失败只影响回执本身：这里必须接住，不能让 IIFE 变成
+        // `unhandledRejection`，更不能动本轮正式回答的相位与结算。
+        failed = true;
+        try {
+          this.log(`  回执    ✗ 合成失败: ${error instanceof Error ? error.message : String(error)}`);
+        } catch {
+          // 日志回调自身抛错也不得溢出为 unhandledRejection
+        }
+      } finally {
+        // 失败 / 空音频 / 被顶掉：撤掉在途标记，否则正式回答到达时还会误发
+        // `audio.stop`，这一轮也别想再出回执。只清自己的令牌，不能误清下一轮。
+        if (
+          failed
+          || stopped
+          || current.cancelled
+          || !started
+          || current.sentBytes === 0
+        ) {
+          if (this.receipt === current) {
+            this.receipt = null;
+            this.receiptPlaying = false;
+          }
+        }
+        // 已下发部分回执音频后合成失败：立刻停设备缓冲，避免退回 thinking 后残音继续播。
+        if (failed && started && current.sentBytes > 0) {
+          try {
+            this.options.sendCall?.({ op: 'audio.stop' });
+          } catch {
+            // 停播兜底失败不得溢出
+          }
+        }
+        // 已经进过 speaking 就必须退回去（失败 / 取消 / 播完都算）；没进过则不动相位。
+        if (started) {
+          try {
+            this.options.fsm.receiptEnded(receiptTicket);
+            this.options.onState?.();
+          } catch {
+            // 状态收尾回调抛错不得溢出为 unhandledRejection
+          }
+        }
       }
-      // 合成成功才进缓存：中途被顶掉的那次是残缺的，不能存
-      if (!current.cancelled && collected.length > 0) {
-        this.receiptCache.set(text, { rate, chunks: collected });
-      }
-      const seconds = pcm16DurationMs(current.sentBytes, rate) / 1000;
-      this.log(
-        `  回执    ${JSON.stringify(text)} ${current.sentBytes} B / ${seconds.toFixed(2)} s`
-        + `（首块 ${firstChunkAtMs < 0 ? '—' : `${Math.round(firstChunkAtMs)}ms`}）`,
-      );
-      await this.holdReceipt(current, receiptTicket);
     })();
     return true;
   }
@@ -729,12 +819,16 @@ export class TurnRunner {
   /**
    * 回执下发完之后，按音频时长占住「还在说」的状态，直到播完或被顶掉。
    *
-   * `receiptTicket` 是出声时锁存的那张。await 回来再调 `receiptEnded`，
-   * 内核按 `{no, gen}` 丢弃过期票，避免悬空等待把下一轮打回 thinking。
+   * `receiptTicket` 是出声时锁存的那张。内核按 `{no, gen}` 丢弃过期票，避免悬空
+   * 等待把下一轮打回 thinking。
+   *
+   * `endPhase = false` 时只等播放、不结束相位：未缓存的合成 IIFE 在自己的 `finally`
+   * 里统一收尾，保证失败 / 取消 / 正常播完走同一条路径。
    */
   private async holdReceipt(
     current: { sentBytes: number; cancelled: boolean },
     receiptTicket: TurnTicket,
+    endPhase = true,
   ): Promise<void> {
     const seconds = pcm16DurationMs(current.sentBytes, this.options.tts.sampleRate) / 1000;
     const until = this.options.clock.now() + seconds * 1000 + this.options.playbackTailMs;
@@ -750,6 +844,11 @@ export class TurnRunner {
     // 只在 `this.receipt === current` 时清，防止悬空的旧回执误清下一轮。
     if (this.receipt === current) {
       this.receipt = null;
+    }
+    if (!endPhase) {
+      // 调用方（未缓存回执的合成 IIFE）在自己的 finally 里统一结束相位，
+      // 失败 / 取消 / 空音频与正常播完共用同一条收尾路径。
+      return;
     }
     // 回执这一段结束了：状态回到 `thinking`（答案还在路上）。
     // 被顶掉、或本轮已经 audioDone 清掉 receiptOnly 时，再调也是空操作。
@@ -1518,6 +1617,16 @@ export class TurnRunner {
 
       return finish('normal');
     } catch (error) {
+      // 用户插话会当场作废票据并 abort 本轮：引擎多半以 `AbortError` 结束迭代。
+      // 这不是引擎/网络故障 —— 已经产出的残句必须按**正常收尾**结算（`interrupted`），
+      // 留给续话层；若按失败轮返回 null，`DialogRuntime.rememberTail()` 就拿不到尾巴。
+      if (
+        this.isTurnDead(ticket)
+        && (trace.interrupted || turnAbort.signal.aborted)
+        && (trace.speech !== '' || trace.audioBytes > 0)
+      ) {
+        return finish('normal');
+      }
       // 失败也走**同一个**出口：`turnEnded` 必须补发，否则 `ledger.lastSettled`
       // 停在上一轮、`playback` 还挂着这张票（下一轮开轮会拿脏数据结算）。
       return finish('failed', error);

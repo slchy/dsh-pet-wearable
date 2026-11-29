@@ -15,6 +15,7 @@
  */
 import {
   BackgroundTaskBus,
+  type BackgroundTaskHandle,
   type BackgroundTaskLifecycleEvent,
   type BackgroundTaskRequest,
 } from '../background-task-bus.ts';
@@ -63,6 +64,21 @@ import {
 
 /** 文本入口（无音频 `reply()`）用户取消时的返回值。语音轮一律由 omni 自己开口。 */
 const CANCEL_LINE = '好，不查了。';
+/** 每类「已处理任务 id」只留最近这么多条，防止长会话无界增长。 */
+const MAX_TRACKED_TASK_IDS = 256;
+/** 队列满时回给 Omni 的工具回执；绝不能回 `accepted_running`。 */
+const BUSY_TOOL_OUTPUT = JSON.stringify({
+  status: 'rejected_busy',
+  reason: 'background_queue_full',
+});
+
+function rememberBoundedTaskId(ids: Set<string>, taskId: string): void {
+  if (ids.has(taskId)) return;
+  ids.add(taskId);
+  if (ids.size <= MAX_TRACKED_TASK_IDS) return;
+  const oldest = ids.values().next().value;
+  if (oldest !== undefined) ids.delete(oldest);
+}
 
 export interface LiveOrchestratorOptions {
   /** 后台执行器（dsh） */
@@ -247,6 +263,8 @@ export class LiveOrchestrator implements AgentProvider {
    */
   private readonly legacyInjectedIds = new Set<string>();
   private readonly directSpokenTaskIds = new Set<string>();
+  /** 已结算（非 pending）任务 ID 缓存：即便 64 条终态账本淘汰旧项，播报出队仍能跳过防双讲。 */
+  private readonly settledSkipIds = new Set<string>();
 
   /**
    * 外部效果各自的提交账本。
@@ -500,6 +518,9 @@ export class LiveOrchestrator implements AgentProvider {
    */
   shouldSkipBackgroundReport(item: { readonly taskId?: string }): boolean {
     if (item.taskId === undefined) return false;
+    if (this.directSpokenTaskIds.has(item.taskId) || this.settledSkipIds.has(item.taskId)) {
+      return true;
+    }
     const task = this.state.tasks[item.taskId];
     return task !== undefined && task.delivered !== 'pending';
   }
@@ -554,7 +575,7 @@ export class LiveOrchestrator implements AgentProvider {
     if (res.spokenBytes === 0 && !res.interrupted) {
       return this.disposed ? 'defer' : 'fallback';
     }
-    if (item.taskId !== undefined) this.directSpokenTaskIds.add(item.taskId);
+    if (item.taskId !== undefined) rememberBoundedTaskId(this.directSpokenTaskIds, item.taskId);
     this.apply({
       type: 'announce.settled',
       taskId: item.taskId,
@@ -582,7 +603,7 @@ export class LiveOrchestrator implements AgentProvider {
     if (interrupted) return;
     if (item.taskId !== undefined) {
       if (this.directSpokenTaskIds.has(item.taskId) || this.legacyInjectedIds.has(item.taskId)) return;
-      this.legacyInjectedIds.add(item.taskId);
+      rememberBoundedTaskId(this.legacyInjectedIds, item.taskId);
     }
     this.audioLane?.injectAnswer?.(item.query ?? '后台任务', item.speech, 'spoken');
   }
@@ -647,9 +668,40 @@ export class LiveOrchestrator implements AgentProvider {
   }
 
   private apply(event: LiveSessionEvent): void {
+    const prevTasks = this.state.tasks;
     const reduced = reduceLiveSession(this.state, event);
     this.state = reduced.state;
+    if (event.type === 'lane.replaced') {
+      this.settledSkipIds.clear();
+    } else {
+      // 记录所有已结算（delivered !== 'pending'）或已被终态账本淘汰的任务 ID，
+      // 确保播报队列里残余的同 taskId 仍能被 shouldSkipBackgroundReport 拦截。
+      if (event.type === 'announce.settled' && event.taskId !== undefined) {
+        this.rememberSettledSkip(event.taskId);
+      }
+      for (const taskId of Object.keys(prevTasks)) {
+        const next = this.state.tasks[taskId];
+        if (next === undefined || next.delivered !== 'pending') {
+          this.rememberSettledSkip(taskId);
+        }
+      }
+      for (const [taskId, task] of Object.entries(this.state.tasks)) {
+        if (task.delivered !== 'pending') {
+          this.rememberSettledSkip(taskId);
+        }
+      }
+    }
     for (const effect of reduced.effects) this.runEffect(effect);
+  }
+
+  private rememberSettledSkip(taskId: string): void {
+    if (this.settledSkipIds.has(taskId)) return;
+    this.settledSkipIds.add(taskId);
+    while (this.settledSkipIds.size > 512) {
+      const oldest = this.settledSkipIds.values().next().value;
+      if (oldest === undefined) break;
+      this.settledSkipIds.delete(oldest);
+    }
   }
 
   private runEffect(effect: LiveSessionEffect): void {
@@ -907,6 +959,7 @@ export class LiveOrchestrator implements AgentProvider {
             summary: '',
           },
           ...(ev.turnNo !== undefined ? { turnNo: ev.turnNo } : {}),
+          silent: true,
         });
         return;
       default: {
@@ -942,9 +995,20 @@ export class LiveOrchestrator implements AgentProvider {
     if (typeof lane.injectAnswer !== 'function') return;
     for (const task of listUnspokenReports(this.state)) {
       if (this.legacyInjectedIds.has(task.taskId)) continue;
-      this.legacyInjectedIds.add(task.taskId);
+      rememberBoundedTaskId(this.legacyInjectedIds, task.taskId);
       lane.injectAnswer(task.query, task.summary ?? '', 'unspoken');
     }
+  }
+
+  /** 总线拒绝（队列满/已释放）或句柄已取消：这一笔不能写进 Live 账本。 */
+  private isRejectedHandle(handle: BackgroundTaskHandle): boolean {
+    return handle.accepted === false || handle.state() === 'cancelled';
+  }
+
+  /** 工具调用被拒也要闭环：回明确的 busy 回执，等 Omni 自己决定怎么跟用户说。 */
+  private rejectToolCallOutput(callId: string | null | undefined): void {
+    if (typeof callId !== 'string' || callId === '') return;
+    this.commitToolOutput(callId, BUSY_TOOL_OUTPUT);
   }
 
   /**
@@ -1268,6 +1332,11 @@ export class LiveOrchestrator implements AgentProvider {
           const taskId = this.dispatchEarly(turn, answer?.assistantItemIds?.() ?? []);
           await Promise.resolve();
           if (signal.aborted || this.disposed) return;
+          if (taskId === null) {
+            this.writeLog('  直播    守卫轮补派被队列拒绝，不发声也不写账本');
+            yield { type: 'done', fullText: '' };
+            return;
+          }
           yield { type: 'meta', path: 'omni', delegate: 'task', nonBlocking: true };
           const ack = yield* this.speakViaOmni(
             buildLiveAckPrompt('delegate', turn.text),
@@ -1289,6 +1358,7 @@ export class LiveOrchestrator implements AgentProvider {
         sawDelegate = true;
         // 主查询、播报提示、turn.delegated 共用这一份：用户原话。改写只进注记。
         const query = primaryDelegateQuery(turn.text, ev.rewrittenQuery);
+        const toolCallId = ev.callId ?? answer?.delegateCallId?.() ?? null;
         const handle = this.dispatchTracked({
           turnNo: turn.no,
           source: 'tool_call',
@@ -1296,6 +1366,26 @@ export class LiveOrchestrator implements AgentProvider {
           note: turn.note,
           ...(turn.utterancePcm === undefined ? {} : { utterancePcm: turn.utterancePcm }),
         }, composeDelegateHint(ev.rewrittenQuery ?? '', turn.text));
+        if (this.isRejectedHandle(handle)) {
+          this.writeLog('  直播    tool_call 委派被队列拒绝，不写账本，回 busy 工具回执');
+          this.rejectToolCallOutput(toolCallId);
+          continue;
+        }
+        // 总线按轮次去重返回了已完成/失败的终态句柄，但该任务已被 64 条终态账本淘汰：
+        // 绝不能再发 turn.delegated 重建一个永远等不到结算的 queued 记录。
+        const handleState = handle.state();
+        if (
+          (handleState === 'completed' || handleState === 'failed')
+          && this.state.tasks[handle.taskId] === undefined
+        ) {
+          if (toolCallId !== null && toolCallId !== '') {
+            this.commitToolOutput(
+              toolCallId,
+              JSON.stringify({ status: 'already_finished', taskId: handle.taskId }),
+            );
+          }
+          continue;
+        }
         linkedTaskId = handle.taskId;
         this.apply({
           type: 'turn.delegated',
@@ -1303,7 +1393,7 @@ export class LiveOrchestrator implements AgentProvider {
           rawAsr: turn.text,
           query,
           taskId: handle.taskId,
-          toolCallId: ev.callId ?? answer?.delegateCallId?.() ?? null,
+          toolCallId,
           omniUserItemId: answer?.userItemId?.() ?? null,
           omniAssistantItemIds: answer?.assistantItemIds?.() ?? [],
           nowMs: this.now(),
@@ -1329,22 +1419,29 @@ export class LiveOrchestrator implements AgentProvider {
         // 有音频却没 delegate 的，已经在首块之前 return 了。这里留下的是 0 音频边界。
         let preferAck = false;
         if (guardBackground && !sawDelegate && !signal.aborted && !this.disposed) {
-          linkedTaskId = this.dispatchEarly(turn, answer?.assistantItemIds?.() ?? []);
+          const earlyTaskId = this.dispatchEarly(turn, answer?.assistantItemIds?.() ?? []);
           supplemented = true;
           await Promise.resolve();
           if (signal.aborted || this.disposed) break;
-          yield { type: 'meta', path: 'omni', delegate: 'task', nonBlocking: true };
-          if (audioBytes === 0 && !signal.aborted && !this.disposed) {
-            const ack = yield* this.speakViaOmni(
-              buildLiveAckPrompt('delegate', turn.text),
-              signal,
-              'ack',
-              turn.text,
-            );
-            audioBytes += ack.spokenBytes;
-            ackText = ack.spokenText.trim();
-            preferAck = true;
-            if (signal.aborted || this.disposed) break;
+          if (earlyTaskId === null) {
+            this.writeLog('  直播    守卫轮补派被队列拒绝，拦截未核实文案且不发已交办元数据');
+            yield { type: 'done', fullText: '', speech: '' };
+            return;
+          } else {
+            linkedTaskId = earlyTaskId;
+            yield { type: 'meta', path: 'omni', delegate: 'task', nonBlocking: true };
+            if (audioBytes === 0 && !signal.aborted && !this.disposed) {
+              const ack = yield* this.speakViaOmni(
+                buildLiveAckPrompt('delegate', turn.text),
+                signal,
+                'ack',
+                turn.text,
+              );
+              audioBytes += ack.spokenBytes;
+              ackText = ack.spokenText.trim();
+              preferAck = true;
+              if (signal.aborted || this.disposed) break;
+            }
           }
         }
         // 同一轮严格互斥：要么在首块音频前走守卫轮丢弃前台直答并派后台，
@@ -1379,7 +1476,7 @@ export class LiveOrchestrator implements AgentProvider {
     turn: TurnInput,
     omniAssistantItemIds?: readonly string[],
     delegateHint?: string,
-  ): string {
+  ): string | null {
     const handle = this.dispatchTracked({
       turnNo: turn.no,
       source: 'early_rule',
@@ -1387,6 +1484,10 @@ export class LiveOrchestrator implements AgentProvider {
       note: turn.note,
       ...(turn.utterancePcm === undefined ? {} : { utterancePcm: turn.utterancePcm }),
     }, delegateHint);
+    if (this.isRejectedHandle(handle)) {
+      this.writeLog('  直播    早规则委派被队列拒绝，不写账本');
+      return null;
+    }
     this.apply({
       type: 'turn.early_guarded',
       turnNo: turn.no,
@@ -1431,9 +1532,9 @@ export class LiveOrchestrator implements AgentProvider {
         this.writeLog('  直播    用户取消后台任务');
         yield* this.speakAck(turn, signal, 'cancel', { type: 'meta', path: 'omni' });
         return;
-      case 'photo_delegate':
+      case 'photo_delegate': {
         this.audioLane?.discard?.();
-        this.dispatchTracked({
+        const handle = this.dispatchTracked({
           turnNo: turn.no,
           source: 'image',
           query: turn.text,
@@ -1441,6 +1542,11 @@ export class LiveOrchestrator implements AgentProvider {
           note: turn.note,
           ...(turn.utterancePcm === undefined ? {} : { utterancePcm: turn.utterancePcm }),
         });
+        if (this.isRejectedHandle(handle)) {
+          this.writeLog('  直播    识图委派被队列拒绝，不写账本也不应声');
+          yield { type: 'done', fullText: '' };
+          return;
+        }
         yield* this.speakAck(turn, signal, 'photo', {
           type: 'meta',
           path: 'omni',
@@ -1448,10 +1554,16 @@ export class LiveOrchestrator implements AgentProvider {
           nonBlocking: true,
         });
         return;
-      case 'clock_override':
+      }
+      case 'clock_override': {
         // 钟点 Omni 会直接编。立刻丢掉在途音频，当场派后台，再排队让 omni 自己简短应一声。
         this.audioLane?.discard?.();
-        this.dispatchEarly(turn);
+        const taskId = this.dispatchEarly(turn);
+        if (taskId === null) {
+          this.writeLog('  直播    钟点委派被队列拒绝，不写账本也不应声');
+          yield { type: 'done', fullText: '' };
+          return;
+        }
         this.writeLog('  直播    钟点问题交给后台，排队让 omni 简短应一声');
         yield* this.speakAck(turn, signal, 'clock', {
           type: 'meta',
@@ -1460,6 +1572,7 @@ export class LiveOrchestrator implements AgentProvider {
           nonBlocking: true,
         });
         return;
+      }
       case 'fallback_dsh':
         if (turn.hasImage && turn.image !== undefined) {
           this.audioLane?.discard?.();

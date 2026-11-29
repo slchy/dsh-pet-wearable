@@ -43,21 +43,20 @@ function hello(token: string): Buffer {
   return frame(T_HELLO, Buffer.from(JSON.stringify({ deviceId: 'probe', token })));
 }
 
-/** 起一个需要鉴权的监听，返回端口 + 日志数组。 */
-async function listen(): Promise<{ port: number; logs: string[] }> {
-  const port = await freePort();
+/** 起一个需要鉴权的监听，返回端口、日志与停机函数。 */
+async function listen(): Promise<{ port: number; logs: string[]; stop: () => void }> {
   const logs: string[] = [];
-  void runTransport({
-    port,
-    host: '127.0.0.1',
-    authenticate: (info: HelloInfo) => info.token === 'good',
-    idleTimeoutMs: 30_000,
-    log: (line) => { logs.push(line); },
-    onConnection: () => {},
+  return await new Promise((resolve) => {
+    void runTransport({
+      port: 0,
+      host: '127.0.0.1',
+      authenticate: (info: HelloInfo) => info.token === 'good',
+      idleTimeoutMs: 30_000,
+      log: (line) => { logs.push(line); },
+      onListening: ({ port, stop }) => { resolve({ port, logs, stop }); },
+      onConnection: () => {},
+    });
   });
-  // 等监听真的起来（`runTransport` 是 async 但不等 listen 回调）
-  await new Promise((resolve) => { setTimeout(resolve, 120); });
-  return { port, logs };
 }
 
 function open(port: number): Promise<Socket> {
@@ -79,75 +78,91 @@ function closed(client: Socket, timeoutMs = 3000): Promise<void> {
 }
 
 test('未鉴权发 Ping：直接断开，不留保活通道', async () => {
-  const { port, logs } = await listen();
+  const { port, logs, stop } = await listen();
   const client = await open(port);
-  const chunks: Buffer[] = [];
-  client.on('data', (chunk: Buffer) => { chunks.push(chunk); });
-  const gone = closed(client);
+  try {
+    const chunks: Buffer[] = [];
+    client.on('data', (chunk: Buffer) => { chunks.push(chunk); });
+    const gone = closed(client);
 
-  client.write(frame(T_PING, Buffer.alloc(0)));
-  await gone;
+    client.write(frame(T_PING, Buffer.alloc(0)));
+    await gone;
 
-  assert.match(logs.join('\n'), /未收到 Hello 就发帧（type=4）/);
-  // 断开前要告诉对端原因，不是无声挂断
-  const reply = Buffer.concat(chunks);
-  assert.equal(reply[0], 2, '下行 Control 帧类型是 2');
-  assert.equal(reply.subarray(HEADER).toString(), 'auth_required');
+    assert.match(logs.join('\n'), /未收到 Hello 就发帧（type=4）/);
+    // 断开前要告诉对端原因，不是无声挂断
+    const reply = Buffer.concat(chunks);
+    assert.equal(reply[0], 2, '下行 Control 帧类型是 2');
+    assert.equal(reply.subarray(HEADER).toString(), 'auth_required');
+  } finally {
+    client.destroy();
+    stop();
+  }
 });
 
 test('未鉴权声明 8 MB 帧：按 64 KB 上限拒收，并直接断开', async () => {
-  const { port, logs } = await listen();
+  const { port, logs, stop } = await listen();
   const client = await open(port);
-  const chunks: Buffer[] = [];
-  client.on('data', (chunk: Buffer) => { chunks.push(chunk); });
-  const gone = closed(client);
+  try {
+    const chunks: Buffer[] = [];
+    client.on('data', (chunk: Buffer) => { chunks.push(chunk); });
+    const gone = closed(client);
 
-  // 只发 header：声明 8 MB 正文，但一个字节正文都不给
-  const header = Buffer.alloc(HEADER);
-  header[0] = T_AUDIO;
-  header.writeUInt32LE(8 << 20, 1);
-  client.write(header);
+    // 只发 header：声明 8 MB 正文，但一个字节正文都不给
+    const header = Buffer.alloc(HEADER);
+    header[0] = T_AUDIO;
+    header.writeUInt32LE(8 << 20, 1);
+    client.write(header);
 
-  await gone;
+    await gone;
 
-  assert.match(logs.join('\n'), /帧长异常 8388608（上限 65536）/);
-  // 帧长异常之后字节流已经失去边界（缓冲整块丢掉了），接着读只会把半截载荷当帧头。
-  // 所以必须断开 —— 留着这条连接，对方只要每隔几秒发一个字节就能一直占着。
-  const reply = Buffer.concat(chunks);
-  assert.equal(reply[0], 2, '下行 Control 帧类型是 2');
-  assert.equal(reply.subarray(HEADER).toString(), 'frame_too_large');
+    assert.match(logs.join('\n'), /帧长异常 8388608（上限 65536）/);
+    // 帧长异常之后字节流已经失去边界（缓冲整块丢掉了），接着读只会把半截载荷当帧头。
+    // 所以必须断开 —— 留着这条连接，对方只要每隔几秒发一个字节就能一直占着。
+    const reply = Buffer.concat(chunks);
+    assert.equal(reply[0], 2, '下行 Control 帧类型是 2');
+    assert.equal(reply.subarray(HEADER).toString(), 'frame_too_large');
+  } finally {
+    client.destroy();
+    stop();
+  }
 });
 
 test('闸不误伤：鉴权后 200 KB 帧照常收下', async () => {
-  const { port, logs } = await listen();
+  const { port, logs, stop } = await listen();
   const client = await open(port);
+  try {
+    client.write(hello('good'));
+    await new Promise((resolve) => { setTimeout(resolve, 150); });
 
-  client.write(hello('good'));
-  await new Promise((resolve) => { setTimeout(resolve, 150); });
+    // 200 KB > 鉴权前的 64 KB，但 < 鉴权后的 32 MB
+    client.write(frame(T_AUDIO, Buffer.alloc(200 * 1024)));
+    await new Promise((resolve) => { setTimeout(resolve, 300); });
 
-  // 200 KB > 鉴权前的 64 KB，但 < 鉴权后的 32 MB
-  client.write(frame(T_AUDIO, Buffer.alloc(200 * 1024)));
-  await new Promise((resolve) => { setTimeout(resolve, 300); });
-
-  assert.doesNotMatch(logs.join('\n'), /帧长异常/, '鉴权后不该再受 64 KB 限制');
-  client.destroy();
+    assert.doesNotMatch(logs.join('\n'), /帧长异常/, '鉴权后不该再受 64 KB 限制');
+  } finally {
+    client.destroy();
+    stop();
+  }
 });
 
 test('闸不误伤：鉴权后的 Ping 照常回 Pong', async () => {
-  const { port, logs } = await listen();
+  const { port, logs, stop } = await listen();
   const client = await open(port);
+  try {
+    client.write(hello('good'));
+    await new Promise((resolve) => { setTimeout(resolve, 150); });
 
-  client.write(hello('good'));
-  await new Promise((resolve) => { setTimeout(resolve, 150); });
+    let pong: Buffer | null = null;
+    client.on('data', (chunk: Buffer) => { pong = chunk; });
 
-  let pong: Buffer | null = null;
-  client.on('data', (chunk: Buffer) => { pong = chunk; });
+    client.write(frame(T_PING, Buffer.alloc(0)));
+    await new Promise((resolve) => { setTimeout(resolve, 200); });
 
-  client.write(frame(T_PING, Buffer.alloc(0)));
-  await new Promise((resolve) => { setTimeout(resolve, 200); });
-
-  assert.ok(pong !== null, '已鉴权的 Ping 应当有回应');
-  assert.equal((pong as Buffer)[0], 5, 'Pong 的帧类型是 5');
-  assert.doesNotMatch(logs.join('\n'), /未收到 Hello 就发帧/);
-  client.destroy();
+    assert.ok(pong !== null, '已鉴权的 Ping 应当有回应');
+    assert.equal((pong as Buffer)[0], 5, 'Pong 的帧类型是 5');
+    assert.doesNotMatch(logs.join('\n'), /未收到 Hello 就发帧/);
+  } finally {
+    client.destroy();
+    stop();
+  }
 });

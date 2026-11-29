@@ -18,13 +18,14 @@ import type { AgentImage, BackgroundTaskReport, BackgroundTaskSource } from './p
 /** 给前台的逐字稿超过这个长度时，`summary` 只留这么多码点，全文在 `verbatim`。 */
 const SUMMARY_LIMIT = 160;
 const DEFAULT_MAX_QUEUE = 16;
+const DEFAULT_MAX_ASYNC_PENDING = 32;
 /**
  * 记住多少个已超时/取消的异步目标，用来丢掉迟到回调。
  *
  * 注意：这里没有「等待上限的默认值」。缺省不设硬上限，长任务一直 `running`
  * 等 dsh 真实回调；只有显式有限正值才挂计时器（见 `BackgroundTaskBusOptions`）。
  */
-const MAX_EXPIRED_ASYNC_TARGETS = 64;
+const MAX_EXPIRED_ASYNC_TARGETS = 256;
 const FAILURE_SUMMARY = '刚才那个任务没跑成，稍后可以再让我试一次。';
 
 const VERBATIM_TAG = /[\[【]\s*VERBATIM\s*[\]】]/;
@@ -151,6 +152,8 @@ export interface BackgroundTaskHandle {
   readonly source: BackgroundTaskSource;
   readonly silent: boolean;
   readonly deduplicated: boolean;
+  /** `false` = 被总线拒绝（如队列已满或已释放）；缺省或 `true` = 已接受。 */
+  readonly accepted?: boolean;
   state(): BackgroundTaskState;
 }
 
@@ -266,6 +269,8 @@ export interface BackgroundTaskBusOptions {
   readonly asyncTimeoutMs?: number;
   /** 队列上限（防异常洪峰，默认 16）。只数还在排队的，不算正在跑的那条。 */
   readonly maxQueue?: number;
+  /** 未决异步移交任务上限（默认 32）；超限时淘汰并超时结算最早的一条。 */
+  readonly maxAsyncPending?: number;
 }
 
 interface TaskRecord {
@@ -420,6 +425,8 @@ export class BackgroundTaskBus {
   private readonly now: () => number;
   private readonly log: (line: string) => void;
   private readonly maxQueue: number;
+  /** 未决异步移交任务上限；超出时淘汰最早的一条。 */
+  private readonly maxAsyncPending: number;
   /** 只有显式有限正值才挂计时器；`undefined` = 不设硬上限。 */
   private readonly asyncTimeoutMs: number | undefined;
 
@@ -467,6 +474,12 @@ export class BackgroundTaskBus {
     this.log = options.log ?? (() => {});
     const requested = options.maxQueue;
     this.maxQueue = requested !== undefined && requested > 0 ? requested : DEFAULT_MAX_QUEUE;
+    const requestedAsyncPending = options.maxAsyncPending;
+    this.maxAsyncPending = requestedAsyncPending !== undefined
+      && Number.isFinite(requestedAsyncPending)
+      && requestedAsyncPending > 0
+      ? Math.max(1, Math.floor(requestedAsyncPending))
+      : DEFAULT_MAX_ASYNC_PENDING;
     const requestedAsyncTimeout = options.asyncTimeoutMs;
     this.asyncTimeoutMs = requestedAsyncTimeout !== undefined
       && Number.isFinite(requestedAsyncTimeout)
@@ -734,6 +747,7 @@ export class BackgroundTaskBus {
       source: req.source,
       silent,
       deduplicated: false,
+      accepted: false,
       state: () => 'cancelled',
     };
   }
@@ -761,6 +775,7 @@ export class BackgroundTaskBus {
       source: task.source,
       silent: task.silent,
       deduplicated,
+      accepted: true,
       state: () => task.state,
     };
   }
@@ -906,7 +921,7 @@ export class BackgroundTaskBus {
     task.controller = null;
     if (asyncTargetId !== undefined) {
       task.asyncTargetId = asyncTargetId;
-      // 同一个目标被重新派单时，旧的「已超时」墓碑不能挡住新回调。
+      // 同目标被重新派单时清掉旧墓碑，避免新任务自身的真实回调在结算后被旧墓碑误杀。
       this.expiredAsyncTargets.delete(asyncTargetId);
     }
     // 静默记忆写入不需要等外部播报回调结算，也不得占用播报任务的回调配对槽。
@@ -917,6 +932,25 @@ export class BackgroundTaskBus {
       this.emitLifecycle({ type: 'completed', ...this.taskLifecycle(task) });
       return;
     }
+    // 防无限堆积：按容量淘汰最早的未决异步任务；若淘汰时的同步回调作废了当前
+    // 移交任务或清掉了非 running 队首，这里都必须保证循环推进且不把已取消任务入队。
+    while (this.asyncPending.length >= this.maxAsyncPending) {
+      const oldest = this.asyncPending[0];
+      if (oldest === undefined) break;
+      if (oldest.state !== 'running') {
+        this.asyncPending.shift();
+        continue;
+      }
+      this.writeLog(
+        `  后台    异步待决已满（${this.maxAsyncPending}），淘汰 ${oldest.taskId}`,
+      );
+      this.expireAsync(oldest);
+      // 防止异常情况下队首未被移出导致死循环
+      if (this.asyncPending[0] === oldest) {
+        this.asyncPending.shift();
+      }
+    }
+    if (this.isDisposed() || task.state !== 'running') return;
     this.asyncPending.push(task);
     // 一次性上限，不轮询、不重试；正常回调/取消会把它清掉。
     this.armAsyncTimeout(task);

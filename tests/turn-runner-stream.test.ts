@@ -938,6 +938,7 @@ test('run() 结束先取消回执；过期 receiptEnded 不改下一轮的回执
   const next = fsm.beginTurn();
   assert.ok(next);
   assert.equal(runner.speakReceipt('我查查。'), true);
+  await vclock.drain();
   assert.equal(fsm.state, 'speaking');
   assert.equal(fsm.turn, next.no);
   await vclock.runUntil(vclock.now() + 200);

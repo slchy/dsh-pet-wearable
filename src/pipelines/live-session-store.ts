@@ -129,6 +129,7 @@ export type LiveSessionEvent =
     readonly type: 'task.failed';
     readonly report: BackgroundTaskReport;
     readonly turnNo?: number;
+    readonly silent?: boolean;
   }
   | {
     readonly type: 'announce.settled';
@@ -164,6 +165,8 @@ interface Reduced {
 
 const MAX_TURNS = 12;
 const MAX_TERMINALS = 4;
+/** 已结算终态任务的保留上限；超出的按 taskOrder 从最旧开始淘汰。 */
+const MAX_TERMINAL_TASKS = 64;
 const MAX_CORRECTIONS = 3;
 const DEFAULT_SNAPSHOT_CHARS = 3_200;
 /** 最近一条终态保留的正文长度。它是用户追问时唯一能答的那份材料。 */
@@ -203,10 +206,11 @@ export function initialLiveSessionState(): LiveSessionState {
 export function reduceLiveSession(state: LiveSessionState, event: LiveSessionEvent): Reduced {
   const applied = applyEvent(state, event);
   if (applied === null) return { state, effects: [] };
-  const snapshot = projectOmniSnapshot(applied.state);
-  if (snapshot === state.lastSnapshot) return applied;
+  const pruned = pruneSettledTerminalTasks(applied.state);
+  const snapshot = projectOmniSnapshot(pruned);
+  if (snapshot === state.lastSnapshot) return { state: pruned, effects: applied.effects };
   return {
-    state: { ...applied.state, lastSnapshot: snapshot },
+    state: { ...pruned, lastSnapshot: snapshot },
     effects: insertSync(applied.effects, { type: 'sync_omni_snapshot', snapshot }),
   };
 }
@@ -613,7 +617,7 @@ function applyFailed(
 ): Reduced | null {
   const existing = state.tasks[event.report.taskId];
   if (existing !== undefined && isTerminal(existing.state)) return null;
-  const silent = isSilentReport(event.report.source, undefined, existing);
+  const silent = isSilentReport(event.report.source, event.silent, existing);
   const seq = state.seq + 1;
   const turnNo = event.turnNo ?? existing?.turnNo;
   const task = taskForFailed(state, event, existing, seq, silent, turnNo);
@@ -682,7 +686,33 @@ function applyCancelOne(
   event: Extract<LiveSessionEvent, { type: 'task.lifecycle' }>,
   existing: LiveTaskRecord | undefined,
 ): Reduced | null {
-  if (existing === undefined) return null;
+  if (existing === undefined) {
+    // 取消事件可能先于 queued/running 到达（或被有界账本淘汰后再迟到）。
+    // 仍收成一条已结算的终态记录，保证任务序号与淘汰顺序可复算，且不会
+    // 在快照里留下一个「未执行完」的幽灵。
+    const silent = event.silent === true || event.source === 'memory_silent';
+    const seq = state.seq + 1;
+    const task = createTask({
+      taskId: event.taskId,
+      turnNo: event.turnNo,
+      epoch: state.epoch,
+      source: event.source ?? 'tool_call',
+      query: event.query ?? '',
+      state: 'cancelled',
+      executed: false,
+      delivered: silent ? 'silent' : 'dropped',
+      updatedSeq: seq,
+    });
+    return {
+      state: {
+        ...state,
+        seq,
+        tasks: putTask(state.tasks, task),
+        taskOrder: withTaskId(state.taskOrder, task.taskId),
+      },
+      effects: [],
+    };
+  }
   if (existing.state !== 'queued' && existing.state !== 'running') return null;
   const seq = state.seq + 1;
   const silent = isSilentTask(existing) || event.silent === true || event.source === 'memory_silent';
@@ -1389,6 +1419,43 @@ function withTaskId(order: readonly string[], taskId: string): readonly string[]
     if (id === taskId) return order;
   }
   return [...order, taskId];
+}
+
+/**
+ * 有界账本：已进入终态且投递已经结算（`delivered !== 'pending'`）的任务最多留
+ * {@link MAX_TERMINAL_TASKS} 条。超出部分按 `taskOrder` 从最旧开始淘汰；
+ * `queued` / `running` 与仍在等播报的 `pending` 任务永不参与。
+ */
+function pruneSettledTerminalTasks(state: LiveSessionState): LiveSessionState {
+  let settled = 0;
+  for (const taskId of state.taskOrder) {
+    const task = state.tasks[taskId];
+    if (task !== undefined && isTerminal(task.state) && task.delivered !== 'pending') {
+      settled += 1;
+    }
+  }
+  if (settled <= MAX_TERMINAL_TASKS) return state;
+  let excess = settled - MAX_TERMINAL_TASKS;
+  const removed = new Set<string>();
+  for (const taskId of state.taskOrder) {
+    if (excess <= 0) break;
+    const task = state.tasks[taskId];
+    if (task === undefined) continue;
+    if (!isTerminal(task.state) || task.delivered === 'pending') continue;
+    removed.add(taskId);
+    excess -= 1;
+  }
+  if (removed.size === 0) return state;
+  const tasks: Record<string, LiveTaskRecord> = {};
+  const order: string[] = [];
+  for (const taskId of state.taskOrder) {
+    if (removed.has(taskId)) continue;
+    const task = state.tasks[taskId];
+    if (task === undefined) continue;
+    tasks[taskId] = task;
+    order.push(taskId);
+  }
+  return { ...state, tasks, taskOrder: order };
 }
 
 function isTerminal(state: LiveTaskState): boolean {

@@ -20,7 +20,7 @@ export const FRAME_MAX_BYTES = 32 << 20;
  *
  * 未通过 `Hello` 的连接只该发 `Hello`（几百字节）。给 64 KB 余量已经足够宽松，
  * 但比 32 MB 少三个数量级 —— 未鉴权的对端没法先声明一个 32 MB 的帧再把服务端
- * 的内存慢慢灌满（`push()` 每来一块都要 `Buffer.concat`，灌 32 MB 是 O(n²) 拷贝）。
+ * 的内存慢慢灌满。
  *
  * 鉴权通过后由 {@link FrameDecoder.setMaxBytes} 放宽回 {@link FRAME_MAX_BYTES}。
  */
@@ -95,16 +95,28 @@ export interface DecodedFrame {
   readonly payload: Buffer;
 }
 
+const EMPTY_BUFFER = Buffer.alloc(0);
+
 /**
  * 增量解帧。
  *
  * `push` 可以喂任意切分的字节流（TCP 会任意切），返回本次凑齐的完整帧；
  * 未凑齐的留在内部缓冲里。**半包必须处理** —— 假设一次 `read` 拿到完整帧
  * 是这类协议最常见的错。
+ *
+ * 内部按到达的 chunk 分段保留，只在整帧凑齐时合并**一次**。早期实现每来一块
+ * 都 `Buffer.concat`，分片灌一个 32 MB 帧会退化成 O(n²) 拷贝；消费完后又留下
+ * 一个空 `subarray`，继续保活整块底层 `ArrayBuffer`。
  */
 export class FrameDecoder {
   private readonly onProtocolError: (message: string) => void;
-  private buffer: Buffer = Buffer.alloc(0);
+  /**
+   * 已到达但还未消费的 chunk。`head` 之前的槽位是已经消费掉的前缀，
+   * 只放一个零长度 Buffer 占位，避免继续引用大块内存。
+   */
+  private chunks: Buffer[] = [];
+  private head = 0;
+  private bufferedBytes = 0;
   /**
    * 当前允许的最大帧长。
    *
@@ -125,34 +137,138 @@ export class FrameDecoder {
    * 那些字节属于未鉴权阶段的越权尝试，没有保留的意义。
    */
   setMaxBytes(maxBytes: number): void {
+    const previous = this.maxBytes;
     this.maxBytes = Math.min(Math.max(1, maxBytes), FRAME_MAX_BYTES);
-    if (this.buffer.length > this.maxBytes) {
-      this.onProtocolError(`未鉴权期间攒了 ${this.buffer.length} B，超过上限，丢弃`);
-      this.buffer = Buffer.alloc(0);
+    // 放宽（鉴权通过）时不能因为“已缓存字节数 > 单帧上限”就误丢后面的合法大帧：
+    // 缓存里可能还包含 5 字节帧头或同一 chunk 的后续数据。只有收紧限额才清缓冲。
+    if (this.maxBytes < previous && this.bufferedBytes > this.maxBytes) {
+      this.onProtocolError(`未鉴权期间攒了 ${this.bufferedBytes} B，超过上限，丢弃`);
+      this.reset();
     }
   }
 
   push(chunk: Buffer): DecodedFrame[] {
-    this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
-
     const frames: DecodedFrame[] = [];
-    while (this.buffer.length >= FRAME_HEADER_BYTES) {
-      const type = this.buffer[0] ?? 0;
-      const length = this.buffer.readUInt32LE(1);
+    this.feed(chunk, (frame) => { frames.push(frame); });
+    return frames;
+  }
+
+  /** 逐帧回调式解码：每解出一帧立刻交给调用方（允许 Hello 当场放宽后续大帧上限）。 */
+  feed(chunk: Buffer, onFrame: (frame: DecodedFrame) => void): void {
+    if (chunk.length > 0) {
+      this.chunks.push(chunk);
+      this.bufferedBytes += chunk.length;
+    }
+
+    while (this.bufferedBytes >= FRAME_HEADER_BYTES) {
+      const header = this.readHeader();
+      const type = header[0] ?? 0;
+      const length = header.readUInt32LE(1);
       if (length > this.maxBytes) {
         this.onProtocolError(`帧长异常 ${length}（上限 ${this.maxBytes}），丢弃整个缓冲`);
-        this.buffer = Buffer.alloc(0);
+        this.reset();
         break;
       }
-      if (this.buffer.length < FRAME_HEADER_BYTES + length) {
+      const total = FRAME_HEADER_BYTES + length;
+      if (this.bufferedBytes < total) {
         break;
       }
-      const start = FRAME_HEADER_BYTES;
-      const end = FRAME_HEADER_BYTES + length;
-      frames.push({ type, payload: this.buffer.subarray(start, end) });
-      this.buffer = this.buffer.subarray(end);
+
+      const bytes = this.take(total);
+      const payload = length === 0 ? EMPTY_BUFFER : bytes.subarray(FRAME_HEADER_BYTES);
+      // 同步回调：`Hello` 的处理函数可以在这里 `setMaxBytes`，紧随其后的大帧
+      // 必须按新上限继续解，而不是先按旧上限把整个 chunk 判成越权。
+      onFrame({ type, payload });
     }
-    return frames;
+
+    // 回调里可能 `setMaxBytes` 丢掉剩余缓冲；此刻已空就直接放掉整个队列。
+    if (this.bufferedBytes === 0) {
+      this.reset();
+    }
+  }
+
+  /** 从分段队列里读 5 字节帧头；最多只拷 5 字节。 */
+  private readHeader(): Buffer {
+    const header = Buffer.allocUnsafe(FRAME_HEADER_BYTES);
+    let filled = 0;
+    for (let index = this.head; index < this.chunks.length && filled < FRAME_HEADER_BYTES; index += 1) {
+      const chunk = this.chunks[index];
+      if (chunk === undefined) {
+        continue;
+      }
+      const copyBytes = Math.min(chunk.length, FRAME_HEADER_BYTES - filled);
+      chunk.copy(header, filled, 0, copyBytes);
+      filled += copyBytes;
+    }
+    return header;
+  }
+
+  /** 取出一整帧：只有跨 chunk 时才分配并合并一次。 */
+  private take(total: number): Buffer {
+    const first = this.chunks[this.head];
+    let bytes: Buffer;
+    if (first !== undefined && first.length >= total) {
+      bytes = first.subarray(0, total);
+    } else {
+      bytes = Buffer.allocUnsafe(total);
+      let copied = 0;
+      for (let index = this.head; index < this.chunks.length && copied < total; index += 1) {
+        const chunk = this.chunks[index];
+        if (chunk === undefined) {
+          continue;
+        }
+        const copyBytes = Math.min(chunk.length, total - copied);
+        chunk.copy(bytes, copied, 0, copyBytes);
+        copied += copyBytes;
+      }
+    }
+
+    this.consume(total);
+    return bytes;
+  }
+
+  /** 只推进队列指针，不 `shift()`：大量小分片时避免数组整体搬移。 */
+  private consume(count: number): void {
+    let remaining = count;
+    while (remaining > 0) {
+      const chunk = this.chunks[this.head];
+      if (chunk === undefined) {
+        break;
+      }
+      if (chunk.length <= remaining) {
+        remaining -= chunk.length;
+        this.chunks[this.head] = EMPTY_BUFFER;
+        this.head += 1;
+      } else {
+        this.chunks[this.head] = chunk.subarray(remaining);
+        remaining = 0;
+      }
+    }
+
+    this.bufferedBytes -= count;
+    if (this.bufferedBytes === 0) {
+      this.reset();
+      return;
+    }
+    this.compact();
+  }
+
+  /** 已消费前缀过多时再一次性裁掉，避免每个 chunk 都发生整体搬移。 */
+  private compact(): void {
+    if (this.head >= 64 && this.head * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.head);
+      this.head = 0;
+    }
+  }
+
+  /**
+   * 读空后换一个新的空队列（而不是保留空 `subarray`），
+   * 否则那个空尾巴仍会保活整块 TCP chunk 的底层 ArrayBuffer。
+   */
+  private reset(): void {
+    this.chunks = [];
+    this.head = 0;
+    this.bufferedBytes = 0;
   }
 }
 
