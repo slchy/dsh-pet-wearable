@@ -5,6 +5,9 @@
 > `bench/latency/probe-realtime-asr-events.mjs`（客户端事件）、
 > `bench/latency/probe-realtime-asr-turn.mjs`（真实行为与延迟）。
 > 客户端实现：`src/qwen-realtime-asr.ts`。
+>
+> 另有 Qwen Audio 3.1 ASR Streaming 的 `/inference` task 协议探针，结论与接入决定见
+> [`QOS.md` §八](./QOS.md)。它与本文的 `/realtime` `turn_detection` / `commit` 不是同一协议。
 
 ## 1. 结论速览
 
