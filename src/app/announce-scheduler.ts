@@ -134,7 +134,8 @@ export interface AnnounceSchedulerOptions {
 
 /** 合法相位迁移表。`enter()` 与形式化验证器共用这一张。 */
 const ANNOUNCE_TRANSITIONS: Readonly<Record<AnnouncePhase, readonly AnnouncePhase[]>> = {
-  empty: ['queued', 'opening_mic', 'speaking', 'deferred'],
+  // 空队列必须先入队（queued）或因佩戴门控暂缓（deferred），绝不许直接开麦或出声。
+  empty: ['queued', 'deferred'],
   queued: ['empty', 'opening_mic', 'speaking', 'deferred'],
   deferred: ['empty', 'queued', 'opening_mic', 'speaking'],
   opening_mic: ['empty', 'queued', 'speaking', 'deferred'],
@@ -288,11 +289,12 @@ export class AnnounceFsm {
   }
 
   /**
-   * 走一步相位。销毁后禁止重进开麦 / 出声；其余完全由迁移表决定，
-   * 被拒绝时相位不变。
+   * 走一步相位。销毁后只允许向 `'empty'` 收敛（禁止重进 `queued` / `deferred` /
+   * `opening_mic` / `speaking`，让 `(disposed=true, phase='empty')` 成为真正吸收态）；
+   * 其余完全由迁移表决定，被拒绝时相位不变。
    */
   enter(next: AnnouncePhase): boolean {
-    if (this.isDisposed && isBusyPhase(next)) {
+    if (this.isDisposed && next !== 'empty') {
       return false;
     }
     if (!canTransitionAnnouncePhase(this.currentPhase, next)) {
@@ -302,22 +304,28 @@ export class AnnounceFsm {
     return true;
   }
 
-  /** 用户主动清空：同时推进总代次与清空代次。 */
+  /** 用户主动清空：同时推进总代次与清空代次；已销毁时无操作（防断连后误结算 dropped）。 */
   beginClear(): void {
+    if (this.isDisposed) {
+      return;
+    }
     this.generationCounter += 1;
     this.clearGenerationCounter += 1;
   }
 
-  /** 断连回灌：只作废在途尝试，绝不冒充用户清空。 */
+  /** 断连回灌：只作废在途尝试，绝不冒充用户清空；已销毁时无操作。 */
   beginDrain(): void {
+    if (this.isDisposed) {
+      return;
+    }
     this.generationCounter += 1;
   }
 
-  /**
-   * 销毁。故意**每次**都推进总代次（调度器自己用 `disposed` 守卫只调一次），
-   * 这样形式化验证里重复 `dispose()` 也保持「未递增即违例」这条不变量。
-   */
+  /** 销毁（幂等）：首次调用推进总代次并置 `disposed=true`；重复调用无副作用。 */
   dispose(): void {
+    if (this.isDisposed) {
+      return;
+    }
     this.generationCounter += 1;
     this.isDisposed = true;
   }
@@ -418,10 +426,22 @@ export class AnnounceScheduler {
    * 这条**不属于任何一轮**（旁白通道），不占轮次票据、不改对话状态机。
    */
   enqueue(speechOrItem: string | AnnounceItem, emotion?: string): void {
+    if (this.fsm.disposed) {
+      return;
+    }
     const item: AnnounceItem = typeof speechOrItem === 'string'
       ? { speech: speechOrItem, ...(emotion === undefined ? {} : { emotion }) }
       : speechOrItem;
     this.queue.push(item);
+    if (this.wearGateState() !== 'allow') {
+      // 明确摘下或首帧静候窗内：直接落进 deferred，不先翻成 queued，
+      // 也不提前 onAnnounce(true, false) 让宠物让位（戴回或静候期满进入 flush 再通知）。
+      if (!this.fsm.busy) {
+        this.moveTo('deferred');
+      }
+      void this.flush();
+      return;
+    }
     if (this.fsm.phase === 'empty' || this.fsm.phase === 'deferred') {
       this.moveTo('queued');
     }
@@ -479,8 +499,8 @@ export class AnnounceScheduler {
         break;
     }
 
-    // 队首可能已经被前台代播 / 已播报 / 已取消。**在通知宠物、开麦之前**清掉：
-    // 否则会先 `onAnnounce(true, false)` 让宠物让位，再开麦、再发现没话说。
+    // 队首可能已经被前台代播 / 已播报 / 已取消。**在 flush 再次通知宠物、开麦之前**清掉：
+    // 否则会先占麦或再次触发 `onAnnounce(true, false)`，再发现没话说。
     while (this.queue.length > 0) {
       const head = this.queue[0];
       if (head === undefined || this.options.shouldSkipAnnounce?.(head) !== true) {
@@ -671,6 +691,9 @@ export class AnnounceScheduler {
 
   /** 清空播报队列并停掉正在播的那条（敲击关播报）。 */
   clear(): void {
+    if (this.fsm.disposed) {
+      return;
+    }
     // 先换代：正在 `speakAnnounce` 里的活动条已经出队，稍后它的结局回来时
     // 必须知道「这次尝试已经被用户作废」，不能把自己排回队列。
     this.fsm.beginClear();
@@ -725,6 +748,9 @@ export class AnnounceScheduler {
    * 返回顺序是「开麦中的活动条 → 排队条」，并跳过 `shouldSkipAnnounce` 命中项。
    */
   drainUnsent(): AnnounceItem[] {
+    if (this.fsm.disposed) {
+      return [];
+    }
     this.fsm.beginDrain();
     this.cancelAnnounceRetry();
     const unsent: AnnounceItem[] = [];

@@ -5,8 +5,7 @@
  * `src/voice/announce-store.ts`；本文件直接 import 同步副本，保证 Web 包随 tarball
  * 发布的队列实现与 CLI / 部署侧是同一份，而不是一份停更的旧拷贝。
  *
- * 期望：往返保真用例在当前桩上是 RED（`push` 还没落盘 extra，`read` 也不解析）；
- * 假值过滤与旧行兼容是守护用例，实现前后都应保持 GREEN。
+ * 覆盖往返保真、假值过滤与旧行兼容三条核心契约。
  */
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';

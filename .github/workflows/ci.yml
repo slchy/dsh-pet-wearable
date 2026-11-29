@@ -52,7 +52,7 @@ jobs:
       - name: Time knob invariants
         run: python scripts/time-knobs.py --check
 
-      - name: Formal verification (FSM + backchannel)
+      - name: Formal verification (FSM + backchannel + announce)
         run: npm run verify:formal
 
       - name: Mutation check

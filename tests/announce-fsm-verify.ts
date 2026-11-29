@@ -257,6 +257,34 @@ for (const phase of PHASES) {
   );
 }
 
+// ------------------------------------------------------------------ 独立迁移表契约
+
+/**
+ * 独立于被测实现的预期相位迁移表（避免用 `canTransitionAnnouncePhase` 自证）：
+ * - `empty` 不许直接跳进 `opening_mic` / `speaking`（空队列不能开麦或出声）；
+ * - 任何相位不许自环。
+ */
+const EXPECTED_TRANSITIONS: Readonly<Record<AnnouncePhase, readonly AnnouncePhase[]>> = {
+  empty: ['queued', 'deferred'],
+  queued: ['empty', 'opening_mic', 'speaking', 'deferred'],
+  deferred: ['empty', 'queued', 'opening_mic', 'speaking'],
+  opening_mic: ['empty', 'queued', 'speaking', 'deferred'],
+  speaking: ['empty', 'queued', 'opening_mic', 'deferred'],
+};
+
+for (const from of PHASES) {
+  for (const to of PHASES) {
+    const expected = EXPECTED_TRANSITIONS[from].includes(to);
+    const actual = canTransitionAnnouncePhase(from, to);
+    check(
+      'INV-A8',
+      actual === expected,
+      `canTransitionAnnouncePhase('${from}', '${to}')=${actual}，期望 ${expected}`,
+      `transition(${from} → ${to})`,
+    );
+  }
+}
+
 // ------------------------------------------------------------------ 转移级不变量
 
 for (const t of transitions) {
@@ -284,9 +312,9 @@ for (const t of transitions) {
 
   const target = enterTarget(t.event);
   if (target !== null) {
-    // INV-A8：enter 的接受性完全由迁移表与 disposed 后的 busy 相位禁令决定。
-    const allowed = canTransitionAnnouncePhase(t.from.phase, target)
-      && !(t.from.disposed && (target === 'opening_mic' || target === 'speaking'));
+    // INV-A8：enter 的接受性由独立迁移表与「销毁后只准收敛至 empty」共同决定。
+    const allowed = EXPECTED_TRANSITIONS[t.from.phase].includes(target)
+      && !(t.from.disposed && target !== 'empty');
 
     check(
       'INV-A8',
@@ -316,54 +344,87 @@ for (const t of transitions) {
 
   switch (t.event) {
     case 'beginClear':
-      // INV-A6：清空同时推进两个代次。
-      check(
-        'INV-A6',
-        t.to.generation > t.from.generation,
-        `beginClear 未递增 generation（${t.from.generation} → ${t.to.generation}）`,
-        context,
-      );
-      check(
-        'INV-A6',
-        t.to.clearGeneration > t.from.clearGeneration,
-        `beginClear 未递增 clearGeneration`
-          + `（${t.from.clearGeneration} → ${t.to.clearGeneration}）`,
-        context,
-      );
+      // INV-A6：未销毁时清空同时推进两个代次；已销毁后吸收（无操作，防断连后误结算 dropped）。
+      if (t.from.disposed) {
+        check(
+          'INV-A6',
+          t.to.generation === t.from.generation
+            && t.to.clearGeneration === t.from.clearGeneration,
+          `disposed 后 beginClear 仍改动了代次`
+            + `（gen: ${t.from.generation}→${t.to.generation}, `
+            + `clear: ${t.from.clearGeneration}→${t.to.clearGeneration}）`,
+          context,
+        );
+      } else {
+        check(
+          'INV-A6',
+          t.to.generation === t.from.generation + 1,
+          `beginClear 未恰增 1 次 generation（${t.from.generation} → ${t.to.generation}）`,
+          context,
+        );
+        check(
+          'INV-A6',
+          t.to.clearGeneration === t.from.clearGeneration + 1,
+          `beginClear 未恰增 1 次 clearGeneration`
+            + `（${t.from.clearGeneration} → ${t.to.clearGeneration}）`,
+          context,
+        );
+      }
       break;
 
     case 'beginDrain':
-      // INV-A6：排空只作废在途尝试，绝不是用户主动清空。
-      check(
-        'INV-A6',
-        t.to.generation > t.from.generation,
-        `beginDrain 未递增 generation（${t.from.generation} → ${t.to.generation}）`,
-        context,
-      );
-      check(
-        'INV-A6',
-        t.to.clearGeneration === t.from.clearGeneration,
-        `beginDrain 递增了 clearGeneration`
-          + `（${t.from.clearGeneration} → ${t.to.clearGeneration}）`,
-        context,
-      );
+      // INV-A6：排空只作废在途尝试，绝不是用户主动清空；已销毁后吸收。
+      if (t.from.disposed) {
+        check(
+          'INV-A6',
+          t.to.generation === t.from.generation
+            && t.to.clearGeneration === t.from.clearGeneration,
+          `disposed 后 beginDrain 仍改动了代次`,
+          context,
+        );
+      } else {
+        check(
+          'INV-A6',
+          t.to.generation === t.from.generation + 1,
+          `beginDrain 未恰增 1 次 generation（${t.from.generation} → ${t.to.generation}）`,
+          context,
+        );
+        check(
+          'INV-A6',
+          t.to.clearGeneration === t.from.clearGeneration,
+          `beginDrain 递增了 clearGeneration`
+            + `（${t.from.clearGeneration} → ${t.to.clearGeneration}）`,
+          context,
+        );
+      }
       break;
 
     case 'dispose':
-      // INV-A6：销毁同样只推进总代次，绝不冒充 beginClear。
-      check(
-        'INV-A6',
-        t.to.generation > t.from.generation,
-        `dispose 未递增 generation（${t.from.generation} → ${t.to.generation}）`,
-        context,
-      );
-      check(
-        'INV-A6',
-        t.to.clearGeneration === t.from.clearGeneration,
-        `dispose 递增了 clearGeneration`
-          + `（${t.from.clearGeneration} → ${t.to.clearGeneration}）`,
-        context,
-      );
+      // INV-A6：首次销毁推进总代次、绝不冒充 beginClear；重复销毁幂等无副作用。
+      if (t.from.disposed) {
+        check(
+          'INV-A6',
+          t.to.generation === t.from.generation
+            && t.to.clearGeneration === t.from.clearGeneration,
+          `重复 dispose 非幂等（gen: ${t.from.generation}→${t.to.generation}, `
+            + `clear: ${t.from.clearGeneration}→${t.to.clearGeneration}）`,
+          context,
+        );
+      } else {
+        check(
+          'INV-A6',
+          t.to.generation === t.from.generation + 1,
+          `首次 dispose 未恰增 1 次 generation（${t.from.generation} → ${t.to.generation}）`,
+          context,
+        );
+        check(
+          'INV-A6',
+          t.to.clearGeneration === t.from.clearGeneration,
+          `dispose 递增了 clearGeneration`
+            + `（${t.from.clearGeneration} → ${t.to.clearGeneration}）`,
+          context,
+        );
+      }
       check('INV-A6', t.to.disposed, 'dispose 后 disposed 仍为 false', context);
       break;
 
@@ -372,12 +433,11 @@ for (const t of transitions) {
   }
 }
 
-// 显式把「disposed 后永远不能重进 busy 相位」钉死：即使某个 disposed 配置
-// 正好落在 DFS 深度上限、没有继续展开，也要在全新实例上单独探一次。
+// 显式把「disposed 后只能收敛至 empty，且 (disposed=true, phase='empty') 是真吸收态」钉死。
 for (const path of visited.values()) {
   const { config } = replay(path);
   if (!config.disposed) continue;
-  for (const target of ['opening_mic', 'speaking'] as const) {
+  for (const target of ['queued', 'deferred', 'opening_mic', 'speaking'] as const) {
     const attempt = replay(path);
     const accepted = attempt.fsm.enter(target);
     check(
@@ -386,6 +446,20 @@ for (const path of visited.values()) {
       `disposed=true、phase='${config.phase}' 时仍能 enter('${target}')`,
       formatSequence([...path, `enter:${target}`]),
     );
+  }
+  if (config.phase === 'empty') {
+    for (const event of EVENTS) {
+      const after = replay([...path, event]).config;
+      check(
+        'INV-A8',
+        after.phase === 'empty'
+          && after.disposed === true
+          && after.generation === config.generation
+          && after.clearGeneration === config.clearGeneration,
+        `吸收态 (disposed, empty) 在 ${event} 后发生漂移：${JSON.stringify(after)}`,
+        formatSequence([...path, event]),
+      );
+    }
   }
 }
 

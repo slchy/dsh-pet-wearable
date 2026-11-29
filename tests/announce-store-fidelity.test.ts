@@ -2,12 +2,12 @@
  * 切片 1 规格 `agents/specs/announce-store-fidelity.md` 的根仓契约与守护测试。
  *
  * 覆盖：
- * - S1 `AnnounceStore` 持久化往返全字段保真（实现补齐前预期 RED）；
- * - S2 假值 / 空串不写键 + 旧 JSONL 无 `id` 行兼容 + 同一 `taskId` 幂等（守护 GREEN）；
- * - S3 `VoiceConnection` 未佩戴 `onClose` 回灌 → 新连接 `start()` 回放全字段（预期 RED）；
- * - S4 `armLiveOfflineAnnounce` Pure Live 离线兜底全字段落盘（预期 RED）；
- * - S6 `ControlPlane.flushDeletes` 逐条继续、成功才摘、失败留队（守护 GREEN）；
- * - S7 旧 1/2/3 参 `push` 与 `drain()` 形状 100% 兼容（守护 GREEN）。
+ * - S1 `AnnounceStore` 持久化往返全字段保真；
+ * - S2 假值 / 空串不写键 + 旧 JSONL 无 `id` 行兼容 + 同一 `taskId` 幂等；
+ * - S3 `VoiceConnection` 未佩戴 `onClose` 回灌 → 新连接 `start()` 回放全字段；
+ * - S4 `armLiveOfflineAnnounce` Pure Live 离线兜底全字段落盘；
+ * - S6 `ControlPlane.flushDeletes` 逐条继续、成功才摘、失败留队；
+ * - S7 旧 1/2/3 参 `push` 与 `drain()` 形状 100% 兼容。
  *
  * 纪律：
  * - 队列文件只落临时目录，不碰真实 `~/.voice-agent/announce.jsonl`；

@@ -3,8 +3,7 @@
  *
  * 直接测从 `DialogRuntime` 抽出来的播报调度器，**不构造 `DialogRuntime`**：
  * - 时间全部走 {@link VirtualClock}，没有真实 `sleep`；
- * - 开麦口用挂起 promise 精确卡在 `opening_mic`；
- * - 当前 `src/app/announce-scheduler.ts` 是零接口桩，因此本文件预期全 RED。
+ * - 开麦口用挂起 promise 精确卡在 `opening_mic`。
  *
  * 纪律：空数组断言一律用 `arr.length === 0` —— `@types/node` 会把
  * `assert.deepEqual(typedArr, [])` 的左值收窄成 `never[]`。
@@ -15,7 +14,9 @@ import { test } from 'node:test';
 import {
   ANNOUNCE_QUIET_MS,
   PRESENCE_GRACE_MS,
+  AnnounceFsm,
   AnnounceScheduler,
+  canTransitionAnnouncePhase,
   type AnnounceItem,
   type AnnounceMic,
 } from '../src/app/announce-scheduler.ts';
@@ -55,12 +56,17 @@ interface RigOptions {
   readonly allowTtsFallback?: boolean;
   readonly shouldSkipAnnounce?: (item: AnnounceItem) => boolean;
   readonly foregroundPhase?: () => string;
+  readonly onAnnounceDropped?: (item: AnnounceItem) => void;
+  /** 传 `null` 表示显式不挂 `onAnnounceFailed`（用于测 `onAnnounceError` 备用口）。 */
+  readonly onAnnounceFailed?: ((item: AnnounceItem, error: Error) => void) | null;
+  readonly onAnnounceError?: (item: AnnounceItem, error: Error) => void;
 }
 
 interface Rig {
   readonly clock: VirtualClock;
   readonly scheduler: AnnounceScheduler;
   readonly calls: DeviceCall[];
+  readonly announces: Array<{ readonly pending: boolean; readonly spoken: boolean }>;
   readonly speakCalls: AnnounceItem[];
   readonly canned: Array<{ readonly text: string; readonly emotion?: string }>;
   readonly emitted: Array<{ readonly text: string; readonly emotion?: string }>;
@@ -83,6 +89,7 @@ function makeRig(options: RigOptions = {}): Rig {
   let wearing = options.wearing === undefined ? true : options.wearing;
 
   const calls: DeviceCall[] = [];
+  const announces: Array<{ readonly pending: boolean; readonly spoken: boolean }> = [];
   const speakCalls: AnnounceItem[] = [];
   const canned: Array<{ readonly text: string; readonly emotion?: string }> = [];
   const emitted: Array<{ readonly text: string; readonly emotion?: string }> = [];
@@ -117,6 +124,7 @@ function makeRig(options: RigOptions = {}): Rig {
     presence: options.presence ?? false,
     isWearing: () => wearing,
     ...(mic === undefined ? {} : { announceMic: mic }),
+    onAnnounce: (pending, spoken) => { announces.push({ pending, spoken }); },
     foregroundPhase: options.foregroundPhase ?? (() => 'listening'),
     speakAnnounce,
     ...(options.allowTtsFallback === undefined
@@ -131,8 +139,13 @@ function makeRig(options: RigOptions = {}): Rig {
     ...(options.shouldSkipAnnounce === undefined
       ? {}
       : { shouldSkipAnnounce: options.shouldSkipAnnounce }),
-    onAnnounceDropped: (item) => { drops.push(item); },
-    onAnnounceFailed: (item, error) => { failed.push({ item, error }); },
+    onAnnounceDropped: options.onAnnounceDropped ?? ((item) => { drops.push(item); }),
+    ...(options.onAnnounceFailed === null
+      ? {}
+      : { onAnnounceFailed: options.onAnnounceFailed ?? ((item, error) => { failed.push({ item, error }); }) }),
+    ...(options.onAnnounceError === undefined
+      ? {}
+      : { onAnnounceError: options.onAnnounceError }),
     onFallbackAnnounceSpoken: (item, interrupted) => { fallbacks.push({ item, interrupted }); },
     log: (line) => { logs.push(line); },
   });
@@ -141,6 +154,7 @@ function makeRig(options: RigOptions = {}): Rig {
     clock,
     scheduler,
     calls,
+    announces,
     speakCalls,
     canned,
     emitted,
@@ -666,5 +680,174 @@ test(
     } finally {
       rig.scheduler.dispose();
     }
+  },
+);
+
+// ---------------------------------------------------------------- S2.7 审计回归守护
+
+test(
+  'S2.7a dispose 后迟到 enqueue / clear / drainUnsent 均为无操作且不误结算 dropped',
+  { timeout: 10_000 },
+  async () => {
+    const gate = deferred<boolean>();
+    const rig = makeRig({
+      mic: true,
+      awaitMicOpen: () => gate.promise,
+    });
+    try {
+      rig.scheduler.enqueue({ speech: '断连前开麦条', taskId: 'pre-dispose' });
+      await advance(rig.clock, 0);
+      assert.equal(rig.scheduler.phase, 'opening_mic');
+
+      rig.scheduler.dispose();
+      // 销毁后再来 clear，绝不能把刚才正在开麦的条目误判为用户主动 dropped。
+      rig.scheduler.clear();
+      gate.resolve(true);
+      await advance(rig.clock, 0);
+
+      assert.equal(rig.drops.length, 0, 'dispose 后的迟到 clear 不得触发 dropped');
+      assert.equal(rig.scheduler.phase, 'empty');
+      assert.equal(rig.scheduler.pendingCount, 0);
+
+      const announcesBefore = rig.announces.length;
+      rig.scheduler.enqueue({ speech: '断连后迟到条目', taskId: 'post-dispose' });
+      await advance(rig.clock, 1_000);
+
+      assert.equal(rig.scheduler.phase, 'empty', 'dispose 后 enqueue 不得把相位改回 queued');
+      assert.equal(rig.scheduler.pendingCount, 0, 'dispose 后 enqueue 不得积压条目');
+      assert.equal(rig.announces.length, announcesBefore, 'dispose 后不得再发 onAnnounce');
+      assert.equal(rig.scheduler.drainUnsent().length, 0);
+      assert.equal(rig.clock.pending, 0);
+    } finally {
+      gate.resolve(false);
+      rig.scheduler.dispose();
+    }
+  },
+);
+
+test(
+  'S2.7b 未佩戴 / 首帧静候窗内 enqueue 不抢发 onAnnounce(true, false)，戴回后才通知并播报',
+  { timeout: 10_000 },
+  async () => {
+    // 1. 明确未佩戴：入队不触发 onAnnounce(true, false)
+    const offRig = makeRig({ presence: true, wearing: false, mic: true });
+    try {
+      offRig.scheduler.enqueue({ speech: '摘下时到达', taskId: 'off-1' });
+      await advance(offRig.clock, 5_000);
+      assert.equal(offRig.scheduler.phase, 'deferred');
+      assert.equal(offRig.announces.length, 0, '未佩戴时入队不得抢发 onAnnounce 让宠物让位');
+
+      offRig.setWearing(true);
+      offRig.scheduler.onPresenceChanged(true);
+      await advance(offRig.clock, 0);
+
+      assert.deepEqual(offRig.announces, [
+        { pending: true, spoken: false },
+        { pending: false, spoken: true },
+      ]);
+      assert.equal(offRig.scheduler.phase, 'empty');
+    } finally {
+      offRig.scheduler.dispose();
+    }
+
+    // 2. 首帧未知（500 ms 静候窗）：静候期内不抢发 onAnnounce(true, false)
+    const graceRig = makeRig({ presence: true, wearing: null, mic: true });
+    try {
+      graceRig.scheduler.enqueue({ speech: '静候期到达', taskId: 'grace-1' });
+      await advance(graceRig.clock, PRESENCE_GRACE_MS - 1);
+      assert.equal(graceRig.scheduler.phase, 'deferred');
+      assert.equal(graceRig.announces.length, 0, '首帧静候期内不得抢发 onAnnounce');
+
+      await advance(graceRig.clock, 1);
+      assert.deepEqual(graceRig.announces, [
+        { pending: true, spoken: false },
+        { pending: false, spoken: true },
+      ]);
+      assert.equal(graceRig.scheduler.phase, 'empty');
+    } finally {
+      graceRig.scheduler.dispose();
+    }
+  },
+);
+
+test(
+  'S2.7c onAnnounceError 备用出口生效且回调抛错被隔离，不阻断队列结算或退避重试',
+  { timeout: 10_000 },
+  async () => {
+    let attempts = 0;
+    const errors: string[] = [];
+    const droppedSeen: string[] = [];
+    const rig = makeRig({
+      onAnnounceFailed: null,
+      onAnnounceError: (item, error) => {
+        errors.push(`${item.taskId}:${error.message}`);
+        throw new Error('error callback boom');
+      },
+      speakAnnounce: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error('upstream glitch');
+        }
+        return 'spoken';
+      },
+    });
+    try {
+      rig.scheduler.enqueue({ speech: '先失败后成功', taskId: 'err-1' });
+      await advance(rig.clock, 0);
+
+      assert.deepEqual(errors, ['err-1:upstream glitch']);
+      assert.equal(rig.scheduler.pendingCount, 1, '错误回调自身抛错不得导致条目丢失');
+      assert.ok(rig.logs.some((line) => line.includes('失败回调异常')));
+
+      await advance(rig.clock, ANNOUNCE_QUIET_MS);
+      assert.equal(attempts, 2, '退避期满后应正常重播');
+      assert.equal(rig.scheduler.phase, 'empty');
+
+      const dropRig = makeRig({
+        presence: true,
+        wearing: false,
+        onAnnounceDropped: (item) => {
+          droppedSeen.push(item.taskId ?? '');
+          throw new Error('drop callback boom');
+        },
+      });
+      try {
+        dropRig.scheduler.enqueue({ speech: '条 1', taskId: 'd-1' });
+        dropRig.scheduler.enqueue({ speech: '条 2', taskId: 'd-2' });
+        dropRig.scheduler.clear();
+        assert.deepEqual(droppedSeen, ['d-1', 'd-2'], '前一条回调抛错不得阻断后一条结算');
+        assert.equal(dropRig.scheduler.phase, 'empty');
+      } finally {
+        dropRig.scheduler.dispose();
+      }
+    } finally {
+      rig.scheduler.dispose();
+    }
+  },
+);
+
+test(
+  'S2.7d AnnounceFsm：禁止 empty 直跳开麦/出声，dispose 幂等且 (disposed, empty) 吸收',
+  () => {
+    assert.equal(canTransitionAnnouncePhase('empty', 'opening_mic'), false);
+    assert.equal(canTransitionAnnouncePhase('empty', 'speaking'), false);
+    assert.equal(canTransitionAnnouncePhase('empty', 'empty'), false);
+
+    const fsm = new AnnounceFsm();
+    assert.equal(fsm.enter('opening_mic'), false);
+    assert.equal(fsm.enter('speaking'), false);
+    assert.equal(fsm.phase, 'empty');
+
+    assert.equal(fsm.enter('queued'), true);
+    fsm.dispose();
+    const genAfterFirstDispose = fsm.generation;
+    fsm.dispose();
+    assert.equal(fsm.generation, genAfterFirstDispose, '重复 dispose 必须幂等');
+
+    assert.equal(fsm.enter('empty'), true, '销毁后允许向 empty 收敛');
+    assert.equal(fsm.enter('queued'), false, '吸收态不得再回 queued');
+    assert.equal(fsm.enter('deferred'), false, '吸收态不得再回 deferred');
+    fsm.beginClear();
+    assert.equal(fsm.clearGeneration, 0, '销毁后 beginClear 必须吸收，不得递增 clearGeneration');
   },
 );
