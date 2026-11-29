@@ -19,6 +19,7 @@ import type { KernelRuntime } from './kernel-runtime.ts';
 import { wantsHighRes } from './hq-intent.ts';
 import type { CaptureRequest } from './photo-inbox.ts';
 import type { ImageAttachment } from './session.ts';
+import type { AsrCommitCandidate } from './voice/asr-commit-history.ts';
 import { isWakeWordOnly } from './wake-word.ts';
 
 /**
@@ -46,6 +47,8 @@ export type CoreEvent =
     readonly text: string;
     /** 本轮未切碎的完整 16 kHz PCM16（整句精转用，跨多次 ASR commit） */
     readonly utterancePcm?: Buffer;
+    /** 同 `commitSeq` 下 commit 前稳定 partial 与定稿发生显著分歧的候选列表。 */
+    readonly asrCandidates?: readonly AsrCommitCandidate[];
   }
   /** STT 的中间结果（插话判据）。`commitSeq` 同上 */
   | { readonly type: 'partial'; readonly text: string; readonly commitSeq?: number }
@@ -80,6 +83,8 @@ export type CoreEffect =
     readonly ticket: TurnTicket;
     /** 透传给 `TurnInput.utterancePcm`（整句精转用） */
     readonly utterancePcm?: Buffer;
+    /** 透传给 `TurnInput.asrCandidates`（同 `commitSeq` 分歧候选）。 */
+    readonly asrCandidates?: readonly AsrCommitCandidate[];
   }
   /**
    * 一个**设备操作**。判定核只说做什么，怎么说（v1 控制串 / v2 操作帧）
@@ -144,6 +149,8 @@ export class SessionCore {
     id: string;
     /** `capture → shotResult` 路径同样不许丢整句 PCM */
     readonly utterancePcm?: Buffer;
+    /** 同 `commitSeq` 分歧候选：等快门期间也必须跟着这一句，不能丢。 */
+    readonly asrCandidates?: readonly AsrCommitCandidate[];
   } | null = null;
 
   constructor(options: SessionCoreOptions) {
@@ -255,6 +262,7 @@ export class SessionCore {
               ticket: shotTicket,
               id: request.id,
               ...(event.utterancePcm === undefined ? {} : { utterancePcm: event.utterancePcm }),
+              ...(event.asrCandidates === undefined ? {} : { asrCandidates: event.asrCandidates }),
             };
             this.options.log(
               `  拍照    用户要求看清细节 → ${mode.needsUser ? '等用户在设备上动手' : '直接拍'}`,
@@ -267,6 +275,7 @@ export class SessionCore {
           text: event.text,
           ticket: this.fsm.ticket(),
           ...(event.utterancePcm === undefined ? {} : { utterancePcm: event.utterancePcm }),
+          ...(event.asrCandidates === undefined ? {} : { asrCandidates: event.asrCandidates }),
         }];
       }
 
@@ -284,6 +293,7 @@ export class SessionCore {
             image: { mimeType: 'image/jpeg', data: event.jpeg.toString('base64') },
             ticket: this.fsm.ticket(),
             ...(pending.utterancePcm === undefined ? {} : { utterancePcm: pending.utterancePcm }),
+            ...(pending.asrCandidates === undefined ? {} : { asrCandidates: pending.asrCandidates }),
           }];
         }
         const failure: CaptureFailure = event.failure ?? { code: 'failed' };
@@ -297,6 +307,7 @@ export class SessionCore {
           text: `${pending.text}\n（${captureFailureHint(failure)}）`,
           ticket: this.fsm.ticket(),
           ...(pending.utterancePcm === undefined ? {} : { utterancePcm: pending.utterancePcm }),
+          ...(pending.asrCandidates === undefined ? {} : { asrCandidates: pending.asrCandidates }),
         }];
       }
 

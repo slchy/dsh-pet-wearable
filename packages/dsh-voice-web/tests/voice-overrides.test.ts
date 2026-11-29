@@ -249,10 +249,13 @@ test('三档模式解析与脱敏快照：默认只靠 DASHSCOPE_API_KEY，Live/
     },
   });
   assert.equal(liveUpdates['LIVE_URL'], 'wss://relay.example.com/v1/realtime');
+  assert.equal(liveUpdates['OMNI_REALTIME_ASR_MODEL'], 'gpt-4o-mini-transcribe');
+  assert.equal(liveUpdates['LIVE_ASR_MODEL'], undefined);
   const liveRes = applyVoiceProfile(liveUpdates as Record<string, string | undefined>, cfg);
   assert.equal(liveRes.mode, 'live');
   assert.equal(liveRes.liveDialect, 'openai-ga');
   assert.equal(liveRes.liveModel, 'gpt-realtime-mini');
+  assert.equal(liveRes.env['OMNI_REALTIME_ASR_MODEL'], 'gpt-4o-mini-transcribe');
   assert.equal(liveRes.effectiveStt, 'openai-realtime');
   assert.equal(liveRes.env['OPENAI_ASR_URL'], 'wss://relay.example.com/v1/realtime');
   assert.equal(liveRes.effectiveTts, 'silent');

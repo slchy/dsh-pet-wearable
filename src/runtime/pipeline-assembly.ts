@@ -227,7 +227,11 @@ function streamingOmniShadow(
   const defaults = realtimeLiveDefaults(dialect);
   const model = (env['LIVE_MODEL'] ?? env['OMNI_SHADOW_MODEL'])?.trim();
   const voice = (env['LIVE_VOICE'] ?? env['OMNI_VOICE'])?.trim();
-  const asrModel = (env['LIVE_ASR_MODEL'] ?? env['OMNI_ASR_MODEL'])?.trim();
+  const asrModel = (
+    env['OMNI_REALTIME_ASR_MODEL']
+    ?? env['LIVE_ASR_MODEL']
+    ?? env['OMNI_ASR_MODEL']
+  )?.trim();
   const extraOpts = {
     ...(url ? { url } : {}),
     ...(dialect === 'dashscope' ? {} : { dialect }),
@@ -329,10 +333,11 @@ export function assembleStreamingAgent(input: AssembleStreamingAgentDeps): Assem
       asrCorpusText: input.asrCorpusText,
       asrLanguage: input.asrLanguage,
     });
+    const refineHotwords = loadRefineHotwords(input.refineHotwords ?? '', env);
     const refineAsr = input.refineAsr !== undefined
       ? input.refineAsr
       : resolveAsrRefiner(env, {
-        staticContext: loadRefineHotwords(input.refineHotwords ?? '', env),
+        staticContext: refineHotwords,
         ...(input.asrLanguage === undefined ? {} : { language: input.asrLanguage }),
         log,
       });
@@ -347,6 +352,7 @@ export function assembleStreamingAgent(input: AssembleStreamingAgentDeps): Assem
       log,
       ...(refineAsr === null ? {} : { refineAsr }),
       ...(input.onAsrRefined === undefined ? {} : { onAsrRefined: input.onAsrRefined }),
+      ...(refineHotwords !== '' ? { refineHotwords } : {}),
     });
     const surfaced = armLiveOfflineAnnounce(orch, announceStore, log);
     const agent = trackActivity(surfaced, activity);

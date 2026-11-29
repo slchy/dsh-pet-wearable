@@ -142,6 +142,8 @@ export interface BackgroundTaskRequest {
   readonly note?: string;
   /** 触发这条任务那一整句的高精度人声 PCM，可选透传给执行器。 */
   readonly utterancePcm?: Buffer;
+  /** 派发时刻冻结的 ASR 精转上下文（已确认热词 + 当前任务相关已核实实体）。 */
+  readonly asrContext?: string;
   /** 为真时不触发任何播报/前台汇报（用于 `memory_silent` 后台静默写入 MEMORY.md） */
   readonly silent?: boolean;
 }
@@ -170,6 +172,8 @@ export interface BackgroundTaskRunner {
     readonly silent: boolean;
     /** 整句高精度人声；调用方没给就不带这个键。 */
     readonly utterancePcm?: Buffer;
+    /** 派发时刻冻结的 ASR 精转上下文；调用方没给就不带这个键。 */
+    readonly asrContext?: string;
     readonly signal: AbortSignal;
   }): Promise<{
     readonly text: string;
@@ -283,6 +287,8 @@ interface TaskRecord {
   image?: AgentImage;
   note?: string;
   utterancePcm?: Buffer;
+  /** 派发时刻冻结的 ASR 精转上下文；排队期间不被后续前台对话改写。 */
+  asrContext?: string;
   readonly silent: boolean;
   state: BackgroundTaskState;
   controller: AbortController | null;
@@ -499,6 +505,7 @@ export class BackgroundTaskBus {
         existing.query = req.query;
         if (req.note !== undefined) existing.note = req.note;
         if (req.utterancePcm !== undefined) existing.utterancePcm = req.utterancePcm;
+        if (req.asrContext !== undefined) existing.asrContext = req.asrContext;
       }
       this.writeLog(
         `  后台    去重 ${existing.taskId} turn=${String(req.turnNo)}${upgraded ? ' 升级查询' : ''}`,
@@ -761,6 +768,7 @@ export class BackgroundTaskBus {
       image: req.image,
       note: req.note,
       utterancePcm: req.utterancePcm,
+      asrContext: req.asrContext,
       silent: isSilentRequest(req),
       epoch: this.sessionEpoch,
       state: 'queued',
@@ -893,6 +901,7 @@ export class BackgroundTaskBus {
         note: task.note,
         silent: task.silent,
         ...(task.utterancePcm === undefined ? {} : { utterancePcm: task.utterancePcm }),
+        ...(task.asrContext === undefined ? {} : { asrContext: task.asrContext }),
         signal: controller.signal,
       });
       if (readAsyncDispatched(result)) {

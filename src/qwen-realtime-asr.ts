@@ -35,6 +35,7 @@ import {
   type RealtimeDialect,
 } from './realtime-dialect.ts';
 import type { RealtimeServerEvent as ServerEvent } from './realtime-events.ts';
+import { AsrCommitTracker, type AsrCommitRecord } from './voice/asr-commit-history.ts';
 
 const OPEN = 1;
 const CLOSING = 2;
@@ -139,6 +140,8 @@ export interface QwenRealtimeAsrOptions {
   onPartial?: (text: string, commitSeq?: number) => void;
   onError?: (e: Error) => void;
   log?: (line: string) => void;
+  /** 可选时钟，供按 `commitSeq` 记录 partial 稳定时刻（默认 `Date.now`）。 */
+  readonly now?: () => number;
   /** 测试注入 */
   socketFactory?: RealtimeSocketFactory;
 }
@@ -279,9 +282,14 @@ export class QwenRealtimeAsr {
   private commitWhenReady = false;
   /** OpenAI `.delta` 增量是片段（DashScope `.text` 的 `stash` 是累积），本地拼接后统一抛给 `onPartial`。 */
   private partialBuffer = '';
+  /** 按 `commitSeq` 记账的 partial / 定稿历史（有界，见 `voice/asr-commit-history.ts`）。 */
+  private readonly commitHistory = new AsrCommitTracker();
+  /** commit 前稳定时刻的时钟；测试注入虚拟时钟，生产用 `Date.now`。 */
+  private readonly now: () => number;
 
   constructor(opts: QwenRealtimeAsrOptions) {
     this.opts = opts;
+    this.now = opts.now ?? Date.now;
     this.log = opts.log ?? (() => {});
     this.dialect = opts.dialect ?? resolveRealtimeDialect(undefined, opts.url);
     this.inputSampleRate = opts.inputSampleRate ?? realtimeAsrDefaults(this.dialect).inputRate;
@@ -802,6 +810,8 @@ export class QwenRealtimeAsr {
     // 「未就绪先记着」都走不到这里，`hangup()` 也复用本方法，所以不会漏。
     this._commitSeq += 1;
     this.decodingCommitSeq = this._commitSeq;
+    // 冻结该号：commit 之后重解码回来的 partial 只留档，不再覆写预提交文本。
+    this.commitHistory.markCommitted(this._commitSeq);
     this.dirty = false;
     // 这段人声已经交出去了：之后灌进来的尾静音不再算「新的一段」
     this.pendingVoice = false;
@@ -828,6 +838,11 @@ export class QwenRealtimeAsr {
    */
   commitSeq(): number {
     return this._commitSeq;
+  }
+
+  /** 读取指定 `commitSeq` 的 partial 演化、commit 前稳定候选与定稿分歧记录。 */
+  commitRecord(commitSeq: number): AsrCommitRecord | null {
+    return this.commitHistory.get(commitSeq);
   }
 
   /**
@@ -1046,6 +1061,7 @@ export class QwenRealtimeAsr {
           return;
         }
         const stamp = this.awaitingDecode ? this.decodingCommitSeq : this._commitSeq + 1;
+        this.commitHistory.recordPartial(stamp, this.partialBuffer, this.now(), this.awaitingDecode);
         this.opts.onPartial?.(this.partialBuffer, stamp);
       }
       return;
@@ -1063,6 +1079,7 @@ export class QwenRealtimeAsr {
         // 取 `+1` 是安全的：开轮时锁存的水位线 `baseCommitSeq <= _commitSeq`，
         // 而这里严格大于它，所以不会把真插话误判成旧段。
         const stamp = this.awaitingDecode ? this.decodingCommitSeq : this._commitSeq + 1;
+        this.commitHistory.recordPartial(stamp, t, this.now(), this.awaitingDecode);
         this.opts.onPartial?.(t, stamp);
       }
       return;
@@ -1087,6 +1104,8 @@ export class QwenRealtimeAsr {
       } else if (t !== '' && this.opts.corpusText && isCorpusEcho(t, this.opts.corpusText)) {
         this.log(`[asr] 丢弃第 ${index} 段热词回声幻觉（${t.length} 字）`);
       } else if (t !== '') {
+        // 归属与定稿都只认这一发 commit 的号：绝不拿全局最新 partial 来配。
+        this.commitHistory.recordFinal(completedSeq, t);
         this.opts.onSentence(t, index, completedSeq);
       }
       // 3. 解码结束 —— 窗口期攒下的音频现在推上去，才算下一段的开始。
@@ -1196,6 +1215,7 @@ export function qwenRealtimeStt(
         discard: () => { asr.discard(); },
         decoding: () => asr.decoding(),
         whenDecoded: () => asr.whenDecoded(),
+        commitRecord: (seq) => asr.commitRecord(seq),
       };
     },
   };
@@ -1237,6 +1257,7 @@ export function openaiRealtimeStt(
         discard: () => { asr.discard(); },
         decoding: () => asr.decoding(),
         whenDecoded: () => asr.whenDecoded(),
+        commitRecord: (seq) => asr.commitRecord(seq),
       };
     },
   };

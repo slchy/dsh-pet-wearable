@@ -79,6 +79,16 @@ for (const rel of files) {
 const skipped = total - files.length;
 console.log(`同步语音栈：${files.length} 个文件 → ${relative(repo, dest)}（源 ${total} 个，跳过 ${skipped}）`);
 
+// 静态热词表跟着语音栈走：`asr-context.ts` 在包内按 `../hotwords.txt` 找它。
+// tarball 里没有仓根 `docs/`，只有这份同步副本能兜住 `loadRefineHotwords`。
+const hotwords = join(repo, 'docs', 'hotwords.txt');
+if (existsSync(hotwords)) {
+  const to = join(dest, 'hotwords.txt');
+  mkdirSync(dirname(to), { recursive: true });
+  cpSync(hotwords, to);
+  console.log(`同步热词表 → ${relative(repo, to)}`);
+}
+
 // LICENSE 只留仓根一份：npm 包必须带它，但复制品不进 git（见 .gitignore），
 // 每次同步时从仓根覆盖，避免两份文本漂移。
 const license = join(repo, 'LICENSE');

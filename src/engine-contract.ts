@@ -41,6 +41,7 @@
  * 把「此刻最大 commit 序号」「此刻几点」一起交进来（`DialogFsmContext`），内核把它
  * 写进票据。把 commit 序号塞进票据不等于让状态机去查 ASR：状态机仍然只读事件里的值。
  */
+import type { AsrCommitCandidate } from './voice/asr-commit-history.ts';
 
 /**
  * 声学前端的唯一输出。
@@ -109,6 +110,8 @@ export interface TurnInput {
    * 高精度整句精转（见 `runtime/asr-refine.ts`）。引擎不许拿它替代 `text`。
    */
   readonly utterancePcm?: Buffer;
+  /** 可选：本轮同 `commitSeq` 下 pre-commit 稳定 partial 与定稿发生显著分歧的候选列表。 */
+  readonly asrCandidates?: readonly AsrCommitCandidate[];
   /** 可选：完整票据（供需要按票据取消/回滚的引擎使用） */
   readonly ticket?: {
     readonly no: number;

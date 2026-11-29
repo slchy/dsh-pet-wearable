@@ -11,6 +11,7 @@
  * - Agent：文本（+ 可选图片）→ 一句话回复
  */
 import type { TurnTicket } from './dialog-fsm.ts';
+import type { AsrCommitRecord } from './voice/asr-commit-history.ts';
 
 /** 一轮的上下文：现在只有票据，将来要加东西就放这里，别再加位置参数。 */
 export interface TurnContext {
@@ -514,6 +515,11 @@ export interface AgentProvider {
    */
   dshBusy?(): boolean;
   /**
+   * 可选能力：宿主上是否仍有未结算的后台工作（运行中子代理或 `run_in_background` 作业）。
+   * 供编排层在总线无记录（例如仅由宿主看门狗发现或重连恢复）时，仍把用户取消转交宿主中断。
+   */
+  hasActiveBackgroundWork?(): boolean;
+  /**
    * 可选能力：**后台任务状态**的一句话事实（「在跑什么 / 刚跑完什么 / 什么都没有」）。
    *
    * 数据来自 dsh 自己发的事件（`job/registered`、`job/settled`、`subagent/catalog`），
@@ -633,6 +639,8 @@ export interface SttSession {
    * 新定稿已经进过组装器（`seq` 已经变了）—— 抢跑那一轮自然作废重排。
    */
   whenDecoded?(): Promise<void> | null;
+  /** 可选能力：按 `commitSeq` 查询本段 partial 历史、commit 前稳定候选与定稿分歧。 */
+  commitRecord?(commitSeq: number): AsrCommitRecord | null;
 }
 
 export interface SttHandlers {

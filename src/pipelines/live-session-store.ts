@@ -1573,3 +1573,122 @@ function sameIds(a: readonly string[], b: readonly string[]): boolean {
   }
   return true;
 }
+
+/** 句首客套/动作前缀：「帮我查一下黎曼猜想」→「黎曼猜想」。只剥句首，不碰正文。 */
+const ASR_COURTESY_PREFIX =
+  /^(?:麻烦|请|帮我|给我|替我|帮忙|你|再)?\s*(?:查一下|查一查|查查|搜一下|搜一搜|搜搜|找一下|看一下|看看|介绍一下|讲一下|讲讲|说说|告诉我|核实一下|确认一下|问一下|问一问)/u;
+const ASR_TERM_LEAD = /^[\s\p{P}\p{S}]+/u;
+const ASR_TERM_TAIL = /[\s\p{P}\p{S}]+$/u;
+
+/**
+ * 投影当前任务可用的「已核实实体/专名」精转上下文。
+ *
+ * 只认**当前代际、非静默、终态 `completed`** 的后台任务：它们带着 dsh 回来
+ * 核实过的说法（只认 `canonicalUser`），而前台 `rawAsr` 与未纠错的任务查询
+ * 都是可能听岔的初转，一个字都不读。所以这里既不遍历 `state.turns`，
+ * 也不会出现对话行前缀。
+ *
+ * 排序：与 `query` 有字面重合的已核实实体优先，其余按最近完成顺序补齐；
+ * 去重后空格拼接，按码点裁到 `maxChars`。没有已核实任务时返回空串。
+ */
+export function projectVerifiedAsrTerms(
+  state: LiveSessionState,
+  query: string,
+  maxChars = 240,
+): string {
+  const budget = Number.isFinite(maxChars) ? Math.floor(maxChars) : 0;
+  if (budget <= 0) return '';
+  const queryKey = asrTermKey(query);
+  const matching: string[] = [];
+  const rest: string[] = [];
+  const seen = new Set<string>();
+  // `taskOrder` 是派发顺序，从后往前取 = 最近完成的已核实事实先排。
+  for (let i = state.taskOrder.length - 1; i >= 0; i -= 1) {
+    const taskId = state.taskOrder[i];
+    if (taskId === undefined) continue;
+    const task = state.tasks[taskId];
+    if (task === undefined) continue;
+    if (task.epoch !== state.epoch || isSilentTask(task) || task.state !== 'completed') continue;
+    const term = verifiedAsrTerm(task);
+    if (term === '') continue;
+    const key = asrTermKey(term);
+    if (key === '' || seen.has(key)) continue;
+    seen.add(key);
+    if (sharesVerifiedLiteral(queryKey, key)) matching.push(term);
+    else rest.push(term);
+  }
+  // 有明确查询时只投影与当前任务相关的已核实实体，避免无关历史词条偏置精转。
+  const selected = queryKey !== '' ? matching : rest;
+  return joinAsrTerms(selected, budget);
+}
+
+/**
+ * 一条已核实任务投影出的词。
+ *
+ * **只认 `canonicalUser`**：它是 dsh 用 `[原意: …]` 明确纠过的说法。完成任务的
+ * `query` 仍是流式初转（可能听岔），没有纠错标签就没有「已核实」这件事，
+ * 拿它当上下文只会把错字喂回精转器。所以这里不退回 `query`。
+ */
+function verifiedAsrTerm(task: LiveTaskRecord): string {
+  const verified = trimmed(task.canonicalUser);
+  if (verified === undefined) return '';
+  const distilled = distillAsrTerm(verified);
+  if (codePointLength(distilled) >= 2) return distilled;
+  return oneLine(verified);
+}
+
+/** 剥掉句首「帮我查一下 / 介绍一下」这类客套动作，留下实体本身。 */
+function distillAsrTerm(text: string): string {
+  let value = oneLine(text).replace(ASR_TERM_LEAD, '').replace(ASR_TERM_TAIL, '');
+  for (let i = 0; i < 3; i += 1) {
+    const next = value
+      .replace(ASR_COURTESY_PREFIX, '')
+      .replace(ASR_TERM_LEAD, '')
+      .replace(ASR_TERM_TAIL, '');
+    if (next === value) break;
+    value = next;
+  }
+  return value;
+}
+
+/** 去掉空白/标点后的归一化形状，只用于去重与字面重合判断。 */
+function asrTermKey(text: string): string {
+  return text.replace(COMPACT_DROP, '').toLowerCase();
+}
+
+/**
+ * `query` 与已核实词是否有字面重合。
+ * 两三个字的短查询只认包含关系：2-gram 会把「猜想」这类泛词也算成命中。
+ */
+function sharesVerifiedLiteral(queryKey: string, termKey: string): boolean {
+  if (queryKey === '' || termKey === '') return false;
+  if (queryKey.includes(termKey) || termKey.includes(queryKey)) return true;
+  if (codePointLength(queryKey) < 4) return false;
+  const queryBigrams = bigramsOf(queryKey);
+  if (queryBigrams.size === 0) return false;
+  let hits = 0;
+  for (const gram of queryBigrams) {
+    if (termKey.includes(gram)) hits += 1;
+  }
+  return hits >= 2 && hits / queryBigrams.size >= 0.5;
+}
+
+/** 空格拼接并按码点预算裁剪；首条就超预算时只裁这一条，不留半截空串。 */
+function joinAsrTerms(terms: readonly string[], budget: number): string {
+  const kept: string[] = [];
+  let used = 0;
+  for (const term of terms) {
+    const need = codePointLength(term) + (kept.length === 0 ? 0 : 1);
+    if (used + need <= budget) {
+      kept.push(term);
+      used += need;
+      continue;
+    }
+    if (kept.length === 0) {
+      const clipped = clipCodePoints(term, budget);
+      if (clipped !== '') kept.push(clipped);
+    }
+    break;
+  }
+  return kept.join(' ');
+}

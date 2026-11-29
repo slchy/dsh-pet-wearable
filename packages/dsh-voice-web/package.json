@@ -57,10 +57,11 @@
   "scripts": {
     "sync:voice": "node scripts/sync-voice.mjs",
     "build:node": "tsc -p tsconfig.build.json",
+    "build:hotwords": "node --input-type=module -e \"import{existsSync,copyFileSync}from'node:fs';if(existsSync('src/voice/hotwords.txt'))copyFileSync('src/voice/hotwords.txt','lib/voice/hotwords.txt')\"",
     "build:browser": "esbuild src/browser/client.ts --bundle --format=esm --outfile=lib/browser.mjs",
     "build:widget": "esbuild src/browser/pet-widget.ts --bundle --format=iife --outfile=lib/widget.js",
     "build:browser-types": "tsc -p tsconfig.browser-types.json",
-    "build": "npm run sync:voice && npm run build:node && npm run build:browser && npm run build:widget && npm run build:browser-types",
+    "build": "npm run sync:voice && npm run build:node && npm run build:hotwords && npm run build:browser && npm run build:widget && npm run build:browser-types",
     "typecheck": "npm run sync:voice && tsc --noEmit && tsc --noEmit -p tsconfig.browser.json",
     "test": "npm run sync:voice && node --test tests/*.test.ts",
     "prepack": "npm run build",

@@ -7,6 +7,18 @@
 import { voicingVerdict } from '../barge-voicing.ts';
 import { EVENTS } from '../events.ts';
 import type { CoreEffect, CoreEvent } from '../session-core.ts';
+import {
+  AsrCommitTracker,
+  type AsrCommitCandidate,
+  type AsrCommitRecord,
+} from './asr-commit-history.ts';
+
+export {
+  detectCommitDivergence,
+  type AsrCommitCandidate,
+  type AsrCommitRecord,
+  type AsrPartialSample,
+} from './asr-commit-history.ts';
 
 /** 识别回调要碰对话层的那几步。时刻只从连接注入的 `now` 取。 */
 export interface AsrFrontPorts {
@@ -21,6 +33,8 @@ export interface AsrFrontPorts {
   emitAsr(text: string, final: boolean): void;
   archive(name: string, fields?: Record<string, unknown>): void;
   decodeSettled(commitSeq: number): void;
+  /** 可选：读取底层 STT 按 `commitSeq` 冻结的权威记录（覆盖 `hangup` 与异步补发 commit）。 */
+  commitRecord?(commitSeq: number): AsrCommitRecord | null;
 }
 
 /**
@@ -49,6 +63,12 @@ export class AsrFront {
   private lastSentenceAtMs = Number.NEGATIVE_INFINITY;
   /** 时钟接错只报一次，免得每句话刷一行 */
   private clockMismatchLogged = false;
+  /** 按 ASR 的 `commitSeq` 记账（与 `QwenRealtimeAsr` 各自独立，只按精确号配对）。 */
+  private readonly commitHistory = new AsrCommitTracker();
+  /** 本句内产生的同号分歧候选；`onUtterance` 一次取走并清空。 */
+  private readonly pendingCandidates: AsrCommitCandidate[] = [];
+  /** 已经入过候选的号：同一号只留一条，重解码/重复定稿不重复入队。 */
+  private readonly pendingSeqs = new Set<number>();
 
   constructor(ports: AsrFrontPorts) {
     this.ports = ports;
@@ -73,14 +93,47 @@ export class AsrFront {
     return this.laneSealSeq;
   }
 
+  /** 在 `commit` 真正发出的瞬间冻结该 `commitSeq` 之前的稳定 partial。 */
+  noteCommit(commitSeq: number): void {
+    this.commitHistory.markCommitted(commitSeq);
+  }
+
+  /** 查询指定 `commitSeq` 下的 partial 历史与定稿分歧记录。 */
+  commitRecord(commitSeq: number): AsrCommitRecord | null {
+    const local = this.commitHistory.get(commitSeq);
+    const provider = this.ports.commitRecord?.(commitSeq) ?? null;
+    if (provider !== null && (local === null || (local.preCommitPartial === null && provider.preCommitPartial !== null))) {
+      return provider;
+    }
+    return local;
+  }
+
+  /** 取走并清空当前待定稿整句内产生的所有同 `commitSeq` 分歧候选。 */
+  takePendingCandidates(): readonly AsrCommitCandidate[] {
+    if (this.pendingCandidates.length === 0) return [];
+    const taken = this.pendingCandidates.splice(0);
+    this.pendingSeqs.clear();
+    return taken;
+  }
+
+  /** 清空当前待定稿整句的分歧候选（如连接重置/关闭）。 */
+  clearPendingCandidates(): void {
+    this.pendingCandidates.length = 0;
+    this.pendingSeqs.clear();
+  }
+
   onPartial(text: string, commitSeq?: number): void {
     console.log(`  … ${text}`);
-    this.ports.archive(EVENTS.asrPartial, { text });
+    this.ports.archive(EVENTS.asrPartial, {
+      text,
+      ...(commitSeq === undefined ? {} : { commit_seq: commitSeq }),
+    });
     // 插话的**声学**闸：服务端会把同一截缓冲再解一遍，在尾静音上吐 `Thank you`，
     // 它一旦 ≥2 个字就把正在播的回答整条掐掉（真机两次各丢一整条答案）。
     // 判据不是语种、不是音量、也不是「距上次有声多久」，而是
     // **这一段定稿之后还有没有新的声音** —— 见 `barge-voicing.ts`。
-    if (this.ports.isSpeaking() && this.gatedByVoicing()) {
+    const gated = this.gatedByVoicing();
+    if (this.ports.isSpeaking() && gated) {
       console.log(`  … ${text}（这段已出过定稿、之后没有新声音 → 重复解码，不算插话）`);
       return;
     }
@@ -98,6 +151,12 @@ export class AsrFront {
     if (effects.some((effect) => effect.type === 'drop' && effect.why === 'pre-turn')) {
       console.log(`  … ${text}（开轮前录的那段还在解 → 不算插话）`);
       return;
+    }
+    // 只按精确的号记账。该号已被 `noteCommit` 冻结时，tracker 会自动把这一版
+    // 标成 `postCommit`，绝不覆写 commit 前的稳定文本。被声学闸判成重复解码的
+    // 那一版也不进账：它不是新的语音。
+    if (commitSeq !== undefined && !gated) {
+      this.commitHistory.recordPartial(commitSeq, text, this.ports.now(), false);
     }
     if (text.trim() !== '') {
       this.ports.emitAsr(text, false);
@@ -164,6 +223,31 @@ export class AsrFront {
       console.log(`  句 ${index}  ↳ 开轮前录的那段定稿 → 不当插话，也不开轮`);
       this.ports.archive(EVENTS.asrSentence, { text, index, ...stamp, dropped: 'pre-turn' });
       return;
+    }
+    // 只在**同一个号**内配对：这一号有没有预提交 partial、定稿是不是说岔了，
+    // 全由 tracker 回答。跨号绝不产生候选。
+    if (commitSeq !== undefined && text.trim() !== '') {
+      const local = this.commitHistory.recordFinal(commitSeq, text);
+      const provider = this.ports.commitRecord?.(commitSeq) ?? null;
+      const record = provider !== null && provider.preCommitPartial !== null && provider.finalSentence !== null
+        ? provider
+        : local;
+      if (
+        record.diverged
+        && record.preCommitPartial !== null
+        && record.stableAtMs !== null
+        && record.finalSentence !== null
+        && !this.pendingSeqs.has(commitSeq)
+      ) {
+        this.pendingSeqs.add(commitSeq);
+        this.pendingCandidates.push({
+          commitSeq,
+          preCommitPartial: record.preCommitPartial,
+          stableAtMs: record.stableAtMs,
+          finalSentence: record.finalSentence,
+          editRatio: record.editRatio,
+        });
+      }
     }
     if (text.trim() !== '') {
       this.ports.emitAsr(text, true);

@@ -31,6 +31,7 @@ import {
   InProcessDshAgent,
   type HostJobController,
   type HostSessionController,
+  type HostSubagentController,
 } from './in-process-agent.ts'
 import { fetchAvailableModels } from './model-catalog.ts'
 import {
@@ -175,6 +176,22 @@ export function readJobController(ctx: Context): HostJobController | null {
   const controller = value as Partial<HostJobController>
   if (typeof controller.kill !== 'function') return null
   return value as HostJobController
+}
+
+/**
+ * 宿主子代理控制器（`ctx.subagents`）：用户取消时真正中断运行中的子代理会话。
+ *
+ * 只认 `interrupt` / `interruptByParent` 两种入口 —— 精简宿主可能完全没有这个服务，
+ * 或只挂了别的形状；缺了只影响取消得干不干净，不影响对话。
+ */
+export function readSubagentController(ctx: Context): HostSubagentController | null {
+  const value = readHostService(ctx, 'subagents')
+  if (typeof value !== 'object' || value === null) return null
+  const controller = value as Partial<HostSubagentController>
+  if (typeof controller.interrupt !== 'function' && typeof controller.interruptByParent !== 'function') {
+    return null
+  }
+  return value as HostSubagentController
 }
 
 function resolveConnectionFence(ctx: Context): ConnectionFence | null {

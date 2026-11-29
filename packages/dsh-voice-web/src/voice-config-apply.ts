@@ -82,7 +82,12 @@ export function buildVoiceConfigSnapshot(input: {
   const liveKey = (env['LIVE_API_KEY'] ?? env['OMNI_API_KEY'] ?? env['OPENAI_API_KEY'] ?? '').trim();
   const liveBaseUrl = (env['LIVE_BASE_URL'] ?? env['LIVE_URL'] ?? env['OMNI_URL'] ?? '').trim();
   const liveModel = (env['LIVE_MODEL'] ?? env['OMNI_SHADOW_MODEL'] ?? '').trim();
-  const liveAsrModel = (env['LIVE_ASR_MODEL'] ?? '').trim();
+  const liveAsrModel = (
+    env['OMNI_REALTIME_ASR_MODEL']
+    ?? env['LIVE_ASR_MODEL']
+    ?? env['OMNI_ASR_MODEL']
+    ?? ''
+  ).trim();
 
   const sttBaseUrl = (env['OPENAI_ASR_BASE_URL'] ?? env['OPENAI_ASR_URL'] ?? env['OPENAI_BASE_URL'] ?? '').trim();
   const sttKey = (env['OPENAI_ASR_API_KEY'] ?? env['OPENAI_API_KEY'] ?? '').trim();
@@ -167,7 +172,7 @@ export function buildEnvUpdatesFromConfigRequest(
       updates['LIVE_MODEL'] = req.live.model === '' ? null : req.live.model;
     }
     if (req.live.asrModel !== undefined) {
-      updates['LIVE_ASR_MODEL'] = req.live.asrModel === '' ? null : req.live.asrModel;
+      updates['OMNI_REALTIME_ASR_MODEL'] = req.live.asrModel === '' ? null : req.live.asrModel;
     }
   }
 
@@ -246,7 +251,9 @@ export function applyVoiceProfile(
       'LIVE_URL',
       'LIVE_API_KEY',
       'LIVE_MODEL',
+      'OMNI_REALTIME_ASR_MODEL',
       'LIVE_ASR_MODEL',
+      'OMNI_ASR_MODEL',
       'LIVE_DIALECT',
       'OMNI_URL',
       'OMNI_API_KEY',
@@ -292,7 +299,12 @@ export function applyVoiceProfile(
       : resolveRealtimeDialect(baseEnv['LIVE_DIALECT'] ?? 'openai-ga', wsUrl || undefined);
     const liveModel = (baseEnv['LIVE_MODEL'] ?? baseEnv['OMNI_SHADOW_MODEL'] ?? '').trim()
       || (isDash ? realtimeLiveDefaults('dashscope').model : DEFAULT_LIVE_MODEL);
-    const liveAsrModel = (baseEnv['LIVE_ASR_MODEL'] ?? '').trim()
+    const liveAsrModel = (
+      baseEnv['OMNI_REALTIME_ASR_MODEL']
+      ?? baseEnv['LIVE_ASR_MODEL']
+      ?? baseEnv['OMNI_ASR_MODEL']
+      ?? ''
+    ).trim()
       || (isDash ? realtimeLiveDefaults('dashscope').asrModel : DEFAULT_LIVE_ASR_MODEL);
 
     env['VOICE_PIPELINE'] = 'live';
@@ -305,7 +317,7 @@ export function applyVoiceProfile(
     }
     env['LIVE_API_KEY'] = apiKey;
     env['LIVE_MODEL'] = liveModel;
-    env['LIVE_ASR_MODEL'] = liveAsrModel;
+    env['OMNI_REALTIME_ASR_MODEL'] = liveAsrModel;
 
     const usePureLiveAudio = shouldUsePureLiveAudio({
       dshBacked,

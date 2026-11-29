@@ -299,3 +299,21 @@ export function buildLiveReportPrompt(input: {
   }
   return lines.join('\n');
 }
+
+/**
+ * 同 `commitSeq` 下 commit 前稳定 partial 与定稿显著分歧、且 Omni 原本要直答时的简短确认提示。
+ *
+ * 这一轮**不静默采信任何一版**：把两个候选原样摆给 Omni，让它用同一副嗓子问哥
+ * 到底是哪一版。所以提示里既不能替哥下结论，也不能让它再调工具绕回后台。
+ * 提示本身是 `role: 'user'` 的一段话，必须明说「不要把这段提示再念一遍」。
+ */
+export function buildAsrConfirmPrompt(finalText: string, preCommitPartial: string): string {
+  const final = finalText.trim();
+  const partial = preCommitPartial.trim();
+  return [
+    `哥这句话我听出两个版本，用一句口语跟哥确认一下到底是哪一版，以${PERSONA_NAME}的身份问。`,
+    `定稿：${final}`,
+    `预提交候选：${partial}`,
+    '只问是哪一版，不要自己下结论，不要调用任何工具，也不要把这段提示再念一遍。',
+  ].join('\n');
+}

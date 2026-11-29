@@ -25,6 +25,7 @@ import { createAbortGate } from '../engines/stream-utils.ts';
 import type { TurnTicket } from '../kernel.ts';
 import {
   LIVE_BACKEND_TASK_DIRECTIVE,
+  buildAsrConfirmPrompt,
   buildLiveAckPrompt,
   buildLiveReportPrompt,
   type LiveAckKind,
@@ -47,12 +48,14 @@ import {
   listUnspokenReports,
   projectDshRecentDialog,
   projectLastAnsweredLane,
+  projectVerifiedAsrTerms,
   reduceLiveSession,
   type LiveSessionEffect,
   type LiveSessionEvent,
   type LiveSessionState,
 } from './live-session-store.ts';
 import { extractQuestionSubject, hasEntityQuery } from './entity-divergence.ts';
+import type { AsrCommitCandidate } from '../voice/asr-commit-history.ts';
 import {
   isActionRequest,
   isCancelRequest,
@@ -71,6 +74,10 @@ const BUSY_TOOL_OUTPUT = JSON.stringify({
   status: 'rejected_busy',
   reason: 'background_queue_full',
 });
+/** 冻结精转上下文的码点上限。热词 600 + 已核实实体 240 之外不再加长。 */
+const ASR_CONTEXT_MAX_CHARS = 900;
+/** 同一轮最多列几条预提交候选：候选按 `commitSeq` 绑定，通常只有一条。 */
+const MAX_ASR_CANDIDATE_LINES = 4;
 
 function rememberBoundedTaskId(ids: Set<string>, taskId: string): void {
   if (ids.has(taskId)) return;
@@ -98,6 +105,8 @@ export interface LiveOrchestratorOptions {
   readonly refineAsr?: AsrRefiner | null;
   /** 精转结果替换了流式初转时回调（用于更新浮层字幕）。 */
   readonly onAsrRefined?: (refinedText: string, previousText: string) => void;
+  /** 已确认的静态/记忆热词文本，用于在派发时刻冻结精转 `asrContext`。 */
+  readonly refineHotwords?: string;
 }
 
 interface SpokenItem {
@@ -159,6 +168,7 @@ export type LiveTurnDecision =
   | 'photo_delegate'
   | 'cancel_bg'
   | 'clock_override'
+  | 'confirm_asr'
   | 'fallback_dsh'
   | 'live_with_bg_guard'
   | 'live_direct';
@@ -182,6 +192,8 @@ export interface LiveTurnFacts {
    * 为真时专名守卫放行，让 Omni 直接读上下文回答，不再重复派 dsh。
    */
   readonly entityAlreadyVerified?: boolean;
+  /** 本轮存在同 `commitSeq` 的显著 pre-commit partial / final 分歧。 */
+  readonly hasAsrDivergence?: boolean;
 }
 
 export function decideLiveTurn(facts: LiveTurnFacts): LiveTurnDecision {
@@ -196,7 +208,10 @@ export function decideLiveTurn(facts: LiveTurnFacts): LiveTurnDecision {
     || needsBackendVerification(facts.text)
     || entityGuard;
   if (facts.willServe || facts.canTryText) {
-    return guard ? 'live_with_bg_guard' : 'live_direct';
+    if (guard) return 'live_with_bg_guard';
+    // 只有「原本就直答」的轮次才被 ASR 分歧改道：要动手、要查实时事实的轮次
+    // 已经在守卫轮里，不能因为一次听岔把主查询换成 partial。
+    return facts.hasAsrDivergence === true ? 'confirm_asr' : 'live_direct';
   }
   return 'fallback_dsh';
 }
@@ -242,6 +257,29 @@ function appendStreamingReference(note: string | undefined, streamingText: strin
 }
 
 /**
+ * 把同 `commitSeq` 的预提交候选附到 dsh 注记末尾。
+ *
+ * 只描述**事实**（这一版流式候选 + 这一版定稿），不指挥 dsh 采信哪一版：
+ * 主查询始终是定稿，候选仅作对照。没有候选时原样返回，注记不出现空段。
+ * 旧的事后听岔复核字面量已废弃，这里绝不使用。
+ */
+function appendPreCommitCandidates(
+  note: string | undefined,
+  candidates: readonly AsrCommitCandidate[] | undefined,
+): string | undefined {
+  if (candidates === undefined || candidates.length === 0) return note;
+  const lines = ['【流式预提交候选】'];
+  for (const candidate of candidates.slice(0, MAX_ASR_CANDIDATE_LINES)) {
+    lines.push(
+      `- commit#${candidate.commitSeq}：预提交「${candidate.preCommitPartial}」 / 定稿「${candidate.finalSentence}」`,
+    );
+  }
+  const block = lines.join('\n');
+  if (note === undefined || note.trim() === '') return block;
+  return `${note}\n${block}`;
+}
+
+/**
  * `VOICE_PIPELINE=live` 的唯一前台。
  *
  * 热路径是 {@link LiveOrchestrator.toEngine}。`reply()` 留给保活和无音频调用方，
@@ -255,6 +293,8 @@ export class LiveOrchestrator implements AgentProvider {
   private readonly backendDirective: string;
   private readonly refineAsr: AsrRefiner | null;
   private readonly onAsrRefined: ((refinedText: string, previousText: string) => void) | undefined;
+  /** 已确认热词。派发时刻与已核实实体一起冻结成 `asrContext`。 */
+  private readonly refineHotwords: string;
   private readonly bus: BackgroundTaskBus;
   private state: LiveSessionState = initialLiveSessionState();
   /**
@@ -302,6 +342,7 @@ export class LiveOrchestrator implements AgentProvider {
     this.backendDirective = options.backendDirective ?? LIVE_BACKEND_TASK_DIRECTIVE;
     this.refineAsr = options.refineAsr ?? null;
     this.onAsrRefined = options.onAsrRefined;
+    this.refineHotwords = (options.refineHotwords ?? '').trim();
     this.bus = new BackgroundTaskBus({
       now: this.now,
       log: this.log,
@@ -310,10 +351,23 @@ export class LiveOrchestrator implements AgentProvider {
           let query = req.query;
           let note = req.note;
           // 精转跑在总线工人里：不占前台 Omni 的应声，dsh 拿到的却是整句高精度转写。
+          // 上下文只读派发时刻冻结的那一份，绝不在工人里重读最近前台对话。
           if (!req.silent) {
-            const refined = await this.refineForBackend(req.query, req.utterancePcm, req.note, req.signal);
+            const refined = await this.refineForBackend(
+              req.query,
+              req.utterancePcm,
+              req.note,
+              req.asrContext,
+              req.signal,
+            );
+            if (req.signal.aborted || this.disposed) {
+              return { text: '', speech: '' };
+            }
             query = refined.query;
             note = refined.note;
+          }
+          if (req.signal.aborted || this.disposed) {
+            return { text: '', speech: '' };
           }
           const reply = await this.inner.reply(query, req.image, note);
           return {
@@ -984,8 +1038,15 @@ export class LiveOrchestrator implements AgentProvider {
 
   private cancelReportable(): boolean {
     const cancelled = this.bus.cancelAll('user_cancel');
-    if (cancelled) this.apply({ type: 'task.cancelled_all' });
-    return cancelled;
+    if (cancelled) {
+      this.apply({ type: 'task.cancelled_all' });
+      return true;
+    }
+    if (this.inner.hasActiveBackgroundWork?.() === true) {
+      this.inner.cancelTurn?.();
+      return true;
+    }
+    return false;
   }
 
   /** 用户先开口。真车道的未播结论已在单槽里；旧假车道才把每条补进下一轮一次。 */
@@ -1019,11 +1080,52 @@ export class LiveOrchestrator implements AgentProvider {
   private dispatchTracked(
     req: BackgroundTaskRequest,
     delegateHint?: string,
+    asrCandidates?: readonly AsrCommitCandidate[],
   ): ReturnType<BackgroundTaskBus['dispatch']> {
+    const silent = req.silent === true || req.source === 'memory_silent';
+    // 非静默任务在派发这一刻冻结上下文；排队期间新增的对话不改写它。
+    const asrContext = silent ? undefined : this.freezeAsrContext(req.query);
+    const note = appendPreCommitCandidates(req.note, asrCandidates);
     return this.bus.dispatch({
       ...req,
-      note: this.composeBackendNote(this.backendDirective, req.note, req.query, delegateHint),
+      note: this.composeBackendNote(this.backendDirective, note, req.query, delegateHint),
+      ...(asrContext === undefined ? {} : { asrContext }),
     });
+  }
+
+  /**
+   * 派发时刻冻结的精转上下文：已确认热词 + 当前任务相关的已核实实体。
+   *
+   * 只按空白/换行去重后拼接，**绝不调用 `recentDialogNote()`** —— 那条路会带进
+   * 未纠错的 `rawAsr`，后台工人晚一个微任务再读还会漂移，正是要斩断的错字正反馈。
+   */
+  private freezeAsrContext(query: string): string {
+    const terms: string[] = [];
+    const seen = new Set<string>();
+    const projected = projectVerifiedAsrTerms(this.state, query);
+    for (const chunk of [this.refineHotwords, projected]) {
+      for (const raw of chunk.split(/\s+/u)) {
+        const term = raw.trim();
+        if (term === '' || seen.has(term)) continue;
+        seen.add(term);
+        terms.push(term);
+      }
+    }
+    if (terms.length === 0) return '';
+    let used = 0;
+    const kept: string[] = [];
+    for (const term of terms) {
+      const chars = [...term];
+      const need = chars.length + (kept.length === 0 ? 0 : 1);
+      if (used + need > ASR_CONTEXT_MAX_CHARS) {
+        const room = ASR_CONTEXT_MAX_CHARS - used - (kept.length === 0 ? 0 : 1);
+        if (kept.length === 0 && room > 0) kept.push(chars.slice(0, room).join(''));
+        break;
+      }
+      kept.push(term);
+      used += need;
+    }
+    return kept.join(' ');
   }
 
   private composeBackendNote(
@@ -1055,6 +1157,7 @@ export class LiveOrchestrator implements AgentProvider {
     query: string,
     pcm: Buffer | undefined,
     note: string | undefined,
+    frozenAsrContext?: string,
     signal?: AbortSignal,
   ): Promise<{ readonly query: string; readonly note: string | undefined; readonly refined: boolean }> {
     const refiner = this.refineAsr;
@@ -1064,7 +1167,9 @@ export class LiveOrchestrator implements AgentProvider {
     const text = await refiner({
       pcm,
       streamingText: query,
-      context: this.recentDialogNote(),
+      ...(frozenAsrContext === undefined || frozenAsrContext === ''
+        ? {}
+        : { context: frozenAsrContext }),
       ...(signal === undefined ? {} : { signal }),
     });
     if (text === null) {
@@ -1242,7 +1347,16 @@ export class LiveOrchestrator implements AgentProvider {
     meta: MetaEvent,
   ): AsyncGenerator<EngineEvent> {
     if (signal.aborted || this.disposed) return;
-    const refined = await this.refineForBackend(turn.text, turn.utterancePcm, turn.note, signal);
+    // 进入兜底时就把上下文冻住：同步 dsh 期间用户可能又开口，后台不该跟着漂。
+    const asrContext = this.freezeAsrContext(turn.text);
+    const noteWithCandidates = appendPreCommitCandidates(turn.note, turn.asrCandidates);
+    const refined = await this.refineForBackend(
+      turn.text,
+      turn.utterancePcm,
+      noteWithCandidates,
+      asrContext,
+      signal,
+    );
     if (signal.aborted || this.disposed) return;
     const reply = await this.askForeground(
       refined.query,
@@ -1365,7 +1479,7 @@ export class LiveOrchestrator implements AgentProvider {
           query,
           note: turn.note,
           ...(turn.utterancePcm === undefined ? {} : { utterancePcm: turn.utterancePcm }),
-        }, composeDelegateHint(ev.rewrittenQuery ?? '', turn.text));
+        }, composeDelegateHint(ev.rewrittenQuery ?? '', turn.text), turn.asrCandidates);
         if (this.isRejectedHandle(handle)) {
           this.writeLog('  直播    tool_call 委派被队列拒绝，不写账本，回 busy 工具回执');
           this.rejectToolCallOutput(toolCallId);
@@ -1483,7 +1597,7 @@ export class LiveOrchestrator implements AgentProvider {
       query: turn.text,
       note: turn.note,
       ...(turn.utterancePcm === undefined ? {} : { utterancePcm: turn.utterancePcm }),
-    }, delegateHint);
+    }, delegateHint, turn.asrCandidates);
     if (this.isRejectedHandle(handle)) {
       this.writeLog('  直播    早规则委派被队列拒绝，不写账本');
       return null;
@@ -1510,18 +1624,27 @@ export class LiveOrchestrator implements AgentProvider {
     const lane = this.audioLane;
     const subject = extractQuestionSubject(turn.text);
     const entityAlreadyVerified = subject !== null && hasVerifiedContextFor(this.state, subject);
+    // 同 `commitSeq` 的显著分歧只看第一条：候选列表本来按句绑定，跨号不配对。
+    const divergence = turn.asrCandidates?.[0];
     const decision = decideLiveTurn({
       text: turn.text,
       hasImage: turn.hasImage && turn.image !== undefined,
-      cancelActive: isCancelRequest(turn.text) && this.bus.hasActiveReportable(),
+      cancelActive: isCancelRequest(turn.text)
+        && (this.bus.hasActiveReportable() || this.inner.hasActiveBackgroundWork?.() === true),
       photoHandOff: this.photoCanHandOff(),
       laneCanAnswer: this.laneCanAnswer(),
       willServe: lane?.willServe() === true,
       canTryText: typeof lane?.answerFromText === 'function',
+      hasAsrDivergence: divergence !== undefined,
       ...(entityAlreadyVerified ? { entityAlreadyVerified: true } : {}),
     });
 
-    if (decision !== 'cancel_bg' && decision !== 'photo_delegate' && looksMemorable(turn.text)) {
+    if (
+      decision !== 'cancel_bg'
+      && decision !== 'photo_delegate'
+      && decision !== 'confirm_asr'
+      && looksMemorable(turn.text)
+    ) {
       this.dispatchTracked({ source: 'memory_silent', silent: true, query: turn.text });
     }
 
@@ -1541,7 +1664,7 @@ export class LiveOrchestrator implements AgentProvider {
           image: toAgentImage(turn),
           note: turn.note,
           ...(turn.utterancePcm === undefined ? {} : { utterancePcm: turn.utterancePcm }),
-        });
+        }, undefined, turn.asrCandidates);
         if (this.isRejectedHandle(handle)) {
           this.writeLog('  直播    识图委派被队列拒绝，不写账本也不应声');
           yield { type: 'done', fullText: '' };
@@ -1585,6 +1708,35 @@ export class LiveOrchestrator implements AgentProvider {
         }
         yield* this.fallbackDsh(turn, signal, { type: 'meta', path: 'dsh' });
         return;
+      case 'confirm_asr': {
+        // 没有候选就按直答走：路由只是在有分歧时才可能给出这个分支。
+        if (divergence === undefined) {
+          yield* this.playOmni(turn, signal, false);
+          return;
+        }
+        if (!this.photoCanHandOff()) {
+          this.writeLog('  直播    听岔分歧但车道不可用，降级同步交给 dsh 并带双候选');
+          yield* this.fallbackDsh(turn, signal, { type: 'meta', path: 'dsh' });
+          return;
+        }
+        // 推测直答一个字都不能放：先丢掉在途音频，再让 Omni 用自己的嗓子问哥。
+        this.audioLane?.discard?.();
+        this.writeLog('  直播    同 commitSeq 分歧，丢弃推测直答并让 Omni 向哥确认');
+        yield { type: 'meta', path: 'omni' };
+        const prompt = buildAsrConfirmPrompt(divergence.finalSentence, divergence.preCommitPartial);
+        const confirm = yield* this.speakViaOmni(prompt, signal, 'ack', turn.text);
+        if (signal.aborted || this.disposed) return;
+        // 账本记定稿：绝不静默把 `turn.text` 换成未经验证的 partial。
+        const said = confirm.spokenText.trim();
+        if (said === '' && confirm.spokenBytes === 0) {
+          this.writeLog('  直播    Omni 确认未出声，降级同步交给 dsh 并带双候选');
+          yield* this.fallbackDsh(turn, signal, { type: 'meta', path: 'dsh' });
+          return;
+        }
+        this.remember(turn, said, 'live');
+        yield { type: 'done', fullText: said, speech: said };
+        return;
+      }
       case 'live_with_bg_guard':
       case 'live_direct':
         yield* this.playOmni(turn, signal, decision === 'live_with_bg_guard');

@@ -15,7 +15,7 @@
 | 参数 | 默认 | 时钟 | 持有者 | 被谁遮住 | 上限 |
 |:---|:---:|:---|:---|:---|:---|
 | `KEEPALIVE_MINUTES` | 180 | wall | `src/main.ts:439` | 无关首声（不在停嘴→出声路径上） | — |
-| `FAST_LANE_TIMEOUT_MS` | 1200 | wall | `src/runtime/pipeline-assembly.ts:386` | 模型段（它就是那一轮的上限） | FAST_LANE > 0 时固定；超时转 dsh |
+| `FAST_LANE_TIMEOUT_MS` | 1200 | wall | `src/runtime/pipeline-assembly.ts:392` | 模型段（它就是那一轮的上限） | FAST_LANE > 0 时固定；超时转 dsh |
 | `VOICE_COMMIT_MS` | 20（仅 手动端点） | wall（按上行包步进：眼镜 75 ms / 浏览器 20 ms） | `src/voice-config.ts:459` | 无 —— 它就是封段的那一刻，实际门槛被上行包长盖住 | 眼镜 mSBC + 手动端点下实际门槛 = 一整个上行包（75 ms）；浏览器 20 ms PCM 帧可按帧触发；服务端 VAD / 非手动端点 STT 归 0 |
 | `VOICE_STT_COMMIT_MS` | 150（glasses）/ 320（browser） | wall（按上行包步进：眼镜 75 ms / 浏览器 20 ms） | `src/voice-config.ts:460` | 无（150 ms 仍早于判停的 200–300 ms 静音门槛，解码与判停那一拍重叠） | — |
 | `VOICE_OPEN_QUIET_MS` | 300 | wall | `src/voice-config.ts:461` | ASR 已出句、等静音够了才开轮（**这段是纯等待**） | — |
@@ -36,10 +36,10 @@
 |:---|:---:|:---|:---|:---|:---|
 | `COSYVOICE_PREWARM` | 1 | —（开关） | `src/cosyvoice.ts:1562` | 直接省首声（Cascade 路径：定稿→开轮间提前建 TTS task，把建连/开流藏进判停等待；关掉首块多付冷开开销；Pure Live 不走 CosyVoice） | — |
 | `FAST_LANE_SPECULATE` | 1 | —（开关） | `src/main.ts:459` | 直接省首声（Cascade 路径：快模型与 dsh 并行投机，把委派轮的快车道判定藏进 dsh 首字里；关掉退回串行，委派轮白等一次判定；Pure Live 不走） | — |
-| `PET_PROACTIVE` | 0 | —（开关） | `src/main.ts:877` | 无关首声（控制宠物主动开口，不在用户停嘴→出声路径上） | — |
-| `FAST_LANE_DELEGATE` | 0 | —（开关） | `src/runtime/pipeline-assembly.ts:376` | 直接改路径（Cascade 路径：0=纯聊天模型直答不委派；1=短句直答、复杂任务委派 dsh，开启后委派轮走慢车道；Pure Live 不走） | — |
-| `FAST_LANE_PREFETCH` | 1 | —（开关） | `src/runtime/pipeline-assembly.ts:390` | 直接省首声（Cascade 路径：ASR 定稿即提前起跑快模型，与判停静候窗重叠；关掉退回开轮才发请求，直接增加首声延迟；Pure Live 不走） | — |
-| `FAST_LANE_PARTIAL_SPECULATE` | 1 | —（开关） | `src/runtime/pipeline-assembly.ts:391` | 直接省首声（Cascade 路径：在 ASR 定稿前 100 ms 用中间结果提前发快模型，给提前合成音频腾窗口；关掉丢失这段重叠窗口；Pure Live 不走） | — |
+| `PET_PROACTIVE` | 0 | —（开关） | `src/main.ts:879` | 无关首声（控制宠物主动开口，不在用户停嘴→出声路径上） | — |
+| `FAST_LANE_DELEGATE` | 0 | —（开关） | `src/runtime/pipeline-assembly.ts:382` | 直接改路径（Cascade 路径：0=纯聊天模型直答不委派；1=短句直答、复杂任务委派 dsh，开启后委派轮走慢车道；Pure Live 不走） | — |
+| `FAST_LANE_PREFETCH` | 1 | —（开关） | `src/runtime/pipeline-assembly.ts:396` | 直接省首声（Cascade 路径：ASR 定稿即提前起跑快模型，与判停静候窗重叠；关掉退回开轮才发请求，直接增加首声延迟；Pure Live 不走） | — |
+| `FAST_LANE_PARTIAL_SPECULATE` | 1 | —（开关） | `src/runtime/pipeline-assembly.ts:397` | 直接省首声（Cascade 路径：在 ASR 定稿前 100 ms 用中间结果提前发快模型，给提前合成音频腾窗口；关掉丢失这段重叠窗口；Pure Live 不走） | — |
 
 ## 三、二级热路径内部常量（写死代码，受不变量约束）
 
@@ -75,14 +75,14 @@
 |:---|:---:|:---|:---|:---|:---|
 | `ANNOUNCE_QUIET_MS` | 800 | wall | `src/app/announce-scheduler.ts:26` | 无关首声（不在停嘴→出声路径上） | — |
 | `PRESENCE_GRACE_MS` | 500 | wall | `src/app/announce-scheduler.ts:32` | 无关首声（不在停嘴→出声路径上） | — |
-| `TAIL_TTL_MS` | 120000 | wall | `src/app/dialog.ts:50` | 无关首声（不在停嘴→出声路径上） | — |
+| `TAIL_TTL_MS` | 120000 | wall | `src/app/dialog.ts:51` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_SEMANTIC_BUDGET_MS` | 300 | wall | `src/assembler/semantic-gate.ts:70` | 模块兜底默认（生产由 `SEMANTIC_END_TAG_BUDGET_MS` 覆写；仅直接调 `UtteranceAssembler` 未传 `semanticBudgetMs` 时生效） | — |
 | `CLOCK_MISMATCH_MS` | 1e9 | —（判据） | `src/barge-voicing.ts:52` | 无（纯判据：只用来发现两把时钟接错，不放慢任何东西） | — |
 | `DEFAULT_CONNECT_TIMEOUT_MS` | 10000 | wall | `src/cosyvoice.ts:73` | 无关首声（纯防卡死看门狗：ASR / CosyVoice WebSocket 握手与 session.updated 上限，正常建连即拆掉） | — |
 | `DEFAULT_CHUNK_TIMEOUT_MS` | 15000 | wall | `src/cosyvoice.ts:76` | 无关首声（纯防卡死看门狗：CosyVoice 合成期每块音频与文本批刷新，只在服务端静默永锁时触发释放） | — |
 | `DEFAULT_FIRST_TEXT_TIMEOUT_MS` | 60000 | wall | `src/cosyvoice.ts:79` | 无关首声（流式 TTS 等待上游 LLM 首批正文的防挂死上限；默认 60 s 覆盖长思考/工具调用，健康空闲连接超时不误杀） | — |
 | `STALL_PROBE_MS` | 600 | wall | `src/cosyvoice.ts:278` | 无（纯诊断看门狗：正常轮首块 ~350 ms 就拆掉，不产生任何等待） | — |
-| `TRUNCATED_EPSILON_MS` | 300 | —（判据） | `src/engine-contract.ts:161` | 无（纯判据：轮末判「用户少听了没有」，不产生任何等待） | — |
+| `TRUNCATED_EPSILON_MS` | 300 | —（判据） | `src/engine-contract.ts:164` | 无（纯判据：轮末判「用户少听了没有」，不产生任何等待） | — |
 | `DEFAULT_MAX_TURN_MS` | 45000 | wall | `src/fsm-trace.ts:71` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_MAX_STOP_TO_FIRST_MS` | 15000 | wall | `src/fsm-trace.ts:72` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_BARGE_STOP_WITHIN_MS` | 500 | wall | `src/fsm-trace.ts:73` | 无关首声（不在停嘴→出声路径上） | — |
@@ -97,7 +97,7 @@
 | `ABANDON_TIMEOUT_MS` | 3000 | wall | `src/omni-tts.ts:142` | 无关首声（只在「上一条合成已作废」时出现；正常轮等到 done 就走，不进这个循环） | — |
 | `DEFAULT_CAPTURE_TIMEOUT_MS` | 20000 | wall | `src/photo-inbox.ts:38` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_CONFIRM_TIMEOUT_MS` | 40000 | wall | `src/photo-inbox.ts:45` | 无关首声（不在停嘴→出声路径上） | — |
-| `DEFAULT_DECODE_TIMEOUT_MS` | 8000 | wall | `src/qwen-realtime-asr.ts:48` | 无关首声（纯防卡死看门狗：正常 ASR 定稿 ~200 ms 即拆掉，只在服务端丢回包时触发解锁） | — |
+| `DEFAULT_DECODE_TIMEOUT_MS` | 8000 | wall | `src/qwen-realtime-asr.ts:49` | 无关首声（纯防卡死看门狗：正常 ASR 定稿 ~200 ms 即拆掉，只在服务端丢回包时触发解锁） | — |
 | `REFINE_TIMEOUT_MS` | 3500 | wall | `src/runtime/asr-refine.ts:21` | 无关首声（仅异步委派 dsh 前的整句精转超时；前台 Omni 应声不等待它，超时安全回退流式初转） | — |
 | `REFINE_MIN_DURATION_MS` | 200 | audio（门控） | `src/runtime/asr-refine.ts:22` | 无（纯判据：整句 PCM 不足 200 ms 跳过精转，不加任何延迟） | — |
 | `DEFAULT_TIMEOUT_MS` | 25000 | wall | `src/runtime/model-assets.ts:63` | 模块兜底默认（生产由 `SEMANTIC_END_TAG_BUDGET_MS` 覆写；仅直接调 `semanticEndpoint` 未传 `timeoutMs` 时生效） | — |
@@ -105,8 +105,8 @@
 | `CANCEL_GRACE_MS` | 2000 | wall | `src/session.ts:96` | 无关首声（不在停嘴→出声路径上） | — |
 | `FORK_TIMEOUT_MS` | 2000 | wall | `src/session.ts:105` | 无关首声（不在停嘴→出声路径上） | — |
 | `RECENT_MS` | 120000 | wall | `src/task-board.ts:44` | 无关首声（不在停嘴→出声路径上） | — |
-| `PLAYBACK_POLL_MS` | 100 | wall | `src/turn-runner.ts:68` | 设备播报期间（轮询，不加延迟） | — |
-| `PLAYED_GRACE_MS` | 3000 | wall | `src/turn-runner.ts:76` | 无关首声（不在停嘴→出声路径上） | — |
+| `PLAYBACK_POLL_MS` | 100 | wall | `src/turn-runner.ts:69` | 设备播报期间（轮询，不加延迟） | — |
+| `PLAYED_GRACE_MS` | 3000 | wall | `src/turn-runner.ts:77` | 无关首声（不在停嘴→出声路径上） | — |
 | `SPEAKING_WATCHDOG_MIN_MS` | 350 | wall | `src/utterance-assembler.ts:393` | 无关首声（`speaking_more` 断流兜底定时器最短等待；持续说话期间每帧刷新，仅彻底停帧时防卡死） | — |
 | `SPEAKING_WATCHDOG_MARGIN_MS` | 100 | wall | `src/utterance-assembler.ts:399` | 无关首声（`speaking_more` 断流兜底相对静默/延长门槛的余量，确保晚于正常静音收口） | — |
 | `HANDSHAKE_WAIT_MS` | 1000 | wall | `src/voice/handshake.ts:21` | 无关首声（不在停嘴→出声路径上） | — |

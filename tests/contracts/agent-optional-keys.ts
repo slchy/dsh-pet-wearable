@@ -21,6 +21,7 @@ export const OPTIONAL_AGENT_KEYS = {
   interruptTurn: true,
   detachTurn: true,
   dshBusy: true,
+  hasActiveBackgroundWork: true,
   taskStatus: true,
   setTaskReporter: true,
   cancelBackgroundTasks: true,

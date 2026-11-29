@@ -802,7 +802,9 @@ async function main(): Promise<void> {
       const liveDefaults = realtimeLiveDefaults(liveDialect);
       const omniModel = envString('LIVE_MODEL') ?? envString('OMNI_SHADOW_MODEL');
       const liveVoice = envString('LIVE_VOICE') ?? envString('OMNI_VOICE');
-      const liveAsrModel = envString('LIVE_ASR_MODEL') ?? envString('OMNI_ASR_MODEL');
+      const liveAsrModel = envString('OMNI_REALTIME_ASR_MODEL')
+        ?? envString('LIVE_ASR_MODEL')
+        ?? envString('OMNI_ASR_MODEL');
       const omniAnswer = envString('OMNI_ANSWER') ?? 'off';
       if (!['off', 'full'].includes(omniAnswer)) {
         console.error(`OMNI_ANSWER=${omniAnswer} 不合法（off|full）`);

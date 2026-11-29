@@ -24,6 +24,7 @@ import {
   loadPersistedSessionId,
   readJobController,
   readSessionController,
+  readSubagentController,
 } from './host-lifecycle.ts'
 import type { HostMountHandle } from './host-mount.ts'
 import { InProcessDshAgent } from './in-process-agent.ts'
@@ -253,8 +254,13 @@ export async function bootVoiceStack(
         sessionId: effectiveSessionId,
         log: report,
         announceStore,
-        // 用户说「别查了」时能真的停掉 `run_in_background` 的作业。
+        // 用户说「别查了」时能真的停掉 `run_in_background` 的作业与运行中的子代理。
+        // 同时传延迟取值：宿主服务可能在语音栈启动之后才注册（`ctx.inject` 时序），
+        // 取消瞬间再读一次才不会拿到启动时的 null。
         jobController: readJobController(ctx),
+        jobControllerOf: () => readJobController(ctx),
+        subagentController: readSubagentController(ctx),
+        subagentControllerOf: () => readSubagentController(ctx),
         // 后台 `subagent` / `job` 跑完后 dsh 自己开一轮说结果，那一轮要念出来。
         watchSpontaneous: true,
         ...(idleTimeoutMs === undefined ? {} : { idleTimeoutMs }),

@@ -33,6 +33,7 @@
  * 记账与结算不进引擎。
  */
 import { DialogFsm } from './dialog-fsm.ts';
+import type { AsrCommitCandidate } from './voice/asr-commit-history.ts';
 import type { Clock } from './app/clock.ts';
 import { EVENTS } from './events.ts';
 import type { Effect, KernelEvent } from './kernel.ts';
@@ -1160,6 +1161,7 @@ export class TurnRunner {
     image?: ImageAttachment,
     note?: string,
     utterancePcm?: Buffer,
+    asrCandidates?: readonly AsrCommitCandidate[],
   ): Promise<TurnResult | null> {
     const { fsm, agent, downlink } = this.options;
     // 整机 TCP 计数器在本轮开始/结束时各读一次，增量落 `turn.end`：
@@ -1579,6 +1581,9 @@ export class TurnRunner {
         ...(image === undefined ? {} : { image: turnImage(image) }),
         ...(note === undefined ? {} : { note }),
         ...(utterancePcm === undefined ? {} : { utterancePcm }),
+        ...(asrCandidates === undefined || asrCandidates.length === 0
+          ? {}
+          : { asrCandidates }),
         ticket,
       };
       for await (const ev of this.engine.respond(turnInput, turnAbort.signal)) {

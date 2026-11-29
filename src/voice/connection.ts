@@ -245,6 +245,10 @@ export class VoiceConnection {
       sampleRate: UPSTREAM_SAMPLE_RATE,
       silenceDb: options.gate.thresholdDbfs,
       trailingTrimMs: 200,
+      // 整句精转只按能量门的 `voiced` 首尾边界裁：房间底噪高于固定 -54 dBFS
+      // 门限时，dBFS 裁尾会一个字都裁不掉（或把尾音当静音裁掉）。
+      trimByVoiced: true,
+      leadingPrerollMs: 160,
     });
 
     const proactive = options.proactive;
@@ -494,6 +498,7 @@ export class VoiceConnection {
       decodeSettled: (commitSeq) => {
         this.core.runtime.dispatch({ type: 'decodeSettled', commitSeq });
       },
+      commitRecord: (commitSeq) => this.stt?.commitRecord?.(commitSeq) ?? null,
     });
 
     // 5. 判停器归属 + 装配器。`awaitDecode` 同样延后读 `this.stt`。
@@ -540,6 +545,8 @@ export class VoiceConnection {
           if (seq <= beforeSeq) {
             return;
           }
+          // 冻结该号：commit 之后重解码回来的 partial 只留档，不再算作预提交候选。
+          this.asr.noteCommit(seq);
         } else {
           // 老实现没有序号源：保持原兜底（记为 0，内核按「未严格推进」忽略）
           this.stt.commit?.();
@@ -571,10 +578,13 @@ export class VoiceConnection {
         const pcm = this.utteranceAudio.snapshot();
         this.utteranceAudio.clear();
         this.utteranceHasPendingSentence = false;
+        // 本句内产生的同 `commitSeq` 分歧候选：只取一次，取走即清空。
+        const asrCandidates = this.asr.takePendingCandidates();
         this.dialog.dispatch({
           type: 'utterance',
           text,
           ...(pcm.byteLength > 0 ? { utterancePcm: pcm } : {}),
+          ...(asrCandidates.length > 0 ? { asrCandidates } : {}),
         });
       },
       awaitDecode: () => this.stt?.whenDecoded?.() ?? null,
@@ -640,10 +650,20 @@ export class VoiceConnection {
         // 已经有待合并的句子（句中换气闭门又开门）就不清空，而是把这次开门的预卷接在后面，
         // 避免第二半句的首音节因为闭门期间没走 onFrame 而丢失。
         if (!this.utteranceHasPendingSentence) {
-          this.utteranceAudio.reset(asrPcm);
-        } else {
+          // 预卷帧带 `voiced`：整句缓冲用它判首尾边界（与判停器的 800 ms 预卷无关）。
+          if (asrFrames === undefined) {
+            this.utteranceAudio.reset(asrPcm);
+          } else {
+            this.utteranceAudio.resetFrames(asrFrames);
+          }
+        } else if (asrFrames === undefined) {
           for (const chunk of asrPcm) {
             this.utteranceAudio.push(chunk);
+          }
+        } else {
+          // 句中换气闭门又开门：把这次开门的预卷接在后面，保留它的真实 `voiced`。
+          for (const part of asrFrames) {
+            this.utteranceAudio.pushFrame(part.pcm, part.voiced);
           }
         }
         // 预卷的 voiced 由能量门按同一条门限标好。这里直接喂，不再重算峰值。
@@ -662,7 +682,8 @@ export class VoiceConnection {
         this.asr.noteFrame(frame.silenceMs);
         // 整句精转的原料：门开着就每一帧都留，`onSttCommit` 绝不清它。
         // 放在 `addFrame` 之前：将来若封段改成同步触发定稿，这一帧也不会漏。
-        this.utteranceAudio.push(frame.pcm);
+        // `voiced` 必须原样保存：整句快照按它裁首尾，不能事后按幅度重算。
+        this.utteranceAudio.pushFrame(frame.pcm, frame.voiced);
         // 声学前端的**唯一出口**：`voiced` / `silenceMs` / `tsMs` 都是门算好的，
         // 装配器不再按 `silenceDb` 重算一遍。
         this.assembler.addFrame(frame);
@@ -676,7 +697,17 @@ export class VoiceConnection {
         // 带上 gapMs：能量门要 holdMs（默认 2 s）才关门，所以 `t` 本身**不是**
         // 「用户停嘴」的时刻，`t - gapMs` 才是。延迟报告靠这个还原真实起点。
         this.archive?.event(EVENTS.gateClose, gapMs === undefined ? undefined : { gapMs });
-        this.stt.hangup();
+        const readCommitSeq = this.stt.commitSeq;
+        if (readCommitSeq !== undefined) {
+          const beforeSeq = readCommitSeq.call(this.stt);
+          this.stt.hangup();
+          const afterSeq = readCommitSeq.call(this.stt);
+          if (afterSeq > beforeSeq) {
+            this.asr.noteCommit(afterSeq);
+          }
+        } else {
+          this.stt.hangup();
+        }
       },
     });
   }
@@ -921,6 +952,7 @@ export class VoiceConnection {
     this.uplink.end();
     this.assembler.dispose();
     this.utteranceAudio.clear();
+    this.asr.clearPendingCandidates();
     this.app?.dispose();
     this.omni?.stop();
     this.stt.close();
@@ -1017,6 +1049,7 @@ export class VoiceConnection {
     this.uplink.end();
     this.assembler.dispose();
     this.utteranceAudio.clear();
+    this.asr.clearPendingCandidates();
     this.app?.close();
     // 断连时把尚未出声的播报回灌离线队列（下一条连接戴着后再补播）。
     // 必须在 `app.dispose()` / `dialog.dispose()` 之前取：之后队列已作废。

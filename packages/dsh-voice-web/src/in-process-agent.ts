@@ -45,6 +45,14 @@ const SETTLED_DEDUP_WINDOW_MS = 60_000;
  */
 const VOICE_RPC_CAP = 32;
 
+/**
+ * 用户取消过的子代理墓碑上限。
+ *
+ * 宿主取消子代理后仍可能补一条 `subagent-settled` 自发轮（它先跑完再收到中断），
+ * 记下 `childId` 把它拦住。只留最近 64 个：太老的 id 不可能再冒出来。
+ */
+const CANCELLED_CHILD_CAP = 64;
+
 /** 宿主侧取消这一轮时抛的错。上游据此记 `cancelled` 而不是 `failed`。 */
 export function createTurnAbortedError(): Error {
   const error = new Error('任务已在宿主侧取消');
@@ -158,6 +166,19 @@ export interface HostJobController {
   kill(request: { readonly sessionId: string; readonly jobId: string }): unknown;
 }
 
+/** 宿主 `subagents` 服务：负责按子会话 id 真正中断运行中的子代理。 */
+export interface HostSubagentController {
+  interrupt?(
+    childSessionId: string,
+    reason?: { readonly kind: 'user' | 'parent' | 'system'; readonly parentSessionId?: string },
+  ): unknown;
+  interruptByParent?(
+    childSessionId: string,
+    parentSessionId: string,
+    mode: 'continuable',
+  ): unknown;
+}
+
 export interface InProcessDshAgentOptions {
   readonly controller: HostSessionController;
   /** 传给 `session.create` 的 cwd。 */
@@ -172,6 +193,12 @@ export interface InProcessDshAgentOptions {
   readonly announceStore?: AnnounceStore | null;
   /** 可选：停后台 `job` 用。缺了只影响「取消得干不干净」。 */
   readonly jobController?: HostJobController | null;
+  /** 可选：延迟读取宿主 `jobController`，兼容晚注册服务。 */
+  readonly jobControllerOf?: () => HostJobController | null;
+  /** 可选：停运行中 `subagent` 用（宿主 `ctx.subagents`）。 */
+  readonly subagentController?: HostSubagentController | null;
+  /** 可选：延迟读取宿主 `ctx.subagents`，兼容晚注册服务。 */
+  readonly subagentControllerOf?: () => HostSubagentController | null;
   /**
    * 常驻「自发轮」看门狗：dsh 把 `subagent` / 后台 `job` 跑完之后会自己开一轮
    * 把结果说出来，那一轮没有语音侧发起的 prompt。开了这个开关才会把它的正文
@@ -406,7 +433,6 @@ class TaskMemo {
         startedAt: typeof data?.['startedAt'] === 'number' ? data['startedAt'] : Date.now(),
         owner: sessionId,
       });
-      this.children.delete(sessionId);
       return;
     }
     if (type === 'job/settled') {
@@ -463,11 +489,10 @@ class TaskMemo {
       return;
     }
     /*
-     * 宿主 aborted 时 `job/settled` 可能永远不来。轮次被取消后还留着「在跑」的
-     * 记录，`hasActiveWork()` 就永远为真，看门狗再也不会判死。
+     * 宿主 aborted 时主会话的 `job/settled` 可能永远不来；只清主会话自己名下的 job，
+     * 不清空独立运行的子代理（子代理需走 `subagents.interrupt` 显式取消，同步失败时还要保留重试）。
      */
     if (type === 'turn/end' && sessionId === this.mainSessionId() && aborted) {
-      this.children.clear();
       for (const [jobId, job] of this.running) {
         if (job.owner === sessionId) this.running.delete(jobId);
       }
@@ -513,8 +538,13 @@ interface WatcherTurn {
   sourceKind: string;
   /** 这次唤醒来自哪个子代理 / 后台 job；空串 = 没有具体目标。 */
   sourceTargetId: string;
-  committed: string;
-  streamed: string;
+  /** 当前 step 的整段正文 / 流式增量；step 边界或 turn 结束时封存。 */
+  stepCommitted: string;
+  stepStreamed: string;
+  /** 本轮已封存的最新有效可播报结果；空串 = 还没念得出口的正文。 */
+  substantiveText: string;
+  substantiveSourceKind: string;
+  substantiveSourceTargetId: string;
   spawnedSubagent: boolean;
   readonly startedJobIds: Set<string>;
   readonly settledJobIds: Set<string>;
@@ -526,8 +556,11 @@ function newWatcherTurn(seq: number): WatcherTurn {
     origin: 'unknown',
     sourceKind: '',
     sourceTargetId: '',
-    committed: '',
-    streamed: '',
+    stepCommitted: '',
+    stepStreamed: '',
+    substantiveText: '',
+    substantiveSourceKind: '',
+    substantiveSourceTargetId: '',
     spawnedSubagent: false,
     startedJobIds: new Set<string>(),
     settledJobIds: new Set<string>(),
@@ -550,6 +583,14 @@ export class InProcessDshAgent implements AgentProvider {
   private readonly log: (line: string) => void;
   private readonly announceStore: AnnounceStore | null;
   private readonly jobController: HostJobController | null;
+  private readonly jobControllerOf: (() => HostJobController | null) | null;
+  private readonly subagentController: HostSubagentController | null;
+  private readonly subagentControllerOf: (() => HostSubagentController | null) | null;
+  /**
+   * 用户取消过的子代理墓碑（有界）。它们的 `subagent-settled` 自发轮不再播报，
+   * 也不进离线待补播 —— 用户已经说「别查了」，再念一遍结果就是幽灵播报。
+   */
+  private readonly cancelledChildren = new Set<string>();
   private readonly watchSpontaneous: boolean;
   private readonly tasks: TaskMemo;
   private readonly idleTimeoutMs: number;
@@ -591,6 +632,9 @@ export class InProcessDshAgent implements AgentProvider {
     this.log = options.log ?? (() => {});
     this.announceStore = options.announceStore ?? null;
     this.jobController = options.jobController ?? null;
+    this.jobControllerOf = options.jobControllerOf ?? null;
+    this.subagentController = options.subagentController ?? null;
+    this.subagentControllerOf = options.subagentControllerOf ?? null;
     this.watchSpontaneous = options.watchSpontaneous === true;
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.maxDurationMs = options.maxDurationMs ?? DEFAULT_MAX_DURATION_MS;
@@ -717,6 +761,10 @@ export class InProcessDshAgent implements AgentProvider {
 
   dshBusy(): boolean {
     return this.active !== null || this.background !== null;
+  }
+
+  hasActiveBackgroundWork(): boolean {
+    return this.tasks.hasActiveWork();
   }
 
   taskStatus(): string {
@@ -1145,7 +1193,7 @@ export class InProcessDshAgent implements AgentProvider {
       const childId = typeof event.data?.['childId'] === 'string' ? event.data['childId'].trim() : '';
       if (childId !== '') {
         turn.asyncTargetId = childId;
-        // 新一波任务：不要再被上一波的 `agent-message` 去重记录误杀。
+        // 新一波任务清同目标去重；不删 cancelledChildren，避免延迟重放的 catalog 误清取消墓碑（仅 send_message 续写时清墓碑）。
         this.recentAgentMessageAt.delete(childId);
       }
       return;
@@ -1160,6 +1208,7 @@ export class InProcessDshAgent implements AgentProvider {
         if (targetId !== '') {
           turn.asyncTargetId = targetId;
           this.recentAgentMessageAt.delete(targetId);
+          this.cancelledChildren.delete(targetId);
         }
       }
       return;
@@ -1347,34 +1396,113 @@ export class InProcessDshAgent implements AgentProvider {
     if (this.background !== null) this.cancelTurnNow(this.background);
   }
 
+  /** 优先用构造时的快照；快照不是 null 就不再读宿主（避免同一服务两份形状）。 */
+  private resolveSubagentController(): HostSubagentController | null {
+    if (this.subagentController !== null) return this.subagentController;
+    return this.subagentControllerOf?.() ?? null;
+  }
+
+  /** 同上：宿主服务常在语音栈启动之后才注册，取消瞬间再读一次才能拿到。 */
+  private resolveJobController(): HostJobController | null {
+    if (this.jobController !== null) return this.jobController;
+    return this.jobControllerOf?.() ?? null;
+  }
+
+  /** 记下有界墓碑：最旧的先淘汰，重复取消同一个 id 时挪到最新。 */
+  private rememberCancelledChild(childId: string): void {
+    this.cancelledChildren.delete(childId);
+    this.cancelledChildren.add(childId);
+    while (this.cancelledChildren.size > CANCELLED_CHILD_CAP) {
+      const oldest = this.cancelledChildren.values().next().value;
+      if (oldest === undefined) break;
+      this.cancelledChildren.delete(oldest);
+    }
+  }
+
   /**
    * 用户明说取消：把这一轮派出去、还在跑的子代理和后台 `job` 一并停掉。
    *
    * async-first 模式下主轮早就结束了，`matchTurn()` 找不到东西可取消 —— 真正
    * 该停的是 `subagent` 会话和 `run_in_background` 作业。
+   *
+   * 子代理必须走宿主 `ctx.subagents`：`sessionController.cancel` 对子代理会话会被
+   * `hasApiSessionSubagentOwner` 一律拒绝，拿它当取消手段等于什么都没停。只在没有
+   * `subagents` 服务的旧宿主上保留那条回退，失败也一律留日志、不吞 Promise 拒绝。
    */
   private cancelBackgroundWork(): void {
     const childIds = this.tasks.activeChildIds();
     const jobs = this.tasks.activeJobList();
     if (childIds.length === 0 && jobs.length === 0) return;
+    const subagentController = this.resolveSubagentController();
+    const jobController = this.resolveJobController();
+    const parentSessionId = this.boundSessionId ?? '';
     const cancelledChildren: string[] = [];
     for (const childId of childIds) {
       try {
-        const result = this.controller.cancel({ sessionId: childId });
-        void Promise.resolve(result).catch(() => {});
-        cancelledChildren.push(childId);
+        let result: unknown;
+        if (subagentController !== null && typeof subagentController.interrupt === 'function') {
+          result = subagentController.interrupt(childId, {
+            kind: 'user',
+            ...(parentSessionId !== '' ? { parentSessionId } : {}),
+          });
+        } else if (
+          subagentController !== null
+          && parentSessionId !== ''
+          && typeof subagentController.interruptByParent === 'function'
+        ) {
+          result = subagentController.interruptByParent(childId, parentSessionId, 'continuable');
+        } else if (subagentController === null) {
+          // 旧宿主 / 兼容单测：没有 `subagents` 服务，只能退回会话控制器。
+          // 这条路径对子代理多半会被拒绝，但错误必须写进日志，且不能产生 unhandledRejection。
+          result = this.controller.cancel({ sessionId: childId });
+        } else {
+          // 控制器存在却没有可用入口（例如只有 interruptByParent，而这次没有父会话 id）：
+          // 不把注定报错的会话取消打在子代理上，留它在活跃集合里等下一次重试。
+          this.log(`  取消    ✗ 子代理 ${childId}：宿主 subagents 没有可用的中断入口`);
+          continue;
+        }
+        // 同步返回值立即落账；异步 Promise 等结算成功后再忘掉并记墓碑，
+        // 若异步拒绝则保留活跃状态可重试、绝不误报已停掉。
+        if (isThenable(result)) {
+          void Promise.resolve(result).then(
+            () => {
+              this.tasks.forgetChildren([childId]);
+              this.recentAgentMessageAt.delete(childId);
+              this.rememberCancelledChild(childId);
+              this.log(`  取消    已停掉子代理 ${childId}`);
+            },
+            (error: unknown) => {
+              this.log(`  取消    ✗ 子代理 ${childId}：${asError(error).message}`);
+            },
+          );
+        } else {
+          cancelledChildren.push(childId);
+          this.rememberCancelledChild(childId);
+        }
       } catch (error) {
         this.log(`  取消    ✗ 子代理 ${childId}：${asError(error).message}`);
       }
     }
     const cancelledJobs: string[] = [];
-    if (this.jobController === null) {
-      if (jobs.length > 0) this.log(`  取消    ✗ 宿主没有 jobController，停不掉 ${jobs.length} 个后台任务`);
-    } else {
+    if (jobs.length > 0 && jobController === null) {
+      this.log(`  取消    ✗ 宿主没有 jobController，停不掉 ${jobs.length} 个后台任务`);
+    } else if (jobController !== null) {
       for (const job of jobs) {
         try {
-          this.jobController.kill({ sessionId: job.owner, jobId: job.jobId });
-          cancelledJobs.push(job.jobId);
+          const result = jobController.kill({ sessionId: job.owner, jobId: job.jobId });
+          if (isThenable(result)) {
+            void Promise.resolve(result).then(
+              () => {
+                this.tasks.forgetJobs([job.jobId]);
+                this.log(`  取消    已停掉后台任务 ${job.jobId}`);
+              },
+              (error: unknown) => {
+                this.log(`  取消    ✗ 后台任务 ${job.jobId}：${asError(error).message}`);
+              },
+            );
+          } else {
+            cancelledJobs.push(job.jobId);
+          }
         } catch (error) {
           this.log(`  取消    ✗ 后台任务 ${job.jobId}：${asError(error).message}`);
         }
@@ -1479,6 +1607,7 @@ export class InProcessDshAgent implements AgentProvider {
           break;
         }
         if (next.done === true) break;
+        if (abort.signal.aborted || this.disposed || this.boundSessionId !== sessionId) break;
         const frame = next.value;
         // 打开时还没拿到 snapshot：此刻的帧都是「历史」，别当成新播报。
         if (!opened) {
@@ -1499,13 +1628,32 @@ export class InProcessDshAgent implements AgentProvider {
         const aborted = isAbortedTerminal(event.type, event.data);
         this.tasks.observe(owner, event.type, event.data, aborted);
         // `subagent/catalog` 可能带子代理自己的 sessionId；先记进本轮异步标记并清同目标去重，再按主会话过滤。
+        // 不在此处删 cancelledChildren：双流延迟送达的 catalog 不得抹掉已记下的取消墓碑（续写由 send_message 清墓碑）。
         if (event.type === 'subagent/catalog') {
           turn.spawnedSubagent = true;
           const childId = typeof event.data?.['childId'] === 'string' ? event.data['childId'].trim() : '';
-          if (childId !== '') this.recentAgentMessageAt.delete(childId);
+          if (childId !== '') {
+            this.recentAgentMessageAt.delete(childId);
+          }
+        }
+        if (
+          event.type === 'tool/call'
+          && owner === sessionId
+          && toolNameOf(event.data) === 'send_message'
+        ) {
+          const resumedId = subagentTargetIdFromToolCall(event.data);
+          if (resumedId !== '') {
+            this.recentAgentMessageAt.delete(resumedId);
+            this.cancelledChildren.delete(resumedId);
+          }
         }
         // 子代理的事件只喂 TaskMemo（它自己的 `job/*` 也要记），不参与本轮累加与主会话 job 兜底。
         if (event.sessionId !== null && event.sessionId !== sessionId) continue;
+        // 一步结束 / 下一步开始：先封存当前步，后一步的 [ASYNC] 才不会盖掉正文。
+        if (event.type === 'step/start' || event.type === 'step/end') {
+          this.sealWatcherStep(turn);
+          continue;
+        }
         if (event.type === 'job/settled') {
           const settledJobId = jobIdOf(event.data);
           if (settledJobId !== '') lastSettledJobId = settledJobId;
@@ -1516,6 +1664,8 @@ export class InProcessDshAgent implements AgentProvider {
           continue;
         }
         if (event.type === 'user/message') {
+          // 先封存上一步，再让新来源改写 turn.sourceKind / sourceTargetId。
+          this.sealWatcherStep(turn);
           this.observeWatcherOrigin(turn, event.data, lastSettledJobId);
           // 兜底 id 只归这一条 `tool-jobs` 通知用，消费完就丢。
           if (turn.sourceKind === 'tool-jobs') lastSettledJobId = '';
@@ -1523,11 +1673,7 @@ export class InProcessDshAgent implements AgentProvider {
         }
         if (event.type === 'assistant/message') {
           if (turn.origin === 'voice_prompt' || turn.origin === 'web_user') continue;
-          const text = textFromAssistantData(event.data);
-          if (text !== '') {
-            turn.committed = text;
-            if (turn.streamed === '') turn.streamed = text;
-          }
+          this.commitWatcherStep(turn, textFromAssistantData(event.data));
           continue;
         }
         this.observeWatcherAsync(turn, event);
@@ -1536,6 +1682,7 @@ export class InProcessDshAgent implements AgentProvider {
           turn = newWatcherTurn(turnSeq);
           continue;
         }
+        this.sealWatcherStep(turn);
         this.emitWatcherTurn(turn);
         turn = newWatcherTurn(turnSeq);
       }
@@ -1619,6 +1766,60 @@ export class InProcessDshAgent implements AgentProvider {
     }
   }
 
+  /** 同一 step 内的整段正文：`[ASYNC]` 只允许填空，不得覆盖已有正文。 */
+  private commitWatcherStep(turn: WatcherTurn, text: string): void {
+    if (text === '') return;
+    if (isAsyncTagOnly(text) && turn.stepCommitted.trim() !== '') return;
+    turn.stepCommitted = text;
+  }
+
+  /**
+   * 把当前 step 的缓冲封存成「本轮最新有效正文」。
+   *
+   * 同一次宿主 turn 内可能连续跑多个 step：先是 `agent-message` 的正文，随后
+   * `subagent-settled` 只回一句 `[ASYNC]`。封存时只认可播报的正文；已取消 /
+   * 去重窗口内的结算不算，绝不能把前序有效正文覆盖掉。
+   */
+  private sealWatcherStep(turn: WatcherTurn): void {
+    if (turn.origin === 'voice_prompt' || turn.origin === 'web_user') {
+      turn.stepCommitted = '';
+      turn.stepStreamed = '';
+      return;
+    }
+    if (turn.sourceKind === 'subagent-settled' && turn.sourceTargetId !== '') {
+      if (this.cancelledChildren.has(turn.sourceTargetId)) {
+        turn.stepCommitted = '';
+        turn.stepStreamed = '';
+        return;
+      }
+      // 只读 peek：真正的删除留给 emitWatcherTurn 的墓碑 / 去重分支。
+      const lastAt = this.recentAgentMessageAt.get(turn.sourceTargetId);
+      if (lastAt !== undefined && this.now() - lastAt <= SETTLED_DEDUP_WINDOW_MS) {
+        turn.stepCommitted = '';
+        turn.stepStreamed = '';
+        return;
+      }
+    }
+    const raw = (turn.stepCommitted.trim() !== '' ? turn.stepCommitted : turn.stepStreamed).trim();
+    turn.stepCommitted = '';
+    turn.stepStreamed = '';
+    if (raw === '' || isAsyncTagOnly(raw)) return;
+    if (watcherUtterance(raw) === null) return;
+    turn.substantiveText = raw;
+    if (
+      turn.substantiveSourceKind === 'agent-message'
+      && turn.substantiveSourceTargetId !== ''
+      && turn.sourceKind === 'subagent-settled'
+      && turn.sourceTargetId === turn.substantiveSourceTargetId
+    ) {
+      // 同一子代理先 agent-message 后 settled：保留 agent-message 归属，才能正常播一次并记去重。
+      turn.substantiveSourceKind = 'agent-message';
+    } else {
+      turn.substantiveSourceKind = turn.sourceKind;
+      turn.substantiveSourceTargetId = turn.sourceTargetId;
+    }
+  }
+
   private consumeWatcherAssistant(turn: WatcherTurn, frame: HostSessionFollowFrame): void {
     if (turn.origin === 'voice_prompt' || turn.origin === 'web_user') return;
     const payload = frame.frame ?? frame.chunk ?? frame.data;
@@ -1626,17 +1827,17 @@ export class InProcessDshAgent implements AgentProvider {
       walkStreamPayload(
         payload,
         0,
-        (text) => { turn.streamed += text; },
-        (text) => { if (text !== '') turn.committed = text; },
+        (text) => { turn.stepStreamed += text; },
+        (text) => { this.commitWatcherStep(turn, text); },
         () => false,
       );
       return;
     }
     if (typeof frame.delta === 'string') {
-      turn.streamed += frame.delta;
+      turn.stepStreamed += frame.delta;
       return;
     }
-    if (typeof frame.text === 'string') turn.streamed += frame.text;
+    if (typeof frame.text === 'string') turn.stepStreamed += frame.text;
   }
 
   /**
@@ -1647,6 +1848,22 @@ export class InProcessDshAgent implements AgentProvider {
    * 那一轮重复播一遍。
    */
   private emitWatcherTurn(turn: WatcherTurn): void {
+    const hasSubstantive = turn.substantiveText !== '';
+    // 有已封存正文时，本轮最终正文与来源都以它为准；否则回退到当前 step 的来源。
+    const sourceKind = hasSubstantive ? turn.substantiveSourceKind : turn.sourceKind;
+    const sourceTargetId = hasSubstantive ? turn.substantiveSourceTargetId : turn.sourceTargetId;
+    /*
+     * 用户取消过的子代理：宿主可能仍补一条 `subagent-settled` 自发轮。那已经不是
+     * 用户要的结果，实时播报和离线待补播都要拦住（墓碑只留最近 64 个）。
+     */
+    if (
+      sourceKind === 'subagent-settled'
+      && sourceTargetId !== ''
+      && this.cancelledChildren.has(sourceTargetId)
+    ) {
+      this.log(`  自发    跳过已取消子代理的结算通知（${sourceTargetId}）`);
+      return;
+    }
     if (turn.origin === 'voice_prompt' || turn.origin === 'web_user') return;
     if (turn.origin === 'unknown' && (this.active !== null || this.background !== null)) return;
     /*
@@ -1654,29 +1871,28 @@ export class InProcessDshAgent implements AgentProvider {
      * 只是「它结束了」的形式通知。内容重复就不再念第二遍。
      * 没发过 `agent-message` 就失败 / 退出的子代理没有这条记录，仍然要播。
      */
-    if (turn.sourceKind === 'subagent-settled' && turn.sourceTargetId !== '') {
-      const lastAt = this.recentAgentMessageAt.get(turn.sourceTargetId);
+    if (sourceKind === 'subagent-settled' && sourceTargetId !== '') {
+      const lastAt = this.recentAgentMessageAt.get(sourceTargetId);
       if (lastAt !== undefined) {
-        this.recentAgentMessageAt.delete(turn.sourceTargetId);
+        this.recentAgentMessageAt.delete(sourceTargetId);
         if (this.now() - lastAt <= SETTLED_DEDUP_WINDOW_MS) {
-          this.log(`  自发    跳过同子代理重复结算通知（${turn.sourceTargetId}）`);
+          this.log(`  自发    跳过同子代理重复结算通知（${sourceTargetId}）`);
           return;
         }
       }
     }
-    const raw = (turn.committed.trim() !== '' ? turn.committed : turn.streamed).trim();
+    const raw = (turn.substantiveText !== ''
+      ? turn.substantiveText
+      : (turn.stepCommitted.trim() !== '' ? turn.stepCommitted : turn.stepStreamed)).trim();
     if (raw === '') return;
     if (watcherHasUnsettledAsync(turn)) return;
     if (isAsyncTagOnly(raw)) return;
-    const parsed = parseEmotion(raw);
-    const canonical = CANONICAL_USER_TAG.exec(parsed.rest);
-    const canonicalPrefix = canonical !== null ? (canonical[0] ?? '') : '';
-    const body = canonicalPrefix !== '' ? parsed.rest.slice(canonicalPrefix.length) : parsed.rest;
-    const speech = cleanForSpeech(body);
-    if (speech === '') return;
+    const utterance = watcherUtterance(raw);
+    if (utterance === null) return;
+    const { speech, emotion, canonicalPrefix } = utterance;
     // 只有真正播出去才算「这个子代理刚被念过」。记满 64 条时顺手删最旧的。
-    if (turn.sourceKind === 'agent-message' && turn.sourceTargetId !== '') {
-      this.recentAgentMessageAt.set(turn.sourceTargetId, this.now());
+    if (sourceKind === 'agent-message' && sourceTargetId !== '') {
+      this.recentAgentMessageAt.set(sourceTargetId, this.now());
       while (this.recentAgentMessageAt.size > 64) {
         const oldest = this.recentAgentMessageAt.keys().next().value;
         if (oldest === undefined) break;
@@ -1684,7 +1900,7 @@ export class InProcessDshAgent implements AgentProvider {
       }
     }
     const out = canonicalPrefix !== '' ? `${canonicalPrefix.trimEnd()}\n${speech}` : speech;
-    this.deliverSpontaneous(out, speech, parsed.emotion, turn.sourceTargetId);
+    this.deliverSpontaneous(out, speech, emotion, sourceTargetId);
   }
 
   /** 自发轮的出口：有连接就播（保留原意标签给总线抽 canonicalUser），没连接就攒纯正文进待补播。 */
@@ -1875,6 +2091,22 @@ function isAsyncTagOnly(raw: string): boolean {
   return /^[\[【]\s*ASYNC\s*[\]】]$/iu.test(parseEmotion(raw).rest.trim());
 }
 
+/**
+ * 从一段原始助手输出里抽出真正要念的正文；只有标签 / 空文本时返回 null。
+ * step 封存与最终播报共用这一份解析，避免两边判断不一致。
+ */
+function watcherUtterance(
+  raw: string,
+): { speech: string; emotion: string; canonicalPrefix: string } | null {
+  const parsed = parseEmotion(raw);
+  const canonical = CANONICAL_USER_TAG.exec(parsed.rest);
+  const canonicalPrefix = canonical !== null ? (canonical[0] ?? '') : '';
+  const body = canonicalPrefix !== '' ? parsed.rest.slice(canonicalPrefix.length) : parsed.rest;
+  const speech = cleanForSpeech(body);
+  if (speech === '') return null;
+  return { speech, emotion: parsed.emotion, canonicalPrefix };
+}
+
 function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
@@ -2025,4 +2257,10 @@ function clipTask(text: string): string {
 
 function taskSeconds(ms: number): string {
   return `${Math.max(0, Math.round(ms / 1000))} 秒`;
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (typeof value === 'object' || typeof value === 'function')
+    && value !== null
+    && typeof (value as { readonly then?: unknown }).then === 'function';
 }
