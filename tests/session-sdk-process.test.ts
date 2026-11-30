@@ -29,7 +29,47 @@ class FakeProc extends EventEmitter {
   }
 }
 
-function asChild(proc: FakeProc): DshChild {
+interface RequestFrame {
+  readonly id?: number;
+  readonly method?: string;
+}
+
+/** 会按脚本回帧的假进程：写出请求时同步触发 `onRequest`，响应也从这里回。 */
+class ScriptedProc extends EventEmitter {
+  readonly stdin = {
+    writable: true,
+    write: (chunk: string): void => { this.handleWrite(chunk); },
+    end: (_data: string, _encoding: 'utf8'): void => {},
+    on: (_event: 'error', _listener: () => void): void => {},
+  };
+  readonly stdout = new EventEmitter();
+  readonly stderr = new EventEmitter();
+  readonly methods: string[] = [];
+  onRequest: ((frame: RequestFrame) => void) | null = null;
+
+  kill(_signal?: NodeJS.Signals): boolean {
+    return true;
+  }
+
+  reply(id: number | undefined, result: unknown): void {
+    this.stdout.emit('data', Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', id, result })}\n`, 'utf8'));
+  }
+
+  replyError(id: number | undefined, message: string): void {
+    this.stdout.emit('data', Buffer.from(
+      `${JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601, message } })}\n`,
+      'utf8',
+    ));
+  }
+
+  private handleWrite(chunk: string): void {
+    const frame = JSON.parse(chunk) as RequestFrame;
+    if (typeof frame.method === 'string') this.methods.push(frame.method);
+    this.onRequest?.(frame);
+  }
+}
+
+function asChild(proc: FakeProc | ScriptedProc): DshChild {
   return proc as unknown as DshChild;
 }
 
@@ -155,4 +195,62 @@ test('VOICE_LIVE_PORT 只写进这一次 spawn 的环境', () => {
     assert.equal(last?.command, 'C:\\tools\\dsh.cmd');
     assert.deepEqual(last?.args, ['--version']);
   }
+});
+
+test('handshake 期间 stop：initialize 的响应不能把进程标成就绪', async () => {
+  let forkProbed = 0;
+  let superseded = 0;
+  const proc = new ScriptedProc();
+  const sdk = processFor({
+    host: host({
+      onForkProbed: () => { forkProbed += 1; },
+      collectSuperseded: () => { superseded += 1; },
+    }),
+    spawn: () => asChild(proc),
+  });
+  proc.onRequest = (frame) => {
+    if (frame.method !== 'initialize') return;
+    proc.reply(frame.id, {});
+    sdk.stop();
+  };
+
+  await sdk.ensure();
+
+  assert.equal(sdk.ready, false);
+  assert.equal(sdk.hasProc, false);
+  assert.equal(forkProbed, 0);
+  assert.equal(superseded, 0);
+});
+
+test('handshake 期间换代：旧代握手不碰新进程也不报就绪', async () => {
+  let forkProbed = 0;
+  let superseded = 0;
+  const first = new ScriptedProc();
+  const second = new ScriptedProc();
+  let genBeforeRearm = 0;
+  const sdk = processFor({
+    host: host({
+      onForkProbed: () => { forkProbed += 1; },
+      collectSuperseded: () => { superseded += 1; },
+    }),
+    spawn: () => asChild(first),
+  });
+  first.onRequest = (frame) => {
+    if (frame.method !== 'initialize') return;
+    genBeforeRearm = sdk.generation;
+    first.reply(frame.id, {});
+    sdk.arm(asChild(second));
+  };
+  second.onRequest = (frame) => {
+    second.replyError(frame.id, 'unknown runtime method');
+  };
+
+  await sdk.ensure();
+
+  assert.equal(sdk.ready, false);
+  assert.equal(sdk.hasProc, true);
+  assert.equal(sdk.generation, genBeforeRearm + 1);
+  assert.deepEqual(second.methods, []);
+  assert.equal(forkProbed, 0);
+  assert.equal(superseded, 0);
 });

@@ -15,6 +15,7 @@
  *
  * 只记**已经结束的轮次**。中途被打断在 `truncated` 里体现，不靠"删记录"表达。
  */
+import type { TurnTicket } from './kernel.ts';
 
 /** 谁给的这一轮回答。`pet` = 宠物主动开口（不代表用户问过话） */
 export type LedgerLane = 'live' | 'cascade' | 'dsh' | 'pet';
@@ -34,7 +35,7 @@ export interface LedgerTurn {
    * 可选：`pet` 主动开口那种没有内核轮次的记录不带票。带上它是为了后到的结算
    * 能**精确**找到自己那一轮 —— 只按车道找会在"同一车道连着两轮"时认错。
    */
-  readonly ticket?: { readonly no: number; readonly gen: number };
+  readonly ticket?: TurnTicket;
 }
 
 /** 记多少轮。只给路由/回注用，不是归档 —— 档案在 `SessionArchive` 里 */
@@ -109,7 +110,7 @@ export class ConversationLedger {
    * @returns 有没有找到并改到
    */
   reconcileOutcome(
-    ticket: { readonly no: number; readonly gen: number },
+    ticket: TurnTicket,
     truncated: boolean,
     endedAtMs?: number,
   ): boolean {

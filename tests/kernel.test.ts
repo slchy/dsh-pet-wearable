@@ -19,6 +19,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { asCommitSeq, asTurnGen, asTurnNo } from '../src/causal.ts';
 import {
   initialKernelState,
   isPreTurnCommit,
@@ -37,19 +38,21 @@ import {
 import { DialogFsm, type DialogState, type TurnTicket } from '../src/dialog-fsm.ts';
 
 const ticket = (no: number, gen = 0, baseCommitSeq?: number): TurnTicket =>
-  baseCommitSeq === undefined ? { no, gen } : { no, gen, baseCommitSeq };
+  baseCommitSeq === undefined
+    ? { no: asTurnNo(no), gen: asTurnGen(gen) }
+    : { no: asTurnNo(no), gen: asTurnGen(gen), baseCommitSeq: asCommitSeq(baseCommitSeq) };
 
 /** 一轮的标准剧本：开轮（基线 3）→ 出声 → 用户插话 */
 function scenario(commitSeq: number): KernelEvent[] {
   return [
-    { type: 'asrCommit', commitSeq: 2 },
-    { type: 'decodeSettled', commitSeq: 2 },
-    { type: 'asrCommit', commitSeq: 3 },
-    { type: 'decodeSettled', commitSeq: 3 },
+    { type: 'asrCommit', commitSeq: asCommitSeq(2) },
+    { type: 'decodeSettled', commitSeq: asCommitSeq(2) },
+    { type: 'asrCommit', commitSeq: asCommitSeq(3) },
+    { type: 'decodeSettled', commitSeq: asCommitSeq(3) },
     { type: 'turnStarted', ticket: ticket(1, 0, 3), atMs: 1000 },
     { type: 'fsmPhase', phase: 'speaking' },
     { type: 'audioSent', mediaMs: 6000, atMs: 1100 },
-    { type: 'userSpeech', commitSeq, final: false, atMs: 9000 },
+    { type: 'userSpeech', commitSeq: asCommitSeq(commitSeq), final: false, atMs: 9000 },
   ];
 }
 
@@ -92,8 +95,8 @@ test('乱序不变性：到达顺序怎么打乱，因果裁决都一样', () =>
 test('乱序不变性：同一条插话重复到达（网络重放）只作废一次', () => {
   const events: KernelEvent[] = [
     ...scenario(4),
-    { type: 'userSpeech', commitSeq: 4, final: false, atMs: 9000 },
-    { type: 'userSpeech', commitSeq: 4, final: true, atMs: 9100 },
+    { type: 'userSpeech', commitSeq: asCommitSeq(4), final: false, atMs: 9000 },
+    { type: 'userSpeech', commitSeq: asCommitSeq(4), final: true, atMs: 9100 },
   ];
   const { effects } = reduceKernel(initialKernelState(), events);
   assert.equal(
@@ -155,7 +158,7 @@ test('媒体时间是唯一尺子：听得到的既不能超过送出量，也�
     { type: 'fsmPhase', phase: 'speaking' },
     { type: 'audioSent', mediaMs: 500, atMs: 100 },
     { type: 'audioSent', mediaMs: 1200, atMs: 1000 },
-    { type: 'userSpeech', commitSeq: 5, final: false, atMs: 1100 },
+    { type: 'userSpeech', commitSeq: asCommitSeq(5), final: false, atMs: 1100 },
   ]);
   const settled = settleOf(midway.effects);
   assert.equal(settled.outcome.heardMs, 1000);
@@ -202,7 +205,7 @@ test('打断当场结算过的轮次，协程跑到尾巴再报时不能重算�
     { type: 'turnStarted', ticket: ticket(1, 0, 0), atMs: 1000 },
     { type: 'fsmPhase', phase: 'speaking' },
     { type: 'audioSent', mediaMs: 4000, atMs: 1100 },
-    { type: 'userSpeech', commitSeq: 5, final: false, atMs: 2100 },
+    { type: 'userSpeech', commitSeq: asCommitSeq(5), final: false, atMs: 2100 },
     { type: 'ticketInvalidated', ticket: ticket(1, 0, 0) },
     { type: 'turnEnded', ticket: ticket(1, 0, 0), atMs: 2600 },
   ];
@@ -299,7 +302,7 @@ test('KernelRuntime.dispatchAndApply：一批意图按序落到端口，settleTu
   const calls: string[] = [];
   const runtime = new KernelRuntime(initialKernelState(), recordingPorts(calls));
 
-  runtime.dispatchAndApply({ type: 'beginTurn', atMs: 1000, baseCommitSeq: 2, startedAtMs: 1000 });
+  runtime.dispatchAndApply({ type: 'beginTurn', atMs: 1000, baseCommitSeq: asCommitSeq(2), startedAtMs: 1000 });
   const current = runtime.state.dialog.ticket;
   assert.ok(current, 'beginTurn 必须铸票');
   runtime.dispatchAndApply({ type: 'audioStarted', ticket: current });
@@ -332,9 +335,9 @@ test('KernelRuntime.subscribe：单点观测真实转移，退订后不再收到
     seen.push(`${event.type}:${prev.dialog.phase}→${next.dialog.phase}`);
   });
   runtime.dispatch({ type: 'beginTurn', atMs: 0 });
-  runtime.dispatch({ type: 'audioStarted', ticket: runtime.state.dialog.ticket ?? { no: 0, gen: 0 } });
+  runtime.dispatch({ type: 'audioStarted', ticket: runtime.state.dialog.ticket ?? { no: asTurnNo(0), gen: asTurnGen(0) } });
   off();
-  runtime.dispatch({ type: 'audioDone', ticket: runtime.state.dialog.ticket ?? { no: 0, gen: 0 } });
+  runtime.dispatch({ type: 'audioDone', ticket: runtime.state.dialog.ticket ?? { no: asTurnNo(0), gen: asTurnGen(0) } });
   assert.deepEqual(seen, ['beginTurn:listening→thinking', 'audioStarted:thinking→speaking']);
 });
 
@@ -364,7 +367,7 @@ test('applyEffects 异常隔离：一个意图抛错不影响后面的意图，�
 
 test('beginTurn 只在开轮时锁存水位线；thinking 重入沿用同一张票的基线', () => {
   const first = reduceKernel(initialKernelState(), [
-    { type: 'beginTurn', atMs: 1000, baseCommitSeq: 3, startedAtMs: 1000 },
+    { type: 'beginTurn', atMs: 1000, baseCommitSeq: asCommitSeq(3), startedAtMs: 1000 },
   ]);
   const t1 = first.state.dialog.ticket;
   assert.deepEqual(t1, { no: 1, gen: 0, baseCommitSeq: 3, startedAtMs: 1000 });
@@ -373,7 +376,7 @@ test('beginTurn 只在开轮时锁存水位线；thinking 重入沿用同一张�
   const second = step(first.state, {
     type: 'beginTurn',
     atMs: 1500,
-    baseCommitSeq: 9,
+    baseCommitSeq: asCommitSeq(9),
     startedAtMs: 1500,
   });
   assert.equal(second[0].dialog.turn, 2);
@@ -387,7 +390,7 @@ test('beginTurn 只在开轮时锁存水位线；thinking 重入沿用同一张�
 
 test('插话清票、推进代次，并从 speaking 回 listening', () => {
   const { state } = reduceKernel(initialKernelState(), [
-    { type: 'beginTurn', atMs: 0, baseCommitSeq: 1 },
+    { type: 'beginTurn', atMs: 0, baseCommitSeq: asCommitSeq(1) },
     { type: 'audioStarted', ticket: ticket(1, 0, 1) },
   ]);
   assert.equal(state.dialog.phase, 'speaking');
@@ -401,7 +404,7 @@ test('插话清票、推进代次，并从 speaking 回 listening', () => {
 
 test('插话的因果屏障：开轮前录的那段迟到转写不算插话', () => {
   const opened = reduceKernel(initialKernelState(), [
-    { type: 'beginTurn', atMs: 0, baseCommitSeq: 3 },
+    { type: 'beginTurn', atMs: 0, baseCommitSeq: asCommitSeq(3) },
     { type: 'audioStarted', ticket: ticket(1, 0, 3) },
   ]).state;
 
@@ -409,7 +412,7 @@ test('插话的因果屏障：开轮前录的那段迟到转写不算插话', ()
     type: 'bargeIn',
     why: '迟到的后半句',
     atMs: 900,
-    commitSeq: 3,
+    commitSeq: asCommitSeq(3),
   });
   assert.deepEqual(staleEffects, [], '开轮前的旧段一个意图都不能有');
   assert.equal(stale.dialog.phase, 'speaking', '也不能把相位动掉');
@@ -418,7 +421,7 @@ test('插话的因果屏障：开轮前录的那段迟到转写不算插话', ()
     type: 'bargeIn',
     why: '真的插话',
     atMs: 900,
-    commitSeq: 4,
+    commitSeq: asCommitSeq(4),
   });
   assert.equal(fresh.dialog.phase, 'listening');
   assert.deepEqual(freshEffects.map((e) => e.type), [
@@ -457,7 +460,7 @@ test('closed 是吸收态：相位拉不回去，只在首次关闭时作废活�
 });
 
 test('DialogFsm 是 KernelRuntime 的薄门面：getter 与内核对得上，订阅只发一次', () => {
-  const fsm = new DialogFsm(() => {}, { baseCommitSeq: () => 5, now: () => 1234 });
+  const fsm = new DialogFsm(() => {}, { baseCommitSeq: () => asCommitSeq(5), now: () => 1234 });
   const runtime = fsm.runtime;
   const states: Array<{ state: DialogState; why: string }> = [];
   const invalidations: string[] = [];
@@ -544,18 +547,18 @@ test('DialogFsm 可以共享同一个 KernelRuntime（Wave 3 的单实例前提�
 });
 
 test('门面转发 commitSeq：开轮前录的那段迟到转写不算插话，返回 false', () => {
-  const fsm = new DialogFsm(() => {}, { baseCommitSeq: () => 3, now: () => 0 });
+  const fsm = new DialogFsm(() => {}, { baseCommitSeq: () => asCommitSeq(3), now: () => 0 });
   const ticket1 = fsm.beginTurn();
   assert.ok(ticket1);
   assert.equal(ticket1.baseCommitSeq, 3);
   fsm.audioStarted(ticket1);
   assert.equal(fsm.state, 'speaking');
 
-  assert.equal(fsm.bargeIn('迟到的后半句', 3), false, '旧段不构成插话');
+  assert.equal(fsm.bargeIn('迟到的后半句', asCommitSeq(3)), false, '旧段不构成插话');
   assert.equal(fsm.state, 'speaking', '相位也不该动');
   assert.equal(fsm.gen, 0);
 
-  assert.equal(fsm.bargeIn('真的插话', 4), true);
+  assert.equal(fsm.bargeIn('真的插话', asCommitSeq(4)), true);
   assert.equal(fsm.state, 'listening');
   assert.equal(fsm.gen, 1);
 });
@@ -564,44 +567,44 @@ test('门面转发 commitSeq：开轮前录的那段迟到转写不算插话，�
 
 test('isPreTurnCommit：只在有活跃轮次时，≤ 基线的才算旧段', () => {
   const opened = reduceKernel(initialKernelState(), [
-    { type: 'beginTurn', atMs: 1000, baseCommitSeq: 3 },
+    { type: 'beginTurn', atMs: 1000, baseCommitSeq: asCommitSeq(3) },
   ]).state;
   assert.equal(opened.dialog.phase, 'thinking');
-  assert.equal(isPreTurnCommit(opened, 3), true, 'thinking：等于基线是开轮前封的那段');
-  assert.equal(isPreTurnCommit(opened, 2), true, '更早的更是旧段');
-  assert.equal(isPreTurnCommit(opened, 4), false, '开轮之后的新段');
+  assert.equal(isPreTurnCommit(opened, asCommitSeq(3)), true, 'thinking：等于基线是开轮前封的那段');
+  assert.equal(isPreTurnCommit(opened, asCommitSeq(2)), true, '更早的更是旧段');
+  assert.equal(isPreTurnCommit(opened, asCommitSeq(4)), false, '开轮之后的新段');
   assert.equal(isPreTurnCommit(opened, undefined), false, '没有出生证就不猜');
 
   const ticket1 = opened.dialog.ticket;
   assert.ok(ticket1);
   const speaking = step(opened, { type: 'audioStarted', ticket: ticket1 })[0];
   assert.equal(speaking.dialog.phase, 'speaking');
-  assert.equal(isPreTurnCommit(speaking, 3), true, 'speaking：同一个判据');
-  assert.equal(isPreTurnCommit(speaking, 4), false);
+  assert.equal(isPreTurnCommit(speaking, asCommitSeq(3)), true, 'speaking：同一个判据');
+  assert.equal(isPreTurnCommit(speaking, asCommitSeq(4)), false);
 
   // 非活跃相位：没有轮次在跑，谈不上"开轮前的旧段"
   for (const phase of ['listening', 'awaiting_shot', 'ending', 'closed'] as const) {
     const state: KernelState = { ...speaking, dialog: { ...speaking.dialog, phase } };
-    assert.equal(isPreTurnCommit(state, 0), false, `${phase}：没有活跃轮次`);
-    assert.equal(isPreTurnCommit(state, 99), false, `${phase}：新段也不是旧段`);
+    assert.equal(isPreTurnCommit(state, asCommitSeq(0)), false, `${phase}：没有活跃轮次`);
+    assert.equal(isPreTurnCommit(state, asCommitSeq(99)), false, `${phase}：新段也不是旧段`);
   }
 
   // 票上没有水位线（单测 / 装配层没注入）：一律判"不是旧段"
   const noMark = reduceKernel(initialKernelState(), [{ type: 'beginTurn', atMs: 0 }]).state;
-  assert.equal(isPreTurnCommit(noMark, 0), false, '没有基线时宁可放过一次插话');
+  assert.equal(isPreTurnCommit(noMark, asCommitSeq(0)), false, '没有基线时宁可放过一次插话');
 });
 
 test('isPreTurnCommit 与非活跃相位上的 userSpeech 行为一致：反正都不产意图', () => {
   // 回归：旧实现会在 `listening` 里对 `userSpeech` 先判一次旧段。新谓词只在
   // `thinking`/`speaking` 生效 —— 但 `listening` 里本来也打断不了任何东西。
   const listening = reduceKernel(initialKernelState(), [
-    { type: 'beginTurn', atMs: 0, baseCommitSeq: 5 },
+    { type: 'beginTurn', atMs: 0, baseCommitSeq: asCommitSeq(5) },
     { type: 'audioDone', ticket: ticket(1, 0, 5) },
   ]).state;
   assert.equal(listening.dialog.phase, 'listening');
   const [next, effects] = step(listening, {
     type: 'userSpeech',
-    commitSeq: 2,
+    commitSeq: asCommitSeq(2),
     final: true,
     atMs: 100,
   });
@@ -666,7 +669,7 @@ test('KernelPorts.settleTurn 收到完整结算快照（媒体量 / 车道 / 时
     settleTurn: (turn) => { settlements.push(turn); },
   };
   const runtime = new KernelRuntime(initialKernelState(), ports);
-  runtime.dispatchAndApply({ type: 'beginTurn', atMs: 1000, baseCommitSeq: 0 });
+  runtime.dispatchAndApply({ type: 'beginTurn', atMs: 1000, baseCommitSeq: asCommitSeq(0) });
   runtime.dispatchAndApply({ type: 'turnAnswered', lane: 'dsh' });
   const current = runtime.state.dialog.ticket;
   assert.ok(current);
@@ -695,7 +698,7 @@ test('KernelPorts.settleTurn 收到完整结算快照（媒体量 / 车道 / 时
 
 test('幂等重述的结算照抄车道与时刻，与新算的那次一字不差', () => {
   const { effects } = reduceKernel(initialKernelState(), [
-    { type: 'beginTurn', atMs: 1000, baseCommitSeq: 0 },
+    { type: 'beginTurn', atMs: 1000, baseCommitSeq: asCommitSeq(0) },
     { type: 'turnAnswered', lane: 'live' },
     { type: 'audioStarted', ticket: ticket(1, 0, 0) },
     { type: 'audioSent', mediaMs: 1000, atMs: 1100 },

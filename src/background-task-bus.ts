@@ -12,6 +12,7 @@
  */
 import { cleanForSpeech } from './agent.ts';
 import { SystemClock, type Cancel, type Clock } from './app/clock.ts';
+import { asEpoch, nextEpoch, type Epoch } from './causal.ts';
 import { asEmotion, DEFAULT_EMOTION, parseEmotion } from './emotion.ts';
 import type { AgentImage, BackgroundTaskReport, BackgroundTaskSource } from './providers.ts';
 
@@ -281,7 +282,7 @@ interface TaskRecord {
   readonly taskId: string;
   readonly turnNo?: number;
   /** 创建时的 `sessionEpoch`。上一代的轮次不能挡住重连后的同号轮。 */
-  readonly epoch: number;
+  readonly epoch: Epoch;
   query: string;
   readonly source: BackgroundTaskSource;
   image?: AgentImage;
@@ -469,7 +470,7 @@ export class BackgroundTaskBus {
    */
   private readonly byTurn = new Map<number, TaskRecord>();
   /** 每次 `resetSession()` 加一。去重只认当前这一代。 */
-  private sessionEpoch = 0;
+  private sessionEpoch: Epoch = asEpoch(0);
 
   constructor(options: BackgroundTaskBusOptions) {
     this.runner = options.runner;
@@ -729,7 +730,7 @@ export class BackgroundTaskBus {
   resetSession(): void {
     this.byTurn.clear();
     this.expiredAsyncTargets.clear();
-    this.sessionEpoch += 1;
+    this.sessionEpoch = nextEpoch(this.sessionEpoch);
   }
 
   /**

@@ -9,13 +9,19 @@
  * 快照文本只在这里投影。空快照必须是空串：纯闲聊不往 Omni 的 instructions 上贴段落。
  * 静默记忆（`memory_silent` / `delivered: 'silent'`）不进这份快照，避免写记忆扰动前台。
  */
+import {
+  asEpoch,
+  nextEpoch,
+  type Epoch,
+  type TicketCoordinate,
+} from '../causal.ts';
 import type { BackgroundTaskReport, BackgroundTaskSource } from '../providers.ts';
 
 /** 一条前台轮次。同一 `epoch` 里 `turnNo` 唯一；重连后再从 1 编号也不会撞上一代。 */
 export interface LiveTurnRecord {
   readonly turnNo: number;
-  readonly epoch: number;
-  readonly ticket?: { readonly no: number; readonly gen: number };
+  readonly epoch: Epoch;
+  readonly ticket?: TicketCoordinate;
   readonly rawAsr: string;
   readonly canonicalUser?: string;
   readonly lane: 'live' | 'dsh';
@@ -41,7 +47,7 @@ export type LiveTaskState = 'queued' | 'running' | 'completed' | 'failed' | 'can
 export interface LiveTaskRecord {
   readonly taskId: string;
   readonly turnNo?: number;
-  readonly epoch: number;
+  readonly epoch: Epoch;
   readonly source: BackgroundTaskSource;
   readonly query: string;
   readonly canonicalUser?: string;
@@ -59,7 +65,7 @@ export interface LiveTaskRecord {
 
 /** 会话数据面。`lastSnapshot` 是已经投影给 Omni 的那一槽，文本没变就不再发。 */
 export interface LiveSessionState {
-  readonly epoch: number;
+  readonly epoch: Epoch;
   readonly seq: number;
   readonly turns: readonly LiveTurnRecord[];
   readonly tasks: Readonly<Record<string, LiveTaskRecord>>;
@@ -96,7 +102,7 @@ export type LiveSessionEvent =
     readonly lane: 'live' | 'dsh';
     readonly assistantSpoken: string;
     readonly endedAtMs: number;
-    readonly ticket?: { readonly no: number; readonly gen: number };
+    readonly ticket?: TicketCoordinate;
     readonly omniUserItemId?: string | null;
     readonly omniAssistantItemIds?: readonly string[];
     readonly toolCallId?: string | null;
@@ -104,7 +110,7 @@ export type LiveSessionEvent =
   }
   | {
     readonly type: 'turn.reconciled';
-    readonly ticket: { readonly no: number; readonly gen: number };
+    readonly ticket: TicketCoordinate;
     readonly truncated: boolean;
     readonly endedAtMs?: number;
   }
@@ -189,7 +195,7 @@ const ACCEPTED_NOTE = '已交后台执行，尚未完成。在【当前后台任
 /** 空会话。`epoch` 从 0 起，第一次 `lane.replaced` 才变成 1，和后台总线的代际同一方向。 */
 export function initialLiveSessionState(): LiveSessionState {
   return {
-    epoch: 0,
+    epoch: asEpoch(0),
     seq: 0,
     turns: [],
     tasks: {},
@@ -368,7 +374,7 @@ function applyLaneReplaced(state: LiveSessionState): Reduced {
   return {
     state: {
       ...state,
-      epoch: state.epoch + 1,
+      epoch: nextEpoch(state.epoch),
       seq,
       turns,
       tasks,
@@ -897,7 +903,7 @@ function taskForCompleted(
     readonly silent: boolean;
     readonly canonical: string | undefined;
     readonly turnNo: number | undefined;
-    readonly epoch: number;
+    readonly epoch: Epoch;
   },
 ): LiveTaskRecord {
   return createTask({
@@ -1062,7 +1068,7 @@ function turnFromRecorded(
 interface TaskDraft {
   readonly taskId: string;
   readonly turnNo?: number;
-  readonly epoch: number;
+  readonly epoch: Epoch;
   readonly source: BackgroundTaskSource;
   readonly query: string;
   readonly canonicalUser?: string;
@@ -1359,7 +1365,7 @@ function insertSync(effects: readonly LiveSessionEffect[], sync: LiveSessionEffe
 
 function locateTurn(
   turns: readonly LiveTurnRecord[],
-  epoch: number,
+  epoch: Epoch,
   turnNo: number,
 ): { readonly index: number; readonly turn: LiveTurnRecord } | undefined {
   const index = findTurn(turns, epoch, turnNo);
@@ -1369,7 +1375,7 @@ function locateTurn(
   return { index, turn };
 }
 
-function findTurn(turns: readonly LiveTurnRecord[], epoch: number, turnNo: number): number {
+function findTurn(turns: readonly LiveTurnRecord[], epoch: Epoch, turnNo: number): number {
   for (let i = turns.length - 1; i >= 0; i -= 1) {
     const turn = turns[i];
     if (turn !== undefined && turn.epoch === epoch && turn.turnNo === turnNo) return i;
@@ -1379,7 +1385,7 @@ function findTurn(turns: readonly LiveTurnRecord[], epoch: number, turnNo: numbe
 
 function findTicket(
   turns: readonly LiveTurnRecord[],
-  ticket: { readonly no: number; readonly gen: number },
+  ticket: TicketCoordinate,
 ): number {
   for (let i = turns.length - 1; i >= 0; i -= 1) {
     const turn = turns[i];

@@ -153,6 +153,7 @@ export type TurnEffect =
 export type CancelDecision =
   | { readonly type: 'noop' }
   | { readonly type: 'stale'; readonly line: string }
+  | { readonly type: 'unsupported' }
   | {
     readonly type: 'cancel';
     readonly sessionId: string;

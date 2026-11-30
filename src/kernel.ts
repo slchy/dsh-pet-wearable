@@ -74,7 +74,18 @@
  * | 听全了（`totalAudioMs > 0` 且没少听） | `spoken` | `true` | 按「用户听到了」注 |
  * | 有结论但一个字都没播出去 | `unspoken` | `false` | 仍要告知上下文，但不是「他听到了」 |
  */
-import { isPreTurnSegment, isStaleTicket } from './causal.ts';
+import {
+  asCommitSeq,
+  asTurnGen,
+  asTurnNo,
+  isPreTurnSegment,
+  isStaleTicket,
+  nextTurnGen,
+  nextTurnNo,
+  type CommitSeq,
+  type TurnGen,
+  type TurnNo,
+} from './causal.ts';
 import { outcomeOf, type SettlementInject, type TurnOutcome } from './engine-contract.ts';
 import type { Lane } from './turn-router.ts';
 import type { TurnReport } from './turn-report.ts';
@@ -98,8 +109,8 @@ export type DialogState = 'listening' | 'awaiting_shot' | 'thinking' | 'speaking
  *   契约③）。由确定性内核在 `beginTurn` 时经宿主上下文锁存，此后不变。
  */
 export interface TurnTicket {
-  readonly no: number;
-  readonly gen: number;
+  readonly no: TurnNo;
+  readonly gen: TurnGen;
   /**
    * 开轮瞬间**已发出**的最大 ASR commit 序号（见 `engine-contract.ts` 契约③）。
    *
@@ -108,7 +119,7 @@ export interface TurnTicket {
    *
    * 可选：只有装配层注入了 `DialogFsmContext` 才有（单测/离线场景没有 ASR）。
    */
-  readonly baseCommitSeq?: number;
+  readonly baseCommitSeq?: CommitSeq;
   /** 开轮时刻（宿主时钟），同上 */
   readonly startedAtMs?: number;
 }
@@ -118,7 +129,7 @@ export interface InputRegion {
   /** 当前能量门周期号（`AudioFrame.gateSeq`）。只作参考，不参与因果裁决 */
   readonly gateSeq: number;
   /** 已经发出的第几发 ASR commit */
-  readonly commitSeq: number;
+  readonly commitSeq: CommitSeq;
   /** 有在途 commit 还没收到 `.completed` */
   readonly awaitingDecode: boolean;
 }
@@ -132,9 +143,9 @@ export interface DialogRegion {
   /** 当前相位。`closed` 是吸收态 */
   readonly phase: DialogState;
   /** 当前轮次号（从 1 开始；`0` = 还没开过轮） */
-  readonly turn: number;
+  readonly turn: TurnNo;
   /** 代次：每次插话 +1，用来作废排队中的轮次 */
-  readonly gen: number;
+  readonly gen: TurnGen;
   /** 模型已经要求结束：等这段音频播完再走 `ending` */
   readonly endAfterSpeech: boolean;
   /** 当前这段 `speaking` 只是回执在响（真回答的音频还没开始） */
@@ -224,12 +235,12 @@ export interface KernelState {
  */
 export type KernelEvent =
   | { readonly type: 'gate'; readonly gateSeq: number }
-  | { readonly type: 'asrCommit'; readonly commitSeq: number }
-  | { readonly type: 'decodeSettled'; readonly commitSeq: number }
+  | { readonly type: 'asrCommit'; readonly commitSeq: CommitSeq }
+  | { readonly type: 'decodeSettled'; readonly commitSeq: CommitSeq }
   /** 用户说了话（中间结果或定稿）。**带出生证**，否则内核无从判因果 */
   | {
     readonly type: 'userSpeech';
-    readonly commitSeq: number;
+    readonly commitSeq: CommitSeq;
     readonly final: boolean;
     /** 到达时刻（墙钟）。只用来给被打断的那一轮结算，**不参与因果裁决** */
     readonly atMs: number;
@@ -269,7 +280,7 @@ export type KernelEvent =
   | {
     readonly type: 'beginTurn';
     readonly atMs: number;
-    readonly baseCommitSeq?: number;
+    readonly baseCommitSeq?: CommitSeq;
     readonly startedAtMs?: number;
   }
   | { readonly type: 'beginAwaitShot' }
@@ -293,7 +304,7 @@ export type KernelEvent =
     readonly type: 'bargeIn';
     readonly why: string;
     readonly atMs: number;
-    readonly commitSeq?: number;
+    readonly commitSeq?: CommitSeq;
   };
 
 /**
@@ -373,11 +384,11 @@ type DialogKernelEvent = Exclude<KernelEvent, InputKernelEvent | PlaybackKernelE
 
 export function initialKernelState(gateSeq = 0, initialLane: Lane | null = null): KernelState {
   return {
-    input: { gateSeq, commitSeq: 0, awaitingDecode: false },
+    input: { gateSeq, commitSeq: asCommitSeq(0), awaitingDecode: false },
     dialog: {
       phase: 'listening',
-      turn: 0,
-      gen: 0,
+      turn: asTurnNo(0),
+      gen: asTurnGen(0),
       endAfterSpeech: false,
       receiptOnly: false,
       lastWhy: '',
@@ -401,7 +412,7 @@ export function initialKernelState(gateSeq = 0, initialLane: Lane | null = null)
  * 不再在 `voice-session.ts` 另写一份 `fromPreTurnSegment`。
  * 只在有活跃轮次（`thinking` / `speaking`）时生效。
  */
-export function isPreTurnCommit(state: KernelState, commitSeq: number | undefined): boolean {
+export function isPreTurnCommit(state: KernelState, commitSeq: CommitSeq | undefined): boolean {
   if (commitSeq === undefined) {
     return false;
   }
@@ -503,9 +514,9 @@ function isOlderTicket(a: TurnTicket, b: TurnTicket): boolean {
 
 /** 铸一张票。可选字段**不写空键**：`'baseCommitSeq' in t` 是装配层判断有没有注入的方式 */
 function mintTicket(
-  no: number,
-  gen: number,
-  base: { readonly baseCommitSeq?: number; readonly startedAtMs?: number },
+  no: TurnNo,
+  gen: TurnGen,
+  base: { readonly baseCommitSeq?: CommitSeq; readonly startedAtMs?: number },
 ): TurnTicket {
   return {
     no,
@@ -602,7 +613,7 @@ function bargeInTransition(
     effects.push(effect);
     ledger = recordSettle(ledger, effect);
   }
-  const gen = dialog.gen + 1;
+  const gen = nextTurnGen(dialog.gen);
   return [
     {
       ...state,
@@ -868,11 +879,11 @@ function stepDialog(state: KernelState, event: DialogKernelEvent): [KernelState,
       // 否则「开轮前录的那段」判据会被自己刷新掉。
       const fromOutside = dialog.phase === 'listening' || dialog.phase === 'awaiting_shot';
       const ticket = fromOutside
-        ? mintTicket(dialog.turn + 1, dialog.gen, {
+        ? mintTicket(nextTurnNo(dialog.turn), dialog.gen, {
           baseCommitSeq: event.baseCommitSeq,
           startedAtMs: event.startedAtMs,
         })
-        : mintTicket(dialog.turn + 1, dialog.gen, {
+        : mintTicket(nextTurnNo(dialog.turn), dialog.gen, {
           baseCommitSeq: dialog.ticket?.baseCommitSeq,
           startedAtMs: dialog.ticket?.startedAtMs,
         });

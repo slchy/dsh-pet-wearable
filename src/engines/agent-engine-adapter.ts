@@ -11,6 +11,7 @@
  * omni 直出时，路径写在 `meta.path` 上，不写在 `mode` 上 —— `mode` 是引擎的
  * 种类，不是这一轮的答案来源。
  */
+import { asTurnGen } from '../causal.ts';
 import type { EngineEvent, FastVoiceEngine, TurnInput } from '../engine-contract.ts';
 import type { TurnTicket } from '../dialog-fsm.ts';
 import type {
@@ -92,7 +93,7 @@ function ticketFrom(turn: TurnInput): TurnTicket {
   }
   return {
     no: turn.no,
-    gen: 0,
+    gen: asTurnGen(0),
     baseCommitSeq: turn.baseCommitSeq,
     startedAtMs: turn.startedAtMs,
   };

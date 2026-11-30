@@ -114,6 +114,7 @@
  *   `utterance` / `requestEnd` / `closed` 三条边 —— 别在这里加 stale 判定
  * - 提示语（"请按一下快门"）不改状态：它是 `awaiting_shot` 内部的旁白
  */
+import { nextTurnNo, type CommitSeq, type TurnGen, type TurnNo } from './causal.ts';
 import { KernelRuntime } from './kernel-runtime.ts';
 import type { DialogState, Effect, KernelEvent, TurnTicket } from './kernel.ts';
 
@@ -131,7 +132,7 @@ export type { DialogState, TurnTicket };
  */
 export interface DialogFsmContext {
   /** 已经发出几发 ASR commit（单调） */
-  readonly baseCommitSeq?: () => number;
+  readonly baseCommitSeq?: () => CommitSeq;
   readonly now?: () => number;
 }
 
@@ -201,11 +202,11 @@ export class DialogFsm {
   }
 
   /** 本轮编号，从 1 开始 */
-  get turn(): number {
+  get turn(): TurnNo {
     return this.runtime.state.dialog.turn;
   }
 
-  get gen(): number {
+  get gen(): TurnGen {
     return this.runtime.state.dialog.gen;
   }
 
@@ -292,7 +293,7 @@ export class DialogFsm {
    *
    * @returns 该轮票据；已在收尾/已关闭时返回 `null`，调用方应直接放弃这一轮
    */
-  beginTurn(): TurnTicket | null {
+  beginTurn(baseCommitSeq?: CommitSeq): TurnTicket | null {
     const phase = this.runtime.state.dialog.phase;
     if (phase === 'ending' || phase === 'closed') {
       this.log(`  状态    ✗ 拒绝开新一轮（当前 ${phase}）`);
@@ -304,10 +305,10 @@ export class DialogFsm {
       // `isStale` 丢弃 —— 这正是「出声前吸收窗口」的实现方式。
       // 把它记成异常会让人以为要修，而修掉它就等于取消吸收窗口。
       this.log(
-        `  状态    ${phase} 期间又说了一句 → 第 ${this.turn + 1} 轮取代它（旧票作废）`,
+        `  状态    ${phase} 期间又说了一句 → 第 ${nextTurnNo(this.turn)} 轮取代它（旧票作废）`,
       );
     }
-    const base = this.context.baseCommitSeq?.();
+    const base = baseCommitSeq ?? this.context.baseCommitSeq?.();
     const at = this.context.now?.();
     this.send({
       type: 'beginTurn',
@@ -397,7 +398,7 @@ export class DialogFsm {
    *   开轮前录的那段迟到转写不算插话（`causal.ts`）
    * @returns 是否真的构成插话
    */
-  bargeIn(why: string, commitSeq?: number): boolean {
+  bargeIn(why: string, commitSeq?: CommitSeq): boolean {
     if (this.runtime.state.dialog.phase !== 'speaking') {
       return false;
     }

@@ -15,6 +15,7 @@ import { SystemClock, type Clock } from '../app/clock.ts';
 import { AppSession } from '../app/session.ts';
 import { AudioSnapshotBuffer } from '../assembler/audio-snapshot.ts';
 import { SessionArchive } from '../archive.ts';
+import { asCommitSeq, asTurnGen, asTurnNo, type CommitSeq } from '../causal.ts';
 import {
   captureMode,
   describeCapabilities,
@@ -294,7 +295,7 @@ export class VoiceConnection {
     this.dialog = new DialogRuntime({
       clock: this.clock,
       ticketContext: {
-        baseCommitSeq: () => this.stt.commitSeq?.() ?? 0,
+        baseCommitSeq: () => this.stt.commitSeq?.() ?? asCommitSeq(0),
         now: this.assemblerNow,
       },
       caps: this.caps,
@@ -537,7 +538,7 @@ export class VoiceConnection {
         // 发出去了：没推进就既不许记 `asr.commit`，也不许向内核派发 `asrCommit`
         // —— 否则会把这句的 `awaitingDecode` 误翻回 true（尤其是重复/迟到封段）。
         const readCommitSeq = this.stt.commitSeq;
-        let seq: number;
+        let seq: CommitSeq;
         if (readCommitSeq !== undefined) {
           const beforeSeq = readCommitSeq.call(this.stt);
           this.stt.commit?.();
@@ -550,7 +551,7 @@ export class VoiceConnection {
         } else {
           // 老实现没有序号源：保持原兜底（记为 0，内核按「未严格推进」忽略）
           this.stt.commit?.();
-          seq = 0;
+          seq = asCommitSeq(0);
         }
         this.archive?.event(EVENTS.asrCommit, {
           seq,
@@ -1166,7 +1167,10 @@ export class VoiceConnection {
           // 每次宠物 compose 一张自己的票：与正常对话的票据域隔离，且只用于
           // 在 `DshSession` 里认领这一条排队请求（执行中仍由 DshSession 决定
           // 是否走 `session/cancel`）。
-          const ticket: TurnTicket = { no: --this.petTicketNo, gen: 0 };
+          const ticket: TurnTicket = {
+            no: asTurnNo(--this.petTicketNo),
+            gen: asTurnGen(0),
+          };
           const signal = askOptions?.signal;
           let settled = false;
           const cancelOnAbort = (): void => {

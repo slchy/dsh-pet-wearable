@@ -106,10 +106,12 @@ export type ResponseOrigin = 'user' | 'announce';
  */
 export type ResponsePhase = 'starting' | 'live' | 'cancel_when_created' | 'cancelling' | 'done';
 
+import type { Epoch } from '../causal.ts';
+
 /** 一份读端在 `audio` 上的游标。不 `shift()`，所以两个读端不会把同一块拆走。 */
 export interface AudioCursor {
   index: number;
-  epoch: number;
+  epoch: Epoch;
 }
 
 export interface PendingResponse {
@@ -147,7 +149,7 @@ export interface PendingResponse {
    */
   readonly audio: Buffer[];
   /** 独占读端代号。新的 `claim()` 绑上这份时 +1，旧游标发现不符就停。 */
-  readerEpoch: number;
+  readerEpoch: Epoch;
   audioWaiters: Array<() => void>;
   /** 已收到的转写（活的，用于 `text`/`speech` 的 getter 与审计） */
   text: string;

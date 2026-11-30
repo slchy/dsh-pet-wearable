@@ -19,6 +19,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
+import { asTurnGen, asTurnNo, nextTurnGen } from '../src/causal.ts';
+import type { TurnTicket } from '../src/dialog-fsm.ts';
 import type { Clock } from '../src/app/clock.ts';
 import type { DeviceCapabilities } from '../src/devices/primitives.ts';
 import { PetSession } from '../src/pet/brain/session.ts';
@@ -34,7 +36,7 @@ import type {
 import { DshSession } from '../src/session.ts';
 
 /** 一张票一个（no），代际（gen）只有同一轮被插话/作废时才变。 */
-const ticket = (no: number, gen = 1): { readonly no: number; readonly gen: number } => ({ no, gen });
+const ticket = (no: number, gen = 1): TurnTicket => ({ no: asTurnNo(no), gen: asTurnGen(gen) });
 
 const FOREGROUND = ticket(1);
 const PET = ticket(2);
@@ -303,7 +305,7 @@ function makeHarness(): Harness {
   };
 }
 
-type Ticket = { readonly no: number; readonly gen: number };
+type Ticket = TurnTicket;
 
 /** 从参数或参数的浅层对象里找 `AbortSignal`：兼容“信号直接传”和“塞进 context/source”两种接法。 */
 function signalOf(value: unknown): AbortSignal | null {
@@ -319,14 +321,14 @@ function ticketOf(value: unknown): Ticket | null {
   if (value === null || typeof value !== 'object') return null;
   const raw = value as { no?: unknown; gen?: unknown };
   if (typeof raw.no === 'number' && typeof raw.gen === 'number') {
-    return { no: raw.no, gen: raw.gen };
+    return { no: asTurnNo(raw.no), gen: asTurnGen(raw.gen) };
   }
   // 兼容 `{ ticket: { no, gen }, signal }` 这种参数包一层的形状。
   for (const nested of Object.values(value as Record<string, unknown>)) {
     if (nested === null || typeof nested !== 'object') continue;
     const inner = nested as { no?: unknown; gen?: unknown };
     if (typeof inner.no === 'number' && typeof inner.gen === 'number') {
-      return { no: inner.no, gen: inner.gen };
+      return { no: asTurnNo(inner.no), gen: asTurnGen(inner.gen) };
     }
   }
   return null;
@@ -369,7 +371,7 @@ class PetAgentBridge implements AgentPort {
       ?? ticketOf(context)
       ?? ticketOf(source)
       ?? null;
-    const ticket: Ticket = supplied ?? { no: 100 + this.asks.length, gen: 1 };
+    const ticket: Ticket = supplied ?? { no: asTurnNo(100 + this.asks.length), gen: asTurnGen(1) };
     this.current = ticket;
     this.asks.push({ ticket, signal: signal !== null });
 
@@ -461,8 +463,8 @@ test('执行中的一轮按票据取消；过期票据与队列里的另一张�
     await new Promise((resolve) => { setTimeout(resolve, 10); });
 
     // 代际对不上、以及不在队列也不在执行的票：都必须是空操作，不能发会话级取消。
-    h.session.cancelTurn({ no: QUEUED_B.no, gen: QUEUED_B.gen + 1 });
-    h.session.cancelTurn({ no: 99, gen: 7 });
+    h.session.cancelTurn({ no: QUEUED_B.no, gen: nextTurnGen(QUEUED_B.gen) });
+    h.session.cancelTurn({ no: asTurnNo(99), gen: asTurnGen(7) });
     assert.deepEqual(h.cancelCalls(), [], '过期/未排队取消不该发 session/cancel');
     assert.equal(h.promptTexts().includes('QUEUED-B'), false, '前序还没放行，它应该仍在排队');
 
@@ -590,7 +592,7 @@ test('取消排队请求只摘对应票据：别的排队项与后续请求都�
     await new Promise((resolve) => { setTimeout(resolve, 10); });
 
     // 先拿错代际试一次（不能生效），再拿正确票据取消——只该摘掉 PET 这一张。
-    h.session.cancelTurn({ no: PET.no, gen: PET.gen + 1 });
+    h.session.cancelTurn({ no: PET.no, gen: nextTurnGen(PET.gen) });
     h.session.cancelTurn(PET);
     assert.deepEqual(h.cancelCalls(), [], '排队取消仍然不许发 session/cancel');
     assert.equal(h.promptTexts().includes('PET-VANISHED'), false);

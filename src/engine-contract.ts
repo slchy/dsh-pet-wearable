@@ -41,6 +41,8 @@
  * 把「此刻最大 commit 序号」「此刻几点」一起交进来（`DialogFsmContext`），内核把它
  * 写进票据。把 commit 序号塞进票据不等于让状态机去查 ASR：状态机仍然只读事件里的值。
  */
+import type { CommitSeq, TurnNo } from './causal.ts';
+import type { TurnTicket } from './kernel.ts';
 import type { AsrCommitCandidate } from './voice/asr-commit-history.ts';
 
 /**
@@ -73,7 +75,7 @@ export interface AudioFrame {
  *   `gate.close` 的 `hangup()` 靠它决定要不要补一发（纯静音补发=幻觉定稿）。
  */
 export interface AsrSyncState {
-  readonly commitSeq: number;
+  readonly commitSeq: CommitSeq;
   readonly awaitingDecode: boolean;
   readonly hasVoicedSinceCommit: boolean;
 }
@@ -91,9 +93,9 @@ export interface AsrSyncState {
 export interface TurnInput {
   readonly text: string;
   /** 这一轮是第几轮（与 `turn.end` 的 `n` 同源） */
-  readonly no: number;
+  readonly no: TurnNo;
   /** 开轮瞬间**已发出**的最大 ASR commit 序号 */
-  readonly baseCommitSeq: number;
+  readonly baseCommitSeq: CommitSeq;
   /** 开轮时刻（宿主时钟） */
   readonly startedAtMs: number;
   /** 这一轮要不要带照片 */
@@ -113,12 +115,7 @@ export interface TurnInput {
   /** 可选：本轮同 `commitSeq` 下 pre-commit 稳定 partial 与定稿发生显著分歧的候选列表。 */
   readonly asrCandidates?: readonly AsrCommitCandidate[];
   /** 可选：完整票据（供需要按票据取消/回滚的引擎使用） */
-  readonly ticket?: {
-    readonly no: number;
-    readonly gen: number;
-    readonly baseCommitSeq?: number;
-    readonly startedAtMs?: number;
-  };
+  readonly ticket?: TurnTicket;
 }
 
 /**
@@ -278,9 +275,9 @@ export interface FastVoiceEngine {
   /** 内核广播的一帧上行音频（Live 侧据此自己决定 20 ms 就 seal） */
   onAudioFrame?(frame: AudioFrame): void;
   /** 中间结果：引擎可以据此提前起跑，但内核开轮/打断**不看**引擎订阅了没有 */
-  onAsrPartial?(text: string, commitSeq: number): void;
+  onAsrPartial?(text: string, commitSeq: CommitSeq): void;
   /** 定稿：同上 */
-  onAsrFinal?(text: string, commitSeq: number): void;
+  onAsrFinal?(text: string, commitSeq: CommitSeq): void;
 
   /**
    * 唯一出话入口。

@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { asTurnGen, asTurnNo } from '../src/causal.ts';
 import { ConversationLedger } from '../src/conversation-ledger.ts';
+import type { TurnTicket } from '../src/kernel.ts';
+
+/** 测试桩边界：账本只比较 `{no, gen}`，字面量坐标在这里转成票据。 */
+function ticket(no: number, gen: number): TurnTicket {
+  return { no: asTurnNo(no), gen: asTurnGen(gen) };
+}
 
 test('lastAnsweredLane 跳过「一个字都没念」的轮次', () => {
   // 真机 `20261123-053719` 第 2 轮：dsh 答出了《其主之声》，`audio_s=0.00`。
@@ -44,7 +51,7 @@ test('reconcileOutcome 改的是对上票据的那一轮，顺序与别的轮次
     lane: 'dsh',
     truncated: false,
     endedAtMs: 10,
-    ticket: { no: 1, gen: 0 },
+    ticket: ticket(1, 0),
   });
   ledger.record({
     userText: '问二',
@@ -52,10 +59,10 @@ test('reconcileOutcome 改的是对上票据的那一轮，顺序与别的轮次
     lane: 'dsh',
     truncated: false,
     endedAtMs: 20,
-    ticket: { no: 2, gen: 0 },
+    ticket: ticket(2, 0),
   });
 
-  assert.equal(ledger.reconcileOutcome({ no: 1, gen: 0 }, true, 33), true);
+  assert.equal(ledger.reconcileOutcome(ticket(1, 0), true, 33), true);
   const turns = ledger.recent(2);
   assert.deepEqual(turns.map((t) => t.userText), ['问一', '问二'], '就地改，不新记一笔、不打乱顺序');
   assert.equal(turns[0]?.truncated, true, '少听没少听要落定');
@@ -74,7 +81,7 @@ test('reconcileOutcome 认不出票据就返回 false：同车道也不行', () 
     lane: 'dsh',
     truncated: false,
     endedAtMs: 10,
-    ticket: { no: 1, gen: 0 },
+    ticket: ticket(1, 0),
   });
   ledger.record({
     userText: '问二',
@@ -82,13 +89,13 @@ test('reconcileOutcome 认不出票据就返回 false：同车道也不行', () 
     lane: 'dsh',
     truncated: false,
     endedAtMs: 20,
-    ticket: { no: 2, gen: 0 },
+    ticket: ticket(2, 0),
   });
   const before = ledger.recent(2).map((t) => ({ ...t }));
 
-  assert.equal(ledger.reconcileOutcome({ no: 9, gen: 0 }, true, 99), false, '没这一轮');
+  assert.equal(ledger.reconcileOutcome(ticket(9, 0), true, 99), false, '没这一轮');
   assert.equal(
-    ledger.reconcileOutcome({ no: 2, gen: 1 }, true, 99),
+    ledger.reconcileOutcome(ticket(2, 1), true, 99),
     false,
     'no 对上但 gen 不对：那是被插话作废的另一条谱系',
   );
@@ -103,16 +110,16 @@ test('reconcileOutcome 不给 endedAtMs 就保留原时刻；没带票的轮次�
     lane: 'live',
     truncated: false,
     endedAtMs: 42,
-    ticket: { no: 1, gen: 0 },
+    ticket: ticket(1, 0),
   });
   ledger.record({ userText: '', assistantText: '宠物开口', lane: 'pet', truncated: false, endedAtMs: 50 });
 
-  assert.equal(ledger.reconcileOutcome({ no: 1, gen: 0 }, true), true);
+  assert.equal(ledger.reconcileOutcome(ticket(1, 0), true), true);
   const settled = ledger.recent(2)[0];
   assert.equal(settled?.truncated, true);
   assert.equal(settled?.endedAtMs, 42, '没给新时刻就照旧');
 
   // pet 轮没有票据（也不是内核轮次）：任何结算都不许认领它
-  assert.equal(ledger.reconcileOutcome({ no: 2, gen: 0 }, true, 99), false);
+  assert.equal(ledger.reconcileOutcome(ticket(2, 0), true, 99), false);
   assert.equal(ledger.recent(1)[0]?.truncated, false, '宠物开口那条不许被改写');
 });

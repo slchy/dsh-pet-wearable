@@ -5,6 +5,7 @@
  * 否则每一句都会刷一行，真故障反而看不见。
  */
 import { voicingVerdict } from '../barge-voicing.ts';
+import type { CommitSeq } from '../causal.ts';
 import { EVENTS } from '../events.ts';
 import type { CoreEffect, CoreEvent } from '../session-core.ts';
 import {
@@ -32,9 +33,9 @@ export interface AsrFrontPorts {
   userPartial(): void;
   emitAsr(text: string, final: boolean): void;
   archive(name: string, fields?: Record<string, unknown>): void;
-  decodeSettled(commitSeq: number): void;
+  decodeSettled(commitSeq: CommitSeq): void;
   /** 可选：读取底层 STT 按 `commitSeq` 冻结的权威记录（覆盖 `hangup` 与异步补发 commit）。 */
-  commitRecord?(commitSeq: number): AsrCommitRecord | null;
+  commitRecord?(commitSeq: CommitSeq): AsrCommitRecord | null;
 }
 
 /**
@@ -68,7 +69,7 @@ export class AsrFront {
   /** 本句内产生的同号分歧候选；`onUtterance` 一次取走并清空。 */
   private readonly pendingCandidates: AsrCommitCandidate[] = [];
   /** 已经入过候选的号：同一号只留一条，重解码/重复定稿不重复入队。 */
-  private readonly pendingSeqs = new Set<number>();
+  private readonly pendingSeqs = new Set<CommitSeq>();
 
   constructor(ports: AsrFrontPorts) {
     this.ports = ports;
@@ -94,12 +95,12 @@ export class AsrFront {
   }
 
   /** 在 `commit` 真正发出的瞬间冻结该 `commitSeq` 之前的稳定 partial。 */
-  noteCommit(commitSeq: number): void {
+  noteCommit(commitSeq: CommitSeq): void {
     this.commitHistory.markCommitted(commitSeq);
   }
 
   /** 查询指定 `commitSeq` 下的 partial 历史与定稿分歧记录。 */
-  commitRecord(commitSeq: number): AsrCommitRecord | null {
+  commitRecord(commitSeq: CommitSeq): AsrCommitRecord | null {
     const local = this.commitHistory.get(commitSeq);
     const provider = this.ports.commitRecord?.(commitSeq) ?? null;
     if (provider !== null && (local === null || (local.preCommitPartial === null && provider.preCommitPartial !== null))) {
@@ -122,7 +123,7 @@ export class AsrFront {
     this.pendingSeqs.clear();
   }
 
-  onPartial(text: string, commitSeq?: number): void {
+  onPartial(text: string, commitSeq?: CommitSeq): void {
     console.log(`  … ${text}`);
     this.ports.archive(EVENTS.asrPartial, {
       text,
@@ -193,7 +194,7 @@ export class AsrFront {
     return verdict === 'silent';
   }
 
-  onSentence(text: string, index: number, commitSeq?: number): void {
+  onSentence(text: string, index: number, commitSeq?: CommitSeq): void {
     console.log(`  句 ${index}  ${JSON.stringify(text)}`);
     // `commit_seq` 是这条定稿的出生证：档案里 `asr.sentence` 与 `asr.commit` 的配对
     // 一直靠「窗口里只有一条 commit」这个假设，一句封了两次段时 ①b 只能记 null。

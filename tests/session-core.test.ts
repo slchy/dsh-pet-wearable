@@ -6,6 +6,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { asCommitSeq } from '../src/causal.ts';
 import { SessionCore, type CoreEffect } from '../src/session-core.ts';
 import { KernelRuntime } from '../src/kernel-runtime.ts';
 import {
@@ -61,14 +62,15 @@ function newWiredCore(baseCommitSeq?: number): {
   const ports: string[] = [];
   // 装配层（`DialogRuntime`）就是这么做：先建唯一的运行时交给 core，再绑端口
   const runtime = new KernelRuntime();
+  const base = baseCommitSeq === undefined ? undefined : asCommitSeq(baseCommitSeq);
   const core = new SessionCore({
     capabilities: XIAOMI_GLASSES_CAPABILITIES,
     imageQuestion: '这张图里有什么？',
     log: (line) => { lines.push(line); },
     runtime,
-    ...(baseCommitSeq === undefined
+    ...(base === undefined
       ? {}
-      : { ticketContext: { baseCommitSeq: () => baseCommitSeq } }),
+      : { ticketContext: { baseCommitSeq: () => base } }),
   });
   core.runtime.attachPorts({
     stopDeviceAudio: () => { ports.push('stopDeviceAudio'); },
@@ -183,7 +185,7 @@ test('因果屏障：开轮前录的中间结果不打断（speaking）', () => 
   toSpeaking(core);
   // commitSeq=2 就是开轮时锁存的水位线：这段音频全部录在开轮之前，
   // 它只可能是判停抢跑后补回来的后半句，不是用户在插话。
-  assert.deepEqual(core.dispatch({ type: 'partial', text: '等一下', commitSeq: 2 }), [
+  assert.deepEqual(core.dispatch({ type: 'partial', text: '等一下', commitSeq: asCommitSeq(2) }), [
     { type: 'drop', why: 'pre-turn' },
   ]);
   assert.equal(core.phase, 'speaking', '旧段不构成插话');
@@ -194,7 +196,7 @@ test('因果屏障：开轮前录的中间结果也不开轮（thinking）', () 
   const { core, ports } = newWiredCore(2);
   assert.ok(core.fsm.beginTurn());
   assert.equal(core.phase, 'thinking');
-  assert.deepEqual(core.dispatch({ type: 'partial', text: '等一下', commitSeq: 1 }), [
+  assert.deepEqual(core.dispatch({ type: 'partial', text: '等一下', commitSeq: asCommitSeq(1) }), [
     { type: 'drop', why: 'pre-turn' },
   ]);
   assert.equal(core.phase, 'thinking', '相位不动');
@@ -204,7 +206,7 @@ test('因果屏障：开轮前录的中间结果也不开轮（thinking）', () 
 test('因果屏障：开轮前录的定稿不打断、也不交给合并器（speaking）', () => {
   const { core, ports } = newWiredCore(2);
   toSpeaking(core);
-  const effects = core.dispatch({ type: 'sentence', text: '后半句', commitSeq: 2 });
+  const effects = core.dispatch({ type: 'sentence', text: '后半句', commitSeq: asCommitSeq(2) });
   assert.deepEqual(effects, [{ type: 'drop', why: 'pre-turn' }], '不返回 assemble');
   assert.equal(core.phase, 'speaking', '相位不动');
   assert.deepEqual(ports, [], '一条内核意图都不该发');
@@ -213,7 +215,7 @@ test('因果屏障：开轮前录的定稿不打断、也不交给合并器（sp
 test('因果屏障：开轮前录的定稿也不开轮（thinking）', () => {
   const { core, ports } = newWiredCore(2);
   assert.ok(core.fsm.beginTurn());
-  assert.deepEqual(core.dispatch({ type: 'sentence', text: '后半句', commitSeq: 2 }), [
+  assert.deepEqual(core.dispatch({ type: 'sentence', text: '后半句', commitSeq: asCommitSeq(2) }), [
     { type: 'drop', why: 'pre-turn' },
   ]);
   assert.equal(core.phase, 'thinking');
@@ -223,7 +225,7 @@ test('因果屏障：开轮前录的定稿也不开轮（thinking）', () => {
 test('因果屏障：开轮后的新中间结果构成插话（speaking）', () => {
   const { core, ports } = newWiredCore(2);
   toSpeaking(core);
-  assert.deepEqual(core.dispatch({ type: 'partial', text: '等一下', commitSeq: 3 }), []);
+  assert.deepEqual(core.dispatch({ type: 'partial', text: '等一下', commitSeq: asCommitSeq(3) }), []);
   assert.deepEqual(ports, BARGE_IN_PORTS, '四件事都真的执行了');
   assert.equal(core.phase, 'listening');
   assert.equal(core.fsm.gen, 1, '代次 +1：排队中的轮次从此作废');
@@ -232,7 +234,7 @@ test('因果屏障：开轮后的新中间结果构成插话（speaking）', () 
 test('因果屏障：开轮后的新定稿既打断又进合并器（speaking）', () => {
   const { core, ports } = newWiredCore(2);
   toSpeaking(core);
-  const effects = core.dispatch({ type: 'sentence', text: '退下', commitSeq: 3 });
+  const effects = core.dispatch({ type: 'sentence', text: '退下', commitSeq: asCommitSeq(3) });
   assert.deepEqual(callOps(effects), ['assemble']);
   assert.deepEqual(ports, BARGE_IN_PORTS);
   assert.equal(core.phase, 'listening');

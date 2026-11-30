@@ -9,8 +9,8 @@
  * 2. 配置用抽象签名 `phase|disposed|bucket(generation)|bucket(clearGeneration)`
  *    去重，代次只保留 0 / 1 / 2+，保证空间有限；
  * 3. 每条边都通过在新实例上重放整段序列得到，不反射、不读私有字段；
- * 4. 在全部可达配置与边上检查相位可达性以及 INV-A6 / A7 / A8；
- * 5. 对两个决策函数遍历完整笛卡尔积，检查 INV-A1..A5 与决策表规则。
+ * 4. 在全部可达配置与边上检查相位可达性以及 INV-A6 / A7 / A8 / A9；
+ * 5. 对两个决策函数遍历完整笛卡尔积，检查 INV-A1..A9 与决策表规则。
  *
  * <h2>怎么跑</h2>
  *
@@ -756,6 +756,74 @@ for (const disposed of COMBOS) {
                     context,
                   );
                 }
+
+                // INV-A9：未播完的后台汇报只允许被**推迟**，绝不允许静默落 empty。
+                // 前台被 bargeIn / 非取消 userSpeech 占用（不在 listening 或话筒不可用），
+                // 或用户还没安静够时，flush 必须给出 wait_foreground / wait_quiet。
+                if (
+                  !disposed
+                  && !busy
+                  && queueHasItem
+                  && wearGate === 'allow'
+                  && (!foregroundListening || !floorAvailable || quietRemainingMs > 0)
+                ) {
+                  check(
+                    'INV-A9',
+                    decision.action !== 'empty',
+                    `有待播汇报且前台被占 / 安静窗未满，flush 却返回 '${decision.action}'（静默丢弃）`,
+                    context,
+                  );
+                  check(
+                    'INV-A9',
+                    decision.action === 'wait_foreground' || decision.action === 'wait_quiet',
+                    `有待播汇报且前台被占 / 安静窗未满，flush 返回 '${decision.action}'`
+                      + '（应为 wait_foreground / wait_quiet）',
+                    context,
+                  );
+                  if (phase === 'deferred') {
+                    // 已经让过路的播报只能继续 deferred：这是 bargeIn / userSpeech
+                    // 抢占后 `decideAnnounceFinish(yielded: true)` 留下的相位。
+                    check(
+                      'INV-A9',
+                      decision.nextPhase === 'deferred',
+                      `已 deferred 时 flush 把 nextPhase 改成 '${decision.nextPhase}'，应为 'deferred'`,
+                      context,
+                    );
+                  }
+                  if (!foregroundListening) {
+                    // 生产在 queued / deferred 之间保留等待相位：queued 只是"还没拿到
+                    // 话筒"，轮到前台结束时会有一次 flush；deferred 则是已经让过路。
+                    check(
+                      'INV-A9',
+                      decision.nextPhase === 'deferred' || decision.nextPhase === 'queued',
+                      `前台未 listening 时 nextPhase='${decision.nextPhase}'，应为 deferred / queued`,
+                      context,
+                    );
+                  } else if (!floorAvailable) {
+                    // 话筒被别人拿着：只能等放麦，相位必须是 deferred。
+                    check(
+                      'INV-A9',
+                      decision.nextPhase === 'deferred',
+                      `话筒不可用时 nextPhase='${decision.nextPhase}'，应为 'deferred'`,
+                      context,
+                    );
+                  } else {
+                    // 安静窗未满：已经 deferred 的继续保持；queued 保留等待相位，
+                    // wait_quiet 会带正数 retryMs（见下一项），所以不会丢。
+                    check(
+                      'INV-A9',
+                      decision.nextPhase === 'deferred' || decision.nextPhase === 'queued',
+                      `安静窗未满时 nextPhase='${decision.nextPhase}'，应为 deferred / queued`,
+                      context,
+                    );
+                    check(
+                      'INV-A9',
+                      decision.action !== 'wait_quiet' || retryAtLeastOne(decision),
+                      `安静窗未满时 retryMs=${String(decision.retryMs)}，应 ≥ 1`,
+                      context,
+                    );
+                  }
+                }
               }
             }
             }
@@ -842,6 +910,30 @@ for (const disposed of COMBOS) {
               context,
             );
           }
+
+          // INV-A9：pending 且被推迟（yielded）或前台正忙时，只允许 deferred +
+          // scheduleRetry —— 没播完的汇报只推迟，绝不落 empty 静默丢弃。
+          if (!disposed && pending && !notWearing && (yielded || foregroundBusy)) {
+            check(
+              'INV-A9',
+              decision.scheduleRetry === true,
+              `pending 且 ${yielded ? 'yielded' : 'foregroundBusy'} 时 scheduleRetry=false`,
+              context,
+            );
+            check(
+              'INV-A9',
+              decision.nextPhase !== 'empty',
+              `pending 且 ${yielded ? 'yielded' : 'foregroundBusy'} 时 nextPhase 落 empty`,
+              context,
+            );
+            check(
+              'INV-A9',
+              decision.nextPhase === 'deferred',
+              `pending 且 ${yielded ? 'yielded' : 'foregroundBusy'} 时 nextPhase=`
+                + `'${decision.nextPhase}'，应为 'deferred'`,
+              context,
+            );
+          }
         }
       }
     }
@@ -881,7 +973,7 @@ if (failures.length === 0) {
     `✓ 全部通过：${visited.size} 个配置 / ${transitions.length} 条转移 / `
       + `${flushCombos + finishCombos} 组决策输入`,
   );
-  console.log('  INV-A1..A8、相位可达性与全部决策表分支均成立');
+  console.log('  INV-A1..A9、相位可达性与全部决策表分支均成立');
   process.exit(0);
 }
 

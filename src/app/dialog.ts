@@ -23,6 +23,7 @@
  */
 import { AnnounceScheduler, type AnnounceItem, type AnnounceMic } from './announce-scheduler.ts';
 import { isBackchannelOnly } from '../backchannel.ts';
+import { asTurnGen, asTurnNo } from '../causal.ts';
 import type { Clock } from './clock.ts';
 import type { DeviceCall, DeviceCapabilities } from '../devices/primitives.ts';
 import type { DialogFsmContext, TurnTicket, DialogState } from '../dialog-fsm.ts';
@@ -397,7 +398,12 @@ export class DialogRuntime {
         options.env.call({ op: 'audio.stop' });
       },
       invalidateTurn: (ticket, reason) => {
-        this.runner.invalidateTurn(ticket, reason ?? 'bargeIn');
+        // 边界：`KernelPorts` 是内核解释器（`kernel-runtime.ts`）的裸数值快照，
+        // `TurnRunner` 收品牌票据。只在这里补因果坐标，别把裸 number 继续往下传。
+        this.runner.invalidateTurn(
+          { no: asTurnNo(ticket.no), gen: asTurnGen(ticket.gen) },
+          reason ?? 'bargeIn',
+        );
       },
       abortEngine: (reason) => {
         // 引擎在场时只走 `abortSpeculation`：cascade 内部已经 `dropPrefetch`，
@@ -427,7 +433,8 @@ export class DialogRuntime {
         }
         this.reconciledTickets.add(key);
         options.agent.reconcileTurnOutcome?.({
-          ticket: turn.ticket,
+          // 边界：结算快照来自 `kernel-runtime.ts` 的裸数值端口，账本收品牌坐标。
+          ticket: { no: asTurnNo(turn.ticket.no), gen: asTurnGen(turn.ticket.gen) },
           truncated: turn.truncated,
           endedAtMs: turn.endedAtMs,
         });

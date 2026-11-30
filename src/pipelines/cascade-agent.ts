@@ -8,6 +8,14 @@
  * `tts.synthesizeStream`，流式失败再退回整段 `synthesize`。
  */
 import { cleanForSpeech } from '../agent.ts';
+import {
+  asTurnGen,
+  asTurnNo,
+  nextTurnGen,
+  type CommitSeq,
+  type TicketCoordinate,
+  type TurnGen,
+} from '../causal.ts';
 import { ConversationLedger, type LedgerLane, type LedgerTurn } from '../conversation-ledger.ts';
 import type { TurnTicket } from '../dialog-fsm.ts';
 import { parseEmotion } from '../emotion.ts';
@@ -152,7 +160,7 @@ export class CascadeAgent implements AgentProvider {
   private delegating = false;
   private currentGen = -1;
   private currentTicket: TurnTicket | null = null;
-  private localGen = 0;
+  private localGen: TurnGen = asTurnGen(0);
   private cancelledKey: string | null = null;
   private turnStartedAt = 0;
   /** 这一轮已经被插话取消。对得上的 `reply` 不得再 `abandon` / `startInner`。 */
@@ -261,7 +269,7 @@ export class CascadeAgent implements AgentProvider {
   }
 
   reconcileTurnOutcome(info: {
-    readonly ticket: { readonly no: number; readonly gen: number };
+    readonly ticket: TicketCoordinate;
     readonly truncated: boolean;
     readonly endedAtMs: number;
   }): void {
@@ -370,7 +378,10 @@ export class CascadeAgent implements AgentProvider {
     if (turn?.ticket !== undefined && turn.ticket.no < 0) {
       return this.inner.reply(userText, image, note, turn);
     }
-    const ticket: TurnTicket = turn?.ticket ?? { no: 0, gen: (this.localGen += 1) };
+    const ticket: TurnTicket = turn?.ticket ?? {
+      no: asTurnNo(0),
+      gen: (this.localGen = nextTurnGen(this.localGen)),
+    };
     // 任何 await 之前先钉上票据，插话取消才能对上这一轮（委派轮也一样）
     this.speculateStarts = 0;
     this.turnStartedAt = this.now();
@@ -875,12 +886,12 @@ class CascadeTurnEngine implements FastVoiceEngine {
     return this.ready;
   }
 
-  onAsrPartial(text: string, commitSeq: number): void {
+  onAsrPartial(text: string, commitSeq: CommitSeq): void {
     void commitSeq;
     this.agent.speculatePartial(text);
   }
 
-  onAsrFinal(text: string, commitSeq: number): void {
+  onAsrFinal(text: string, commitSeq: CommitSeq): void {
     void commitSeq;
     this.agent.prefetch(text);
   }

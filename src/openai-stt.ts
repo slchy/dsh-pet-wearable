@@ -10,6 +10,11 @@
  * - 宿主静音到点调 `commit()` 时封装成 WAV 发起 multipart POST，产出带 `commitSeq` 的定稿
  * - 支持 `discard()`、`decoding()`、`whenDecoded()` 与按 `commitSeq` 保序回调
  */
+import {
+  asCommitSeq,
+  nextCommitSeq,
+  type CommitSeq,
+} from './causal.ts';
 import type { SttProvider, SttSession } from './providers.ts';
 
 export const DEFAULT_OPENAI_STT_BASE_URL = 'https://api.openai.com/v1';
@@ -109,9 +114,9 @@ export function openAiHttpStt(
       let prerollChunks: Buffer[] = [];
       let prerollBytes = 0;
 
-      let _commitSeq = 0;
+      let _commitSeq: CommitSeq = asCommitSeq(0);
       let sentenceSeq = 0;
-      let discardBeforeSeq = 0;
+      let discardBeforeSeq: CommitSeq = asCommitSeq(0);
       let inFlight = 0;
       let decodeWaiters: Array<() => void> = [];
       const controllers = new Set<AbortController>();
@@ -165,7 +170,7 @@ export function openAiHttpStt(
         }
       };
 
-      const invokeSentenceHandler = (text: string, index: number, myCommitSeq: number): void => {
+      const invokeSentenceHandler = (text: string, index: number, myCommitSeq: CommitSeq): void => {
         try {
           catchReturnedRejection(
             handlers.onSentence(text, index, myCommitSeq),
@@ -213,7 +218,7 @@ export function openAiHttpStt(
 
       const transcribeSegment = async (
         pcm: Buffer,
-        myCommitSeq: number,
+        myCommitSeq: CommitSeq,
         controller: AbortController,
       ): Promise<string> => {
         const timer = timeoutMs > 0
@@ -267,7 +272,8 @@ export function openAiHttpStt(
         const pcm = Buffer.concat(segmentChunks, segmentBytes);
         resetBuffers();
 
-        const myCommitSeq = ++_commitSeq;
+        const myCommitSeq = nextCommitSeq(_commitSeq);
+        _commitSeq = myCommitSeq;
         inFlight += 1;
         const controller = new AbortController();
         controllers.add(controller);
@@ -354,7 +360,7 @@ export function openAiHttpStt(
           flushDecodeWaiters();
         },
 
-        commitSeq(): number {
+        commitSeq(): CommitSeq {
           return _commitSeq;
         },
 

@@ -25,6 +25,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { asCommitSeq, asTurnGen, asTurnNo, nextTurnNo } from '../src/causal.ts';
 import type { EngineEvent, TurnInput } from '../src/engine-contract.ts';
 import type { LiveAudioLane } from '../src/engines/live-voice-engine.ts';
 import type { TurnTicket } from '../src/kernel.ts';
@@ -38,10 +39,15 @@ import type {
 } from '../src/providers.ts';
 import { isCancelRequest } from '../src/turn-router.ts';
 
-const PET_TICKET: TurnTicket = { no: -1, gen: 0 };
+const PET_TICKET: TurnTicket = { no: asTurnNo(-1), gen: asTurnGen(0) };
 const BUS_QUERY = '查一下明天天气';
 const PET_TEXT = '别查了';
 const PET_PROMPT = '（系统提示，不是用户说的话：用户刚把眼镜戴回来，主动打个招呼。）';
+
+/** 测试桩边界：数字坐标只在这里换成品牌类型。 */
+function turnTicket(no: number, gen: number): TurnTicket {
+  return { no: asTurnNo(no), gen: asTurnGen(gen) };
+}
 
 interface ReplyCall {
   readonly text: string;
@@ -154,8 +160,8 @@ function fakeLane(options: FakeLaneOptions): FakeLane {
 function turnOf(text: string, ticket?: TurnTicket): TurnInput {
   return {
     text,
-    no: ticket?.no ?? 1,
-    baseCommitSeq: 0,
+    no: ticket?.no ?? asTurnNo(1),
+    baseCommitSeq: asCommitSeq(0),
     startedAtMs: 0,
     hasImage: false,
     ...(ticket === undefined ? {} : { ticket }),
@@ -203,8 +209,8 @@ test('宠物负票 cancelTurn 在 foregroundActive=false 时也直达 inner.canc
     assertSameTicket(inner.cancels[0], PET_TICKET, '负票取消');
 
     // 正票在没有前台轮时仍应被闸住：负票分流不能顺手放宽正票语义。
-    host.cancelTurn({ no: 1, gen: 0 });
-    host.cancelTurn({ no: 9, gen: 2 });
+    host.cancelTurn(turnTicket(1, 0));
+    host.cancelTurn(turnTicket(9, 2));
     assert.equal(inner.cancels.length, 1, '没有前台轮时，正票取消不得透传');
   } finally {
     host.dispose();
@@ -220,7 +226,7 @@ test('宠物负票 reply 原票直达 inner.reply：后台任务在跑也不改�
   let response: Promise<EngineEvent[]> | undefined;
   try {
     response = collect(host.toEngine().respond(
-      turnOf(BUS_QUERY, { no: 1, gen: 0 }),
+      turnOf(BUS_QUERY, turnTicket(1, 0)),
       new AbortController().signal,
     ));
     await response;
@@ -260,7 +266,7 @@ test('宠物负票 reply 原票直达 inner.reply：后台任务在跑也不改�
 
     // 正票 + 取消词仍走原有前台取消语义：不直达 inner.reply，并终止后台轮。
     assert.equal(isCancelRequest(PET_TEXT), true, '正票对照必须真的命中取消判定');
-    const positive = await host.reply(PET_TEXT, undefined, undefined, { ticket: { no: 7, gen: 0 } });
+    const positive = await host.reply(PET_TEXT, undefined, undefined, { ticket: turnTicket(7, 0) });
     assert.equal(positive.text, '好，不查了。', '正票的「别查了」仍应由前台取消分支应答');
     assert.equal(
       inner.replies.filter((call) => call.text === PET_TEXT).length,
@@ -287,7 +293,7 @@ test('宠物负票 reply 的取消词旁路：后台任务在跑时也不得被 
   let response: Promise<EngineEvent[]> | undefined;
   try {
     response = collect(host.toEngine().respond(
-      turnOf(BUS_QUERY, { no: 1, gen: 0 }),
+      turnOf(BUS_QUERY, turnTicket(1, 0)),
       new AbortController().signal,
     ));
     await response;
@@ -343,7 +349,7 @@ test('正票前台取消只认当前票据，前台轮结束后不再透传', as
   const lane = fakeLane({ healthy: false });
   const host = new LiveOrchestrator({ inner, log: () => {} });
   host.attachAudioLane(lane);
-  const ticket: TurnTicket = { no: 4, gen: 2 };
+  const ticket: TurnTicket = turnTicket(4, 2);
   let running: Promise<EngineEvent[]> | undefined;
   try {
     running = collect(host.toEngine().respond(
@@ -356,8 +362,8 @@ test('正票前台取消只认当前票据，前台轮结束后不再透传', as
     );
     assert.equal(inner.cancels.length, 0);
 
-    host.cancelTurn({ no: ticket.no, gen: ticket.gen - 1 });
-    host.cancelTurn({ no: ticket.no + 1, gen: ticket.gen });
+    host.cancelTurn(turnTicket(ticket.no, ticket.gen - 1));
+    host.cancelTurn(turnTicket(nextTurnNo(ticket.no), ticket.gen));
     assert.equal(inner.cancels.length, 0, '票据对不上时不得取消前台轮');
 
     host.cancelTurn(ticket);

@@ -29,6 +29,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
+import { nextTurnNo } from '../src/causal.ts';
 import { VoiceAgent } from '../src/agent.ts';
 import type { AppSession } from '../src/app/session.ts';
 import { resolveDeviceLink } from '../src/devices/index.ts';
@@ -517,7 +518,7 @@ test('生产适配器把宠物 compose 的 abort 转成 agent.cancelTurn：同�
     assert.equal(h.agent.cancels.length, 0, '正常对话结束不该产生任何 cancelTurn');
 
     // 前序正常轮占住 DshSession 的串行队列；宠物的 compose 只能排在后面。
-    const foregroundTicket: TurnTicket = { no: normalTicket.no + 1, gen: normalTicket.gen };
+    const foregroundTicket: TurnTicket = { no: nextTurnNo(normalTicket.no), gen: normalTicket.gen };
     const foreground = h.track(h.session.ask('FOREGROUND [hold:a]', undefined, { ticket: foregroundTicket }));
     await h.waitPrompt('FOREGROUND [hold:a]');
 
@@ -584,7 +585,7 @@ test('生产适配器把宠物 compose 的 abort 转成 agent.cancelTurn：同�
     assert.deepEqual(h.cancels(), [], '整个过程都不该出现 session/cancel');
 
     // 后续正常轮不受影响：票据、队列、模型调用都得照常。
-    const nextTicket: TurnTicket = { no: foregroundTicket.no + 1, gen: foregroundTicket.gen };
+    const nextTicket: TurnTicket = { no: nextTurnNo(foregroundTicket.no), gen: foregroundTicket.gen };
     const next = await settle(
       h.track(h.session.ask('NEXT NORMAL', undefined, { ticket: nextTicket })),
       '后续正常请求',

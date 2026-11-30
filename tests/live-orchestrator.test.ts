@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { asCommitSeq, asTurnGen, asTurnNo, type TurnGen, type TurnNo } from '../src/causal.ts';
 import type { AudioFrame, EngineEvent, TurnInput } from '../src/engine-contract.ts';
 import type { LiveAudioLane } from '../src/engines/live-voice-engine.ts';
 import {
@@ -58,13 +59,25 @@ function settle(): Promise<void> {
   });
 }
 
-function turnOf(text: string, extra: Partial<TurnInput> = {}): TurnInput {
+type TurnExtra = Partial<Omit<TurnInput, 'no' | 'baseCommitSeq' | 'ticket'>> & {
+  readonly no?: number;
+  readonly ticket?: { readonly no: TurnNo; readonly gen: TurnGen };
+};
+
+/** 测试桩边界：数字坐标只在这里换成品牌类型。 */
+function ticket(no: number, gen: number): { readonly no: TurnNo; readonly gen: TurnGen } {
+  return { no: asTurnNo(no), gen: asTurnGen(gen) };
+}
+
+function turnOf(text: string, extra: TurnExtra = {}): TurnInput {
+  const { no = 1, ticket: coordinate, ...rest } = extra;
   return {
-    no: 1,
-    baseCommitSeq: 0,
+    no: asTurnNo(no),
+    baseCommitSeq: asCommitSeq(0),
     startedAtMs: 0,
     hasImage: false,
-    ...extra,
+    ...rest,
+    ...(coordinate === undefined ? {} : { ticket: coordinate }),
     text,
   };
 }
@@ -379,7 +392,7 @@ test('普通 live 轮只播 omni 音频，不叫 dsh，也不合成', async () =
   assert.equal(host.sessionId, 'sess-live');
 
   const events = await collect(engine.respond(turnOf('你好', {
-    ticket: { no: 3, gen: 1 },
+    ticket: ticket(3, 1),
   }), new AbortController().signal));
 
   assert.deepEqual(audioOf(events), [PCM, Buffer.from([5])]);
@@ -637,7 +650,7 @@ test('「别查了」取消在跑的后台任务并丢掉 omni；插话不取消
   assert.equal(lane.interrupts, 1);
   assert.equal(lane.discards, 0);
   assert.equal(dsh.cancelCount(), 0);
-  host.cancelTurn({ no: 4, gen: 1 });
+  host.cancelTurn(ticket(4, 1));
   host.dropPrefetch('内核中止(barge_in)');
   assert.equal(lane.interrupts, 2);
   assert.equal(dsh.cancelCount(), 0);
@@ -837,7 +850,7 @@ test('识图：omni 健康时异步派单并应声；坏了就同步问 dsh', as
     hasImage: true,
     image,
     note: '刚拍的',
-    ticket: { no: 2, gen: 1 },
+    ticket: ticket(2, 1),
   });
 
   const dsh = fakeDsh({ text: '一只猫', speech: '一只猫' });
@@ -897,7 +910,7 @@ test('识图：omni 健康时异步派单并应声；坏了就同步问 dsh', as
   assert.deepEqual(voice.texts, [], '同步兜底也不得调用外部 TTS');
   const sync = must(dsh.calls[2], '同步识图');
   assert.equal(sync.note, '刚拍的');
-  assert.deepEqual(sync.turn, { ticket: { no: 2, gen: 1 } });
+  assert.deepEqual(sync.turn, { ticket: ticket(2, 1) });
   assert.equal(host.lastLedgerLane(), 'dsh');
 
   const down = orch(dsh.agent, voice.tts, null);
@@ -937,12 +950,12 @@ test('同步兜底进行中，插话才取消这一次 dsh；后台任务不受 
   const voice = scriptedTts();
   const host = orch(dsh.agent, voice.tts, null);
   const engine = host.toEngine();
-  const pending = engine.respond(turnOf('在吗', { ticket: { no: 1, gen: 2 } }), new AbortController().signal);
+  const pending = engine.respond(turnOf('在吗', { ticket: ticket(1, 2) }), new AbortController().signal);
   const iter = pending[Symbol.asyncIterator]();
   const first = iter.next();
   await settle();
   assert.equal(dsh.calls.length, 1);
-  host.cancelTurn({ no: 1, gen: 2 });
+  host.cancelTurn(ticket(1, 2));
   assert.equal(dsh.cancelCount(), 1);
   dsh.release();
   const step = await first;
@@ -1045,10 +1058,10 @@ test('后台注记带上最近四轮前台对话，打断标在米馍句尾', as
   for (const [text, no] of said) {
     await collect(engine.respond(turnOf(text, {
       no,
-      ticket: { no, gen: 1 },
+      ticket: ticket(no, 1),
     }), new AbortController().signal));
   }
-  host.reconcileTurnOutcome({ ticket: { no: 2, gen: 1 }, truncated: true, endedAtMs: 40 });
+  host.reconcileTurnOutcome({ ticket: ticket(2, 1), truncated: true, endedAtMs: 40 });
 
   await collect(engine.respond(turnOf('帮我查一下它的豆瓣评分', {
     no: 6,
@@ -1645,17 +1658,17 @@ test('同步兜底的取消只认当前票据；dispose 之后不再派单', asy
   const voice = scriptedTts();
   const host = orch(dsh.agent, voice.tts, null);
   const pending = host.toEngine().respond(
-    turnOf('在吗', { ticket: { no: 1, gen: 2 } }),
+    turnOf('在吗', { ticket: ticket(1, 2) }),
     new AbortController().signal,
   );
   const iter = pending[Symbol.asyncIterator]();
   const first = iter.next();
   await settle();
   assert.equal(dsh.calls.length, 1);
-  host.cancelTurn({ no: 1, gen: 1 });
-  host.cancelTurn({ no: 9, gen: 2 });
+  host.cancelTurn(ticket(1, 1));
+  host.cancelTurn(ticket(9, 2));
   assert.equal(dsh.cancelCount(), 0, '票据对不上不得取消这一次兜底');
-  host.cancelTurn({ no: 1, gen: 2 });
+  host.cancelTurn(ticket(1, 2));
   assert.equal(dsh.cancelCount(), 1);
   dsh.release();
   const step = await first;
@@ -1673,7 +1686,7 @@ test('同步兜底的取消只认当前票据；dispose 之后不再派单', asy
   ));
   assert.equal(after.length, 0);
   assert.equal(dsh.calls.length, 1);
-  host.cancelTurn({ no: 1, gen: 2 });
+  host.cancelTurn(ticket(1, 2));
   assert.equal(dsh.cancelCount(), 1);
 });
 

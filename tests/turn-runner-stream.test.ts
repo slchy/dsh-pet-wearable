@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import type { Cancel, Clock } from '../src/app/clock.ts';
+import { asTurnGen, asTurnNo } from '../src/causal.ts';
 import { DialogFsm } from '../src/dialog-fsm.ts';
 import type { FastVoiceEngine } from '../src/engine-contract.ts';
 import { CascadeVoiceEngine, LiveVoiceEngine } from '../src/engines/index.ts';
@@ -874,7 +875,7 @@ test('thinking→thinking 顶掉旧轮后，旧轮恢复时不再下发音频', 
   const superseded = fsm.beginTurn();
   assert.ok(superseded);
   assert.equal(superseded.no, 2);
-  assert.equal(fsm.isCurrent({ no: 1, gen: 0 }), false);
+  assert.equal(fsm.isCurrent({ no: asTurnNo(1), gen: asTurnGen(0) }), false);
   gate.resolve(undefined);
   await vclock.drain();
   await vclock.runUntil(vclock.now() + 500);

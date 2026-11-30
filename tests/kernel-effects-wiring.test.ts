@@ -21,6 +21,7 @@ import { test } from 'node:test';
 
 import { SystemClock } from '../src/app/clock.ts';
 import { DialogRuntime } from '../src/app/dialog.ts';
+import { asCommitSeq } from '../src/causal.ts';
 import type { DeviceCapabilities } from '../src/devices/primitives.ts';
 import type { DialogFsmContext } from '../src/dialog-fsm.ts';
 import type { FastVoiceEngine } from '../src/engine-contract.ts';
@@ -262,7 +263,7 @@ test('Item A 反证：摘掉端口之后，同一条插话一个 audio.stop 都�
 // ---------------------------------------------------------------- Item B
 
 test('Item B：开轮前录的旧段不停音频、不取消上游、不进攒句；开轮后的新话才构成插话', async () => {
-  let seq = 5;
+  let seq = asCommitSeq(5);
   const wiring = productionAgent();
   const rig = makeRuntime(wiring, { baseCommitSeq: () => seq });
   try {
@@ -277,9 +278,9 @@ test('Item B：开轮前录的旧段不停音频、不取消上游、不进攒�
     const stopsBefore = stopCount(rig);
 
     // 开轮前录的那段迟到转写：中间结果与定稿都只能归档
-    const stalePartial = rig.runtime.dispatch({ type: 'partial', text: '旧段', commitSeq: 3 });
+    const stalePartial = rig.runtime.dispatch({ type: 'partial', text: '旧段', commitSeq: asCommitSeq(3) });
     assert.deepEqual(stalePartial, [{ type: 'drop', why: 'pre-turn' }]);
-    const staleSentence = rig.runtime.dispatch({ type: 'sentence', text: '旧段', commitSeq: 5 });
+    const staleSentence = rig.runtime.dispatch({ type: 'sentence', text: '旧段', commitSeq: asCommitSeq(5) });
     assert.deepEqual(staleSentence, [{ type: 'drop', why: 'pre-turn' }]);
 
     assert.equal(stopCount(rig), stopsBefore, '旧段不许停音频（否则自己后半句会杀掉自己）');
@@ -288,8 +289,8 @@ test('Item B：开轮前录的旧段不停音频、不取消上游、不进攒�
     assert.equal(rig.runtime.core.fsm.state, 'speaking', '旧段不影响相位');
 
     // 开轮之后才录进 ASR 的一句：这才是插话
-    seq = 7;
-    assert.deepEqual(rig.runtime.dispatch({ type: 'partial', text: '等等', commitSeq: 7 }), []);
+    seq = asCommitSeq(7);
+    assert.deepEqual(rig.runtime.dispatch({ type: 'partial', text: '等等', commitSeq: asCommitSeq(7) }), []);
     assert.equal(stopCount(rig) - stopsBefore, 1, `新话要停音频；实际 ${JSON.stringify(rig.calls)}`);
     assert.equal(wiring.cancels.length, 1, '新话要取消上游');
     assert.equal(rig.runtime.core.fsm.state, 'listening');
@@ -543,7 +544,7 @@ test('直播：播放中插话只 audio.stop 一次并 interrupt 一次，不取
 });
 
 test('直播：开轮前的旧段被 isPreTurnCommit 拦住，audio.stop 与 interrupt 都是 0', async () => {
-  const seq = 5;
+  const seq = asCommitSeq(5);
   const interrupts = { n: 0 };
   const lane: LiveAudioLane = {
     willServe: () => true,
@@ -563,14 +564,14 @@ test('直播：开轮前的旧段被 isPreTurnCommit 拦住，audio.stop 与 int
     rig.runtime.dispatch({ type: 'utterance', text: '你好' });
     assert.ok(await until(() => omniPlaying(rig.runtime)), 'Omni 音频要先下发');
     assert.equal(rig.runtime.core.fsm.ticket().baseCommitSeq, 5, '票据要锁存开轮瞬间的水位线');
-    assert.equal(isPreTurnCommit(rig.runtime.core.runtime.state, 3), true);
-    assert.equal(isPreTurnCommit(rig.runtime.core.runtime.state, 5), true);
-    assert.equal(isPreTurnCommit(rig.runtime.core.runtime.state, 7), false);
+    assert.equal(isPreTurnCommit(rig.runtime.core.runtime.state, asCommitSeq(3)), true);
+    assert.equal(isPreTurnCommit(rig.runtime.core.runtime.state, asCommitSeq(5)), true);
+    assert.equal(isPreTurnCommit(rig.runtime.core.runtime.state, asCommitSeq(7)), false);
 
     const stopsBefore = pipeStops(rig);
-    const stalePartial = rig.runtime.dispatch({ type: 'partial', text: '旧段', commitSeq: 3 });
+    const stalePartial = rig.runtime.dispatch({ type: 'partial', text: '旧段', commitSeq: asCommitSeq(3) });
     assert.deepEqual(stalePartial, [{ type: 'drop', why: 'pre-turn' }]);
-    const staleSentence = rig.runtime.dispatch({ type: 'sentence', text: '旧段', commitSeq: 5 });
+    const staleSentence = rig.runtime.dispatch({ type: 'sentence', text: '旧段', commitSeq: asCommitSeq(5) });
     assert.deepEqual(staleSentence, [{ type: 'drop', why: 'pre-turn' }]);
 
     assert.equal(pipeStops(rig) - stopsBefore, 0, '旧段不许停音频');

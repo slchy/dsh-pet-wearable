@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { asTurnGen, asTurnNo } from '../src/voice/causal.ts';
 import { cleanForSpeech, parseEmotion } from '../src/voice/emotion.ts';
 import {
   InProcessDshAgent,
@@ -15,6 +16,9 @@ import {
 
 const WORK = 'C:/voice-work';
 const OPTS = { timeout: 5_000 };
+
+/** 测试桩边界：假票据的轮号与代次在这里进品牌类型。 */
+const ticket = (no: number, gen = 1) => ({ no: asTurnNo(no), gen: asTurnGen(gen) });
 
 const EMPTY = { text: '', speech: '', emotion: 'calm', path: 'dsh' };
 
@@ -268,8 +272,8 @@ test('未指定 sessionId 时自动创建，之后多轮复用', OPTS, async () 
   assert.equal(agent.name, 'dsh');
   assert.equal(agent.sessionId, null);
   assert.equal(agent.dshBusy(), false);
-  agent.cancelTurn({ no: 1, gen: 1 });
-  agent.detachTurn({ no: 1, gen: 1 });
+  agent.cancelTurn(ticket(1));
+  agent.detachTurn(ticket(1));
 
   mock.enqueue(plainFrames('好'));
   mock.enqueue(plainFrames('也好', 10));
@@ -346,7 +350,7 @@ test('流式增量进 live sink，解析情绪并清洗 Markdown', OPTS, async (
     '今天天气',
     { mimeType: 'image/png', data: 'aGVsbG8=' },
     '带图',
-    { ticket: { no: 2, gen: 1 } },
+    { ticket: ticket(2) },
   );
 
   const parsed = parseEmotion(raw);
@@ -387,16 +391,16 @@ test('cancelTurn 只在票据匹配时取消', OPTS, async () => {
   const agent = new InProcessDshAgent({ controller: mock, workDir: WORK });
   const hold = deferred();
   mock.enqueue(plainFrames('不会回到这里'), hold.promise);
-  const pending = agent.reply('取消我', undefined, undefined, { ticket: { no: 1, gen: 1 } });
+  const pending = agent.reply('取消我', undefined, undefined, { ticket: ticket(1) });
   await until(() => mock.prompts.length === 1);
   assert.equal(agent.dshBusy(), true);
 
-  agent.cancelTurn({ no: 1, gen: 2 });
+  agent.cancelTurn(ticket(1, 2));
   await delay(30);
   assert.deepEqual(mock.cancels, []);
   assert.equal(agent.dshBusy(), true);
 
-  agent.cancelTurn({ no: 1, gen: 1 });
+  agent.cancelTurn(ticket(1));
   assert.deepEqual(mock.cancels, [{ sessionId: 'sess-1' }]);
   assert.deepEqual(await pending, EMPTY);
   assert.equal(agent.dshBusy(), false);
@@ -410,7 +414,7 @@ test('bindSession 取消旧轮并把后续轮次切到新 id', OPTS, async () =>
   mock.enqueue(plainFrames('旧答复'), hold.promise);
   mock.enqueue(plainFrames('新答复', 4));
 
-  const pending = agent.reply('第一句', undefined, undefined, { ticket: { no: 1, gen: 1 } });
+  const pending = agent.reply('第一句', undefined, undefined, { ticket: ticket(1) });
   await until(() => mock.prompts.length === 1);
   assert.equal(mock.prompts[0]?.sessionId, 'sess-1');
 
@@ -463,9 +467,9 @@ test('detachTurn 立即放开调用方，答完后交给播报和回注', OPTS, 
     },
   ], hold.promise);
 
-  const pending = agent.reply('帮我查', undefined, undefined, { ticket: { no: 3, gen: 1 } });
+  const pending = agent.reply('帮我查', undefined, undefined, { ticket: ticket(3) });
   await until(() => mock.prompts.length === 1);
-  agent.detachTurn({ no: 3, gen: 9 });
+  agent.detachTurn(ticket(3, 9));
   const early = await Promise.race([
     pending.then(() => 'settled' as const),
     delay(40).then(() => 'pending' as const),
@@ -473,7 +477,7 @@ test('detachTurn 立即放开调用方，答完后交给播报和回注', OPTS, 
   assert.equal(early, 'pending');
   assert.equal(mock.cancels.length, 0);
 
-  agent.detachTurn({ no: 3, gen: 1 });
+  agent.detachTurn(ticket(3));
   assert.deepEqual(await pending, EMPTY);
   assert.equal(agent.dshBusy(), true);
   assert.equal(delivered.announced === null, true);
@@ -528,7 +532,7 @@ test('构造时的 sessionId 交给 create 收养，撤回不换会话', OPTS, a
   assert.deepEqual(mock.creates, [{ cwd: WORK, sessionId: 'fixed-9' }]);
   assert.equal(agent.taskStatus(), '后台任务：现在没有任何后台任务在跑，也没刚结束的。');
 
-  agent.rollbackTurn({ no: 4, gen: 1 });
+  agent.rollbackTurn(ticket(4));
   assert.equal(agent.takeRollbackOutcome(), 'none');
   assert.equal(agent.takeRollbackOutcome(), 'none');
   assert.equal(agent.sessionId, 'fixed-9');

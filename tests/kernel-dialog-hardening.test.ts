@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { DialogRuntime } from '../src/app/dialog.ts';
+import { asTurnGen, asTurnNo } from '../src/causal.ts';
 import type { DeviceCapabilities } from '../src/devices/primitives.ts';
 import {
   initialKernelState,
@@ -17,7 +18,10 @@ import { VirtualClock } from '../src/pet/sim/clock.ts';
 import type { AgentProvider, TtsProvider } from '../src/providers.ts';
 import type { DownlinkSink } from '../src/transport.ts';
 
-const ticket = (no: number, gen: number): TurnTicket => ({ no, gen });
+const ticket = (no: number, gen: number): TurnTicket => ({
+  no: asTurnNo(no),
+  gen: asTurnGen(gen),
+});
 
 test(
   '迟到的 turnEnded 不会覆盖后续轮次的播放区或结算账本',

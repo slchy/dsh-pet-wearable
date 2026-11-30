@@ -7,6 +7,7 @@
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 
+import { asEpoch, nextEpoch, type Epoch } from '../causal.ts';
 import { SingleFlight } from '../single-flight.ts';
 import { DshError, type JsonRpcNotice } from './types.ts';
 
@@ -100,7 +101,7 @@ export class SdkProcess {
   private readonly killAfter: number;
 
   private proc: DshChild | null = null;
-  private procGen = 0;
+  private procGen: Epoch = asEpoch(0);
   private buf = '';
   private nextId = 1;
   private readonly pending = new Map<number, PendingCall>();
@@ -141,7 +142,7 @@ export class SdkProcess {
     return this.proc !== null;
   }
 
-  get generation(): number {
+  get generation(): Epoch {
     return this.procGen;
   }
 
@@ -177,10 +178,10 @@ export class SdkProcess {
    * 把一个已经造好的子进程登记成新的一代。
    * 握手在 spawn 成功后走这里；单测直接把假进程装上来，不必跑 initialize。
    */
-  arm(proc: DshChild): number {
+  arm(proc: DshChild): Epoch {
     // 上一代可能留下半行 JSON；新进程的首行绝不能和它拼在一起。
     this.buf = '';
-    this.procGen += 1;
+    this.procGen = nextEpoch(this.procGen);
     const myGen = this.procGen;
     this.proc = proc;
     this.wire(proc, myGen);
@@ -289,7 +290,7 @@ export class SdkProcess {
       ['--profile', 'sdk', ...(this.patch !== undefined && this.patch !== '' ? ['--patch', this.patch] : [])],
       this.host.livePort(),
     );
-    this.arm(proc);
+    const myGen = this.arm(proc);
 
     // 首次握手要加载 profile 与工具树，比普通请求慢，单独放宽
     await this.rpc('initialize', {
@@ -297,13 +298,19 @@ export class SdkProcess {
       provider: this.provider,
       model: this.model,
     }, 120_000);
+    // 恢复后第一件事：这一代是不是已经被 stop() 或新一代 arm() 顶掉。
+    // 顶掉了就早退，绝不把「上一代握手完成」写成新一代的就绪/能力。
+    if (myGen !== this.procGen || this.proc !== proc) return;
     this.sdkReady = true;
     this.log(`[sdk] 已就绪 provider=${this.provider} model=${this.model}`);
-    this.cancelSupport = await this.probeCancel();
-    this.log(this.cancelSupport
+    const cancelSupport = await this.probeCancel();
+    if (myGen !== this.procGen || this.proc !== proc) return;
+    this.cancelSupport = cancelSupport;
+    this.log(cancelSupport
       ? '  取消    session/cancel 可用（打断只作废下游输出，不动上游调用）'
       : '  取消    ✗ 宿主运行时没有 session/cancel —— 跑一次 scripts/patch-sdk-cancel.mjs');
     const forkOk = await this.probeFork();
+    if (myGen !== this.procGen || this.proc !== proc) return;
     this.host.onForkProbed(forkOk);
     this.log(forkOk
       ? '  回溯    session/fork 可用（快车道赢了而 dsh 已答完时，把那一轮切掉）'
@@ -339,7 +346,7 @@ export class SdkProcess {
     }
   }
 
-  private wire(proc: DshChild, myGen: number): void {
+  private wire(proc: DshChild, myGen: Epoch): void {
     proc.stdin?.on('error', () => {});
     // 每个子进程独享一个解码器：跨 chunk 的 UTF-8 字符只在本代内拼回来，
     // 换代/退出时连解码器一起丢掉，绝不把旧进程的半个字符带进新进程首行。

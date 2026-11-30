@@ -35,6 +35,7 @@
  */
 import WebSocket from 'ws';
 
+import { asEpoch, nextEpoch, type Epoch } from '../causal.ts';
 import { resamplePcm16Mono } from '../pcm-resample.ts';
 import type { AgentAudioAnswer, InjectKind, RealtimeUplinkLane } from '../providers.ts';
 import { ControlPlane } from './control-plane.ts';
@@ -124,7 +125,7 @@ export class OmniShadow implements RealtimeUplinkLane {
    * 轮次纪元：restart() 每次 +1。claim() 记下当时的纪元，并段轮被顶掉时
    * 只肯跟到**同一个纪元**里新封出来的那份 —— 否则就会把下一轮的答案当成自己的。
    */
-  private turnEpoch = 0;
+  private turnEpoch: Epoch = asEpoch(0);
   /** 刚被本轮的下一段顶掉、但下一份还没建出来的那一份（sendSeal 里接链） */
   private supersededPrev: PendingResponse | null = null;
   private claimEpoch = -1;
@@ -321,7 +322,7 @@ export class OmniShadow implements RealtimeUplinkLane {
     this.uplink.returnParkedServer(queuedServerBytes);
     this.turnSeqs = [];
     // 新一轮开口：上一轮预留的那份不再属于任何人
-    this.turnEpoch += 1;
+    this.turnEpoch = nextEpoch(this.turnEpoch);
     this.supersededPrev = null;
     this.claimReserved = false;
     this.claimedResp = null;
@@ -482,7 +483,7 @@ export class OmniShadow implements RealtimeUplinkLane {
     // 不能只靠 `restart()` 推进：连着说话时能量门不关，`restart()` 根本不跑
     // （真机 `20261122-2259` 的 `turn_seqs` 一路涨到 15 —— 那就是没 restart 的证据），
     // 于是「同一个 turnEpoch」会把**下一轮**的段也当成自己的。
-    const me = (this.turnEpoch += 1);
+    const me = (this.turnEpoch = nextEpoch(this.turnEpoch));
     this.claimEpoch = me;
     const live = this.liveResp();
     if (live !== null) {

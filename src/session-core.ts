@@ -6,6 +6,7 @@
  * 插话算不算数、识图轮从哪来），而这些用单测就能钉住，不必起连接。
  */
 import { isBackchannelOnly } from './backchannel.ts';
+import type { CommitSeq, TurnNo } from './causal.ts';
 import {
   captureMode,
   type CaptureFailure,
@@ -40,7 +41,7 @@ export type CoreEvent =
    * `commitSeq` 是产出这段转写的那一发 ASR commit —— 因果屏障只认它（见
    * `kernel.ts` 的 `isPreTurnCommit`）。服务端 VAD 的 provider 不知道序号时不传。
    */
-  | { readonly type: 'sentence'; readonly text: string; readonly commitSeq?: number }
+  | { readonly type: 'sentence'; readonly text: string; readonly commitSeq?: CommitSeq }
   /** 一句话合并定稿（判停窗口已关） */
   | {
     readonly type: 'utterance';
@@ -51,7 +52,7 @@ export type CoreEvent =
     readonly asrCandidates?: readonly AsrCommitCandidate[];
   }
   /** STT 的中间结果（插话判据）。`commitSeq` 同上 */
-  | { readonly type: 'partial'; readonly text: string; readonly commitSeq?: number }
+  | { readonly type: 'partial'; readonly text: string; readonly commitSeq?: CommitSeq }
   /** 设备回了一张图，且没有拍照请求在等它 */
   | { readonly type: 'image'; readonly jpeg: Buffer }
   /**
@@ -187,7 +188,7 @@ export class SessionCore {
     return this.fsm.state;
   }
 
-  get turn(): number {
+  get turn(): TurnNo {
     return this.fsm.turn;
   }
 

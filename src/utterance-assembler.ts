@@ -40,6 +40,7 @@
 import { AudioSnapshotBuffer } from './assembler/audio-snapshot.ts';
 import { SemanticGate, looksUnfinished, stripTail } from './assembler/semantic-gate.ts';
 import type { SemanticBudgetContext, SemanticGateFact } from './assembler/semantic-gate.ts';
+import { asEpoch, nextEpoch, type Epoch } from './causal.ts';
 import type { AudioFrame } from './engine-contract.ts';
 import { pcm16PeakDbfs } from './pcm.ts';
 import { SilenceTriggers } from './silence-triggers.ts';
@@ -450,7 +451,7 @@ export class UtteranceAssembler {
    * 已经挂在 `await` 上的那一趟 `evaluate`。退出时先入 `rearming` 并锁存此刻的代次；
    * 旧协程醒来对不上就放弃，绝不能在 `rearming` 里把缓冲句冲掉。
    */
-  private evalEpoch = 0;
+  private evalEpoch: Epoch = asEpoch(0);
   /**
    * 提前发起的判停。只对同一个 `seq` 有效。
    *
@@ -702,7 +703,7 @@ export class UtteranceAssembler {
     // **例外**是预跑（`silence-triggers.ts` 的 `maybePrefirePrediction`）：那份快照
     // 本来就是给这一句的（seq 已经对上），留着才能把「出句→开轮」那一段省掉。
     this.seq += 1;
-    this.evalEpoch += 1;
+    this.evalEpoch = nextEpoch(this.evalEpoch);
     if (this.prediction !== null && this.prediction.seq !== this.seq) {
       this.prediction = null;
     }
@@ -846,7 +847,7 @@ export class UtteranceAssembler {
     this.cancelPredictTimer();
     this.cancelSpeakingWatchdog();
     this.seq += 1;
-    this.evalEpoch += 1;
+    this.evalEpoch = nextEpoch(this.evalEpoch);
     this.prediction = null;
     this.extensions = 0;
     this.unsureExtensions = 0;
@@ -867,7 +868,7 @@ export class UtteranceAssembler {
 
   dispose(): void {
     this._phase = 'disposed';
-    this.evalEpoch += 1;
+    this.evalEpoch = nextEpoch(this.evalEpoch);
     this.cancelTimer();
     this.cancelPredictTimer();
     this.cancelSpeakingWatchdog();
@@ -897,7 +898,7 @@ export class UtteranceAssembler {
    * `rearming` 不在这份失效相位里：退出 `speaking_more` 的那一趟自己拿着锁存的代次，
    * 旧协程靠代次对不上来让位。
    */
-  private isStaleEval(seq: number, epoch: number): boolean {
+  private isStaleEval(seq: number, epoch: Epoch): boolean {
     return this._phase === 'disposed'
       || this._phase === 'speaking_more'
       || this._phase === 'idle'
@@ -938,7 +939,7 @@ export class UtteranceAssembler {
     this.cancelTimer();
     this.cancelPredictTimer();
     // 不改 `seq`（还是同一句），但必须让已经挂在 await 上的 evaluate 过期。
-    this.evalEpoch += 1;
+    this.evalEpoch = nextEpoch(this.evalEpoch);
     this.setPhase('speaking_more');
     this.armSpeakingWatchdog(this.seq);
   }
@@ -997,7 +998,7 @@ export class UtteranceAssembler {
   }
 
   /** 判定当前这一轮是否定稿。 */
-  private async evaluate(seq: number, epoch: number): Promise<void> {
+  private async evaluate(seq: number, epoch: Epoch): Promise<void> {
     if (this.isStaleEval(seq, epoch)) {
       return;
     }
@@ -1270,7 +1271,7 @@ export class UtteranceAssembler {
    *
    * @returns 是否放行（true = 可以 flush）
    */
-  private async semanticAllowsFlush(seq: number, epoch: number, probability: number): Promise<boolean> {
+  private async semanticAllowsFlush(seq: number, epoch: Epoch, probability: number): Promise<boolean> {
     const decision = await this.semanticGate.allowsFlush(
       this.pendingText,
       probability,
@@ -1302,7 +1303,7 @@ export class UtteranceAssembler {
    *
    * @returns `true` 表示等待期间来了新句子、代次过期或状态已迁离/释放，调用方应直接让位。
    */
-  private async waitPendingDecode(seq: number, epoch: number): Promise<boolean> {
+  private async waitPendingDecode(seq: number, epoch: Epoch): Promise<boolean> {
     const waiting = this.options.awaitDecode?.() ?? null;
     if (waiting === null) {
       return false;
@@ -1339,7 +1340,7 @@ export class UtteranceAssembler {
    * 入口与等待结束都走 `isStaleEval(seq, epoch)` 守卫：绝不把后到新句、用户正在说话
    * (`speaking_more`) 或代次已过期的缓冲句提前冲掉。
    */
-  private async flushOrWait(seq: number, epoch: number): Promise<void> {
+  private async flushOrWait(seq: number, epoch: Epoch): Promise<void> {
     if (this.isStaleEval(seq, epoch)) {
       return;
     }

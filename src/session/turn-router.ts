@@ -240,6 +240,7 @@ export class TurnRouter {
     readonly ticket?: TurnTicket;
     readonly hasProc: boolean;
     readonly sessionId: string | null;
+    readonly supported?: boolean;
   }): CancelDecision {
     const waiter = this.onIdle;
     if (!input.hasProc || input.sessionId === null || (waiter === null && this.detachedLease === null)) {
@@ -250,6 +251,11 @@ export class TurnRouter {
         type: 'stale',
         line: `  取消    票据过期（#${input.ticket.no}/${input.ticket.gen}）→ 丢弃`,
       };
+    }
+    // 宿主不认 session/cancel：不置位取消态、不丢放手租约、不动相位。
+    // 放在 noop / stale 之后：过期票据仍然优先被丢弃。
+    if (input.supported === false) {
+      return { type: 'unsupported' };
     }
     this.cancelRequested = true;
     let droppedLease = false;

@@ -2,6 +2,7 @@
  * 一份 `PendingResponse` 上的纯操作：相位、独占读端、不跨 `next` 的 solo 流。
  * 不碰 socket，也不碰上行账本。
  */
+import { asEpoch, nextEpoch } from '../causal.ts';
 import type { AudioCursor, PendingResponse, ResponseOrigin, SealMeta } from './types.ts';
 
 /** 一份还没开张的回复。`sendSeal` / `speakFromText` / `answerFromText` 共用，避免哪边漏字段。 */
@@ -18,7 +19,7 @@ export function blankPending(meta: SealMeta, origin: ResponseOrigin, sentAt: num
     phase: 'starting',
     endedByCancel: false,
     audio: [],
-    readerEpoch: 0,
+    readerEpoch: asEpoch(0),
     audioWaiters: [],
     text: '',
     delegate: null,
@@ -67,7 +68,7 @@ export function markPhaseDone(resp: PendingResponse, byCancel = false): void {
 
 /** 新的独占读端。旧游标的 epoch 对不上，下一次取块就停。 */
 export function openExclusiveReader(resp: PendingResponse): AudioCursor {
-  resp.readerEpoch += 1;
+  resp.readerEpoch = nextEpoch(resp.readerEpoch);
   return { index: 0, epoch: resp.readerEpoch };
 }
 

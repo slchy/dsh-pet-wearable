@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 
+import { asTurnGen, asTurnNo } from '../src/causal.ts';
 import { DshError, DshSession, type DshErrorKind } from '../src/session.ts';
 import { SdkProcess, type DshChild } from '../src/session/sdk-process.ts';
 import type { JsonRpcNotice } from '../src/session/types.ts';
@@ -50,6 +51,11 @@ function assertDshError(error: unknown, kind: DshErrorKind): void {
   assert.equal(error.kind, kind);
 }
 
+/** 相位只住在 `TurnRouter` 里，门面不公开；测试只读它来确认 prompt 回执已到。 */
+function turnPhase(session: DshSession): string {
+  return (session as unknown as { readonly turnPhase: string }).turnPhase;
+}
+
 interface FakeSdkOptions {
   readonly cancel: 'supported' | 'ignored' | 'unsupported';
   readonly slow?: {
@@ -68,9 +74,15 @@ interface TraceEntry {
 
 async function withFakeSdk(
   options: FakeSdkOptions,
-  run: (session: DshSession, trace: () => TraceEntry[]) => Promise<void>,
+  run: (
+    session: DshSession,
+    trace: () => TraceEntry[],
+    logs: () => readonly string[],
+  ) => Promise<void>,
+  timeoutMs = TURN_TIMEOUT_MS,
 ): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-session-d2-'));
+  const logs: string[] = [];
   let session: DshSession | undefined;
   try {
     const traceFile = join(dir, 'trace.jsonl');
@@ -198,11 +210,16 @@ input.on('line', (line) => {
       workDir: dir,
       sessionFile: join(dir, 'session.json'),
       mode: 'sdk',
-      timeoutMs: TURN_TIMEOUT_MS,
+      timeoutMs,
       cancelGraceMs: CANCEL_GRACE_MS,
+      log: (line) => { logs.push(line); },
     });
-    await run(session, () => readFileSync(traceFile, 'utf8').split('\n').slice(0, -1)
-      .map((line) => JSON.parse(line) as TraceEntry));
+    await run(
+      session,
+      () => readFileSync(traceFile, 'utf8').split('\n').slice(0, -1)
+        .map((line) => JSON.parse(line) as TraceEntry),
+      () => logs.slice(),
+    );
   } finally {
     try {
       session?.stop();
@@ -361,7 +378,7 @@ test('D2-S1 prompt RPC 超时直接回收子进程，随后放行排队轮', { t
 
 test('D2-S2 恢复会话失败后，旧会话的切点和撤回结果不进入新会话', { timeout: 10_000 }, async () => {
   await withFakeSdk({ cancel: 'supported', rejectResume: true }, async (session, trace) => {
-    const oldTicket = { no: 1, gen: 1 };
+    const oldTicket = { no: asTurnNo(1), gen: asTurnGen(1) };
     const old = await within(session.ask(OLD_SESSION_PROMPT, undefined, { ticket: oldTicket }), '旧会话答复');
     assert.equal(old.text, `${OLD_SESSION_PROMPT}答复`);
     assert.ok(old.sessionId);
@@ -515,4 +532,104 @@ test('D2-S3 force stop 同步写入 shutdown 并调用 kill，立即拒绝全部
   } finally {
     proc.emit('close', null);
   }
+});
+
+test('D2-S4 宿主不支持 session/cancel 时 cancelTurn 早退，不提前释放在途轮', { timeout: 10_000 }, async (t) => {
+  await withFakeSdk(
+    { cancel: 'unsupported', slow: { text: '慢轮', acknowledge: true } },
+    async (session, trace, logs) => {
+      assert.equal(await session.probeCancelSupport(1_250), false);
+      const ticket = { no: asTurnNo(1), gen: asTurnGen(0) } as const;
+
+      t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+      try {
+        const outcome: { settled: boolean } = { settled: false };
+        const ask = session.ask('慢轮', undefined, { ticket }).then(
+          (result) => { outcome.settled = true; return result; },
+          () => { outcome.settled = true; return null; },
+        );
+        await waitUntil(() => turnPhase(session) === 'awaiting_idle', '慢轮进入 awaiting_idle');
+
+        session.cancelTurn(ticket);
+        assert.ok(
+          logs().some((line) => line.includes('宿主没有 session/cancel')),
+          '必须走到「宿主不支持取消」的早退分支',
+        );
+        assert.equal(turnPhase(session), 'awaiting_idle', '不支持取消时不得改动轮次相位');
+
+        // 给可能发出的 session/cancel 一个落盘窗口：不支持的宿主上一条都不该出现。
+        await new Promise<void>((resolve) => { wallSetTimeout(resolve, 50); });
+        assert.deepEqual(
+          trace().filter((entry) => entry.method === 'session/cancel'
+            && entry.sessionId !== '__probe__'),
+          [],
+        );
+
+        // 取消宽限是 CANCEL_GRACE_MS=2000：不支持取消时 releaseGrace 根本不该被注册。
+        t.mock.timers.tick(2_500);
+        await nextImmediate();
+        await nextImmediate();
+        assert.equal(outcome.settled, false, '不支持取消时不得用 releaseGrace 提前放行在途轮');
+
+        session.stop();
+        await within(ask, '不支持取消的在途轮收尾');
+        assert.equal(outcome.settled, true, 'stop() 之后在途轮必须收尾');
+      } finally {
+        t.mock.timers.reset();
+      }
+    },
+    10_000,
+  );
+});
+
+test('D2-S5 session/cancel 返回 accepted:false 时记录未接受取消', { timeout: 10_000 }, async (t) => {
+  await withFakeSdk(
+    { cancel: 'supported', slow: { text: '待取消轮', acknowledge: true } },
+    async (session, _trace, logs) => {
+      assert.equal(await session.probeCancelSupport(1_250), true);
+      const ticket = { no: asTurnNo(2), gen: asTurnGen(0) } as const;
+
+      const outcome: { settled: boolean } = { settled: false };
+      const ask = session.ask('待取消轮', undefined, { ticket }).then(
+        (result) => { outcome.settled = true; return result; },
+        () => { outcome.settled = true; return null; },
+      );
+      await waitUntil(() => turnPhase(session) === 'awaiting_idle', '待取消轮进入 awaiting_idle');
+
+      let cancelCalls = 0;
+      const rpc = SdkProcess.prototype.rpc;
+      t.mock.method(SdkProcess.prototype, 'rpc', function (
+        this: SdkProcess,
+        method: string,
+        params: unknown,
+        timeoutMs?: number,
+      ): Promise<unknown> {
+        if (method === 'session/cancel' && (params as { sessionId?: string }).sessionId !== '__probe__') {
+          cancelCalls += 1;
+          return Promise.resolve({ accepted: false });
+        }
+        return rpc.call(this, method, params, timeoutMs);
+      });
+
+      session.cancelTurn(ticket);
+      await nextImmediate();
+      await nextImmediate();
+
+      assert.equal(cancelCalls, 1);
+      const lines = logs();
+      assert.ok(
+        lines.some((line) => /未接受|未取消/.test(line)),
+        `accepted:false 必须说明宿主未接受取消：${lines.join('\n')}`,
+      );
+      assert.ok(
+        !lines.some((line) => line.includes('已请求取消')),
+        'accepted:false 不得误记「已请求取消」',
+      );
+
+      session.stop();
+      await within(ask, '取消被拒后的在途轮收尾');
+      assert.equal(outcome.settled, true, '取消被拒后 stop() 必须让在途轮收尾');
+    },
+    10_000,
+  );
 });

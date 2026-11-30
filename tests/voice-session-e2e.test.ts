@@ -10,6 +10,7 @@ import { Server as HttpServer } from 'node:http';
 import { connect, Server as NetServer, type Socket } from 'node:net';
 import { describe, test } from 'node:test';
 
+import { asCommitSeq, nextCommitSeq, type CommitSeq } from '../src/causal.ts';
 import type { DeviceCapabilities } from '../src/devices/primitives.ts';
 import {
   DownstreamFrameType,
@@ -239,7 +240,7 @@ class V2Client {
 /** 只在宿主真的 `commit()` 且队列里有句子时占号，空封段不推水位。 */
 class ScriptedStt implements SttProvider {
   readonly name = 'scripted';
-  seq = 0;
+  seq: CommitSeq = asCommitSeq(0);
   private readonly queued: string[] = [];
   private handlers: SttHandlers | null = null;
 
@@ -258,11 +259,11 @@ class ScriptedStt implements SttProvider {
     this.queued.push(text);
   }
 
-  injectSentence(text: string, index: number, commitSeq: number): void {
+  injectSentence(text: string, index: number, commitSeq: CommitSeq): void {
     this.handlers?.onSentence(text, index, commitSeq);
   }
 
-  injectPartial(text: string, commitSeq: number): void {
+  injectPartial(text: string, commitSeq: CommitSeq): void {
     this.handlers?.onPartial?.(text, commitSeq);
   }
 
@@ -271,7 +272,7 @@ class ScriptedStt implements SttProvider {
     if (text === undefined || this.handlers === null) {
       return;
     }
-    this.seq += 1;
+    this.seq = nextCommitSeq(this.seq);
     const seq = this.seq;
     this.handlers.onPartial?.(text, seq);
     this.handlers.onSentence(text, 0, seq);
@@ -845,7 +846,7 @@ describe('VoiceConnection 本地回环', { concurrency: false }, () => {
         session.client.sendPcm(LOUD);
       }
       await delay(30);
-      stt.injectPartial('等一下', base + 1);
+      stt.injectPartial('等一下', nextCommitSeq(base));
       await waitFor('audio.stop', () => session.client.countOp('audio.stop') >= 1, 200);
     } finally {
       await session.stop();

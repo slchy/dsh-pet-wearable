@@ -16,6 +16,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { asCommitSeq, asTurnGen, asTurnNo } from '../src/causal.ts';
 import type { EngineEvent, TurnInput } from '../src/engine-contract.ts';
 import type { LiveAudioLane } from '../src/engines/live-voice-engine.ts';
 import { LiveOrchestrator } from '../src/pipelines/live-orchestrator.ts';
@@ -40,13 +41,14 @@ async function settle(turns = 2): Promise<void> {
 }
 
 function turnOf(no: number, text: string): TurnInput {
+  const turnNo = asTurnNo(no);
   return {
-    no,
-    baseCommitSeq: 0,
+    no: turnNo,
+    baseCommitSeq: asCommitSeq(0),
     startedAtMs: 0,
     hasImage: false,
     text,
-    ticket: { no, gen: 1 },
+    ticket: { no: turnNo, gen: asTurnGen(1) },
   };
 }
 

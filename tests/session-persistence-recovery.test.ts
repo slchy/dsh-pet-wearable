@@ -29,12 +29,16 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { test } from 'node:test';
 
+import { asTurnGen, asTurnNo } from '../src/causal.ts';
 import { CascadeAgent } from '../src/pipelines/cascade-agent.ts';
 import type { AgentProvider } from '../src/providers.ts';
 import { DshSession } from '../src/session.ts';
 
 const OLD_ID = 'session-old';
-const TICKET = { no: 1, gen: 1 } as const;
+
+/** 测试桩边界：假票据的轮号与代次在这里进品牌类型。 */
+const ticket = (no: number, gen = 1) => ({ no: asTurnNo(no), gen: asTurnGen(gen) });
+const TICKET = ticket(1);
 
 const wait = async (ms: number): Promise<void> => {
   await new Promise((resolve) => { setTimeout(resolve, ms); });
@@ -434,7 +438,7 @@ test('saveSession 临时写/替换失败：旧指针原样可读，不截断也�
     // 解除故障后同一路径应能恢复：证明上面确实是「保存被挡住」，而不是没走保存
     restore();
     const recovered = await h.session.ask('故障解除后的下一轮', undefined, {
-      ticket: { no: 2, gen: 1 },
+      ticket: ticket(2),
     });
     assert.equal(recovered.text, '第2轮答复');
     assert.notEqual(
@@ -490,7 +494,7 @@ test('session/fork 超时：普通下一轮继续旧会话，只有显式再试�
     h.session.takeRollbackOutcome();
 
     // 普通 ask 不自动重放 fork，按 best effort 继续旧会话
-    const second = await h.session.ask('第二问', undefined, { ticket: { no: 2, gen: 1 } });
+    const second = await h.session.ask('第二问', undefined, { ticket: ticket(2) });
     assert.equal(second.text, '第2轮答复');
     assert.equal(
       h.fake.promptCalls().at(-1)?.params['sessionId'],
@@ -556,7 +560,7 @@ test('session/fork 成功：换指针、登记 superseded、清账本，下一�
     assert.equal(h.fake.forkCalls().length, 1, '成功之后旧票据不能再次触发 fork');
 
     // 下一轮必须续 fork 出来的子会话，而不是旧会话
-    const second = await h.session.ask('第二问', undefined, { ticket: { no: 2, gen: 1 } });
+    const second = await h.session.ask('第二问', undefined, { ticket: ticket(2) });
     assert.equal(second.text, '第2轮答复');
     assert.equal(h.fake.promptCalls().at(-1)?.params['sessionId'], child);
     assert.equal(h.fake.forkCalls().length, 1);
@@ -578,7 +582,7 @@ test('session/fork 明确失败：继续旧会话，保留 failed 补偿信号�
     assert.deepEqual(readSuperseded(h.supersededFile), [], '明确失败不能登记 superseded');
 
     // 普通下一轮按 best effort 继续旧会话，不自动重试
-    const second = await h.session.ask('第二问', undefined, { ticket: { no: 2, gen: 1 } });
+    const second = await h.session.ask('第二问', undefined, { ticket: ticket(2) });
     assert.equal(second.text, '第2轮答复');
     assert.equal(h.fake.promptCalls().at(-1)?.params['sessionId'], OLD_ID);
     assert.equal(h.fake.forkCalls().length, 1, '明确失败也不该自动重试');

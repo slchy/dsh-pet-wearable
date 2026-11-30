@@ -10,6 +10,7 @@
  *   这个坑踩过：混用会 1.5 倍速升调）
  * - Agent：文本（+ 可选图片）→ 一句话回复
  */
+import type { CommitSeq, TicketCoordinate } from './causal.ts';
 import type { TurnTicket } from './dialog-fsm.ts';
 import type { AsrCommitRecord } from './voice/asr-commit-history.ts';
 
@@ -405,7 +406,7 @@ export interface AgentProvider {
    * 「被打断」，下一轮会凭空多注一次不该注的记忆。
    */
   reconcileTurnOutcome?(info: {
-    readonly ticket: { readonly no: number; readonly gen: number };
+    readonly ticket: TicketCoordinate;
     readonly truncated: boolean;
     readonly endedAtMs: number;
   }): void;
@@ -614,7 +615,7 @@ export interface SttSession {
    *
    * 这是**唯一**的号源：转写事件的 `commitSeq` 与它同源，宿主不要再自己数。
    */
-  commitSeq?(): number;
+  commitSeq?(): CommitSeq;
   /**
    * 可选能力：**下一次识别结果作废**。
    *
@@ -640,7 +641,7 @@ export interface SttSession {
    */
   whenDecoded?(): Promise<void> | null;
   /** 可选能力：按 `commitSeq` 查询本段 partial 历史、commit 前稳定候选与定稿分歧。 */
-  commitRecord?(commitSeq: number): AsrCommitRecord | null;
+  commitRecord?(commitSeq: CommitSeq): AsrCommitRecord | null;
 }
 
 export interface SttHandlers {
@@ -652,14 +653,14 @@ export interface SttHandlers {
    *   增量属于**下一发**。不传 = 这个 provider 不提供因果坐标，宿主一律
    *   判「不是旧段」——宁可让一次插话通过，也不能凭空吞掉一轮回答。
    */
-  onPartial?: (text: string, commitSeq?: number) => void;
+  onPartial?: (text: string, commitSeq?: CommitSeq) => void;
   /**
    * 一句说完。`index` 是本次连接内的句序。
    *
    * @param commitSeq 产出这句定稿的**那一发** commit 的序号。`undefined` =
    *   这个 provider 不提供因果坐标（服务端 VAD 判句，如 `aliyun-asr`）。
    */
-  onSentence: (text: string, index: number, commitSeq?: number) => void;
+  onSentence: (text: string, index: number, commitSeq?: CommitSeq) => void;
   onError?: (error: Error) => void;
 }
 

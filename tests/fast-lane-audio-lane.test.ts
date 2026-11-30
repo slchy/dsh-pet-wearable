@@ -15,8 +15,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { asTurnGen, asTurnNo } from '../src/causal.ts';
 import { FrontedAgent } from '../src/fronted-agent.ts';
+import type { TurnTicket } from '../src/kernel.ts';
 import type { AgentAudioAnswer, AgentProvider, AgentReplyView, FastLaneAudioLane } from '../src/providers.ts';
+
+/** 测试桩边界：字面量坐标只在这里转成品牌票据。 */
+function turnTicket(no: number, gen: number): TurnTicket {
+  return { no: asTurnNo(no), gen: asTurnGen(gen) };
+}
 
 function fakeInner(): AgentProvider {
   return {
@@ -227,14 +234,14 @@ test('forceDelegate：omni 发了 tool_call 就地切 dsh；出过声就不叠�
   agent.setDelegateHook((reason) => { hooks.push(reason); });
 
   const spoken = await agent.reply('帮我查一下天气', undefined, undefined, {
-    ticket: { no: 1, gen: 1 }, forceDelegate: 'delegate', receiptSpoken: true,
+    ticket: turnTicket(1, 1), forceDelegate: 'delegate', receiptSpoken: true,
   });
   assert.equal(spoken.path, 'dsh');
   assert.equal(spoken.delegate, 'delegate');
   assert.deepEqual(hooks, [], 'omni 已经把话说出去了，再叠一句回执就是两句');
 
   const silent = await agent.reply('帮我查一下天气', undefined, undefined, {
-    ticket: { no: 2, gen: 2 }, forceDelegate: 'delegate',
+    ticket: turnTicket(2, 2), forceDelegate: 'delegate',
   });
   assert.deepEqual(hooks, ['delegate'], 'omni 一个字都没说，回执得我们自己出');
 });
@@ -246,7 +253,7 @@ test('插话取消要连 omni 的 response 一起掐：cancelTurn 必须 discard
   const lane = fakeLane({ serve: true, chunks: ['在', '呢。'] });
   agent.attachAudioLane(lane);
 
-  const ticket = { no: 7, gen: 7 };
+  const ticket = turnTicket(7, 7);
   const pending = agent.reply('你好呀', undefined, undefined, { ticket });
   assert.equal(lane.claimed, 1, '认领发生在 reply() 的同步段里');
 
@@ -263,8 +270,8 @@ test('票据对不上时不动车道：迟到的取消不能掐掉下一轮', as
   const lane = fakeLane({ serve: true, chunks: ['在呢。'] });
   agent.attachAudioLane(lane);
 
-  await agent.reply('你好呀', undefined, undefined, { ticket: { no: 3, gen: 3 } });
-  agent.cancelTurn({ no: 2, gen: 2 });
+  await agent.reply('你好呀', undefined, undefined, { ticket: turnTicket(3, 3) });
+  agent.cancelTurn(turnTicket(2, 2));
   assert.equal(lane.discarded, 0);
 });
 
@@ -287,11 +294,11 @@ test('reconcileTurnOutcome 按票据把结算事实对回账本：只改那一�
   // 两轮 dsh，票据不同 —— 结算只该改后记的那一笔
   clock.t = 1_100;
   await agent.reply('帮我查一下天气', undefined, undefined, {
-    ticket: { no: 1, gen: 1 }, forceDelegate: 'delegate',
+    ticket: turnTicket(1, 1), forceDelegate: 'delegate',
   });
   clock.t = 2_000;
   await agent.reply('帮我查一下股价', undefined, undefined, {
-    ticket: { no: 2, gen: 1 }, forceDelegate: 'delegate',
+    ticket: turnTicket(2, 1), forceDelegate: 'delegate',
   });
 
   const before = agent.ledgerTurns;
@@ -300,7 +307,7 @@ test('reconcileTurnOutcome 按票据把结算事实对回账本：只改那一�
   assert.equal(before[1]?.truncated, false, '记账那一刻还不知道用户听了多少');
 
   clock.t = 2_500;
-  agent.reconcileTurnOutcome({ ticket: { no: 2, gen: 1 }, truncated: true, endedAtMs: 2_400 });
+  agent.reconcileTurnOutcome({ ticket: turnTicket(2, 1), truncated: true, endedAtMs: 2_400 });
 
   const after = agent.ledgerTurns;
   assert.equal(after[1]?.truncated, true, '结算说少听了一段，账本必须记下来');
@@ -312,7 +319,7 @@ test('reconcileTurnOutcome 按票据把结算事实对回账本：只改那一�
 test('reconcileTurnOutcome 票据对不上是安全空操作：不许改别的轮次', async () => {
   const agent = makeAgent(async () => sse(['在呢哥。']));
   agent.attachAudioLane(fakeLane({ serve: true, chunks: ['我在呢。'] }));
-  await agent.reply('你好呀', undefined, undefined, { ticket: { no: 4, gen: 2 } });
+  await agent.reply('你好呀', undefined, undefined, { ticket: turnTicket(4, 2) });
   agent.noteServedTurn('你好呀', '我在呢。');
 
   const live = agent.ledgerTurns.at(-1);
@@ -320,11 +327,11 @@ test('reconcileTurnOutcome 票据对不上是安全空操作：不许改别的�
   assert.deepEqual(live?.ticket, { no: 4, gen: 2 }, '账本里带的是那一轮的票据');
 
   // `no` 对上、`gen` 对不上：上一次打开的那一轮发来的迟到结算
-  agent.reconcileTurnOutcome({ ticket: { no: 4, gen: 1 }, truncated: true, endedAtMs: 1 });
+  agent.reconcileTurnOutcome({ ticket: turnTicket(4, 1), truncated: true, endedAtMs: 1 });
   assert.equal(agent.ledgerTurns.at(-1)?.truncated, false, '票据不匹配就不许改');
 
   // 完全不存在的一张票
-  agent.reconcileTurnOutcome({ ticket: { no: 999, gen: 9 }, truncated: true, endedAtMs: 1 });
+  agent.reconcileTurnOutcome({ ticket: turnTicket(999, 9), truncated: true, endedAtMs: 1 });
   assert.equal(agent.ledgerTurns.at(-1)?.truncated, false);
   assert.equal(agent.ledgerTurns.at(-1)?.lane, 'live');
 });
@@ -337,11 +344,11 @@ test('lastLedgerLane 反映最近一轮「有回答」的车道', async () => {
   assert.equal(agent.lastLedgerLane(), 'live');
 
   await agent.reply('帮我查一下天气', undefined, undefined, {
-    ticket: { no: 2, gen: 1 }, forceDelegate: 'delegate',
+    ticket: turnTicket(2, 1), forceDelegate: 'delegate',
   });
   assert.equal(agent.lastLedgerLane(), 'dsh');
 
-  await agent.reply('那我呢', undefined, undefined, { ticket: { no: 3, gen: 1 } });
+  await agent.reply('那我呢', undefined, undefined, { ticket: turnTicket(3, 1) });
   assert.equal(agent.lastLedgerLane(), 'cascade');
 
   // 一个字都没念的轮次不算「答过」：`live` 空答复不该把上一轮覆盖掉

@@ -11,6 +11,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { asCommitSeq, asTurnGen, asTurnNo } from '../src/causal.ts';
 import { AsrFront, type AsrFrontPorts } from '../src/voice/asr-front.ts';
 import { DialogFsm } from '../src/dialog-fsm.ts';
 import type { EngineEvent, FastVoiceEngine, TurnInput } from '../src/engine-contract.ts';
@@ -172,8 +173,8 @@ test('turnReportToArchiveFields：扁平 snake_case、显式 null、played_ms �
 
 test('kernel.turnReport：只写 ledger.lastReport，不改相位、不产 Effect', () => {
   const before = reduceKernel(initialKernelState(), [
-    { type: 'beginTurn', atMs: 1_000, baseCommitSeq: 2 },
-    { type: 'audioStarted', ticket: { no: 1, gen: 0 } },
+    { type: 'beginTurn', atMs: 1_000, baseCommitSeq: asCommitSeq(2) },
+    { type: 'audioStarted', ticket: { no: asTurnNo(1), gen: asTurnGen(0) } },
   ]).state;
   const report = buildTurnReport({
     ticket: { no: 1, gen: 0 },
@@ -218,7 +219,11 @@ test('kernel.turnEnded：清空播放区时也重置 playedAtMs（不留上一�
     ]).state,
   ];
   assert.equal(before.playback.playedAtMs, 1_100);
-  const [after] = step(before, { type: 'turnEnded', ticket: { no: 1, gen: 0 }, atMs: 1_200 });
+  const [after] = step(before, {
+    type: 'turnEnded',
+    ticket: { no: asTurnNo(1), gen: asTurnGen(0) },
+    atMs: 1_200,
+  });
   assert.equal(after.playback.ticket, null);
   assert.equal(after.playback.playedAtMs, null, '空播放区里不许残留「播完时刻」');
 });
@@ -773,7 +778,7 @@ test('asr-front：onSentence 在 asr.sentence 上带 commit_seq（两条落档�
     decodeSettled: () => {},
   };
   const front = new AsrFront(ports);
-  front.onSentence('你好。', 3, 7);
+  front.onSentence('你好。', 3, asCommitSeq(7));
   const sentence = archived.find((entry) => entry.name === EVENTS.asrSentence);
   assert.ok(sentence?.fields);
   assert.equal(sentence.fields['commit_seq'], 7);
@@ -793,7 +798,7 @@ test('asr-front：onSentence 在 asr.sentence 上带 commit_seq（两条落档�
     lastVoicedAtMs: () => 20,
     dispatch: () => [{ type: 'drop', why: 'pre-turn' }],
   });
-  preTurn.onSentence('开轮前录的。', 5, 9);
+  preTurn.onSentence('开轮前录的。', 5, asCommitSeq(9));
   const dropped = archived.filter((entry) => entry.name === EVENTS.asrSentence);
   const droppedRow = dropped.find((entry) => entry.fields?.['dropped'] === 'pre-turn');
   assert.ok(droppedRow?.fields, `缺 dropped 行：${JSON.stringify(archived)}`);

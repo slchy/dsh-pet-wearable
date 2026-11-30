@@ -17,6 +17,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
+import { asTurnGen, asTurnNo } from '../src/causal.ts';
+import type { TurnTicket } from '../src/kernel.ts';
 import { DshSession } from '../src/session.ts';
 
 const wait = async (ms: number): Promise<void> => {
@@ -182,7 +184,12 @@ function makeSession(
   };
 }
 
-const ticket = { no: 1, gen: 1 };
+/** 测试桩边界：票据坐标只在构造时转成品牌类型。 */
+function ticketAt(no: number, gen: number): TurnTicket {
+  return { no: asTurnNo(no), gen: asTurnGen(gen) };
+}
+
+const ticket = ticketAt(1, 1);
 
 test('放手：ask 立刻收空答复（不抛、不挂），答案回来走播报', async () => {
   const h = makeSession();
@@ -224,7 +231,7 @@ test('放手后又开新一轮：旧答案既不播、也不能串成新一轮�
     await first;
 
     // 新一轮在旧答案回来之前就开了（生产里就是这样：「对。」自己又开一轮）
-    const second = h.session.ask('那别的事了', undefined, { ticket: { no: 2, gen: 1 } });
+    const second = h.session.ask('那别的事了', undefined, { ticket: ticketAt(2, 1) });
     assert.equal((await second).text, '答案2', '新一轮拿到的必须是它自己那一轮');
 
     await wait(300);
@@ -290,7 +297,7 @@ test('放手那一轮没发 idle（漏发/异常）也不会把答案串到下�
     h.session.detachTurn(ticket);
     await first;
 
-    const second = h.session.ask('那别的事了', undefined, { ticket: { no: 2, gen: 1 } });
+    const second = h.session.ask('那别的事了', undefined, { ticket: ticketAt(2, 1) });
     assert.equal((await second).text, '答案2', '第 2 轮的答案必须是第 2 轮的');
 
     await wait(200);
@@ -305,7 +312,7 @@ test('票据对不上时放手是空操作（迟到的放手不能摘掉下一�
   try {
     const pending = h.session.ask('查一下机器', undefined, { ticket });
     await h.waitPrompt();
-    h.session.detachTurn({ no: 99, gen: 1 });
+    h.session.detachTurn(ticketAt(99, 1));
     const result = await pending;
     assert.equal(result.detached, undefined, '票据过期就不该放手');
     assert.equal(result.text, '答案。1');
@@ -458,7 +465,7 @@ test('session/prompt 抛错后 isBusy() 归 false，下一轮还能问', async (
       /prompt failed/,
     );
     assert.equal(h.session.isBusy(), false, 'RPC 失败不能把主轮锁在忙');
-    const result = await h.session.ask('第二次', undefined, { ticket: { no: 2, gen: 1 } });
+    const result = await h.session.ask('第二次', undefined, { ticket: ticketAt(2, 1) });
     assert.equal(result.text, '第二次才成功');
     assert.equal(result.detached, undefined);
     assert.equal(h.session.isBusy(), false);
@@ -480,7 +487,7 @@ test('过期票据在 activeTicket 已清空时不能放手', async () => {
       'activeTicket === null 时带票据的放手必须丢掉',
     );
     assert.equal(h.session.isBusy(), false);
-    const next = await h.session.ask('下一句', undefined, { ticket: { no: 2, gen: 1 } });
+    const next = await h.session.ask('下一句', undefined, { ticket: ticketAt(2, 1) });
     assert.equal(next.detached, undefined, '过期放手不能把下一轮标成 detached');
     assert.equal(next.text, '答案2');
     assert.deepEqual(h.announced, []);
@@ -498,7 +505,7 @@ test('放手之后过期票据取消不了；不带票据的人工取消仍然�
     h.session.detachTurn(ticket);
     await pending;
     assert.equal(h.session.isBusy(), true, '放手的轮还在跑');
-    h.session.cancelTurn({ no: 99, gen: 7 });
+    h.session.cancelTurn(ticketAt(99, 7));
     assert.equal(h.session.isBusy(), true, 'activeTicket === null 时过期票据不能取消已放手的轮');
     h.session.cancelTurn();
     assert.equal(h.session.isBusy(), false);
@@ -595,7 +602,7 @@ test('旧自发轮的 idle 不能提前结束新的 ask', async () => {
       h.logs.some((line) => line.includes('自发开了一轮')),
       `自发轮没有开始：${JSON.stringify(h.logs)}`,
     );
-    const second = await h.session.ask('第二句', undefined, { ticket: { no: 2, gen: 1 } });
+    const second = await h.session.ask('第二句', undefined, { ticket: ticketAt(2, 1) });
     assert.equal(second.text, '第二轮', '旧自发 idle 不能把新一轮收成空答复或旧汇报');
     assert.equal(second.detached, undefined);
     assert.deepEqual(h.announced, [], '被新一轮接走的自发 idle 不该再播一次');
@@ -684,7 +691,7 @@ test('旧自发轮迟到的 turn/start 与消息不能解除 idle 保护或污�
       await wait(10);
     }
     assert.ok(h.logs.some((line) => line.includes('自发开了一轮')));
-    const second = await h.session.ask('第二句', undefined, { ticket: { no: 2, gen: 1 } });
+    const second = await h.session.ask('第二句', undefined, { ticket: ticketAt(2, 1) });
     assert.equal(second.text, '第二轮');
     assert.equal(second.detached, undefined);
     assert.deepEqual(h.announced, []);
@@ -773,7 +780,7 @@ test('旧进程 close 不杀死新进程的 RPC，也不提前结束新一轮', 
     h.session.stop();
     let done = false;
     let failure: string | null = null;
-    const pending = h.session.ask('第二问', undefined, { ticket: { no: 2, gen: 1 } }).then(
+    const pending = h.session.ask('第二问', undefined, { ticket: ticketAt(2, 1) }).then(
       (result) => {
         done = true;
         return result;
@@ -907,7 +914,7 @@ test('放手后紧接新轮：新轮文本不覆盖旧租约，旧 turn/end 不�
     assert.equal(detached.text, '');
     assert.equal(detached.detached, true);
 
-    const second = await h.session.ask('那别的事了', undefined, { ticket: { no: 2, gen: 1 } });
+    const second = await h.session.ask('那别的事了', undefined, { ticket: ticketAt(2, 1) });
     assert.equal(second.text, '新轮答案', '新轮 assistant/message 必须留在前台，不能被旧租约收走');
     assert.equal(second.detached, undefined);
     assert.deepEqual(h.announced, [], '旧轮结算时新轮还在等，不能把旧答案再播一遍');
@@ -1112,7 +1119,7 @@ test('stop 与进程换代之后放手租约和用户原话归零', async () => 
 
     const prompts = (): number => h.logs.filter((line) => line.includes('PROMPT')).length;
     const before = prompts();
-    const pending = h.session.ask('新进程的问题', undefined, { ticket: { no: 2, gen: 1 } });
+    const pending = h.session.ask('新进程的问题', undefined, { ticket: ticketAt(2, 1) });
     for (let waited = 0; waited < 15_000 && prompts() <= before; waited += 20) {
       await wait(20);
     }

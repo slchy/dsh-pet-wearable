@@ -19,6 +19,7 @@ export type TimelineSource =
   | 'floor'
   | 'call'
   | 'announce'
+  | 'bg'
   | 'system';
 
 /** 一条时间线事件。`t` 是单调毫秒，`wallHour` 是当时的本地小时。 */
@@ -102,6 +103,21 @@ export function checkInvariants(timeline: Timeline, options: InvariantOptions): 
   const spokeAt = new Map<string, number[]>();
   const ended = new Set<string>();
 
+  /**
+   * INV-A9：已经 `announce/start` 但还没 `announce/end` 的播报。
+   *
+   * **只认 `announce/start`**。`announce-pending`（`pet.in/announce` 或
+   * `announce/pending`）只是测试让位闸门用的状态标记，从未开播，绝不能当成
+   * 未完成播报 —— 否则 `--explore --runs 500` 会对随机悬空的 pending 误报。
+   */
+  const openAnnouncements: Array<{ readonly at: number; readonly text: string }> = [];
+  /** 出现过显式 `announce/clear`（用户敲击 / 主动清空）。 */
+  let announceClearSeen = false;
+  /** 出现过显式取消路径（`bg/cancel` 带 explicitCancel，或用户输入标了 explicitCancel）。 */
+  let explicitCancelSeen = false;
+  /** 连接已经 `system/close`：收尾会合法结束所有在播汇报。 */
+  let systemCloseSeen = false;
+
   const grace = options.bargeInGraceMs ?? 300;
 
   for (const event of timeline) {
@@ -122,6 +138,21 @@ export function checkInvariants(timeline: Timeline, options: InvariantOptions): 
       // ---------------------------------------------------------- 用户
       case 'user/partial':
         lastPartialAt = event.t;
+        if (event['explicitCancel'] === true) {
+          explicitCancelSeen = true;
+        } else {
+          announceClearSeen = false;
+          explicitCancelSeen = false;
+        }
+        break;
+      case 'user/final':
+        // 显式取消词（`isCancelRequest` 命中）由场景在事件上标记；普通定稿开启新周期，不能复用旧清空/取消授权。
+        if (event['explicitCancel'] === true) {
+          explicitCancelSeen = true;
+        } else {
+          announceClearSeen = false;
+          explicitCancelSeen = false;
+        }
         break;
 
       // ---------------------------------------------------------- 进阶段
@@ -287,9 +318,81 @@ export function checkInvariants(timeline: Timeline, options: InvariantOptions): 
         voiceOpen = null;
         break;
 
+      // ---------------------------------------------------------- 后台播报 / 任务
+      // INV-A9：后台汇报与任务的生命周期。
+      case 'announce/start':
+        // 新开播一条汇报即开启新周期：旧的 announce/clear 或显式取消不能授权丢弃后续无关播报。
+        // 只认真正的开播。`announce-pending` 是让位闸门的状态标记（见上方注释）。
+        announceClearSeen = false;
+        explicitCancelSeen = false;
+        openAnnouncements.push({
+          at: event.t,
+          text: typeof event['text'] === 'string' ? event['text'] : '',
+        });
+        break;
+      case 'announce/end': {
+        // 同一条播报闭环；带了 text 时必须精确匹配对应 start，绝不拿不匹配的 end 盖掉未播完的汇报。
+        const text = typeof event['text'] === 'string' ? event['text'] : null;
+        let index = -1;
+        for (let i = openAnnouncements.length - 1; i >= 0; i -= 1) {
+          if (text === null || openAnnouncements[i]?.text === text) {
+            index = i;
+            break;
+          }
+        }
+        if (index >= 0) openAnnouncements.splice(index, 1);
+        break;
+      }
+      case 'announce/clear':
+        // 显式清空：队列里没开播的和正在播的都合法结束，不再算「静默丢弃」。
+        announceClearSeen = true;
+        openAnnouncements.length = 0;
+        break;
+      case 'announce/drop':
+        // INV-A9：只有当前周期的显式 clear / 显式取消 / 收尾才允许把播报丢掉。
+        if (event['explicitCancel'] !== true && !announceClearSeen && !explicitCancelSeen && !systemCloseSeen) {
+          add(
+            'INV-A9',
+            event.t,
+            '后台播报被丢弃，但此前没有 announce/clear、显式取消或 system/close',
+          );
+        }
+        break;
+      case 'bg/dispatch':
+        // 新派发的后台任务开启新周期，不能继承上一次显式取消授权。
+        explicitCancelSeen = false;
+        break;
+      case 'bg/cancel':
+        // INV-A9：取消只允许来自显式取消路径（isCancelRequest → cancelAll）。
+        if (event['explicitCancel'] !== true) {
+          add(
+            'INV-A9',
+            event.t,
+            `后台任务 ${String(event['taskId'] ?? '?')} 被取消，但事件没有 explicitCancel === true`,
+          );
+        } else {
+          explicitCancelSeen = true;
+        }
+        break;
+      case 'system/close':
+        // 收尾会合法结束所有在播汇报（进程/连接都收干净了）。
+        systemCloseSeen = true;
+        openAnnouncements.length = 0;
+        break;
+
       default:
         break;
     }
+  }
+
+  // INV-A9：整条时间线结束时还开着的播报，且期间没有 clear / close —— 静默丢弃。
+  for (const open of openAnnouncements) {
+    add(
+      'INV-A9',
+      open.at,
+      `后台播报「${open.text}」在 ${open.at} 开播后没有 announce/end，`
+        + '整条时间线也没有 announce/clear 或 system/close（未播完的播报被静默丢弃）',
+    );
   }
 
   // ⑥ abandoned 一个音节都不该出

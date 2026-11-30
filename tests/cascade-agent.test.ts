@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { asCommitSeq, asTurnGen, asTurnNo } from '../src/causal.ts';
 import { EVENTS } from '../src/events.ts';
 import { CascadeAgent, type CascadeAgentOptions } from '../src/pipelines/cascade-agent.ts';
 import type { EngineEvent, TurnInput } from '../src/engine-contract.ts';
@@ -76,14 +77,19 @@ function cascade(
   });
 }
 
-function turnOf(text: string, ticket?: { no: number; gen: number }): TurnInput {
+/** 测试桩边界：字面量坐标只在这里转成品牌票据。 */
+function turnTicket(no: number, gen: number): TurnTicket {
+  return { no: asTurnNo(no), gen: asTurnGen(gen) };
+}
+
+function turnOf(text: string, at?: TurnTicket): TurnInput {
   return {
     text,
-    no: ticket?.no ?? 1,
-    baseCommitSeq: 0,
+    no: at?.no ?? asTurnNo(1),
+    baseCommitSeq: asCommitSeq(0),
     startedAtMs: 0,
     hasImage: false,
-    ...(ticket === undefined ? {} : { ticket }),
+    ...(at === undefined ? {} : { ticket: at }),
   };
 }
 
@@ -343,9 +349,9 @@ test('预跑与投机不看音频车道，作废会掐掉在途请求', async ()
   assert.equal(engine.isHealthy(), true);
   assert.equal(agent.speculatePartial('你'), false);
   assert.equal(calls, 0);
-  assert.equal(engine.onAsrPartial?.('你好呀朋友啊', 3), undefined);
+  assert.equal(engine.onAsrPartial?.('你好呀朋友啊', asCommitSeq(3)), undefined);
   assert.equal(calls, 1);
-  engine.onAsrFinal?.('你好呀朋友啊', 4);
+  engine.onAsrFinal?.('你好呀朋友啊', asCommitSeq(4));
   assert.equal(calls, 1, '定稿确认同一句，不再问一次');
   engine.abortSpeculation('superseded');
   await delay(0);
@@ -389,13 +395,13 @@ test('预跑与投机不看音频车道，作废会掐掉在途请求', async ()
 test('账本与 lastLedgerLane 同步，结算按票据改回那一轮', async () => {
   const inner = fakeInner();
   const agent = cascade(inner.agent, async () => sse(['在呢。']), { speculate: false });
-  await agent.reply('你好呀', undefined, undefined, { ticket: { no: 1, gen: 1 } });
+  await agent.reply('你好呀', undefined, undefined, { ticket: turnTicket(1, 1) });
   assert.equal(agent.lastLedgerLane(), 'cascade');
-  await agent.reply('提醒我喝水', undefined, undefined, { ticket: { no: 2, gen: 1 } });
+  await agent.reply('提醒我喝水', undefined, undefined, { ticket: turnTicket(2, 1) });
   assert.equal(agent.lastLedgerLane(), 'dsh');
 
   agent.reconcileTurnOutcome({
-    ticket: { no: 1, gen: 1 },
+    ticket: turnTicket(1, 1),
     truncated: true,
     endedAtMs: 1234,
   });
@@ -411,7 +417,7 @@ test('账本与 lastLedgerLane 同步，结算按票据改回那一轮', async (
   assert.equal(agent.lastLedgerLane(), 'dsh');
 
   agent.reconcileTurnOutcome({
-    ticket: { no: 2, gen: 9 },
+    ticket: turnTicket(2, 9),
     truncated: true,
     endedAtMs: 1,
   });
@@ -430,7 +436,7 @@ test('委派轮插话放手，显式「算了」才取消；放手的答案回�
     detachTurn: () => { detached += 1; },
     reply: () => new Promise<AgentReplyView>((resolve) => { gate.resolve = resolve; }),
   }, async () => sse(['不该问到']));
-  const ticket = { no: 2, gen: 1 };
+  const ticket = turnTicket(2, 1);
   const pending = agent.reply('查一下订单', undefined, undefined, {
     ticket,
     forceDelegate: 'delegate',
@@ -623,7 +629,7 @@ test('toEngine 的 AbortSignal 中途停流，并取消本轮、丢掉预跑', a
     const ac = new AbortController();
     let settled = false;
     const pending = collect(agent.toEngine(tts).respond(
-      turnOf('你好呀', { no: 1, gen: 2 }),
+      turnOf('你好呀', turnTicket(1, 2)),
       ac.signal,
     )).then((events) => {
       settled = true;
@@ -1386,13 +1392,13 @@ test('名字、会话和播报钩子原样转发；取消对不上票据就不�
     ...fakeInner().agent,
     cancelTurn: () => { early += 1; },
   }, async () => sse(['在呢。']));
-  fresh.cancelTurn({ no: 1, gen: 1 });
+  fresh.cancelTurn(turnTicket(1, 1));
   assert.equal(early, 0, '还没有开轮，过期票据不能取消');
 
-  const ticket = { no: 3, gen: 2 };
+  const ticket = turnTicket(3, 2);
   await agent.reply('你好呀', undefined, undefined, { ticket });
-  agent.cancelTurn({ no: 3, gen: 9 });
-  agent.cancelTurn({ no: 8, gen: 2 });
+  agent.cancelTurn(turnTicket(3, 9));
+  agent.cancelTurn(turnTicket(8, 2));
   assert.equal(cancels, 0);
   agent.cancelTurn(ticket);
   assert.equal(cancels, 1);
@@ -1577,7 +1583,7 @@ test('toEngine 流式没有音频、整段再失败、播到一半被打断，�
       },
     }, async () => sse(['不该问到']));
     const lateEvents = await collect(late.toEngine(quietTts()).respond(
-      turnOf('你好呀', { no: 3, gen: 1 }),
+      turnOf('你好呀', turnTicket(3, 1)),
       ac.signal,
     ));
     assert.deepEqual(lateEvents, []);
@@ -1626,7 +1632,7 @@ test('toEngine 带图直接交给 dsh；dsh 抛错或只吐情绪标签时照样
     return sse(['不该问到']);
   });
   const seen = await collect(pictured.toEngine(quietTts()).respond({
-    ...turnOf('看看这个', { no: 4, gen: 1 }),
+    ...turnOf('看看这个', turnTicket(4, 1)),
     hasImage: true,
     note: '设备注记',
     image: { bytes, mime: 'image/jpeg' },
@@ -1700,12 +1706,12 @@ test('插话取消后快车道失败不得再 startInner 复活 dsh', async () =
       gate.release = resolve;
     }),
   });
-  const pending = agent.reply('你好呀', undefined, undefined, { ticket: { no: 4, gen: 2 } });
+  const pending = agent.reply('你好呀', undefined, undefined, { ticket: turnTicket(4, 2) });
   for (let i = 0; i < 20 && gate.release === null; i += 1) await delay(5);
   const release = gate.release;
   if (release === null) assert.fail('快车道请求要先发出去');
   assert.equal(replies, 0);
-  agent.cancelTurn({ no: 4, gen: 2 });
+  agent.cancelTurn(turnTicket(4, 2));
   release(new Response('no', { status: 503 }));
   const view = await pending;
   assert.equal(view.text, '');
@@ -1747,7 +1753,7 @@ test('toEngine 插话中止后不得再起一趟 dsh', async () => {
     });
     const ac = new AbortController();
     const pending = collect(agent.toEngine(quietTts()).respond(
-      turnOf('你好呀', { no: 3, gen: 1 }),
+      turnOf('你好呀', turnTicket(3, 1)),
       ac.signal,
     ));
     await delay(30);
@@ -1781,10 +1787,10 @@ test('投机已经起跑的 dsh，插话后再失败也不得 startInner 第二�
       gate.release = resolve;
     }),
   });
-  const pending = agent.reply('你好呀', undefined, undefined, { ticket: { no: 5, gen: 1 } });
+  const pending = agent.reply('你好呀', undefined, undefined, { ticket: turnTicket(5, 1) });
   for (let i = 0; i < 20 && gate.release === null; i += 1) await delay(5);
   assert.equal(replies, 1, '投机会先起一趟');
-  agent.cancelTurn({ no: 5, gen: 1 });
+  agent.cancelTurn(turnTicket(5, 1));
   const go = gate.release;
   if (go === null) assert.fail('快车道请求要先发出去');
   go(new Response('no', { status: 503 }));

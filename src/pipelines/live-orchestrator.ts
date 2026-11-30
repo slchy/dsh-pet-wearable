@@ -20,6 +20,7 @@ import {
   type BackgroundTaskRequest,
 } from '../background-task-bus.ts';
 import type { AudioFrame, EngineEvent, FastVoiceEngine, TurnInput } from '../engine-contract.ts';
+import type { Epoch, TicketCoordinate } from '../causal.ts';
 import { streamLiveAnswer, type LiveAudioLane } from '../engines/live-voice-engine.ts';
 import { createAbortGate } from '../engines/stream-utils.ts';
 import type { TurnTicket } from '../kernel.ts';
@@ -314,7 +315,7 @@ export class LiveOrchestrator implements AgentProvider {
    * 不会被它挡住，也不整批重放；换代际时整本清掉，旧连接的失败值不会泄进新车道。
    */
   private confirmedSnapshot: string | null = null;
-  private pendingSnapshot: { readonly snapshot: string; readonly epoch: number } | null = null;
+  private pendingSnapshot: { readonly snapshot: string; readonly epoch: Epoch } | null = null;
   private readonly confirmedCallIds = new Set<string>();
   private readonly pendingToolOutputs = new Map<string, string>();
   private readonly confirmedDeleteIds = new Set<string>();
@@ -530,7 +531,7 @@ export class LiveOrchestrator implements AgentProvider {
   }
 
   reconcileTurnOutcome(info: {
-    readonly ticket: { readonly no: number; readonly gen: number };
+    readonly ticket: TicketCoordinate;
     readonly truncated: boolean;
     readonly endedAtMs: number;
   }): void {

@@ -33,6 +33,7 @@ import { test } from 'node:test';
 
 import type { AnnounceItem, DialogOptions } from '../src/app/dialog.ts';
 import { DialogRuntime } from '../src/app/dialog.ts';
+import { asCommitSeq, asTurnNo } from '../src/causal.ts';
 import type { DeviceCall, DeviceCapabilities } from '../src/devices/primitives.ts';
 import { resolveDeviceLink } from '../src/devices/index.ts';
 import type { EngineEvent, FastVoiceEngine, TurnInput } from '../src/engine-contract.ts';
@@ -264,8 +265,8 @@ function assembleLive(): { readonly pipeline: Assembled; readonly lane: LaneProb
 function turnOf(text: string, no = 1): TurnInput {
   return {
     text,
-    no,
-    baseCommitSeq: 0,
+    no: asTurnNo(no),
+    baseCommitSeq: asCommitSeq(0),
     startedAtMs: 0,
     hasImage: false,
   };

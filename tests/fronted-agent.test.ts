@@ -10,6 +10,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { asTurnGen, asTurnNo } from '../src/causal.ts';
 import {
   awaitsReply,
   FrontedAgent,
@@ -353,7 +354,7 @@ test('委派轮撞插话：放手让 dsh 说完，不取消（取消只作废下
   agent.attachLiveSink(() => {});
 
     // 第一轮照常走（生产里也是先有一次 reply 才会拿到 forceDelegate 那一轮）
-    const ticket = { no: 1, gen: 1 };
+    const ticket = { no: asTurnNo(1), gen: asTurnGen(1) };
     await agent.reply('你好呀', undefined, undefined, { ticket });
     cancelled = 0; // 第一轮快车道胜出时本来就会取消一条投机，不算这一条
 
@@ -383,7 +384,7 @@ test('普通轮撞插话照旧取消（这条边界不能一起放松）', async
   const agent = agentWith(wrapped, async () => sse(['我在呢。']));
   agent.attachLiveSink(() => {});
 
-  const ticket = { no: 1, gen: 1 };
+  const ticket = { no: asTurnNo(1), gen: asTurnGen(1) };
   const pending = agent.reply('帮我查一下订单', undefined, undefined, { ticket });
   await new Promise((resolve) => setTimeout(resolve, 20));
   const before = cancelled;
@@ -486,7 +487,9 @@ test('取消一定带着本轮的票据传给下层（由 session 按在途票�
   const agent = agentWith(wrapped, async () => sse(['我在呢。']), { speculate: true });
   agent.attachLiveSink(() => {});
 
-  await agent.reply('你好呀', undefined, undefined, { ticket: { no: 3, gen: 7 } });
+  await agent.reply('你好呀', undefined, undefined, {
+    ticket: { no: asTurnNo(3), gen: asTurnGen(7) },
+  });
   assert.deepEqual(seen, [{ no: 3, gen: 7 }], '票据是唯一轮次令牌，必须原样传下去');
 });
 
@@ -501,9 +504,13 @@ test('代次已经前进时，旧轮迟到的取消被丢弃', async () => {
   const agent = agentWith(wrapped, async () => slowSse(['我', '在呢。'], 150) as never);
   agent.attachLiveSink(() => {});
 
-  const first = agent.reply('你好呀', undefined, undefined, { ticket: { no: 1, gen: 1 } });
+  const first = agent.reply('你好呀', undefined, undefined, {
+    ticket: { no: asTurnNo(1), gen: asTurnGen(1) },
+  });
   // 第二轮先把代次推到 2（`currentGen` 随之更新）
-  const second = agent.reply('谢谢你', undefined, undefined, { ticket: { no: 2, gen: 2 } });
+  const second = agent.reply('谢谢你', undefined, undefined, {
+    ticket: { no: asTurnNo(2), gen: asTurnGen(2) },
+  });
   await Promise.all([first, second]);
 
   assert.ok(
@@ -938,9 +945,11 @@ test('对冲：第 2 份赢的时候，插话取消必须掐得住它', async ()
   }) as unknown as typeof fetch, { hedge: 2 });
   agent.attachLiveSink(() => {});
 
-  const reply = agent.reply('你好呀', undefined, undefined, { ticket: { no: 1, gen: 1 } });
+  const reply = agent.reply('你好呀', undefined, undefined, {
+    ticket: { no: asTurnNo(1), gen: asTurnGen(1) },
+  });
   await new Promise((resolve) => setTimeout(resolve, 80));            // 胜者已定、还在吐字
-  agent.cancelTurn({ no: 1, gen: 1 });
+  agent.cancelTurn({ no: asTurnNo(1), gen: asTurnGen(1) });
   // 必须**这一趟还没收尾**就查：`ask()` 的 finally 里会 abortAll，等它跑完再断言
   // 就什么都测不出来了（旧代码也是这么"绿"的）。
   await new Promise((resolve) => setTimeout(resolve, 60));

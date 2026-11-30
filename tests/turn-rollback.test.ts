@@ -12,9 +12,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { asTurnGen, asTurnNo } from '../src/causal.ts';
 import { RollbackLedger, splitSuperseded } from '../src/session.ts';
 
-const ticket = (no: number, gen = 0) => ({ no, gen });
+/** 测试桩边界：假票据的轮号与代次在这里进品牌类型。 */
+const ticket = (no: number, gen = 0) => ({ no: asTurnNo(no), gen: asTurnGen(gen) });
 
 test('撤回切点：落在入箱之前，不是 turn/start 之前', () => {
   const led = new RollbackLedger();

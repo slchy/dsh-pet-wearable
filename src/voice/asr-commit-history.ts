@@ -12,6 +12,7 @@
  * {@link MAX_PARTIALS_PER_RECORD} 版）：一句话能有 5–14 版 partial，不封顶就是
  * 一条长连接的慢性泄漏。
  */
+import type { CommitSeq } from '../causal.ts';
 
 /** 字面量保留给测试与下游日志，改这里等于改 `commitRecord.partials` 的形状。 */
 export interface AsrPartialSample {
@@ -21,7 +22,7 @@ export interface AsrPartialSample {
 }
 
 export interface AsrCommitRecord {
-  readonly commitSeq: number;
+  readonly commitSeq: CommitSeq;
   readonly partials: readonly AsrPartialSample[];
   readonly preCommitPartial: string | null;
   readonly stableAtMs: number | null;
@@ -31,7 +32,7 @@ export interface AsrCommitRecord {
 }
 
 export interface AsrCommitCandidate {
-  readonly commitSeq: number;
+  readonly commitSeq: CommitSeq;
   readonly preCommitPartial: string;
   readonly stableAtMs: number;
   readonly finalSentence: string;
@@ -110,7 +111,7 @@ export function detectCommitDivergence(
 }
 
 interface MutableCommitRecord {
-  commitSeq: number;
+  commitSeq: CommitSeq;
   partials: AsrPartialSample[];
   preCommitPartial: string | null;
   stableAtMs: number | null;
@@ -128,7 +129,7 @@ interface MutableCommitRecord {
  * `postCommit` 重解码），后者在识别回调边界记账。两份都只按**精确的号**配对。
  */
 export class AsrCommitTracker {
-  private readonly records = new Map<number, MutableCommitRecord>();
+  private readonly records = new Map<CommitSeq, MutableCommitRecord>();
 
   /**
    * 记一版 partial。
@@ -137,7 +138,7 @@ export class AsrCommitTracker {
    *   为真（或该号已被 {@link markCommitted} 冻结）时**绝不覆写**
    *   `preCommitPartial` / `stableAtMs` —— 只追加一条 `postCommit` 样本。
    */
-  recordPartial(commitSeq: number, text: string, atMs: number, postCommit = false): void {
+  recordPartial(commitSeq: CommitSeq, text: string, atMs: number, postCommit = false): void {
     if (text.trim() === '') return;
     const record = this.ensure(commitSeq);
     const late = postCommit || record.committed;
@@ -155,7 +156,7 @@ export class AsrCommitTracker {
   }
 
   /** 该号 commit 已真正发出：从这里起同号 partial 都算 `postCommit`。 */
-  markCommitted(commitSeq: number): void {
+  markCommitted(commitSeq: CommitSeq): void {
     this.ensure(commitSeq).committed = true;
   }
 
@@ -165,7 +166,7 @@ export class AsrCommitTracker {
    * 该号此前没有 partial 时创建一个空记录（`preCommitPartial: null`）——
    * 绝不去借别的号的 partial，否则跨号配对会让候选指错段。
    */
-  recordFinal(commitSeq: number, finalSentence: string): AsrCommitRecord {
+  recordFinal(commitSeq: CommitSeq, finalSentence: string): AsrCommitRecord {
     const record = this.ensure(commitSeq);
     record.committed = true;
     record.finalSentence = finalSentence;
@@ -181,7 +182,7 @@ export class AsrCommitTracker {
   }
 
   /** 只读快照；没有这个号时 `null`。 */
-  get(commitSeq: number): AsrCommitRecord | null {
+  get(commitSeq: CommitSeq): AsrCommitRecord | null {
     const record = this.records.get(commitSeq);
     return record === undefined ? null : snapshotOf(record);
   }
@@ -191,7 +192,7 @@ export class AsrCommitTracker {
     this.records.clear();
   }
 
-  private ensure(commitSeq: number): MutableCommitRecord {
+  private ensure(commitSeq: CommitSeq): MutableCommitRecord {
     const existing = this.records.get(commitSeq);
     if (existing !== undefined) return existing;
     const created: MutableCommitRecord = {

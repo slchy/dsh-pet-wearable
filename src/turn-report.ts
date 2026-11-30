@@ -30,6 +30,14 @@
  * **所有缺失值一律 `null`，绝不拿 `0` / `-1` 冒充** —— 否则「没量到」会被读成
  * 「很快」或「负延迟」，历史基线被静默伪造。
  */
+import {
+  asCommitSeq,
+  asTurnGen,
+  asTurnNo,
+  type CommitSeq,
+  type TurnGen,
+  type TurnNo,
+} from './causal.ts';
 import type { SettlementInject } from './engine-contract.ts';
 import type { DelegateReason } from './providers.ts';
 import type { Lane } from './turn-router.ts';
@@ -55,9 +63,9 @@ export type TurnPath = 'fast' | 'dsh' | 'omni';
  */
 export interface TurnReport {
   /** 票据：轮次号 + 代次（唯一的跨异步因果坐标） */
-  readonly ticket: { readonly no: number; readonly gen: number };
+  readonly ticket: { readonly no: TurnNo; readonly gen: TurnGen };
   /** 开轮瞬间已发出的最大 ASR commit 序号；装配层没注入上下文时为 `null` */
-  readonly baseCommitSeq: number | null;
+  readonly baseCommitSeq: CommitSeq | null;
   readonly status: TurnStatus;
   readonly path: TurnPath | null;
   /** 内核账本里的车道名（`omni` 折成 `live`，见 `TurnRunner.noteLane`） */
@@ -113,7 +121,13 @@ export interface TurnReport {
   readonly dshSession: string | null;
 }
 
-/** {@link buildTurnReport} 的输入：除 `inject` 外都可缺省，缺省即 `null` */
+/**
+ * {@link buildTurnReport} 的输入：除 `inject` 外都可缺省，缺省即 `null`。
+ *
+ * 这是**装配层 / 测试桩边界**：票据与 commit 序号按 JSON 数值语义收进来
+ * （旧调用方给的都是裸 `number`），组报告时再用 `as*` 转成品牌类型。
+ * 输出仍是纯数字字段 —— `turn.report` 的序列化形状一个字都不变。
+ */
 export interface BuildTurnReportInput {
   readonly ticket: { readonly no: number; readonly gen: number };
   readonly baseCommitSeq?: number | null;
@@ -203,9 +217,10 @@ export function buildTurnReport(input: BuildTurnReportInput): TurnReport {
   const firstAudioAtMs = durationOrNull(input.firstAudioAtMs);
   const playedAtMs = durationOrNull(input.playedAtMs);
   const turnToAudio = firstAudioAtMs === null ? null : firstAudioAtMs - startedAtMs;
+  const baseCommitSeq = durationOrNull(input.baseCommitSeq);
   return {
-    ticket: { no: input.ticket.no, gen: input.ticket.gen },
-    baseCommitSeq: durationOrNull(input.baseCommitSeq),
+    ticket: { no: asTurnNo(input.ticket.no), gen: asTurnGen(input.ticket.gen) },
+    baseCommitSeq: baseCommitSeq === null ? null : asCommitSeq(baseCommitSeq),
     status: input.status,
     path: input.path ?? null,
     lane: input.lane ?? null,

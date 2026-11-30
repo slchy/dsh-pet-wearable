@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { asCommitSeq } from '../src/causal.ts';
 import type { CoreEffect } from '../src/session-core.ts';
 import { AsrFront, type AsrFrontPorts } from '../src/voice/asr-front.ts';
 
@@ -58,7 +59,7 @@ test('pre-turn drop 不调用 notePartial', () => {
     userPartial: () => { users += 1; },
     emitAsr: () => { emitted += 1; },
   }));
-  asr.onPartial('置身吗', 4);
+  asr.onPartial('置身吗', asCommitSeq(4));
   assert.equal(noted, 0);
   assert.equal(users, 0);
   assert.equal(emitted, 0);

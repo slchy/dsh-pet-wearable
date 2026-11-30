@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { asTurnGen, asTurnNo, type TurnGen, type TurnNo } from '../src/causal.ts';
 import {
   foregroundCoveredReport,
   hasVerifiedContextFor,
@@ -23,6 +24,11 @@ import type { BackgroundTaskReport } from '../src/providers.ts';
 const SNAPSHOT_TITLE = '【当前后台任务与已核实事实（唯一真相源：未标注 completed 的一律视为尚未执行，禁止声称已办成）】';
 const DIALOG_TITLE = '【最近前台对话（仅供理解代词与指代，不要重复回答）】';
 const ACCEPTED_NOTE = '已交后台执行，尚未完成。在【当前后台任务与已核实事实】出现 completed 前，禁止声称已执行或编造结果。';
+
+/** 测试桩边界：事件里的票据坐标只在这里换成品牌类型。 */
+function ticket(no: number, gen: number): { readonly no: TurnNo; readonly gen: TurnGen } {
+  return { no: asTurnNo(no), gen: asTurnGen(gen) };
+}
 
 function deepFreeze<T>(value: T): T {
   if (value === null || typeof value !== 'object') return value;
@@ -439,7 +445,7 @@ test('turn.reconciled 只按票据 no/gen 改一条', () => {
       lane: 'live',
       assistantSpoken: '在的',
       endedAtMs: 100,
-      ticket: { no: 1, gen: 0 },
+      ticket: ticket(1, 0),
     },
     {
       type: 'turn.recorded',
@@ -448,7 +454,7 @@ test('turn.reconciled 只按票据 no/gen 改一条', () => {
       lane: 'live',
       assistantSpoken: '从前有座山',
       endedAtMs: 200,
-      ticket: { no: 2, gen: 0 },
+      ticket: ticket(2, 0),
     },
     {
       type: 'turn.recorded',
@@ -457,14 +463,14 @@ test('turn.reconciled 只按票据 no/gen 改一条', () => {
       lane: 'dsh',
       assistantSpoken: '还没讲完',
       endedAtMs: 300,
-      ticket: { no: 2, gen: 1 },
+      ticket: ticket(2, 1),
     },
   ];
   for (const event of rows) state = step(state, event).state;
 
   const hit = step(state, {
     type: 'turn.reconciled',
-    ticket: { no: 2, gen: 0 },
+    ticket: ticket(2, 0),
     truncated: true,
     endedAtMs: 4242,
   });
@@ -472,10 +478,10 @@ test('turn.reconciled 只按票据 no/gen 改一条', () => {
   assert.equal(hit.state.turns[0]?.endedAtMs, 100);
   assert.equal(hit.state.turns[1]?.truncated, true);
   assert.equal(hit.state.turns[1]?.endedAtMs, 4242);
-  assert.deepEqual(hit.state.turns[1]?.ticket, { no: 2, gen: 0 });
+  assert.deepEqual(hit.state.turns[1]?.ticket, ticket(2, 0));
   assert.equal(hit.state.turns[2]?.truncated, false);
   assert.equal(hit.state.turns[2]?.endedAtMs, 300);
-  assert.deepEqual(hit.state.turns[2]?.ticket, { no: 2, gen: 1 });
+  assert.deepEqual(hit.state.turns[2]?.ticket, ticket(2, 1));
   assert.deepEqual(hit.effects, []);
   assert.equal(
     projectDshRecentDialog(hit.state),
@@ -492,7 +498,7 @@ test('turn.reconciled 只按票据 no/gen 改一条', () => {
 
   const same = step(hit.state, {
     type: 'turn.reconciled',
-    ticket: { no: 2, gen: 0 },
+    ticket: ticket(2, 0),
     truncated: true,
     endedAtMs: 4242,
   });
@@ -501,7 +507,7 @@ test('turn.reconciled 只按票据 no/gen 改一条', () => {
 
   const miss = step(hit.state, {
     type: 'turn.reconciled',
-    ticket: { no: 2, gen: 9 },
+    ticket: ticket(2, 9),
     truncated: true,
     endedAtMs: 9999,
   });
@@ -1010,11 +1016,11 @@ test('前台只答敷衍、闲聊或本轮被打断时，任务保持 pending', 
     lane: 'live',
     assistantSpoken: '北之战是漫画',
     endedAtMs: 900,
-    ticket: { no: 4, gen: 1 },
+    ticket: ticket(4, 1),
   }).state;
   truncated = step(truncated, {
     type: 'turn.reconciled',
-    ticket: { no: 4, gen: 1 },
+    ticket: ticket(4, 1),
     truncated: true,
     endedAtMs: 1_000,
   }).state;

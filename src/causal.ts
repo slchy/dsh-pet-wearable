@@ -22,10 +22,62 @@
  * - 轮次票据的 `{no, gen}`：那是**轮次**的因果（谁被谁顶掉），见 {@link isStaleTicket}。
  */
 
+/** ASR commit 序号（单调递增，从 1 开始；0 表示尚无 commit）。 */
+export type CommitSeq = number & { readonly __brand: 'CommitSeq' };
+
+/** 对话轮次号（前台正票从 1 起递增，0 表示无活跃轮，负数保留给宠物合成票）。 */
+export type TurnNo = number & { readonly __brand: 'TurnNo' };
+
+/** 插话代次（仅在插话时单调递增）。 */
+export type TurnGen = number & { readonly __brand: 'TurnGen' };
+
+/** 进程 / 连接 / 评估代际号（单调递增，防旧代迟到事件污染新一代）。 */
+export type Epoch = number & { readonly __brand: 'Epoch' };
+
+/** 边界构造：仅用于初始值 `0`、外部反序列化/协议边界与测试桩。 */
+export function asCommitSeq(n: number): CommitSeq {
+  return n as CommitSeq;
+}
+
+/** 内部单步自增 `CommitSeq`。 */
+export function nextCommitSeq(seq: CommitSeq): CommitSeq {
+  return (seq + 1) as CommitSeq;
+}
+
+/** 边界构造：仅用于初始值 `0`、合成负票边界、外部反序列化与测试桩。 */
+export function asTurnNo(n: number): TurnNo {
+  return n as TurnNo;
+}
+
+/** 内部单步自增 `TurnNo`。 */
+export function nextTurnNo(no: TurnNo): TurnNo {
+  return (no + 1) as TurnNo;
+}
+
+/** 边界构造：仅用于初始值 `0`、外部反序列化与测试桩。 */
+export function asTurnGen(n: number): TurnGen {
+  return n as TurnGen;
+}
+
+/** 内部单步自增 `TurnGen`。 */
+export function nextTurnGen(gen: TurnGen): TurnGen {
+  return (gen + 1) as TurnGen;
+}
+
+/** 边界构造：仅用于初始值 `0`、外部反序列化与测试桩。 */
+export function asEpoch(n: number): Epoch {
+  return n as Epoch;
+}
+
+/** 内部单步自增 `Epoch`。 */
+export function nextEpoch(epoch: Epoch): Epoch {
+  return (epoch + 1) as Epoch;
+}
+
 /** 一段 ASR 产物的出生证：产出它的那一发 commit 的序号 */
 export interface CausalStamp {
   /** 已经发出的第几发 ASR commit（单调递增，从 1 开始） */
-  readonly commitSeq: number;
+  readonly commitSeq: CommitSeq;
 }
 
 /** 开轮那一刻的因果水位线 */
@@ -36,7 +88,7 @@ export interface CausalWatermark {
    * `undefined` = 这张票据没有因果坐标（单测、离线场景、装配层没注入）——
    * 这时**一律判"不是旧段"**：宁可让一次插话通过，也不能凭空吞掉一轮回答。
    */
-  readonly baseCommitSeq?: number | undefined;
+  readonly baseCommitSeq?: CommitSeq | undefined;
 }
 
 /**
@@ -59,8 +111,8 @@ export function isPreTurnSegment(
 
 /** 轮次票据的因果坐标：`no` 是第几轮，`gen` 是被插话顶掉过几次 */
 export interface TicketCoordinate {
-  readonly no: number;
-  readonly gen: number;
+  readonly no: TurnNo;
+  readonly gen: TurnGen;
 }
 
 /**

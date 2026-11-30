@@ -4,9 +4,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { asTurnGen, asTurnNo } from '../src/causal.ts';
+import type { TurnTicket } from '../src/dialog-fsm.ts';
 import { isMainSession, TurnRouter } from '../src/session/turn-router.ts';
 
-const ticket = (no: number, gen = 1) => ({ no, gen });
+/** 测试桩边界：假票据的轮号与代次在这里进品牌类型。 */
+const ticket = (no: number, gen = 1): TurnTicket => ({
+  no: asTurnNo(no),
+  gen: asTurnGen(gen),
+});
 
 test('子会话过不了 openSessionId，轮号也不会被写上', () => {
   assert.equal(isMainSession('child', 'main'), false);
@@ -92,7 +98,7 @@ test('迟到的 turn/start 被吞尾吃掉，残余消息不进新轮', async ()
 
   let woke = false;
   void router.armForeground(ticket(2), '新问题').then(() => { woke = true; });
-  router.noteTurnStart(4);
+  router.noteTurnStart(asTurnNo(4));
   assert.equal(router.view().tailSwallow?.phase, 'awaiting_old_idle');
   assert.equal(router.view().tailSwallow?.turnNo, 4);
   assert.equal(router.acceptAssistantText({ turn: 4 }, '旧自发残余'), false);
@@ -107,11 +113,11 @@ test('迟到的 turn/start 被吞尾吃掉，残余消息不进新轮', async ()
 test('新旧轮文本分家', () => {
   const router = new TurnRouter();
   router.armForeground(ticket(1), '旧问');
-  router.noteTurnStart(1);
+  router.noteTurnStart(asTurnNo(1));
   router.detachTurn(undefined, true);
 
   router.armForeground(ticket(2), '新问');
-  router.noteTurnStart(2);
+  router.noteTurnStart(asTurnNo(2));
   assert.equal(router.acceptAssistantText({ turn: 1 }, '旧答案'), false);
   assert.equal(router.acceptAssistantText({ turn: 2 }, '新答案'), true);
   assert.equal(router.view().detachedLease?.text, '旧答案');
@@ -122,14 +128,14 @@ test('新旧轮文本分家', () => {
 test('newerForeground 不吞新轮的 idle', async () => {
   const router = new TurnRouter();
   router.armForeground(ticket(1), '旧问');
-  router.noteTurnStart(1);
+  router.noteTurnStart(asTurnNo(1));
   router.acceptAssistantText({ turn: 1 }, '旧答案');
   router.detachTurn(undefined, true);
 
   let woke = false;
   void router.armForeground(ticket(2), '新问').then(() => { woke = true; });
-  router.noteTurnStart(2);
-  const effects = router.noteTurnEnd(1, { reason: { kind: 'completed' } }, true);
+  router.noteTurnStart(asTurnNo(2));
+  const effects = router.noteTurnEnd(asTurnNo(1), { reason: { kind: 'completed' } }, true);
   assert.equal(router.view().tailSwallow, null);
   assert.equal(router.view().turnPhase, 'prompting_rpc');
   assert.ok(effects.some((effect) => effect.type === 'detached-answer'));
@@ -143,13 +149,13 @@ test('newerForeground 不吞新轮的 idle', async () => {
 
 test('空租约不产生回注或播报', () => {
   const bare = new TurnRouter();
-  assert.deepEqual(bare.noteTurnEnd(3, undefined, true), []);
+  assert.deepEqual(bare.noteTurnEnd(asTurnNo(3), undefined, true), []);
 
   const router = new TurnRouter();
   router.armForeground(ticket(1), '问');
-  router.noteTurnStart(1);
+  router.noteTurnStart(asTurnNo(1));
   router.detachTurn(undefined, true);
-  const effects = router.noteTurnEnd(1, { reason: { kind: 'completed' } }, true);
+  const effects = router.noteTurnEnd(asTurnNo(1), { reason: { kind: 'completed' } }, true);
   assert.equal(
     effects.some((effect) => effect.type === 'detached-answer' || effect.type === 'announce'),
     false,
@@ -168,4 +174,53 @@ test('finally 只回到 idle 或 detached_running', () => {
   assert.equal(router.finishForeground(), true);
   assert.equal(router.view().turnPhase, 'detached_running');
   assert.equal(router.view().detachedLease?.userText, 'b');
+});
+
+test('宿主不支持取消时前台轮保持 prompting_rpc', () => {
+  const router = new TurnRouter();
+  router.armForeground(ticket(1), '问');
+
+  const decision = router.cancelTurn({
+    ticket: ticket(1),
+    hasProc: true,
+    sessionId: 's',
+    supported: false,
+  });
+
+  assert.deepEqual(decision, { type: 'unsupported' });
+  assert.equal(router.takeCancelled(), false);
+  assert.equal(router.view().turnPhase, 'prompting_rpc');
+});
+
+test('宿主不支持取消时放手租约保持 detached_running', () => {
+  const router = new TurnRouter();
+  router.armForeground(ticket(1), '查一下');
+  router.detachTurn(undefined, true);
+  router.finishForeground();
+
+  const decision = router.cancelTurn({ hasProc: true, sessionId: 's', supported: false });
+
+  assert.deepEqual(decision, { type: 'unsupported' });
+  assert.equal(router.takeCancelled(), false);
+  assert.equal(router.view().detachedLease?.userText, '查一下');
+  assert.equal(router.view().turnPhase, 'detached_running');
+});
+
+test('过期票据优先于不支持判定被丢弃', () => {
+  const router = new TurnRouter();
+  router.armForeground(ticket(1), '查一下');
+  router.detachTurn(undefined, true);
+  router.finishForeground();
+
+  const decision = router.cancelTurn({
+    ticket: ticket(99, 7),
+    hasProc: true,
+    sessionId: 's',
+    supported: false,
+  });
+
+  assert.equal(decision.type, 'stale');
+  assert.equal(router.takeCancelled(), false);
+  assert.equal(router.view().detachedLease?.userText, '查一下');
+  assert.equal(router.view().turnPhase, 'detached_running');
 });

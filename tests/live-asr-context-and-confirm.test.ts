@@ -10,6 +10,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { asCommitSeq, asTurnGen, asTurnNo, nextTurnNo } from '../src/causal.ts';
 import type { EngineEvent, TurnInput } from '../src/engine-contract.ts';
 import type { LiveAudioLane } from '../src/engines/live-voice-engine.ts';
 import {
@@ -79,13 +80,19 @@ async function waitFor(check: () => boolean, what: string): Promise<void> {
   assert.fail(`等待超时：${what}`);
 }
 
-function turnOf(text: string, extra: Partial<TurnInput> = {}): TurnInput {
+type TurnInputOverrides = Omit<Partial<TurnInput>, 'no' | 'baseCommitSeq'> & {
+  readonly no?: number;
+  readonly baseCommitSeq?: number;
+};
+
+function turnOf(text: string, extra: TurnInputOverrides = {}): TurnInput {
+  const { no = 1, baseCommitSeq = 0, ...rest } = extra;
   return {
-    no: 1,
-    baseCommitSeq: 0,
     startedAtMs: 0,
     hasImage: false,
-    ...extra,
+    ...rest,
+    no: asTurnNo(no),
+    baseCommitSeq: asCommitSeq(baseCommitSeq),
     text,
   };
 }
@@ -370,31 +377,32 @@ async function runS8Scenario(lateDialog: boolean): Promise<S8Result> {
   const host = orch(dsh.agent, lane, { refineAsr, refineHotwords: '黎曼猜想 DeepSeek' });
   const engine = host.toEngine();
   const signal = new AbortController().signal;
-  let no = 1;
+  let no = asTurnNo(0);
+  const nextNo = (): ReturnType<typeof nextTurnNo> => (no = nextTurnNo(no));
 
   // 已核实：流式初转是误听，canonicalUser 才是核实说法。
-  await collect(engine.respond(turnOf('帮我查一下那个什么猜想', { no: no++ }), signal));
+  await collect(engine.respond(turnOf('帮我查一下那个什么猜想', { no: nextNo() }), signal));
   await flush();
   // 未纠错的前台历史误听。
-  await collect(engine.respond(turnOf('你去查一下，你慢慢猜先。', { no: no++ }), signal));
+  await collect(engine.respond(turnOf('你去查一下，你慢慢猜先。', { no: nextNo() }), signal));
   await flush();
-  await collect(engine.respond(turnOf('我说的是你买菜钱。', { no: no++ }), signal));
+  await collect(engine.respond(turnOf('我说的是你买菜钱。', { no: nextNo() }), signal));
   await flush();
 
   // 任务 1：没有整句 PCM，只负责占住工人。
-  await collect(engine.respond(turnOf('帮我查一下天气', { no: no++ }), signal));
+  await collect(engine.respond(turnOf('帮我查一下天气', { no: nextNo() }), signal));
   await waitFor(() => dsh.blockers.length === 1, '任务 1 开跑');
 
   // 任务 2：带整句 PCM，因工人忙而排队。
   await collect(engine.respond(turnOf('帮我查一下黎曼猜想', {
-    no: no++,
+    no: nextNo(),
     utterancePcm: PCM,
   }), signal));
   await flush();
   assert.equal(contexts.length, 0, '任务 2 在排队期间不得提前精转');
 
   if (lateDialog) {
-    await collect(engine.respond(turnOf(FINAL_SENTENCE, { no: no++ }), signal));
+    await collect(engine.respond(turnOf(FINAL_SENTENCE, { no: nextNo() }), signal));
     await flush();
     assert.equal(contexts.length, 0, '排队期间的新对话不得触发任务 2 精转');
   }
@@ -539,7 +547,7 @@ test('decideLiveTurn 只在原本直答时分流 confirm_asr，不误拦其它�
 
 function divergenceCandidate(): AsrCommitCandidate {
   return {
-    commitSeq: 5,
+    commitSeq: asCommitSeq(5),
     preCommitPartial: PRE_COMMIT_PARTIAL,
     stableAtMs: 60132,
     finalSentence: FINAL_SENTENCE,
@@ -555,7 +563,7 @@ test('Omni 直答遇同 commitSeq 分歧：丢弃推测音频，改用确认提�
   const directFinal = '我最近在看弥漫拆迁。';
   const directPreCommit = '我最近在看黎曼猜想。';
   const directCandidate: AsrCommitCandidate = {
-    commitSeq: 5,
+    commitSeq: asCommitSeq(5),
     preCommitPartial: directPreCommit,
     stableAtMs: 60132,
     finalSentence: directFinal,
@@ -569,7 +577,7 @@ test('Omni 直答遇同 commitSeq 分歧：丢弃推测音频，改用确认提�
   const host = orch(dsh.agent, lane);
   const events = await collect(host.toEngine().respond(turnOf(directFinal, {
     no: 1,
-    ticket: { no: 1, gen: 1 },
+    ticket: { no: asTurnNo(1), gen: asTurnGen(1) },
     asrCandidates: [directCandidate],
   }), new AbortController().signal));
 

@@ -12,6 +12,7 @@ import {
   type BackgroundTaskHandle,
   type BackgroundTaskLifecycleEvent,
 } from '../src/background-task-bus.ts';
+import { asCommitSeq, asTurnNo } from '../src/causal.ts';
 import type { EngineEvent, TurnInput } from '../src/engine-contract.ts';
 import type { LiveAudioLane } from '../src/engines/live-voice-engine.ts';
 import { LiveOrchestrator } from '../src/pipelines/live-orchestrator.ts';
@@ -45,13 +46,19 @@ function flush(): Promise<void> {
   });
 }
 
-function turnOf(text: string, extra: Partial<TurnInput> = {}): TurnInput {
+type TurnInputOverrides = Omit<Partial<TurnInput>, 'no' | 'baseCommitSeq'> & {
+  readonly no?: number;
+  readonly baseCommitSeq?: number;
+};
+
+function turnOf(text: string, extra: TurnInputOverrides = {}): TurnInput {
+  const { no = 1, baseCommitSeq = 0, ...rest } = extra;
   return {
-    no: 1,
-    baseCommitSeq: 0,
     startedAtMs: 0,
     hasImage: false,
-    ...extra,
+    ...rest,
+    no: asTurnNo(no),
+    baseCommitSeq: asCommitSeq(baseCommitSeq),
     text,
   };
 }

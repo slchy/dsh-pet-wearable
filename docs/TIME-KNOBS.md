@@ -52,9 +52,9 @@
 | `PREWARM_TTL_MS` | 3000 | wall | `src/cosyvoice.ts:501` | 定稿→开轮之间（正常 0–600 ms，用不完） | — |
 | `DEFAULT_RING_MS` | 150 | audio | `src/omni/protocol.ts:60` | 无（Omni 影子旁路静音期环形预卷长度，防软起音被裁，不加延迟） | — |
 | `VAD_FRAME_MS` | 32 | audio | `src/uplink-pipeline.ts:16` | 无（神经 VAD 的帧长，时间戳按它倒推，不加额外等待） | — |
-| `DEFAULT_DECODE_WAIT_MS` | 240 | wall | `src/utterance-assembler.ts:378` | 开轮前硬等在途 ASR 解码收尾上限（直接计入首声；超时按当前文本放行） | — |
-| `DEFAULT_SHORT_FRAGMENT_WAIT_MS` | 400 | wall | `src/utterance-assembler.ts:384` | 短碎片与语义 more 的单拍兜底上限（实际受 `TURN_JUDGE_WAIT_BUDGET_MS` / `TURN_JUDGE_MAX_OPEN_SILENCE_MS` 夹住） | — |
-| `DEFAULT_SHORT_FRAGMENT_WINDOW_MS` | 1200 | wall | `src/utterance-assembler.ts:387` | 距上一轮收下多久内的极短句算碎片（时间邻接判据，命中后触发短碎片等待） | — |
+| `DEFAULT_DECODE_WAIT_MS` | 240 | wall | `src/utterance-assembler.ts:379` | 开轮前硬等在途 ASR 解码收尾上限（直接计入首声；超时按当前文本放行） | — |
+| `DEFAULT_SHORT_FRAGMENT_WAIT_MS` | 400 | wall | `src/utterance-assembler.ts:385` | 短碎片与语义 more 的单拍兜底上限（实际受 `TURN_JUDGE_WAIT_BUDGET_MS` / `TURN_JUDGE_MAX_OPEN_SILENCE_MS` 夹住） | — |
+| `DEFAULT_SHORT_FRAGMENT_WINDOW_MS` | 1200 | wall | `src/utterance-assembler.ts:388` | 距上一轮收下多久内的极短句算碎片（时间邻接判据，命中后触发短碎片等待） | — |
 | `ASSEMBLER_FALLBACK_WINDOW_MS` | 600 | wall | `src/voice/endpoint-wire.ts:51` | 仅在无判停器且未设开轮静音门槛（服务端 VAD / NLS）时生效；手动端点配了 `VOICE_OPEN_QUIET_MS` 时不再盲等 600 ms | — |
 | `ASSEMBLER_PREDICT_LEAD_MS` | 65 | wall | `src/voice/endpoint-wire.ts:64` | ASR 出句之前 | — |
 | `DEFAULT_GATE_HOLD_MS` | 2000 | wall | `src/voice-config.ts:38` | 无（决定 gate.close 何时落，① 的起点；必须大于封段与开轮静音天花板） | — |
@@ -75,14 +75,14 @@
 |:---|:---:|:---|:---|:---|:---|
 | `ANNOUNCE_QUIET_MS` | 800 | wall | `src/app/announce-scheduler.ts:26` | 无关首声（不在停嘴→出声路径上） | — |
 | `PRESENCE_GRACE_MS` | 500 | wall | `src/app/announce-scheduler.ts:32` | 无关首声（不在停嘴→出声路径上） | — |
-| `TAIL_TTL_MS` | 120000 | wall | `src/app/dialog.ts:51` | 无关首声（不在停嘴→出声路径上） | — |
+| `TAIL_TTL_MS` | 120000 | wall | `src/app/dialog.ts:52` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_SEMANTIC_BUDGET_MS` | 300 | wall | `src/assembler/semantic-gate.ts:70` | 模块兜底默认（生产由 `SEMANTIC_END_TAG_BUDGET_MS` 覆写；仅直接调 `UtteranceAssembler` 未传 `semanticBudgetMs` 时生效） | — |
 | `CLOCK_MISMATCH_MS` | 1e9 | —（判据） | `src/barge-voicing.ts:52` | 无（纯判据：只用来发现两把时钟接错，不放慢任何东西） | — |
 | `DEFAULT_CONNECT_TIMEOUT_MS` | 10000 | wall | `src/cosyvoice.ts:73` | 无关首声（纯防卡死看门狗：ASR / CosyVoice WebSocket 握手与 session.updated 上限，正常建连即拆掉） | — |
 | `DEFAULT_CHUNK_TIMEOUT_MS` | 15000 | wall | `src/cosyvoice.ts:76` | 无关首声（纯防卡死看门狗：CosyVoice 合成期每块音频与文本批刷新，只在服务端静默永锁时触发释放） | — |
 | `DEFAULT_FIRST_TEXT_TIMEOUT_MS` | 60000 | wall | `src/cosyvoice.ts:79` | 无关首声（流式 TTS 等待上游 LLM 首批正文的防挂死上限；默认 60 s 覆盖长思考/工具调用，健康空闲连接超时不误杀） | — |
 | `STALL_PROBE_MS` | 600 | wall | `src/cosyvoice.ts:278` | 无（纯诊断看门狗：正常轮首块 ~350 ms 就拆掉，不产生任何等待） | — |
-| `TRUNCATED_EPSILON_MS` | 300 | —（判据） | `src/engine-contract.ts:164` | 无（纯判据：轮末判「用户少听了没有」，不产生任何等待） | — |
+| `TRUNCATED_EPSILON_MS` | 300 | —（判据） | `src/engine-contract.ts:161` | 无（纯判据：轮末判「用户少听了没有」，不产生任何等待） | — |
 | `DEFAULT_MAX_TURN_MS` | 45000 | wall | `src/fsm-trace.ts:71` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_MAX_STOP_TO_FIRST_MS` | 15000 | wall | `src/fsm-trace.ts:72` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_BARGE_STOP_WITHIN_MS` | 500 | wall | `src/fsm-trace.ts:73` | 无关首声（不在停嘴→出声路径上） | — |
@@ -97,18 +97,18 @@
 | `ABANDON_TIMEOUT_MS` | 3000 | wall | `src/omni-tts.ts:142` | 无关首声（只在「上一条合成已作废」时出现；正常轮等到 done 就走，不进这个循环） | — |
 | `DEFAULT_CAPTURE_TIMEOUT_MS` | 20000 | wall | `src/photo-inbox.ts:38` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_CONFIRM_TIMEOUT_MS` | 40000 | wall | `src/photo-inbox.ts:45` | 无关首声（不在停嘴→出声路径上） | — |
-| `DEFAULT_DECODE_TIMEOUT_MS` | 8000 | wall | `src/qwen-realtime-asr.ts:49` | 无关首声（纯防卡死看门狗：正常 ASR 定稿 ~200 ms 即拆掉，只在服务端丢回包时触发解锁） | — |
+| `DEFAULT_DECODE_TIMEOUT_MS` | 8000 | wall | `src/qwen-realtime-asr.ts:57` | 无关首声（纯防卡死看门狗：正常 ASR 定稿 ~200 ms 即拆掉，只在服务端丢回包时触发解锁） | — |
 | `REFINE_TIMEOUT_MS` | 3500 | wall | `src/runtime/asr-refine.ts:21` | 无关首声（仅异步委派 dsh 前的整句精转超时；前台 Omni 应声不等待它，超时安全回退流式初转） | — |
 | `REFINE_MIN_DURATION_MS` | 200 | audio（门控） | `src/runtime/asr-refine.ts:22` | 无（纯判据：整句 PCM 不足 200 ms 跳过精转，不加任何延迟） | — |
 | `DEFAULT_TIMEOUT_MS` | 25000 | wall | `src/runtime/model-assets.ts:63` | 模块兜底默认（生产由 `SEMANTIC_END_TAG_BUDGET_MS` 覆写；仅直接调 `semanticEndpoint` 未传 `timeoutMs` 时生效） | — |
 | `SUPERSEDED_TTL_MS` | 7 * 24 * 60 * 60 * 1_000 | wall | `src/session/superseded.ts:10` | 无关首声（不在停嘴→出声路径上） | — |
-| `CANCEL_GRACE_MS` | 2000 | wall | `src/session.ts:96` | 无关首声（不在停嘴→出声路径上） | — |
-| `FORK_TIMEOUT_MS` | 2000 | wall | `src/session.ts:105` | 无关首声（不在停嘴→出声路径上） | — |
+| `CANCEL_GRACE_MS` | 2000 | wall | `src/session.ts:97` | 无关首声（不在停嘴→出声路径上） | — |
+| `FORK_TIMEOUT_MS` | 2000 | wall | `src/session.ts:106` | 无关首声（不在停嘴→出声路径上） | — |
 | `RECENT_MS` | 120000 | wall | `src/task-board.ts:44` | 无关首声（不在停嘴→出声路径上） | — |
-| `PLAYBACK_POLL_MS` | 100 | wall | `src/turn-runner.ts:69` | 设备播报期间（轮询，不加延迟） | — |
-| `PLAYED_GRACE_MS` | 3000 | wall | `src/turn-runner.ts:77` | 无关首声（不在停嘴→出声路径上） | — |
-| `SPEAKING_WATCHDOG_MIN_MS` | 350 | wall | `src/utterance-assembler.ts:393` | 无关首声（`speaking_more` 断流兜底定时器最短等待；持续说话期间每帧刷新，仅彻底停帧时防卡死） | — |
-| `SPEAKING_WATCHDOG_MARGIN_MS` | 100 | wall | `src/utterance-assembler.ts:399` | 无关首声（`speaking_more` 断流兜底相对静默/延长门槛的余量，确保晚于正常静音收口） | — |
+| `PLAYBACK_POLL_MS` | 100 | wall | `src/turn-runner.ts:70` | 设备播报期间（轮询，不加延迟） | — |
+| `PLAYED_GRACE_MS` | 3000 | wall | `src/turn-runner.ts:78` | 无关首声（不在停嘴→出声路径上） | — |
+| `SPEAKING_WATCHDOG_MIN_MS` | 350 | wall | `src/utterance-assembler.ts:394` | 无关首声（`speaking_more` 断流兜底定时器最短等待；持续说话期间每帧刷新，仅彻底停帧时防卡死） | — |
+| `SPEAKING_WATCHDOG_MARGIN_MS` | 100 | wall | `src/utterance-assembler.ts:400` | 无关首声（`speaking_more` 断流兜底相对静默/延长门槛的余量，确保晚于正常静音收口） | — |
 | `HANDSHAKE_WAIT_MS` | 1000 | wall | `src/voice/handshake.ts:21` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_PLAYBACK_TAIL_MS` | 600 | wall | `src/voice-config.ts:35` | 无关首声（播完后等扬声器尾音散尽，防回声） | — |
 

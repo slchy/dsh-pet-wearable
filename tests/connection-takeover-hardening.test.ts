@@ -3,6 +3,7 @@ import { test } from 'node:test';
 
 import type { AnnounceEntry } from '../src/announce-store.ts';
 import { SystemClock } from '../src/app/clock.ts';
+import { asCommitSeq, nextCommitSeq } from '../src/causal.ts';
 import type {
   AgentAnnouncer,
   AgentProvider,
@@ -136,7 +137,7 @@ function makeAgent(log: string[]): {
 }
 
 function makeStt(): SttProvider {
-  let sequence = 0;
+  let sequence = asCommitSeq(0);
 
   return {
     name: 'fake',
@@ -146,7 +147,7 @@ function makeStt(): SttProvider {
       hangup() {},
       close() {},
       commit() {
-        sequence += 1;
+        sequence = nextCommitSeq(sequence);
       },
       commitSeq() {
         return sequence;
@@ -450,7 +451,7 @@ test('asr commits require a strictly increasing commit sequence', {
 
   const [zeroState, zeroEffects] = step(initial, {
     type: 'asrCommit',
-    commitSeq: 0,
+    commitSeq: asCommitSeq(0),
   });
   assert.strictEqual(zeroState, initial);
   assert.deepEqual(zeroEffects, []);
@@ -461,13 +462,13 @@ test('asr commits require a strictly increasing commit sequence', {
       ...initial,
       input: {
         ...initial.input,
-        commitSeq: 2,
+        commitSeq: asCommitSeq(2),
         awaitingDecode: false,
       },
     },
     {
       type: 'asrCommit',
-      commitSeq: 2,
+      commitSeq: asCommitSeq(2),
     },
   );
   assert.equal(committed.input.commitSeq, 2);
@@ -476,7 +477,7 @@ test('asr commits require a strictly increasing commit sequence', {
 
   const [stale, staleEffects] = step(committed, {
     type: 'asrCommit',
-    commitSeq: 0,
+    commitSeq: asCommitSeq(0),
   });
   assert.strictEqual(stale, committed);
   assert.deepEqual(staleEffects, []);
@@ -484,7 +485,7 @@ test('asr commits require a strictly increasing commit sequence', {
 
   const [advanced, advancedEffects] = step(committed, {
     type: 'asrCommit',
-    commitSeq: 3,
+    commitSeq: asCommitSeq(3),
   });
   assert.equal(advanced.input.commitSeq, 3);
   assert.equal(advanced.input.awaitingDecode, true);

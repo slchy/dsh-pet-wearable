@@ -10,6 +10,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { asTurnGen, asTurnNo } from '../src/causal.ts';
 import {
   KEEPALIVE_PROMPT,
   newActivityState,
@@ -283,7 +284,7 @@ test('trackActivity 自动透传没被列举过的新能力，this 绑在原对�
 
   assert.equal(typeof wrapped.rollbackTurn, 'function', '新能力必须自动透传，不能靠人记得加一行');
   assert.equal(typeof wrapped.takeRollbackOutcome, 'function');
-  wrapped.rollbackTurn?.({ no: 3, gen: 1 });
+  wrapped.rollbackTurn?.({ no: asTurnNo(3), gen: asTurnGen(1) });
   assert.deepEqual(rolled, ['3/1'], '参数要原样过去');
   assert.equal(wrapped.takeRollbackOutcome?.(), 'ok', '返回值也要原样回来');
   assert.deepEqual(receivers, [inner, inner], 'this 必须是原对象，否则私有字段一碰就炸');

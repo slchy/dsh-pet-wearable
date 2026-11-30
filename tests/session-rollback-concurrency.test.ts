@@ -30,11 +30,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
+import { asTurnGen, asTurnNo } from '../src/causal.ts';
 import { DshSession } from '../src/session.ts';
 
 const OLD_ID = 'session-old';
-const TICKET = { no: 1, gen: 1 } as const;
-const NEXT_TICKET = { no: 2, gen: 1 } as const;
+
+/** 测试桩边界：假票据的轮号与代次在这里进品牌类型。 */
+const ticket = (no: number, gen = 1) => ({ no: asTurnNo(no), gen: asTurnGen(gen) });
+const TICKET = ticket(1);
+const NEXT_TICKET = ticket(2);
 
 /** fork 的生产超时是 2 s；等待未知结果结算时用它 + 余量。 */
 const FORK_TIMEOUT_WAIT_MS = 2_300;
@@ -637,13 +641,13 @@ test('公开错误用结构码区分 RPC 错误 / 超时 / 断线，不依赖中
     // 超时：prompt 被接受，但永远不回来 idle。
     h.fake.setPromptMode('hang');
     const timeoutError = await rejectionOf(
-      h.session.ask('第三问', undefined, { ticket: { no: 3, gen: 1 } }),
+      h.session.ask('第三问', undefined, { ticket: ticket(3) }),
     );
 
     // 断线：prompt 还没回，子进程直接退出。
     h.fake.setPromptMode('crash');
     const disconnectError = await rejectionOf(
-      h.session.ask('第四问', undefined, { ticket: { no: 4, gen: 1 } }),
+      h.session.ask('第四问', undefined, { ticket: ticket(4) }),
     );
 
     assert.match(errorText(rpcEnglish), /upstream exploded/);

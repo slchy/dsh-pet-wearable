@@ -32,6 +32,7 @@
  * （`tts.first` / `turn.end` 的 `dsh_ms` / `audio_s`）仍在本类：引擎只报事实，
  * 记账与结算不进引擎。
  */
+import { asCommitSeq } from './causal.ts';
 import { DialogFsm } from './dialog-fsm.ts';
 import type { AsrCommitCandidate } from './voice/asr-commit-history.ts';
 import type { Clock } from './app/clock.ts';
@@ -1071,7 +1072,7 @@ export class TurnRunner {
    *   （`audio.stop` 多发一遍只是噪音，`cancelTurn` 联动 `detachTurn` 会让 dsh 丢答案）。
    */
   invalidateTurn(
-    ticket: { readonly no: number; readonly gen: number },
+    ticket: TurnTicket,
     reason: 'bargeIn' | 'closed' = 'bargeIn',
   ): void {
     const active = this.activeTurn;
@@ -1575,7 +1576,7 @@ export class TurnRunner {
       const turnInput: TurnInput = {
         text,
         no: ticket.no,
-        baseCommitSeq: ticket.baseCommitSeq ?? 0,
+        baseCommitSeq: ticket.baseCommitSeq ?? asCommitSeq(0),
         startedAtMs: trace.startedAtMs,
         hasImage: image !== undefined,
         ...(image === undefined ? {} : { image: turnImage(image) }),

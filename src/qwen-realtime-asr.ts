@@ -25,6 +25,14 @@
  */
 import WebSocket from 'ws';
 
+import {
+  asCommitSeq,
+  asEpoch,
+  nextCommitSeq,
+  nextEpoch,
+  type CommitSeq,
+  type Epoch,
+} from './causal.ts';
 import { resamplePcm16Mono } from './pcm-resample.ts';
 import type { SttProvider } from './providers.ts';
 import {
@@ -129,7 +137,7 @@ export interface QwenRealtimeAsrOptions {
    * @param commitSeq 产出这句的那一发 commit 的**因果出生证**（见 `causal.ts`）。
    *   宿主判「这段是不是开轮之前录的」只认它 —— 比到达时刻干净。
    */
-  onSentence: (text: string, index: number, commitSeq?: number) => void;
+  onSentence: (text: string, index: number, commitSeq?: CommitSeq) => void;
   /**
    * 段内增量（`.text` 的 `stash`），会反复改写，不能拼。
    *
@@ -137,7 +145,7 @@ export interface QwenRealtimeAsrOptions {
    *   （`decodingCommitSeq`，可能是旧段）；空闲时是用户新开口、尚未封段，
    *   其出生证是下一发（`commitSeq() + 1`）。
    */
-  onPartial?: (text: string, commitSeq?: number) => void;
+  onPartial?: (text: string, commitSeq?: CommitSeq) => void;
   onError?: (e: Error) => void;
   log?: (line: string) => void;
   /** 可选时钟，供按 `commitSeq` 记录 partial 稳定时刻（默认 `Date.now`）。 */
@@ -169,7 +177,7 @@ export class QwenRealtimeAsr {
    */
   private linkPhase: 'down' | 'connecting' | 'handshaking' | 'live' | 'closed' = 'down';
   /** 每次 `connect()` 加一。旧 socket 的回调看见代次不对就直接返回。 */
-  private wsGen = 0;
+  private wsGen: Epoch = asEpoch(0);
   /**
    * 建连的 `await` 还挂着时，`close()` / `drop()` 用它解开。
    * 回调首行发现代次失效会直接 return，不解开的话这次 `connect()` 永远等不到头。
@@ -268,14 +276,14 @@ export class QwenRealtimeAsr {
    * 断线重连**不清零**：清零会让新会话的 1 号与旧水印撞车，旧段被判成
    * 「不是旧段」，反而更容易自己打断自己。
    */
-  private _commitSeq = 0;
+  private _commitSeq: CommitSeq = asCommitSeq(0);
   /**
    * 当前正在解码的那一发 commit 的序号。
    *
    * 只在真发出 commit 的那一刻改写。定稿（`.completed`）必须**先**把它取走
    * 再去 `flushHeld()` —— 那个调用可能立刻补发延后的下一发，把这里改成新号。
    */
-  private decodingCommitSeq = 0;
+  private decodingCommitSeq: CommitSeq = asCommitSeq(0);
   /** 还有几条 `commit` 的结果要扔掉（打断用，`clear` 不存在） */
   private discardLeft = 0;
   /** 还没就绪就到了 commit：等 `session.updated` 补发一次 */
@@ -325,7 +333,7 @@ export class QwenRealtimeAsr {
   async connect(): Promise<void> {
     if (!this.linkIs('down') || this.ws !== null) return;
     this.setLink('connecting');
-    const myGen = ++this.wsGen;
+    const myGen = (this.wsGen = nextEpoch(this.wsGen));
     try {
       // 不清 backlog：`drop()` 留下的未发送音频要在这条新连接上补发。
       const defaults = realtimeAsrDefaults(this.dialect);
@@ -436,7 +444,7 @@ export class QwenRealtimeAsr {
     if (ws === null || this.ws !== ws) return false;
     const terminal = this.linkPhase === 'closed';
     this.ws = null;
-    this.wsGen += 1;
+    this.wsGen = nextEpoch(this.wsGen);
     this.abandonConnectAttempt();
     this.resetSessionState(terminal);
     this.setLink('down');
@@ -808,7 +816,7 @@ export class QwenRealtimeAsr {
     }
     // **真正发出去了**才占号。这是全文件唯一的 +1 点：跳过、延后、
     // 「未就绪先记着」都走不到这里，`hangup()` 也复用本方法，所以不会漏。
-    this._commitSeq += 1;
+    this._commitSeq = nextCommitSeq(this._commitSeq);
     this.decodingCommitSeq = this._commitSeq;
     // 冻结该号：commit 之后重解码回来的 partial 只留档，不再覆写预提交文本。
     this.commitHistory.markCommitted(this._commitSeq);
@@ -836,12 +844,12 @@ export class QwenRealtimeAsr {
    *
    * 与转写事件里带出来的 `commitSeq` 同源 —— 宿主判「旧段」不该再自己数一份。
    */
-  commitSeq(): number {
+  commitSeq(): CommitSeq {
     return this._commitSeq;
   }
 
   /** 读取指定 `commitSeq` 的 partial 演化、commit 前稳定候选与定稿分歧记录。 */
-  commitRecord(commitSeq: number): AsrCommitRecord | null {
+  commitRecord(commitSeq: CommitSeq): AsrCommitRecord | null {
     return this.commitHistory.get(commitSeq);
   }
 
@@ -915,7 +923,7 @@ export class QwenRealtimeAsr {
   }
 
   /** 武装 `handshaking` 看门狗；`connectTimeoutMs <= 0` 时只清理旧定时器。 */
-  private armHandshakeWatchdog(ws: RealtimeSocket, gen: number): void {
+  private armHandshakeWatchdog(ws: RealtimeSocket, gen: Epoch): void {
     this.clearHandshakeTimer();
     if (!(this.connectTimeoutMs > 0) || this.linkPhase !== 'handshaking') return;
     const timer = setTimeout(() => {
@@ -995,7 +1003,7 @@ export class QwenRealtimeAsr {
 
   close(): void {
     this.setLink('closed');
-    this.wsGen += 1;
+    this.wsGen = nextEpoch(this.wsGen);
     const ws = this.ws;
     this.ws = null;
     this.abandonConnectAttempt();
@@ -1060,7 +1068,9 @@ export class QwenRealtimeAsr {
           this.log(`[asr] 丢弃热词回声增量（${this.partialBuffer.length} 字）`);
           return;
         }
-        const stamp = this.awaitingDecode ? this.decodingCommitSeq : this._commitSeq + 1;
+        const stamp = this.awaitingDecode
+          ? this.decodingCommitSeq
+          : nextCommitSeq(this._commitSeq);
         this.commitHistory.recordPartial(stamp, this.partialBuffer, this.now(), this.awaitingDecode);
         this.opts.onPartial?.(this.partialBuffer, stamp);
       }
@@ -1078,7 +1088,9 @@ export class QwenRealtimeAsr {
         // 空闲 → 用户新开口还没封段，属于**下一发**。
         // 取 `+1` 是安全的：开轮时锁存的水位线 `baseCommitSeq <= _commitSeq`，
         // 而这里严格大于它，所以不会把真插话误判成旧段。
-        const stamp = this.awaitingDecode ? this.decodingCommitSeq : this._commitSeq + 1;
+        const stamp = this.awaitingDecode
+          ? this.decodingCommitSeq
+          : nextCommitSeq(this._commitSeq);
         this.commitHistory.recordPartial(stamp, t, this.now(), this.awaitingDecode);
         this.opts.onPartial?.(t, stamp);
       }

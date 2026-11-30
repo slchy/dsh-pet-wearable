@@ -43,6 +43,7 @@ import {
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
+import type { Epoch } from './causal.ts';
 import type { TurnTicket } from './dialog-fsm.ts';
 import { LIVE_TOKEN_THRESHOLD, type LiveEvent, type LiveMessage } from './live-text.ts';
 import type { RollbackOutcome } from './providers.ts';
@@ -200,7 +201,7 @@ export class DshSession {
   /** 超时宽限期专用的真 SDK idle 等待者（只由主会话 `session.status=idle` 触发，不认 detach/releaseGrace）。 */
   private sdkIdleWaiter: {
     readonly sessionId: string;
-    readonly promptGen: number;
+    readonly promptGen: Epoch;
     readonly wake: () => void;
   } | null = null;
   /** 轮次串行队列的尾巴（`ask` 排队用） */
@@ -503,25 +504,34 @@ export class DshSession {
       ticket,
       hasProc: this.sdk.hasProc,
       sessionId,
+      supported: this.sdk.cancelSupported !== false,
     });
     if (decision.type === 'noop') return;
     if (decision.type === 'stale') {
       this.log(decision.line);
       return;
     }
-    if (this.sdk.cancelSupported === false) {
-      // 补丁没打（比如 dsh 刚升级过）。不假装成功，也不硬 SIGINT 杀进程 —— 只等它自己说完
+    if (decision.type === 'unsupported') {
+      // 补丁没打（比如 dsh 刚升级过）。不假装成功，也不硬 SIGINT 杀进程 —— 只等它自己说完。
+      // 判据在轮次机里：这里早退，不发 RPC、不注册宽限定时器、不动放手租约。
       this.log('  取消    ✗ 宿主没有 session/cancel，这一轮取消不了');
-    } else {
-      const target = decision.sessionId;
-      void this.sdk.rpc('session/cancel', { sessionId: target }).then(
-        () => {
-          this.sdk.noteCancelSupported();
-          this.log(`  取消    已请求取消 ${target} 的在途一轮`);
-        },
-        (error: Error) => { this.log(`  取消    ✗ ${error.message}`); },
-      );
+      return;
     }
+    const target = decision.sessionId;
+    void this.sdk.rpc('session/cancel', { sessionId: target }).then(
+      (result) => {
+        this.sdk.noteCancelSupported();
+        const accepted = result !== null && typeof result === 'object'
+          ? (result as { accepted?: unknown }).accepted
+          : undefined;
+        if (accepted === false) {
+          this.log(`  取消    宿主未接受取消 ${target}（可能已空闲或已切换会话）`);
+          return;
+        }
+        this.log(`  取消    已请求取消 ${target} 的在途一轮`);
+      },
+      (error: Error) => { this.log(`  取消    ✗ ${error.message}`); },
+    );
     const waiter = decision.graceWaiter;
     setTimeout(() => {
       this.router.releaseGrace(waiter);
@@ -592,7 +602,7 @@ export class DshSession {
    * 超时且等不到旧轮 idle：立刻回收子进程，绝不把旧轮留在进程里继续占着 `turnQueue` 后面的轮次。
    * 子进程确实被停掉时才作废 `openSessionId`（下一轮会重新握手并 resume）。
    */
-  private stopForce(expectedGen?: number): void {
+  private stopForce(expectedGen?: Epoch): void {
     if (expectedGen !== undefined && this.sdk.generation !== expectedGen) return;
     // 进程都要回收了，宽限等待者不能再被这一代的任何迟到 idle 唤醒。
     this.sdkIdleWaiter = null;
@@ -657,7 +667,7 @@ export class DshSession {
     // 放在臂等待者之前、且中间没有 await：idle 不可能插进这个窗口。
     this.router.prepareIncomingPrompt();
 
-    const promptGen = this.sdk.generation;
+    const promptGen: Epoch = this.sdk.generation;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let detachedThisAsk = false;
     try {

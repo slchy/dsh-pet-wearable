@@ -17,6 +17,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { asCommitSeq, asTurnNo, nextTurnNo } from '../../src/causal.ts';
 import type { EngineEvent, FastVoiceEngine, TurnInput } from '../../src/engine-contract.ts';
 import { AgentEngineAdapter } from '../../src/engines/agent-engine-adapter.ts';
 import { CascadeVoiceEngine } from '../../src/engines/cascade-voice-engine.ts';
@@ -27,8 +28,8 @@ import { silentTts, type AgentProvider, type TtsProvider } from '../../src/provi
 
 const TURN: TurnInput = {
   text: '你好呀',
-  no: 1,
-  baseCommitSeq: 0,
+  no: asTurnNo(1),
+  baseCommitSeq: asCommitSeq(0),
   startedAtMs: 0,
   hasImage: false,
 };
@@ -322,7 +323,7 @@ for (const entry of CASES) {
 
     rig.setRound(2);
     const second = await collect(rig.engine.respond(
-      { ...TURN, no: 2 },
+      { ...TURN, no: nextTurnNo(TURN.no) },
       new AbortController().signal,
     ));
     const done = lastDone(second);

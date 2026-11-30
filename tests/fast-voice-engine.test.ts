@@ -11,6 +11,7 @@ import { test } from 'node:test';
 
 import { getEventListeners } from 'node:events';
 
+import { asCommitSeq, asTurnGen, asTurnNo } from '../src/causal.ts';
 import type { EngineEvent, FastVoiceEngine, TurnInput } from '../src/engine-contract.ts';
 import type { AgentProvider, AgentReplyView, TtsProvider, TurnContext } from '../src/providers.ts';
 import { AgentEngineAdapter } from '../src/engines/index.ts';
@@ -21,8 +22,8 @@ import { FrontedAgent } from '../src/fronted-agent.ts';
 
 const TURN: TurnInput = {
   text: '你好呀',
-  no: 1,
-  baseCommitSeq: 0,
+  no: asTurnNo(1),
+  baseCommitSeq: asCommitSeq(0),
   startedAtMs: 0,
   hasImage: false,
 };
@@ -368,8 +369,8 @@ test('CascadeVoiceEngine：上行中间结果/定稿/放弃投机都是同步转
   });
 
   assert.equal(engine.isHealthy(), false, '健康度只报 isReady 的事实');
-  engine.onAsrPartial?.('你', 7);
-  engine.onAsrFinal?.('你好', 8);
+  engine.onAsrPartial?.('你', asCommitSeq(7));
+  engine.onAsrFinal?.('你好', asCommitSeq(8));
   engine.abortSpeculation('superseded');
   assert.deepEqual(got, ['partial:你', 'final:你好', 'abort:superseded']);
 });
@@ -945,7 +946,12 @@ test('AgentEngineAdapter：omni 转交走二次 reply，流式成功就不整段
   });
   const turn: TurnInput = {
     ...TURN,
-    ticket: { no: 4, gen: 1, baseCommitSeq: 2, startedAtMs: 10 },
+    ticket: {
+      no: asTurnNo(4),
+      gen: asTurnGen(1),
+      baseCommitSeq: asCommitSeq(2),
+      startedAtMs: 10,
+    },
   };
   const events: EngineEvent[] = [];
   for await (const event of rig.engine.respond(turn, new AbortController().signal)) {
@@ -1140,8 +1146,10 @@ test('FrontedAgent.reply：forceDelegate 在 await 之前钉上本轮票据', as
     cancelTurn: () => {},
   };
   const agent = new FrontedAgent({ inner, apiKey: '' });
-  await agent.reply('你好呀', undefined, undefined, { ticket: { no: 1, gen: 1 } });
-  const next = { no: 2, gen: 2 };
+  await agent.reply('你好呀', undefined, undefined, {
+    ticket: { no: asTurnNo(1), gen: asTurnGen(1) },
+  });
+  const next = { no: asTurnNo(2), gen: asTurnGen(2) };
   const pending = agent.reply('帮我查订单', undefined, undefined, {
     ticket: next,
     forceDelegate: 'delegate',

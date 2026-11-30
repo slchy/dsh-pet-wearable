@@ -61,6 +61,13 @@ import {
   type RouteDecision,
 } from './turn-router.ts';
 import { ConversationLedger, type LedgerLane, type LedgerTurn } from './conversation-ledger.ts';
+import {
+  asTurnGen,
+  asTurnNo,
+  nextTurnGen,
+  type TicketCoordinate,
+  type TurnGen,
+} from './causal.ts';
 import type { TurnTicket } from './dialog-fsm.ts';
 
 // 这三条判据搬进了内核（`routeTurn()` 要用它们，放这里就是循环依赖），
@@ -403,7 +410,7 @@ export class FrontedAgent implements AgentProvider {
   /** 当前这一轮的完整票据（`{no, gen}`）；迟到的取消靠它比对 */
   private currentTicket: TurnTicket | null = null;
   /** 没有真票据时用的本地代次（单测 / 保活） */
-  private localGen = 0;
+  private localGen: TurnGen = asTurnGen(0);
   /** 已经发过取消的票据（`no:gen`，同一张只发一次） */
   private cancelledKey: string | null = null;
 
@@ -728,7 +735,7 @@ export class FrontedAgent implements AgentProvider {
    * 认领**只认票据一字不差的那一笔**；对不上就什么都不做（迟到的结算不能改别的轮次）。
    */
   reconcileTurnOutcome(info: {
-    readonly ticket: { readonly no: number; readonly gen: number };
+    readonly ticket: TicketCoordinate;
     readonly truncated: boolean;
     readonly endedAtMs: number;
   }): void {
@@ -936,7 +943,10 @@ export class FrontedAgent implements AgentProvider {
     // 本轮票据：取消上游时带回去，让 session 层按代次判断"这是不是还在跑的那一轮"。
     // 没有票据的调用（单测、保活 ping）自己发一个本地代次 —— 去重照样成立，
     // 只是 session 层没有真票据可比对，会直接照办。
-    const ticket: TurnTicket = turn?.ticket ?? { no: 0, gen: (this.localGen += 1) };
+    const ticket: TurnTicket = turn?.ticket ?? {
+      no: asTurnNo(0),
+      gen: (this.localGen = nextTurnGen(this.localGen)),
+    };
     // 任何 await 之前先钉上票据，插话取消才能对上这一轮（委派轮也一样）。
     // 配额按轮算：上一轮用完不能让下一轮一直没法投机。
     this.speculateStarts = 0;

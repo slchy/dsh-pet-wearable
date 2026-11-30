@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { AudioSnapshotBuffer } from '../src/assembler/audio-snapshot.ts';
+import { asCommitSeq } from '../src/causal.ts';
 import { XIAOMI_GLASSES_CAPABILITIES } from '../src/devices/index.ts';
 import { EVENTS } from '../src/events.ts';
 import { QwenRealtimeAsr, type RealtimeSocket } from '../src/qwen-realtime-asr.ts';
@@ -123,7 +124,7 @@ test('QwenRealtimeAsr：commit 前后的同号 partial 与定稿各归其位', a
       transcript: '我说的是弥漫拆迁。',
     });
 
-    const record = asr.commitRecord(1);
+    const record = asr.commitRecord(asCommitSeq(1));
     assert.ok(record, '1 号 commit 必须留下记录');
     assert.deepEqual(
       record.partials.map((sample) => ({ text: sample.text, postCommit: sample.postCommit })),
@@ -176,7 +177,7 @@ test('AsrFront：asr.partial 归档带 commit_seq', () => {
       archived.push({ name, ...(fields === undefined ? {} : { fields }) });
     },
   });
-  asr.onPartial('我说的是黎曼猜想。', 7);
+  asr.onPartial('我说的是黎曼猜想。', asCommitSeq(7));
 
   const partial = archived.find((entry) => entry.name === EVENTS.asrPartial);
   assert.ok(partial, '必须归档 asr.partial');
@@ -187,13 +188,13 @@ test('AsrFront：noteCommit 冻结预提交文本，同号 post-commit partial �
   let now = 1_000;
   const asr = makeFront({ now: () => now });
 
-  asr.onPartial('我说的是黎曼猜想。', 1);
+  asr.onPartial('我说的是黎曼猜想。', asCommitSeq(1));
   now = 1_100;
-  asr.noteCommit(1);
+  asr.noteCommit(asCommitSeq(1));
   now = 1_400;
-  asr.onPartial('我说的是弥漫拆迁。', 1);
+  asr.onPartial('我说的是弥漫拆迁。', asCommitSeq(1));
 
-  const frozen = asr.commitRecord(1);
+  const frozen = asr.commitRecord(asCommitSeq(1));
   assert.ok(frozen);
   assert.deepEqual(
     frozen.partials.map((sample) => ({ text: sample.text, postCommit: sample.postCommit })),
@@ -207,8 +208,8 @@ test('AsrFront：noteCommit 冻结预提交文本，同号 post-commit partial �
   assert.equal(frozen.finalSentence, null);
 
   now = 1_700;
-  asr.onSentence('我说的是弥漫拆迁。', 0, 1);
-  const record = asr.commitRecord(1);
+  asr.onSentence('我说的是弥漫拆迁。', 0, asCommitSeq(1));
+  const record = asr.commitRecord(asCommitSeq(1));
   assert.ok(record);
   assert.equal(record.finalSentence, '我说的是弥漫拆迁。');
   assert.equal(record.diverged, true);
@@ -218,13 +219,13 @@ test('AsrFront：noteCommit 冻结预提交文本，同号 post-commit partial �
 test('AsrFront：同号分歧候选由 takePendingCandidates 取走并清空', () => {
   let now = 1_000;
   const asr = makeFront({ now: () => now });
-  asr.onPartial('我说的是黎曼猜想。', 1);
+  asr.onPartial('我说的是黎曼猜想。', asCommitSeq(1));
   now = 1_100;
-  asr.noteCommit(1);
+  asr.noteCommit(asCommitSeq(1));
   now = 1_400;
-  asr.onPartial('我说的是弥漫拆迁。', 1);
+  asr.onPartial('我说的是弥漫拆迁。', asCommitSeq(1));
   now = 1_700;
-  asr.onSentence('我说的是弥漫拆迁。', 0, 1);
+  asr.onSentence('我说的是弥漫拆迁。', 0, asCommitSeq(1));
 
   const candidates = asr.takePendingCandidates();
   assert.equal(candidates.length, 1);
@@ -243,15 +244,15 @@ test('AsrFront：跨 commitSeq 不配对，2 号定稿不拿 1 号 partial 当�
   const asr = makeFront({ now: () => now });
 
   // 1 号只收到预提交 partial，始终没有定稿。
-  asr.onPartial('我说的是黎曼猜想。', 1);
+  asr.onPartial('我说的是黎曼猜想。', asCommitSeq(1));
   now = 1_100;
-  asr.noteCommit(1);
+  asr.noteCommit(asCommitSeq(1));
 
   // 2 号没有 partial，直接定稿。
   now = 1_600;
-  asr.onSentence('今天天气不错。', 0, 2);
+  asr.onSentence('今天天气不错。', 0, asCommitSeq(2));
 
-  const second = asr.commitRecord(2);
+  const second = asr.commitRecord(asCommitSeq(2));
   assert.ok(second);
   assert.equal(second.preCommitPartial, null, '2 号不能借用 1 号的 latestPartial');
   assert.equal(second.stableAtMs, null);
@@ -259,7 +260,7 @@ test('AsrFront：跨 commitSeq 不配对，2 号定稿不拿 1 号 partial 当�
   assert.equal(second.diverged, false);
   assert.deepEqual(asr.takePendingCandidates(), [], '跨号不得产生分歧候选');
 
-  const first = asr.commitRecord(1);
+  const first = asr.commitRecord(asCommitSeq(1));
   assert.ok(first);
   assert.equal(first.preCommitPartial, '我说的是黎曼猜想。');
   assert.equal(first.finalSentence, null);
@@ -268,7 +269,7 @@ test('AsrFront：跨 commitSeq 不配对，2 号定稿不拿 1 号 partial 当�
 // ---------------------------------------------------------------- SessionCore 透传
 
 const CANDIDATE: AsrCommitCandidate = {
-  commitSeq: 1,
+  commitSeq: asCommitSeq(1),
   preCommitPartial: '我说的是黎曼猜想。',
   stableAtMs: 1_000,
   finalSentence: '我说的是弥漫拆迁。',

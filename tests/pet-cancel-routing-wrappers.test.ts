@@ -22,6 +22,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { asTurnGen, asTurnNo } from '../src/causal.ts';
 import type { TurnTicket } from '../src/dialog-fsm.ts';
 import { DELEGATE } from '../src/fast-llm-client.ts';
 import { FrontedAgent } from '../src/fronted-agent.ts';
@@ -38,8 +39,8 @@ const PET_TEXT = '在吗';
 const PREFETCH_TEXT = '今天真好';
 const PET_ANSWER = '我在呢，眼镜戴回来了。';
 
-const NORMAL_TICKET: TurnTicket = { no: 4, gen: 2 };
-const PET_TICKET: TurnTicket = { no: -1, gen: 0 };
+const NORMAL_TICKET: TurnTicket = { no: asTurnNo(4), gen: asTurnGen(2) };
+const PET_TICKET: TurnTicket = { no: asTurnNo(-1), gen: asTurnGen(0) };
 
 type WrapperKind = 'cascade' | 'fronted';
 type Wrapper = CascadeAgent | FrontedAgent;
