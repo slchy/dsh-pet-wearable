@@ -339,7 +339,13 @@ test('S5.4 LiveOrchestrator grades interrupted background speech: early keeps pe
       attemptId: 'attempt-1',
       query: '长报告',
     },
-    async () => ({ spokenBytes: 4_000, interrupted: true, transcript: '一二三四五六七八九十甲乙' }),
+    async () => ({
+      spokenBytes: 120_000,
+      spokenMs: 2_500,
+      totalMs: 4_000,
+      interrupted: true,
+      transcript: '一二三四五六七八九十甲乙',
+    }),
   );
   assert.equal(substantialAttempt, 'spoken');
   const storedSub = outbox.get(annSubstantial.announceId);

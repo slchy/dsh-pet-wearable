@@ -15,7 +15,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { join, resolve } from 'node:path';
 
 import { VoiceAgent } from '../../src/agent.ts';
-import { AnnounceStore, DEFAULT_ANNOUNCE_MAX } from '../../src/announce-store.ts';
+import { FileBackgroundTaskLedgerV2 } from '../../src/background-task-ledger-v2.ts';
 import { cosyVoiceTts, DEFAULT_COSYVOICE_EMOTION_MODE } from '../../src/cosyvoice.ts';
 import { EVENTS } from '../../src/events.ts';
 import { DEFAULT_KEEPALIVE_MS, installHttpAgent } from '../../src/http-agent.ts';
@@ -244,13 +244,9 @@ async function main(): Promise<void> {
   writeFileSync(memoryPath, `# Eval Seed Memory\n\n${manifest.memorySeed.join('\n')}\n`, 'utf8');
   const memoryFile = new MemoryFile(memoryPath);
 
-  // 隔离离线播报队列
-  const announceFile = join(outDir, 'announce.jsonl');
-  const announceStore = AnnounceStore.open({
-    file: announceFile,
-    maxItems: DEFAULT_ANNOUNCE_MAX,
-    log: (line) => { console.log(line); },
-  });
+  // 隔离后台任务账本（含统一播报 outbox）：数据与单写者锁都只在 outDir 内
+  const ledgerFile = join(outDir, 'background-tasks.jsonl');
+  const ledger = FileBackgroundTaskLedgerV2.open({ file: ledgerFile });
 
   const dshCallsFile = join(outDir, 'dsh-calls.jsonl');
   const bgReportsFile = join(outDir, 'bg-reports.jsonl');
@@ -262,7 +258,7 @@ async function main(): Promise<void> {
     VOICE_PIPELINE: pipeline,
     MEMORY_FILE: memoryPath,
     MIAI_ARCHIVE_DIR: archiveDir,
-    MIAI_ANNOUNCE_FILE: announceFile,
+    MIAI_TASK_LEDGER_FILE: ledgerFile,
   };
 
   // 与生产同一对旋钮：QWEN_ASR_CORPUS=0 清空静态热词，QWEN_ASR_LANGUAGE=auto|off|'' 不锁语言。
@@ -293,7 +289,7 @@ async function main(): Promise<void> {
       model: 'deepseek-flash',
       log: (l) => { log(`  [dsh] ${l}`); },
     });
-    const inner: AgentProvider = new VoiceAgent(dshSession, log, announceStore);
+    const inner: AgentProvider = new VoiceAgent(dshSession, log, ledger.outbox);
     // 包一层记录实际发给真实 dsh 的每次调用
     let seq = 0;
     dshAgent = new Proxy(inner, {
@@ -334,7 +330,8 @@ async function main(): Promise<void> {
     taskStatus: () => dshSession?.taskStatus() ?? '',
     audit: (name, data) => { auditSlot.emit(name, data); },
     speculate: false,
-    announceStore,
+    ledger,
+    outbox: ledger.outbox,
     log,
     memorySummary: () => memoryFile.summary(),
     clockContext: () => formatCurrentDateContext(),
@@ -435,6 +432,7 @@ async function main(): Promise<void> {
     turnJudgeClient?.stop();
     streaming.dispose();
     dshSession?.stop();
+    ledger.close();
     await sharedVad?.dispose?.();
   };
   process.on('SIGINT', () => { void cleanup().finally(() => { process.exit(0); }); });
@@ -480,7 +478,16 @@ async function main(): Promise<void> {
     photoTimeoutMs: voice.photoTimeoutMs,
     confirmTimeoutMs: voice.confirmTimeoutMs,
     imageQuestion: voice.imageQuestion,
-    announceStore,
+    ...(streaming.onAnnounceOutcome === undefined
+      ? {}
+      : { onAnnounceOutcome: streaming.onAnnounceOutcome }),
+    ...(streaming.onAnnounceDropped === undefined
+      ? {}
+      : { onAnnounceDropped: streaming.onAnnounceDropped }),
+    ...(streaming.onAnnounceFailed === undefined
+      ? {}
+      : { onAnnounceFailed: streaming.onAnnounceFailed }),
+    outbox: streaming.outbox,
     idleTimeoutMs: voice.idleTimeoutMs,
     serve: true,
   });

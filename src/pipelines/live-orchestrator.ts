@@ -31,6 +31,8 @@ import {
 } from '../announcement-outbox.ts';
 import type { BackgroundTaskLedgerV2, PersistedAttemptV2 } from '../background-task-ledger-v2.ts';
 import { readAttemptRef, sameAttemptRef, type AttemptRef } from '../task-identity.ts';
+import { TTS_CHARS_PER_SEC } from '../interrupted-tail.ts';
+import { pcm16DurationMs } from '../pcm.ts';
 import type { AudioFrame, EngineEvent, FastVoiceEngine, TurnInput } from '../engine-contract.ts';
 import type { Epoch, TicketCoordinate } from '../causal.ts';
 import { streamLiveAnswer, type LiveAudioLane } from '../engines/live-voice-engine.ts';
@@ -986,6 +988,8 @@ export class LiveOrchestrator implements AgentProvider {
       readonly spokenBytes: number;
       readonly interrupted: boolean;
       readonly transcript: string;
+      readonly spokenMs?: number;
+      readonly totalMs?: number;
     }>,
   ): Promise<'spoken' | 'defer' | 'fallback'> {
     if (this.disposed) return 'defer';
@@ -1022,10 +1026,27 @@ export class LiveOrchestrator implements AgentProvider {
     }
 
     if (res.interrupted) {
+      // 打断分级只认媒体时间（发送字节 / 采样率、播放器回报的总时长），
+      // 不再比较「转述字数」与「原文 payload 字数」——转述本就会压缩或改述。
+      const sentMs = pcm16DurationMs(res.spokenBytes, answer.sampleRate);
+      const spokenMs = typeof res.spokenMs === 'number'
+        && Number.isFinite(res.spokenMs)
+        && res.spokenMs >= 0
+        ? res.spokenMs
+        : sentMs;
+      const speechChars = [...item.speech].length;
+      const estimatedMs = speechChars > 0
+        ? Math.max(1, Math.round((speechChars / TTS_CHARS_PER_SEC) * 1000))
+        : undefined;
+      const totalMs = typeof res.totalMs === 'number'
+        && Number.isFinite(res.totalMs)
+        && res.totalMs > 0
+        ? res.totalMs
+        : (estimatedMs ?? (sentMs > 0 ? sentMs : undefined));
       const progress = classifyInterruptProgress({
         audioConfirmed: res.spokenBytes > 0,
-        spokenChars: [...res.transcript].length,
-        totalChars: [...item.speech].length,
+        spokenMs,
+        ...(totalMs === undefined ? {} : { totalMs }),
       });
       const remainingText = remainingSpeech(item.speech, res.transcript);
       if (announcement !== undefined) {

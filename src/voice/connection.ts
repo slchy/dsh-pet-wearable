@@ -13,6 +13,7 @@
 import { DialogRuntime, type AnnounceItem } from '../app/dialog.ts';
 import { SystemClock, type Clock } from '../app/clock.ts';
 import { AppSession } from '../app/session.ts';
+import type { PersistedAnnouncement } from '../announcement-outbox.ts';
 import { AudioSnapshotBuffer } from '../assembler/audio-snapshot.ts';
 import { SessionArchive } from '../archive.ts';
 import { asCommitSeq, asTurnGen, asTurnNo, type CommitSeq } from '../causal.ts';
@@ -409,21 +410,30 @@ export class VoiceConnection {
         : { onAnnounceSettled: options.onAnnounceSettled }),
       // 统一 Outbox 结算：宿主有出口就先走宿主；没有时由连接层兜底直接回写，
       // 保证重连补播与 0 源系统播报不会漏写。
-      onAnnounceOutcome: (item, outcome) => {
-        options.onAnnounceOutcome?.(item, outcome);
-        if (
-          options.onAnnounceOutcome === undefined
-          && item.announceId !== undefined
-          && options.outbox !== undefined
-        ) {
+      onAnnounceOutcome: (item, outcome): PersistedAnnouncement | undefined => {
+        // 宿主有出口就先走宿主，并把持久化后的状态原样回传：`speakCanned`
+        // 路径要靠这份状态判断早段打断后是否仍 `pending`（决定是否排回队首）。
+        if (options.onAnnounceOutcome !== undefined) {
           try {
-            options.outbox.recordAttempt(item.announceId, outcome);
+            return options.onAnnounceOutcome(item, outcome) ?? undefined;
+          } catch (error) {
+            console.error(
+              `  播报    Outbox 结算未生效（${item.announceId ?? item.taskId ?? 'unknown'}）：${error instanceof Error ? error.message : String(error)}`,
+            );
+            return undefined;
+          }
+        }
+        // 没有宿主出口时由连接层兜底直接回写，保证重连补播与 0 源系统播报不会漏写。
+        if (item.announceId !== undefined && options.outbox !== undefined) {
+          try {
+            return options.outbox.recordAttempt(item.announceId, outcome);
           } catch (error) {
             console.error(
               `  播报    Outbox 结算未生效（${item.announceId}）：${error instanceof Error ? error.message : String(error)}`,
             );
           }
         }
+        return undefined;
       },
       ...(options.onAnnounceFailed === undefined
         ? {}

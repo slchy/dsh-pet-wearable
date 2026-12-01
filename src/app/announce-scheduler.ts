@@ -686,18 +686,28 @@ export class AnnounceScheduler {
           }
           // `speakCanned` 期间若已被 clear / drain / dispose，则不得再回注完成历史。
           if (this.fsm.disposed || attemptGeneration !== this.fsm.generation) {
+            // 早退跳过了下面的 Outbox 结算，必须清掉「已出声」标记：外层据此
+            // 区分用户 clear（记 dismissed）与 dispose / drain（保持 pending）。
+            spoke = false;
             return;
           }
           const interrupted = this.options.foregroundPhase() !== 'listening'
             || this.options.clock.now() - this.lastUserSpeechAt < ANNOUNCE_QUIET_MS;
           // 外部 TTS 口没有逐字进度：播完记 spoken，被插话打断只记早段（可补播）。
           // 先结算 Outbox，再通知旧回调；旧回调抛错也不会漏结算。
-          this.emitAnnounceOutcome(
+          const updated = this.emitAnnounceOutcome(
             item,
             interrupted
               ? { kind: 'interrupted', progress: 'early' }
               : { kind: 'spoken' },
           );
+          if (interrupted && updated?.status === 'pending') {
+            // 早段打断且未超早段重试上限：与 Live 路径保持一致，排回队首在下个安静窗
+            // 自动重播，且跳过 onFallbackAnnounceSpoken 避免重复回写 Outbox 造成
+            // 早段计数翻倍。
+            deferred = true;
+            return;
+          }
           this.options.onFallbackAnnounceSpoken?.(item, interrupted);
         };
 
@@ -1061,14 +1071,17 @@ export class AnnounceScheduler {
   private emitAnnounceOutcome(
     item: AnnounceItem,
     outcome: DeliveryAttemptOutcome,
-  ): void {
+  ): PersistedAnnouncement | undefined {
     if (this.options.onAnnounceOutcome === undefined) {
-      return;
+      return undefined;
     }
     try {
-      this.options.onAnnounceOutcome(item, outcome);
+      // 回调声明为 `PersistedAnnouncement | void`：void 只表示「没有回写记录」，
+      // 统一折成 undefined，调用方据此判断 Outbox 是否仍为 pending。
+      return this.options.onAnnounceOutcome(item, outcome) ?? undefined;
     } catch (error) {
       this.options.log(`  播报    Outbox 结算回调异常：${errorMessage(error)}`);
+      return undefined;
     }
   }
 

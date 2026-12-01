@@ -161,6 +161,8 @@ export interface VoiceSessionOptions {
       readonly spokenBytes: number;
       readonly interrupted: boolean;
       readonly transcript: string;
+      readonly spokenMs?: number;
+      readonly totalMs?: number;
     }>,
   ) => Promise<'spoken' | 'defer' | 'fallback'>;
   /**

@@ -466,9 +466,8 @@ export function assembleStreamingAgent(input: AssembleStreamingAgentDeps): Assem
         ledgerBridge.onFallbackAnnounceSpoken(item, interrupted);
       },
       onAnnounceDropped: (item: AnnounceItem) => { ledgerBridge.onAnnounceDropped(item); },
-      onAnnounceOutcome: (item: AnnounceItem, outcome: DeliveryAttemptOutcome) => {
-        ledgerBridge.onAnnounceOutcome(item, outcome);
-      },
+      onAnnounceOutcome: (item: AnnounceItem, outcome: DeliveryAttemptOutcome) =>
+        ledgerBridge.onAnnounceOutcome(item, outcome),
       onAnnounceFailed: (item: AnnounceItem, error: Error) => {
         ledgerBridge.onAnnounceFailed(item, error);
       },

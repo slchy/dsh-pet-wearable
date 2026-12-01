@@ -25,6 +25,12 @@ import type {
   PersistedHandoffBinding,
   RecordResultV2Outcome,
 } from '../background-task-ledger-v2.ts';
+import {
+  buildBatchIdempotencyKey,
+  findNativeSettledCandidates,
+  resolveEvidenceStatus,
+  type NativeSettledCandidate,
+} from '../ledger-spontaneous-bridge.ts';
 import { attemptRefKey, readAttemptRef, type AttemptRef } from '../task-identity.ts';
 import type { TaskResultEnvelope } from '../task-envelope.ts';
 import { parseTaskResultEnvelope } from '../task-envelope.ts';
@@ -967,19 +973,6 @@ function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** S16.3：单目标回调的终局态，优先精确 target 的 evidence，再退回 meta.status。 */
-function callbackStatus(
-  meta: AnnounceMeta | undefined,
-  targetId: string,
-): HostSettledStatus {
-  for (const evidence of meta?.evidences ?? []) {
-    if (evidence.isProgress === true) continue;
-    if ((evidence.targetId ?? '').trim() !== targetId) continue;
-    if (evidence.status === 'completed' || evidence.status === 'failed') return evidence.status;
-  }
-  return meta?.status === 'failed' ? 'failed' : 'completed';
-}
-
 /**
  * Cascade 的账本桥（S17）。
  *
@@ -1198,30 +1191,15 @@ export class CascadeLedgerBridge {
     if (this.disposed) return;
     const targetId = typeof event.targetId === 'string' ? event.targetId.trim() : '';
     if (targetId === '') return;
-    let tasks: ReturnType<BackgroundTaskLedgerV2['list']>;
+    let candidates: readonly NativeSettledCandidate[];
     try {
-      tasks = this.ledger.list();
+      candidates = findNativeSettledCandidates(this.ledger, {
+        targetId,
+        kind: event.kind,
+      });
     } catch (error) {
       this.log(`  后台    原生结算读取账本失败：${describeError(error)}`);
       return;
-    }
-    interface Match {
-      readonly task: ReturnType<BackgroundTaskLedgerV2['list']>[number];
-      readonly attemptId: string;
-    }
-    const candidates: Match[] = [];
-    for (const task of tasks) {
-      if (task.attempts.length !== 1) continue;
-      const attempt = task.attempts[0];
-      if (attempt === undefined) continue;
-      if (task.activeAttemptId !== attempt.attemptId) continue;
-      if (attempt.processEpoch !== this.ledger.processEpoch) continue;
-      if (attempt.state !== 'running') continue;
-      const binding = attempt.binding;
-      if (binding === undefined || binding.delegated !== true) continue;
-      if (binding.asyncTargetId !== targetId) continue;
-      if (binding.kind !== event.kind) continue;
-      candidates.push({ task, attemptId: attempt.attemptId });
     }
     if (candidates.length === 0 && this.awaitingEntry.size > 0) {
       const stagedKey = `${event.kind}\u0000${targetId}`;
@@ -1593,7 +1571,7 @@ export class CascadeLedgerBridge {
       this.emitAnnouncement(summary, emotion, taskId, attemptId, announcement);
       return;
     }
-    const status = callbackStatus(callbackMeta, callbackTarget);
+    const status = resolveEvidenceStatus(callbackMeta, callbackTarget);
     let recorded: RecordResultV2Outcome;
     try {
       recorded = this.ledger.recordResult(
@@ -1768,9 +1746,7 @@ export class CascadeLedgerBridge {
       if (id === '') allHaveNotice = false;
       else noticeIds.push(id);
     }
-    const idempotencyKey = allHaveNotice && noticeIds.length > 0
-      ? [...new Set(noticeIds)].sort().join('|')
-      : undefined;
+    const idempotencyKey = buildBatchIdempotencyKey(noticeIds, allHaveNotice);
     const queries = [...new Set(nonSilent.map((item) => item.task.query.trim()).filter((q) => q !== ''))];
     const combinedQuery = queries.join('；');
     let announcement: PersistedAnnouncement;

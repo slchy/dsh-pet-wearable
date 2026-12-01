@@ -485,6 +485,7 @@ for (const scenario of [
     assert.deepEqual(result, {
       interrupted: true,
       spokenBytes: scenario.prefix?.length ?? 0,
+      spokenMs: 0,
       transcript,
     });
     assert.equal(upstream.returnCalls, 1);

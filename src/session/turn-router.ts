@@ -23,6 +23,7 @@
  * 旧 `procGen` 不碰新进程是传输层的事，不在这台机器里。
  */
 import type { TurnTicket } from '../dialog-fsm.ts';
+import { extractBackgroundJobIdsFromNotice } from '../host-notice-parser.ts';
 import { SpontaneousTurn } from '../spontaneous.ts';
 import type { SessionToolReceipt } from '../subagent-continuation.ts';
 import {
@@ -181,30 +182,6 @@ function argumentString(
  */
 function sendMessageTargetId(data: Record<string, unknown> | undefined): string | undefined {
   return argumentString(toolArguments(data), ['agent_id']);
-}
-
-/**
- * 真实 `tool-jobs` 完成通知的正文固定写成 `background job <jobId> …`。
- * 只从 `content` 的文本块里取候选 id；是否真的结算过由 `settledJobs` 交叉核验。
- */
-const BACKGROUND_JOB_NOTICE = /\bbackground job\s+([^\s()\[\],;]+)/giu;
-
-function backgroundJobIds(data: Record<string, unknown> | undefined): string[] {
-  const content = data?.['content'];
-  if (!Array.isArray(content)) return [];
-  const ids = new Set<string>();
-  for (const block of content) {
-    if (block === null || typeof block !== 'object') continue;
-    const item = block as Record<string, unknown>;
-    if (item['type'] !== 'text') continue;
-    const text = item['text'];
-    if (typeof text !== 'string') continue;
-    for (const match of text.matchAll(BACKGROUND_JOB_NOTICE)) {
-      const jobId = match[1]?.trim();
-      if (jobId !== undefined && jobId !== '') ids.add(jobId);
-    }
-  }
-  return [...ids];
 }
 
 /** 前台“当前这一轮”的轮号：armed 或 ended 且已绑轮，其余 null。 */
@@ -834,7 +811,7 @@ export class TurnRouter {
       return;
     }
 
-    const extracted = backgroundJobIds(data);
+    const extracted = extractBackgroundJobIdsFromNotice(data);
     if (extracted.length > 0) {
       // 只认已观察到的结算候选：正文里伪造的 id 不能凭自己变成目标。
       const byJobId = new Map(candidates.map((candidate) => [candidate.jobId, candidate]));

@@ -634,6 +634,8 @@ export class TurnRunner {
     readonly spokenBytes: number;
     readonly interrupted: boolean;
     readonly transcript: string;
+    readonly spokenMs?: number;
+    readonly totalMs?: number;
   }> {
     // 新的一条播报取代上一条：残留作废，否则补播会把已经盖掉的半句又说一遍
     this.cannedResidue = null;
@@ -653,6 +655,8 @@ export class TurnRunner {
       readonly spokenBytes: number;
       readonly interrupted: boolean;
       readonly transcript: string;
+      readonly spokenMs?: number;
+      readonly totalMs?: number;
     }> => {
       this.queuedCanned.delete(token);
       if (token.cancelled) {
@@ -660,6 +664,7 @@ export class TurnRunner {
           spokenBytes: 0,
           interrupted: true,
           transcript: answer.transcript(),
+          spokenMs: 0,
         };
       }
       this.canned = token;
@@ -699,10 +704,16 @@ export class TurnRunner {
         }
         // 取消 / 关闭跳出循环：不补播报气泡，也不等剩下的播放尾巴。
         if (token.cancelled || this.isClosed()) {
+          const sentMs = pcm16DurationMs(spokenBytes, answer.sampleRate);
+          const elapsedMs = firstAudioAt < 0
+            ? 0
+            : Math.max(0, this.options.clock.now() - firstAudioAt);
+          const spokenMs = Math.min(sentMs, elapsedMs);
           return {
             spokenBytes,
             interrupted: token.cancelled,
             transcript: answer.transcript(),
+            spokenMs,
           };
         }
         // 流式块收齐且没被打断时立刻推浮层气泡，不等整段播放等待结束；
@@ -729,10 +740,17 @@ export class TurnRunner {
             await this.wait(PLAYBACK_POLL_MS);
           }
         }
+        const totalMs = pcm16DurationMs(spokenBytes, answer.sampleRate);
+        const elapsedMs = firstAudioAt < 0
+          ? 0
+          : Math.max(0, this.options.clock.now() - firstAudioAt);
+        const spokenMs = token.cancelled ? Math.min(totalMs, elapsedMs) : totalMs;
         return {
           spokenBytes,
           interrupted: token.cancelled,
           transcript: answer.transcript(),
+          spokenMs,
+          ...(totalMs > 0 ? { totalMs } : {}),
         };
       } finally {
         if (!iterDone) {

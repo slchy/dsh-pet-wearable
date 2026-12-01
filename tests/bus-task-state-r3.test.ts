@@ -434,7 +434,7 @@ test('S23.5.3 / R3-H6 本地 runner 同步 abort 后才写确认，再发 cancel
 });
 
 for (const markFails of [false, true]) {
-  test(`S23.5.3 / R3-H6 本地确认失败转 unknown（markUnknown ${markFails ? '失败' : '成功'}）`, async (t) => {
+  test(`S23.5.3 / R3-H6 本地确认失败（markUnknown ${markFails ? '失败保运行投影' : '成功转 unknown'}）`, async (t) => {
     const local = localRunner();
     const { bus, ledger, lifecycle, reports, dispatch, attempt } = makeBus(t, local.runner, local.release);
     const confirm = t.mock.method(ledger, 'confirmCancelled', () => { throw new Error('fixture confirm failed'); });
@@ -457,7 +457,10 @@ for (const markFails of [false, true]) {
       events: lifecycle.map((event) => event.type),
       ledgerState: attempt(key)?.state,
     }, {
-      aborted: true, marks: [[...key]], state: 'unknown', events: ['queued', 'running', 'unknown'],
+      aborted: true,
+      marks: [[...key]],
+      state: markFails ? 'running' : 'unknown',
+      events: markFails ? ['queued', 'running'] : ['queued', 'running', 'unknown'],
       ledgerState: markFails ? 'running' : 'unknown',
     });
     await flush();

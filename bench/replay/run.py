@@ -205,7 +205,7 @@ def spawn_harness(port: int, bench_dir: str, repo: str, base_env: dict[str, str]
         f"export MEMORY_FILE={bench_dir}/fastlane-memory.md; "
         f"export VOICE_AGENT_SESSION={bench_dir}/session.json; "
         f"export PHOTO_DIR={bench_dir}/photos; "
-        "export MIAI_ANNOUNCE_FILE=; "
+        "export MIAI_TASK_LEDGER_FILE=; "
         # 基准配置（向量 meta）+ 实验自变量，一次性导出；`.env` 里那些陈旧值被盖掉。
         # `--stt/--tts` 也在里面，所以下面的命令行**不再重复**（配置只有这一处）。
         # `VOICE_PIPELINE` 以及 cascade 下的 `OMNI_SHADOW=` / `OMNI_ANSWER=off` 也在这一串里：

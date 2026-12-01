@@ -738,7 +738,9 @@ async function assertNormalSettlement(outcome: 'spoken' | 'interrupted'): Promis
     const { taskId, item } = await makePendingReport(pipeline, lane);
     const beforeSeq = liveState(pipeline).seq;
     const spoken = await pipeline.speakAnnounce?.(item, async () => ({
-      spokenBytes: 64,
+      spokenBytes: 48_000,
+      spokenMs: 1_000,
+      totalMs: 1_500,
       interrupted: outcome === 'interrupted',
       transcript: item.speech,
     }));

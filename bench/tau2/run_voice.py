@@ -93,7 +93,7 @@ def bench_env(
 
     - `VOICE_AGENT_SESSION`：不隔离会把生产的会话 id 盖掉（生产和 bench 共用
       `~/.voice-agent/session.json`）
-    - `MIAI_ANNOUNCE_FILE=""`：不置空，bench 攒的后台汇报会被生产连上时补播出去
+    - `MIAI_TASK_LEDGER_FILE=""`：不置空，bench 攒的后台汇报会被生产连上时补播出去
     - `MIAI_ARCHIVE_DIR`：不隔离就落进生产的 `miai-archive/`，而 `archive.prune()`
       只留最近 `keepSessions`（默认 20）个 —— **bench 每跑一场就挤掉一份真实档案**
       （2026-11-17 实测：21 个目录里 13 个是 bench/回放，真实设备只剩 8 份）
@@ -113,7 +113,7 @@ def bench_env(
         "DSH_PATCH": str(patch),
         "TAU2_BRIDGE_URL": f"http://127.0.0.1:{bridge_port}",
         "VOICE_AGENT_SESSION": str(session_file),
-        "MIAI_ANNOUNCE_FILE": "",
+        "MIAI_TASK_LEDGER_FILE": "",
         "MIAI_ARCHIVE_DIR": str(work_dir / "archive"),
         "MEMORY_FILE": str(work_dir / "fastlane-memory.md"),
         "VOICE_PIPELINE": pipeline,
