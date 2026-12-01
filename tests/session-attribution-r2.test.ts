@@ -372,7 +372,7 @@ test('S14.4 同一 callId 的目标冲突时续作返回 unknown 且只发一次
   const host = continuationHost(h.session);
   const outcome = await continueChild({
     ...host,
-    askContinuation(prompt) {
+    askContinuation(prompt, leaseId) {
       h.plans.set(prompt, {
         turn: 1,
         emit(sdk, id) {
@@ -382,7 +382,8 @@ test('S14.4 同一 callId 的目标冲突时续作返回 unknown 且只发一次
           });
         },
       });
-      return host.askContinuation(prompt);
+      // S9.2/S9.3：租约必须原样透传，DshSession 只接受未消费的有效 leaseId。
+      return host.askContinuation(prompt, leaseId);
     },
   });
 
@@ -406,7 +407,7 @@ test('S14.5 显式恢复后普通 ask 换了主会话，续作 prompt 不发往�
       resumed = await host.resumeForContinuation(parent);
       return resumed;
     },
-    async askContinuation(prompt) {
+    async askContinuation(prompt, leaseId) {
       // Adapter 已收到成功的 resume。reset 只清指针，普通 ask 才真正打开新主会话。
       h.session.reset();
       ordinary = await h.session.ask(ordinaryPrompt);
@@ -417,7 +418,8 @@ test('S14.5 显式恢复后普通 ask 换了主会话，续作 prompt 不发往�
           sdk.event(id, 'tool/result', { turn: 2, callId: 'delivery-to-wrong-session', accepted: true });
         },
       });
-      attempted = await host.askContinuation(prompt);
+      // S9.3：把 adapter 收到的租约原样交给 DshSession，才能验证换会话后的租约屏障。
+      attempted = await host.askContinuation(prompt, leaseId);
       return attempted;
     },
   });

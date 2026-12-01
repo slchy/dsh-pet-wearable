@@ -374,7 +374,7 @@ test('S19.1 真实成功 send_message 回执使 continuation adapter 判 accepte
   const baseHost = continuationHost(harness.session);
   const host: SubagentContinuationHost = {
     resumeForContinuation: baseHost.resumeForContinuation,
-    askContinuation(prompt) {
+    askContinuation(prompt, leaseId) {
       harness.plans.set(prompt, {
         turn: 1,
         emit(sdk, sessionId) {
@@ -382,7 +382,8 @@ test('S19.1 真实成功 send_message 回执使 continuation adapter 判 accepte
           toolResult(sdk, sessionId, 1, 'continuation-send');
         },
       });
-      return baseHost.askContinuation(prompt);
+      // S9.2/S9.3：租约必须原样透传，DshSession 只接受未消费的有效 leaseId。
+      return baseHost.askContinuation(prompt, leaseId);
     },
   };
   const { SubagentContinuationAdapter } = await import('../src/subagent-continuation.ts');
@@ -414,16 +415,20 @@ function spontaneousJobNotice(
   sessionId: string,
   turn: number,
   text: string,
+  jobId?: string,
 ): void {
+  const noticeBody = jobId === undefined
+    ? `后台作业已完成 ${turn}`
+    : `background job ${jobId} finished (${turn})`;
   sdk.start(sessionId, turn);
   sdk.event(sessionId, 'user/message', {
     id: `notice-${turn}`,
     role: 'user',
-    content: [{ type: 'text', text: `后台作业已完成 ${turn}` }],
+    content: [{ type: 'text', text: noticeBody }],
     source: {
       kind: 'tool-jobs',
       form: 'notice',
-      summary: `后台作业已完成 ${turn}`,
+      summary: noticeBody,
     },
   });
   sdk.event(sessionId, 'assistant/message', {
@@ -434,7 +439,7 @@ function spontaneousJobNotice(
   sdk.status(sessionId, 'idle');
 }
 
-test('S19.2 job/settled 候选只绑定唯一通知一次并按 owner、歧义与 reset 清理', async (t) => {
+test('S19.2 job/settled 候选只按正文点名绑定一次并按 owner、无 ID 零回退与 reset 清理', async (t) => {
   const harness = await makeHarness(t);
   harness.plans.set('open host session', { turn: 1, text: '会话已打开' });
   await ask(harness.session, 'open host session');
@@ -445,24 +450,32 @@ test('S19.2 job/settled 候选只绑定唯一通知一次并按 owner、歧义�
   };
 
   settleJob(sdk, PARENT, 'job-unique', PARENT);
-  spontaneousJobNotice(sdk, PARENT, 10, 'unique notice');
-  spontaneousJobNotice(sdk, PARENT, 11, 'repeat notice');
+  spontaneousJobNotice(sdk, PARENT, 9, 'missing id notice');
+  spontaneousJobNotice(sdk, PARENT, 10, 'unique notice', 'job-unique');
+  spontaneousJobNotice(sdk, PARENT, 11, 'repeat notice', 'job-unique');
 
   settleJob(sdk, PARENT, 'job-ambiguous-a', PARENT);
   settleJob(sdk, PARENT, 'job-ambiguous-b', PARENT);
   spontaneousJobNotice(sdk, PARENT, 12, 'ambiguous notice');
 
   settleJob(sdk, PARENT, 'job-other-owner', 'another-session');
-  spontaneousJobNotice(sdk, PARENT, 13, 'foreign owner notice');
+  spontaneousJobNotice(sdk, PARENT, 13, 'foreign owner notice', 'job-other-owner');
 
   settleJob(sdk, PARENT, 'job-before-reset', PARENT);
   harness.session.reset();
   harness.plans.set('open session after reset', { turn: 2, text: '新会话已打开' });
   const resetResult = await ask(harness.session, 'open session after reset');
   assert.ok(resetResult.sessionId, 'reset must let the next ask open a session');
-  spontaneousJobNotice(latestSdk(harness), resetResult.sessionId, 14, 'after reset notice');
+  spontaneousJobNotice(
+    latestSdk(harness),
+    resetResult.sessionId,
+    14,
+    'after reset notice',
+    'job-before-reset',
+  );
 
   assert.deepEqual(observed, [
+    ['missing id notice', undefined],
     ['unique notice', 'job-unique'],
     ['repeat notice', undefined],
     ['ambiguous notice', undefined],

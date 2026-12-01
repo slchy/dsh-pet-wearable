@@ -69,6 +69,7 @@ import {
   type TurnGen,
 } from './causal.ts';
 import type { TurnTicket } from './dialog-fsm.ts';
+import type { HostSettledEvent } from './session/types.ts';
 
 // 这三条判据搬进了内核（`routeTurn()` 要用它们，放这里就是循环依赖），
 // 这里**原样转出**：外部（含单测）从本文件导入的行为一个字都没变。
@@ -534,6 +535,11 @@ export class FrontedAgent implements AgentProvider {
 
   setAnnouncer(cb: AgentAnnouncer | null): void {
     this.inner.setAnnouncer?.(cb);
+  }
+
+  /** 转发宿主原生结算事件钩子（S16.1）。 */
+  setNativeSettledHandler(cb: ((event: HostSettledEvent) => void) | null): void {
+    this.inner.setNativeSettledHandler?.(cb);
   }
 
   /**

@@ -54,3 +54,4 @@ docs/OPS-RECORD.md
 # caslatch 多 Agent 治理目录与动态状态（仅本地使用，不入库）
 .dsh/
 agents/
+repair-logs/

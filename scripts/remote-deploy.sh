@@ -15,13 +15,13 @@
 #   shared/MEMORY.md
 #   shared/archives/
 #   shared/certs/
-#   shared/announce.jsonl
+#   shared/background-tasks.jsonl
 #   current -> releases/<release-id>
 #
 # 红线：
 #
 #   - `.env`、`models/*.onnx`、`tokens.txt`、证书私钥、`MEMORY.md`、`archives/`、
-#     `announce.jsonl` 只从 `shared/` **软链进来**，绝不写回 `shared/`；
+#     `background-tasks.jsonl` 只从 `shared/` **软链进来**，绝不写回 `shared/`；
 #   - 切换只用 `ln -sfn` 到临时名 + `mv -Tf`，不做「先删后建」的中间态；
 #   - 探活失败回滚到上一个 `current`，并打印最近日志（日志里没有 `.env`）。
 #
@@ -116,7 +116,7 @@ remote-deploy: 检测到旧版「原地部署」目录（部署根目录下有 .
 请按 docs/CD.md「从原地目录迁移到 shared/ + current」一节完成迁移：
   1. 停服务（sudo systemctl stop <服务名>）；
   2. 把整个旧目录移成 releases/legacy；
-  3. 把 .env / models / tokens.txt / MEMORY.md / archives / certs / announce.jsonl
+  3. 把 .env / models / tokens.txt / MEMORY.md / archives / certs / background-tasks.jsonl
      移进 shared/；
   4. 在 releases/legacy 里为这些项目建软链，再把 current 指向它；
   5. 确认 systemd 的 WorkingDirectory 是 <部署路径>/current，然后重新跑本脚本。
@@ -157,7 +157,7 @@ tar -xzf "${BUNDLE_PATH}" -C "${RELEASE_DIR}"
 chmod -R u+rwX,go+rX,go-w "${RELEASE_DIR}"
 
 # 只「从 shared 链进来」，绝不反向写 shared。
-for item in .env models tokens.txt MEMORY.md archives certs tls plugins announce.jsonl; do
+for item in .env models tokens.txt MEMORY.md archives certs tls plugins background-tasks.jsonl; do
   if [ -e "${DEPLOY_PATH}/shared/${item}" ] || [ -L "${DEPLOY_PATH}/shared/${item}" ]; then
     rm -rf -- "${RELEASE_DIR:?}/${item}"
     ln -sfn "${DEPLOY_PATH}/shared/${item}" "${RELEASE_DIR}/${item}"

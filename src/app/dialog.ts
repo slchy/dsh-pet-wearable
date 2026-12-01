@@ -21,7 +21,12 @@
  * ASR、上行音频、TLS、协议帧都留在适配层。本类只吃"一句话定稿了"这种已经抽象过的
  * 事件，所以虚拟时间里跑它不需要设备、不需要网络、不需要 ffmpeg。
  */
-import { AnnounceScheduler, type AnnounceItem, type AnnounceMic } from './announce-scheduler.ts';
+import {
+  AnnounceScheduler,
+  type AnnounceItem,
+  type AnnounceMic,
+  type AnnounceSchedulerOptions,
+} from './announce-scheduler.ts';
 import { isBackchannelOnly } from '../backchannel.ts';
 import { asTurnGen, asTurnNo } from '../causal.ts';
 import type { Clock } from './clock.ts';
@@ -215,6 +220,11 @@ export interface DialogOptions {
    */
   readonly onAnnounceDropped?: (item: AnnounceItem) => void;
   /**
+   * 统一 Outbox 结算出口（Slice 2）：调度器把每条播报的结构化结局回报给宿主。
+   * 与 {@link onAnnounceDropped} / {@link onAnnounceSettled} 并存，供旧回调继续兼容。
+   */
+  readonly onAnnounceOutcome?: AnnounceSchedulerOptions['onAnnounceOutcome'];
+  /**
    * 可选：播报结算的通用口。目前只有 `'dropped'` 会走到这里，
    * 且仅当没有 {@link onAnnounceDropped} 时；`spoken` / `interrupted`
    * 仍由各自的播出路径（含 `onFallbackAnnounceSpoken`）结算，不另开一份。
@@ -376,6 +386,7 @@ export class DialogRuntime {
       emitAnnounceText: (text, emotion) => this.runner.emitAnnounceText(text, emotion),
       shouldSkipAnnounce: options.shouldSkipAnnounce,
       onAnnounceDropped: options.onAnnounceDropped,
+      onAnnounceOutcome: options.onAnnounceOutcome,
       onAnnounceSettled: options.onAnnounceSettled,
       onAnnounceFailed: options.onAnnounceFailed,
       onAnnounceError: options.onAnnounceError,
@@ -752,7 +763,10 @@ export class DialogRuntime {
   }
 
   /**
-   * 取出**尚未出声**的排队 / 开麦中播报条目，供断连回灌 `announceStore`。
+   * 取出**尚未出声**的排队 / 开麦中播报条目，供兼容调用方取回。
+   *
+   * Slice 2 的断连补播直接读 `outbox.listPending()`，不再经这里回灌离线文件；
+   * 本方法保留给旧测试 / 旧宿主。
    *
    * 与 `clearAnnounce()` 的关键区别：断连不是用户放弃，所以只作废在途尝试、
    * 不结算 `dropped`；返回顺序是「开麦中的活动条 → 排队条」，并跳过

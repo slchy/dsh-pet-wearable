@@ -1,3 +1,18 @@
+/**
+ * Cascade / Live 账本与播报契约（Slice 2 永久回归）。
+ *
+ * 本文件只认 v2 契约，禁止回退到 Slice 2 已删除的旧形态：
+ * - 执行身份只有 `(taskId, attemptId)`（`AttemptRef`），没有 `deliveryId`；
+ * - handoff 字段全部在 `PersistedAttemptV2.binding` 下；
+ * - 播报是独立 `AnnouncementOutbox` 条目，拥有随机 `announceId` 与
+ *   `sourceRefs`，不再写 `announce.jsonl`，也没有 `claim()` / `recordDelivery`；
+ * - 结果与待播条目在 `recordResult` 的同一批 WAL 里提交，播报出口只读
+ *   `ledger.outbox`；跨重启恢复直接由账本回放，不再跨文件搬运。
+ *
+ * 这里保留的核心业务回归：同步轮不写账、只持久化有宿主证据的移交、
+ * 严格校验回调身份、重试状态机、dispose 吸收迟到回调，以及跨重启后
+ * 待播条目仍是同一条 `announceId`。
+ */
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -5,17 +20,24 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 
-import { AnnounceStore } from '../src/announce-store.ts';
+import type { PersistedAnnouncement } from '../src/announcement-outbox.ts';
 import type { AnnounceItem } from '../src/app/dialog.ts';
-import type { BackgroundTaskLedger, HandoffInput, TaskLedgerEvent } from '../src/background-task-ledger.ts';
+import {
+  FileBackgroundTaskLedgerV2,
+  type BackgroundTaskLedgerV2,
+  type LedgerV2Event,
+  type PersistedAttemptV2,
+  type PersistedHandoffBinding,
+} from '../src/background-task-ledger-v2.ts';
 import { asCommitSeq, asTurnNo } from '../src/causal.ts';
 import {
   silentTts, type AgentAnnouncer, type AgentProvider, type AgentReplyView, type AnnounceMeta,
 } from '../src/providers.ts';
 import type { AssembledStreamingPipeline } from '../src/runtime/pipeline-assembly.ts';
 import type { ContinuationInput, ContinuationResult } from '../src/subagent-continuation.ts';
+import type { AttemptRef } from '../src/task-identity.ts';
 
-type Key = { readonly taskId: string; readonly attemptId: string };
+type Key = AttemptRef;
 type Mode = 'live' | 'cascade' | 'cascade-fast';
 type RetryOutcome =
   | (Key & { readonly outcome: 'dispatched' | 'continuing' })
@@ -36,7 +58,7 @@ const CHILD_REPLY = {
 const CHILD_HANDOFF = {
   kind: 'continuable_subagent', asyncTargetId: CHILD, childId: CHILD, delegated: true,
   parentSessionId: PARENT, dshSessionId: PARENT,
-} satisfies HandoffInput;
+} satisfies PersistedHandoffBinding;
 const JOB = 'fixture-job';
 const JOB_REPLY = { ...ASYNC, asyncKind: 'job', asyncTargetId: JOB } satisfies AgentReplyView;
 
@@ -70,7 +92,7 @@ function scriptedDsh(
       const callback = announcer;
       assert.ok(callback, 'dsh 应保留账本回调路由');
       assert.doesNotThrow(() => callback(speech, 'happy', {
-        ...key, childId, deliveryId: deliveryId(key), ...(targetId === undefined ? {} : { targetId }),
+        ...key, childId, ...(targetId === undefined ? {} : { targetId }),
       }));
     },
   };
@@ -78,15 +100,14 @@ function scriptedDsh(
 
 async function fixture(t: TestContext) {
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('unexpected network call in ledger fixture'); });
-  const ledgerModule = await import('../src/background-task-ledger.ts');
+  const ledgerModule = await import('../src/background-task-ledger-v2.ts');
   const assembly = await import('../src/runtime/pipeline-assembly.ts');
-  assert.equal(typeof ledgerModule.PersistentTaskLedger, 'function');
-  assert.equal(typeof ledgerModule.PersistentTaskLedger.open, 'function');
-  assert.equal(typeof ledgerModule.recoverPendingAnnouncements, 'function');
+  assert.equal(typeof ledgerModule.FileBackgroundTaskLedgerV2, 'function');
+  assert.equal(typeof ledgerModule.FileBackgroundTaskLedgerV2.open, 'function');
+  assert.equal(typeof ledgerModule.parseTaskResultEnvelope, 'function');
   assert.equal(typeof assembly.assembleStreamingAgent, 'function');
   const dir = mkdtempSync(join(tmpdir(), 'cascade-ledger-r2-'));
-  const file = join(dir, 'tasks.jsonl');
-  const announceFile = join(dir, 'announce.jsonl');
+  const file = join(dir, 'background-tasks.jsonl');
   const pipelines: Array<() => void> = [];
   let closeLedger: (() => void) | undefined;
   t.after(() => {
@@ -100,13 +121,11 @@ async function fixture(t: TestContext) {
       }
     }
   });
-  const ledger = ledgerModule.PersistentTaskLedger.open({ file, processEpoch: 'fixture-epoch' });
+  const ledger = FileBackgroundTaskLedgerV2.open({ file, processEpoch: 'fixture-epoch' });
   closeLedger = () => ledger.close();
-  const store = AnnounceStore.open({ file: announceFile });
-  assert.ok(store);
   const bytes = () => existsSync(file) ? readFileSync(file, 'utf8') : '';
   const events = () => bytes().split(/\r?\n/u).filter(Boolean)
-    .map((line) => JSON.parse(line) as TaskLedgerEvent);
+    .map((line) => JSON.parse(line) as LedgerV2Event);
   function streamingFrom(mode: Mode, host: ReturnType<typeof scriptedDsh>, withLedger = true) {
     const env = mode === 'live'
       ? { VOICE_PIPELINE: 'live', LIVE_API_KEY: 'fixture-key', VOICE_REFINE_ASR_CORPUS: '0' }
@@ -119,7 +138,7 @@ async function fixture(t: TestContext) {
       pipeline = assembly.assembleStreamingAgent({
         plan, env, dshAgent: host.agent, tts: silentTts(16_000), activity: { last: 0, inflight: 0 },
         memory: () => '', taskStatus: () => '', audit: () => {}, log: () => {}, speculate: false,
-        announceStore: store, refineAsr: null, ...(withLedger ? { ledger } : {}),
+        refineAsr: null, ...(withLedger ? { ledger } : {}),
       });
     });
     let disposed = false;
@@ -133,32 +152,56 @@ async function fixture(t: TestContext) {
     });
     return { ...pipeline, dispose };
   }
-  return { ledger, store, bytes, events, streamingFrom, recover: () => ledgerModule.recoverPendingAnnouncements(ledger, store) };
+  return { ledger, file, bytes, events, streamingFrom };
 }
 
-function deliveryId(key: Key): string { return `${key.taskId}:${key.attemptId}`; }
-
-function identity(value: Pick<AnnounceMeta, 'taskId' | 'attemptId' | 'deliveryId'> | undefined) {
-  return [value?.taskId, value?.attemptId, value?.deliveryId];
+function identity(value: Pick<AnnounceMeta, 'taskId' | 'attemptId' | 'announceId'> | undefined) {
+  return [value?.taskId, value?.attemptId, value?.announceId];
 }
 
-function attempt(ledger: BackgroundTaskLedger, key: Key) {
+function attempt(ledger: BackgroundTaskLedgerV2, key: Key): PersistedAttemptV2 {
   const value = ledger.get(key.taskId)?.attempts.find((entry) => entry.attemptId === key.attemptId);
-  assert.ok(value, `缺少 attempt ${deliveryId(key)}`);
+  assert.ok(value, `缺少 attempt ${key.taskId}:${key.attemptId}`);
   return value;
 }
 
-function seedRunning(ledger: BackgroundTaskLedger, taskId: string, handoff?: HandoffInput, silent = false): Key {
+function seedRunning(
+  ledger: BackgroundTaskLedgerV2,
+  taskId: string,
+  handoff?: PersistedHandoffBinding,
+  silent = false,
+): Key {
   const key = ledger.create({ taskId, attemptId: 'first-attempt', query: QUERY, source: 'early_rule', silent });
   ledger.start(key.taskId, key.attemptId);
   if (handoff !== undefined) ledger.bindHandoff(key.taskId, key.attemptId, handoff);
   return key;
 }
 
-function finish(ledger: BackgroundTaskLedger, key: Key, summary: string): void {
-  assert.deepEqual(ledger.recordResult(key.taskId, key.attemptId, {
+/**
+ * v2：`recordResult` 对非静默任务在同一批写里生成 `announce.enqueued`。
+ * 静默任务只落执行结果，播报 Outbox 里没有它的条目。
+ */
+function finish(
+  ledger: BackgroundTaskLedgerV2,
+  key: Key,
+  summary: string,
+): PersistedAnnouncement | undefined {
+  const task = ledger.get(key.taskId);
+  assert.ok(task);
+  const recorded = ledger.recordResult(key.taskId, key.attemptId, {
     attemptId: key.attemptId, status: 'completed', summary,
-  }), { outcome: 'recorded', deliveryId: deliveryId(key) });
+  });
+  if (recorded.outcome !== 'recorded') assert.fail('fixture 结果不应被暂存');
+  if (task.silent) {
+    assert.equal(recorded.announcement, undefined, '静默结果不得进入播报 Outbox');
+    return undefined;
+  }
+  const announcement = recorded.announcement;
+  assert.ok(announcement, '非静默结果必须与待播条目同批落账');
+  assert.equal(announcement.status, 'pending');
+  assert.deepEqual(announcement.sourceRefs, [key]);
+  assert.equal(announcement.payload.speech, summary);
+  return announcement;
 }
 
 function noteIdentity(note: string | undefined): Key {
@@ -199,6 +242,29 @@ async function retry(agent: AgentProvider, taskId: string, reason?: string): Pro
   return await Promise.resolve().then(() => (fn as Retry).call(agent, taskId, reason)).catch((error: unknown) => {
     assert.fail(`retryBackgroundTask 应返回结构化结果，实际抛错 ${String(error)}`);
   });
+}
+
+function announcementFor(
+  ledger: BackgroundTaskLedgerV2,
+  key: Key,
+): PersistedAnnouncement | undefined {
+  return ledger.outbox.listAll().find((announcement) =>
+    announcement.sourceRefs.some((ref) => ref.taskId === key.taskId && ref.attemptId === key.attemptId));
+}
+
+function itemFor(announcement: PersistedAnnouncement): AnnounceItem {
+  const first = announcement.sourceRefs[0];
+  return {
+    speech: announcement.payload.speech,
+    announceId: announcement.announceId,
+    sourceRefs: announcement.sourceRefs,
+    ...(first === undefined ? {} : { taskId: first.taskId, attemptId: first.attemptId }),
+    ...(announcement.payload.query === undefined ? {} : { query: announcement.payload.query }),
+    ...(announcement.payload.verbatim === undefined ? {} : { verbatim: true }),
+    ...(announcement.payload.needsConfirm === undefined
+      ? {}
+      : { needsConfirm: announcement.payload.needsConfirm }),
+  };
 }
 
 test('S17.1 Cascade 在交给 dsh 前给每个用户轮传入信封身份，legacy 注记原样传递', async (t) => {
@@ -253,12 +319,14 @@ test('S17.2 Cascade 只持久化有宿主证据的异步移交，并沿用 dsh �
       assert.deepEqual(written.map(({ taskId, attemptId }) => ({ taskId, attemptId })), [key, key, key]);
       assert.equal(f.ledger.get(key.taskId)?.query, QUERY);
       const active = attempt(f.ledger, key);
+      const binding = active.binding;
+      assert.ok(binding, 'handoff 必须落在 attempt.binding 下');
       assert.equal(active.state, 'running');
-      assert.equal(active.delegated, true);
-      assert.equal(active.handoff, reply.asyncKind);
-      assert.equal(active.asyncTargetId, reply.asyncTargetId);
+      assert.equal(binding.delegated, true);
+      assert.equal(binding.kind, reply.asyncKind);
+      assert.equal(binding.asyncTargetId, reply.asyncTargetId);
       if (reply.asyncKind === 'continuable_subagent') {
-        assert.deepEqual([active.childId, active.parentSessionId, active.dshSessionId], [CHILD, PARENT, PARENT]);
+        assert.deepEqual([binding.childId, binding.parentSessionId, binding.dshSessionId], [CHILD, PARENT, PARENT]);
         f.ledger.markUnknown(key.taskId, key.attemptId, 'fixture process lost');
         assert.equal(f.ledger.canContinue(key.taskId), true);
       }
@@ -274,11 +342,27 @@ test('S17.3 Cascade 先严格验回调身份并写结果，再在线播报或离
   assert.equal(f.ledger.requestCancel(deferred.taskId, deferred.attemptId, 'fixture cancel'), true);
   const host = scriptedDsh();
   const pipeline = f.streamingFrom('cascade', host);
-  const spoken: unknown[] = [];
+  interface Spoken {
+    readonly speech: string;
+    readonly emotion: string | undefined;
+    readonly identity: readonly (string | undefined)[];
+    readonly events: readonly string[];
+    readonly pending: string | undefined;
+    readonly ref: AttemptRef | undefined;
+  }
+  const spoken: Spoken[] = [];
   const setAnnouncer = pipeline.agent.setAnnouncer;
   assert.ok(setAnnouncer);
   setAnnouncer.call(pipeline.agent, (speech, emotion, meta) => {
-    spoken.push([speech, emotion, identity(meta), f.events().at(-1)?.type, attempt(f.ledger, online).delivery?.state]);
+    const announceId = meta?.announceId;
+    spoken.push({
+      speech,
+      emotion,
+      identity: identity(meta),
+      events: f.events().slice(-2).map((entry) => entry.type),
+      pending: announceId === undefined ? undefined : f.ledger.outbox.get(announceId)?.status,
+      ref: meta?.sourceRefs?.[0],
+    });
   });
   const before = f.bytes();
   host.emit(online, '缺少独立宿主目标');
@@ -286,77 +370,147 @@ test('S17.3 Cascade 先严格验回调身份并写结果，再在线播报或离
   host.emit(online, '信封 child 不符', CHILD, 'other-child');
   host.emit({ ...online, attemptId: 'foreign-attempt' }, '尝试不符', CHILD);
   await nextTurn();
-  assert.deepEqual(spoken, []);
+  assert.equal(spoken.length, 0);
   assert.equal(f.bytes(), before);
-  assert.deepEqual(f.store.claim(), []);
+  assert.deepEqual(f.ledger.outbox.listAll(), []);
 
   host.emit(online, '在线结果', CHILD);
   host.emit(online, '重复结果', CHILD);
   await nextTurn();
-  assert.deepEqual(spoken, [[
-    '在线结果', 'happy', [online.taskId, online.attemptId, deliveryId(online)], 'attempt.result', 'pending',
-  ]]);
-  assert.deepEqual(f.store.claim(), []);
+  assert.equal(spoken.length, 1);
+  const onlineSpoken = spoken[0];
+  assert.ok(onlineSpoken);
+  assert.deepEqual(onlineSpoken.identity.slice(0, 2), [online.taskId, online.attemptId]);
+  assert.ok(onlineSpoken.identity[2], '播报出口必须拿到独立 announceId');
+  assert.deepEqual(onlineSpoken.events, ['attempt.result', 'announce.enqueued']);
+  assert.equal(onlineSpoken.pending, 'pending');
+  assert.deepEqual(onlineSpoken.ref, online);
+  assert.equal(onlineSpoken.speech, '在线结果');
+  assert.equal(onlineSpoken.emotion, 'happy');
+  assert.equal(f.ledger.outbox.listAll().length, 1);
 
   setAnnouncer.call(pipeline.agent, null);
-  const atPush: Array<string | undefined> = [];
-  const push = f.store.push.bind(f.store);
-  t.mock.method(f.store, 'push', (...args: Parameters<AnnounceStore['push']>) => {
-    atPush.push(f.events().at(-1)?.type);
-    return push(...args);
-  });
   host.emit(offline, '离线目标不符', JOB);
   host.emit(deferred, '取消待决暂存', CHILD);
   await nextTurn();
-  assert.deepEqual(atPush, []);
-  assert.deepEqual(f.store.claim(), []);
+  assert.equal(f.ledger.outbox.listAll().length, 1, '被拒/暂存结果不得入队');
   assert.equal(attempt(f.ledger, deferred).deferredResult?.summary, '取消待决暂存');
 
   host.emit(offline, '离线结果', CHILD);
   host.emit(offline, '重复离线结果', CHILD);
   await nextTurn();
-  assert.deepEqual(atPush, ['attempt.result']);
-  assert.deepEqual(f.store.claim().map((entry) => [entry.text, entry.emotion, identity(entry)]), [
-    ['离线结果', 'happy', [offline.taskId, offline.attemptId, deliveryId(offline)]],
-  ]);
-  assert.equal(attempt(f.ledger, offline).delivery?.state, 'pending');
+  assert.equal(f.ledger.outbox.listAll().length, 2);
+  const offlineAnnouncement = announcementFor(f.ledger, offline);
+  assert.ok(offlineAnnouncement);
+  assert.equal(offlineAnnouncement.status, 'pending');
+  assert.deepEqual(offlineAnnouncement.sourceRefs, [offline]);
+  assert.equal(offlineAnnouncement.payload.speech, '离线结果');
+  assert.equal(offlineAnnouncement.payload.emotion, 'happy');
+  assert.equal(attempt(f.ledger, offline).result?.summary, '离线结果');
+  assert.deepEqual(f.events().slice(-2).map((entry) => entry.type), ['attempt.result', 'announce.enqueued']);
 });
 
-test('S17.4 Cascade 用恢复条目的 deliveryId 结算播完、打断和清空，失败仍待播', async (t) => {
+test('S17.4 Cascade 用 Outbox 恢复条目的 announceId 结算播完、打断和清空，失败仍待播', async (t) => {
   const f = await fixture(t);
-  const keys = ['spoken', 'interrupted', 'dropped', 'failed', 'already-settled', 'silent']
-    .map((label) => seedRunning(f.ledger, label, undefined, label === 'silent'));
-  for (const key of keys) finish(f.ledger, key, key.taskId);
-  assert.equal(f.recover(), 5);
-  const backlog = f.store.claim();
-  const item = (taskId: string): AnnounceItem => {
-    const entry = backlog.find((value) => value.taskId === taskId);
-    assert.ok(entry);
-    return { ...entry, speech: entry.text };
+  const labels = ['spoken', 'interrupted', 'partial', 'dropped', 'failed', 'already-settled', 'silent'] as const;
+  const keys = labels.map((label) => seedRunning(f.ledger, label, undefined, label === 'silent'));
+  const announcements = new Map<string, PersistedAnnouncement>();
+  for (const key of keys) {
+    const announcement = finish(f.ledger, key, key.taskId);
+    if (announcement !== undefined) announcements.set(key.taskId, announcement);
+  }
+  assert.equal(announcements.size, 6);
+  // v2：待播状态与执行结果同一条 WAL；重开账本直接回放，不再跨文件搬运。
+  const pending = f.ledger.outbox.listPending();
+  assert.equal(pending.length, 6);
+  assert.deepEqual(pending.map((entry) => entry.status), Array.from({ length: 6 }, () => 'pending'));
+  assert.deepEqual(pending.map((entry) => entry.sourceRefs[0]?.taskId).sort(),
+    ['already-settled', 'dropped', 'failed', 'interrupted', 'partial', 'spoken']);
+
+  const key = (taskId: string): Key => {
+    const found = keys.find((entry) => entry.taskId === taskId);
+    assert.ok(found, `缺少 key ${taskId}`);
+    return found;
   };
+  const item = (taskId: string): AnnounceItem => {
+    const announcement = announcements.get(taskId);
+    assert.ok(announcement, `缺少待播条目 ${taskId}`);
+    return itemFor(announcement);
+  };
+
   const pipeline = f.streamingFrom('cascade-fast', scriptedDsh());
-  const { shouldSkipAnnounce, onFallbackAnnounceSpoken, onAnnounceDropped, onAnnounceFailed } = pipeline;
+  const {
+    shouldSkipAnnounce, onFallbackAnnounceSpoken, onAnnounceDropped, onAnnounceFailed, onAnnounceOutcome,
+  } = pipeline;
   assert.equal(typeof shouldSkipAnnounce, 'function');
   assert.ok(shouldSkipAnnounce && onFallbackAnnounceSpoken && onAnnounceDropped && onAnnounceFailed);
-  assert.deepEqual(backlog.map((entry) => shouldSkipAnnounce({ ...entry, speech: entry.text })), [false, false, false, false, false]);
+  assert.ok(onAnnounceOutcome, '带账本的级联装配必须暴露统一结算口');
+  assert.deepEqual(pending.map((entry) => item(entry.sourceRefs[0]?.taskId ?? '')).map(shouldSkipAnnounce),
+    pending.map(() => false));
 
-  const stale = keys[4]!;
-  f.ledger.recordDelivery(stale.taskId, stale.attemptId, deliveryId(stale), 'spoken');
-  assert.equal(shouldSkipAnnounce(item(stale.taskId)), true, '应读账本后来发生的结算');
-  const silent = keys[5]!;
-  assert.equal(shouldSkipAnnounce({ ...silent, speech: '静默结果', deliveryId: deliveryId(silent) }), true);
+  const stale = key('already-settled');
+  const staleAnnouncement = announcements.get(stale.taskId);
+  assert.ok(staleAnnouncement);
+  f.ledger.outbox.recordAttempt(staleAnnouncement.announceId, { kind: 'spoken' });
+  assert.equal(shouldSkipAnnounce(item(stale.taskId)), true, '应读 Outbox 后来发生的结算');
+
+  const silent = key('silent');
+  assert.equal(announcements.has(silent.taskId), false);
+  assert.equal(f.ledger.outbox.listAll()
+    .some((entry) => entry.sourceRefs.some((ref) => ref.taskId === silent.taskId)), false,
+  '静默任务根本不生成播报条目');
 
   const before = f.events().length;
   assert.doesNotThrow(() => onFallbackAnnounceSpoken(item('spoken'), false));
+  // v2 早段打断仍保持 pending（下一安静窗自动重播），但必须留下 attempt 记录。
   assert.doesNotThrow(() => onFallbackAnnounceSpoken(item('interrupted'), true));
   assert.doesNotThrow(() => onAnnounceDropped(item('dropped')));
   assert.doesNotThrow(() => onAnnounceFailed(item('failed'), new Error('fixture playback failure')));
-  assert.deepEqual(f.events().slice(before).map(({ type, taskId, attemptId }) => [type, taskId, attemptId]),
-    ['spoken', 'interrupted', 'dropped'].map((state) => [`delivery.${state}`, state, 'first-attempt']));
-  assert.deepEqual(keys.map((key) => attempt(f.ledger, key).delivery?.state),
-    ['spoken', 'interrupted', 'dropped', 'pending', 'spoken', 'silent']);
-  assert.deepEqual(['spoken', 'interrupted', 'dropped', 'failed'].map((state) => shouldSkipAnnounce(item(state))),
-    [true, true, true, false]);
+  assert.doesNotThrow(() => onAnnounceOutcome(item('partial'), {
+    kind: 'interrupted', progress: 'substantial',
+  }));
+  const appended = f.events().slice(before);
+  assert.deepEqual(appended.map(({ type, taskId, attemptId }) => [type, taskId, attemptId]), [
+    ['announce.attempted', 'spoken', 'first-attempt'],
+    ['announce.attempted', 'interrupted', 'first-attempt'],
+    ['announce.attempted', 'dropped', 'first-attempt'],
+    ['announce.attempted', 'partial', 'first-attempt'],
+  ]);
+  assert.deepEqual(appended.map((entry) => {
+    const payload = entry.payload as { readonly outcome?: { readonly kind?: string } };
+    return payload.outcome?.kind;
+  }), ['spoken', 'interrupted', 'dismissed', 'interrupted']);
+
+  const statusOf = (taskId: string): string | undefined => {
+    const announcement = announcements.get(taskId);
+    assert.ok(announcement);
+    return f.ledger.outbox.get(announcement.announceId)?.status;
+  };
+  assert.deepEqual([
+    statusOf('spoken'), statusOf('interrupted'), statusOf('partial'), statusOf('dropped'),
+    statusOf('failed'), statusOf('already-settled'),
+  ], ['delivered', 'pending', 'partially_delivered', 'dismissed', 'pending', 'delivered']);
+  const interrupted = announcements.get('interrupted');
+  assert.ok(interrupted);
+  assert.equal(f.ledger.outbox.get(interrupted.announceId)?.earlyInterruptCount, 1);
+  assert.deepEqual(['spoken', 'interrupted', 'partial', 'dropped', 'failed', 'already-settled']
+    .map((taskId) => shouldSkipAnnounce(item(taskId))), [true, false, true, true, false, true]);
+  assert.deepEqual(f.ledger.outbox.listPending()
+    .map((entry) => entry.sourceRefs[0]?.taskId).sort(), ['failed', 'interrupted']);
+
+  // 真正的跨重启恢复：不搬运文件，重开同一本账本后 announceId 与状态原样回放。
+  const beforeRestart = f.ledger.outbox.listAll()
+    .map((entry) => [entry.announceId, entry.status]);
+  f.ledger.close();
+  const reopened = FileBackgroundTaskLedgerV2.open({ file: f.file, processEpoch: 'reopen-epoch' });
+  try {
+    assert.deepEqual(reopened.outbox.listAll().map((entry) => [entry.announceId, entry.status]),
+      beforeRestart);
+    assert.deepEqual(reopened.outbox.listPending()
+      .map((entry) => entry.sourceRefs[0]?.taskId).sort(), ['failed', 'interrupted']);
+  } finally {
+    reopened.close();
+  }
 });
 
 test('S17.5 Cascade dispose 保留执行与取消待确认状态，并吸收迟到回调', async (t) => {
@@ -378,7 +532,7 @@ test('S17.5 Cascade dispose 保留执行与取消待确认状态，并吸收迟�
   const before = f.bytes();
   assert.doesNotThrow(() => pipeline.dispose());
   assert.doesNotThrow(() => late('关停后迟到结果', undefined, {
-    ...running, childId: CHILD, targetId: CHILD, deliveryId: deliveryId(running),
+    ...running, childId: CHILD, targetId: CHILD,
   }));
   await nextTurn();
   assert.deepEqual(heard, []);
@@ -388,7 +542,7 @@ test('S17.5 Cascade dispose 保留执行与取消待确认状态，并吸收迟�
   const recovered = attempt(f.ledger, pending);
   assert.deepEqual([recovered.state, recovered.cancelRequested, recovered.deferredResult?.summary],
     ['unknown', true, '保留暂存结果']);
-  assert.deepEqual(f.store.claim(), []);
+  assert.deepEqual(f.ledger.outbox.listAll(), []);
 });
 
 test('S18.1 Live 与 Cascade 只在有账本时开放重试，并拒绝非法前置状态', async (t) => {
@@ -437,15 +591,17 @@ test('S18.2 先持久化 retry 与 start，再让宿主看到新的活动尝试'
   });
   const { agent } = f.streamingFrom('cascade-fast', host);
   const result = await retry(agent, old.taskId, reason);
-  assert.equal(result.outcome, 'continuing');
+  if (result.outcome !== 'continuing') assert.fail(`期望 continuing，实际 ${result.outcome}`);
   assert.equal(result.taskId, old.taskId);
   assert.notEqual(result.attemptId, old.attemptId);
   assert.deepEqual(observed, [[result.attemptId, result.attemptId, 'running', [
     ['attempt.retry_started', result.attemptId], ['attempt.started', result.attemptId],
   ]]]);
   const event = f.events()[before];
-  assert.ok(event?.type === 'attempt.retry_started' && 'reason' in event.payload);
-  assert.equal(event.payload.reason, reason);
+  assert.ok(event);
+  assert.equal(event.type, 'attempt.retry_started');
+  const payload = event.payload as { readonly reason?: string };
+  assert.equal(payload.reason, reason);
   assert.equal(attempt(f.ledger, old).state, 'unknown');
 });
 
@@ -459,11 +615,20 @@ test('S18.3 可续作任务按宿主的 accepted、rejected、unknown 或缺失�
   ];
   for (const mode of ['live', 'cascade'] as const) {
     for (const [answer, expected, finalEvent] of outcomes) {
-      const old = seedRunning(f.ledger, `${mode}-${answer?.outcome ?? 'no-capability'}`, CHILD_HANDOFF);
+      // S9.1：每个场景独立 child，避免上一轮 accepted 留下的 running attempt
+      // 以 Per-Child Single-Flight 合理拦截下一轮续作。
+      const caseChild = `${CHILD}-${mode}-${answer?.outcome ?? 'none'}`;
+      const caseHandoff = {
+        ...CHILD_HANDOFF, asyncTargetId: caseChild, childId: caseChild,
+      } satisfies PersistedHandoffBinding;
+      const caseAnswer: ContinuationResult | undefined = answer?.outcome === 'accepted'
+        ? { ...answer, targetId: caseChild }
+        : answer;
+      const old = seedRunning(f.ledger, `${mode}-${answer?.outcome ?? 'no-capability'}`, caseHandoff);
       f.ledger.markUnknown(old.taskId, old.attemptId, 'fixture process lost');
       assert.equal(f.ledger.canContinue(old.taskId), true);
       const before = f.events().length;
-      const host = scriptedDsh(undefined, answer === undefined ? undefined : async () => answer);
+      const host = scriptedDsh(undefined, caseAnswer === undefined ? undefined : async () => caseAnswer);
       const { agent } = f.streamingFrom(mode, host);
       await nextTurn();
       assert.equal(f.events().length, before, '装配恢复不触发续作');
@@ -480,30 +645,46 @@ test('S18.3 可续作任务按宿主的 accepted、rejected、unknown 或缺失�
       assert.deepEqual(host.replies, []);
       assert.deepEqual(host.continuations, answer === undefined ? [] : [{
         taskId: old.taskId, oldAttemptId: old.attemptId, newAttemptId: fresh,
-        childId: CHILD, parentSessionId: PARENT, query: QUERY, reason: 'user_retry',
+        childId: caseChild, parentSessionId: PARENT, query: QUERY, reason: 'user_retry',
       }]);
-      assert.deepEqual(f.events().slice(before).map((entry) => [entry.type, entry.attemptId]),
-        ['attempt.retry_started', 'attempt.started', finalEvent].map((type) => [type, fresh]));
+      const lifecycleTypes = new Set([
+        'attempt.retry_started', 'attempt.started', 'attempt.handoff',
+        'attempt.result', 'attempt.unknown',
+      ]);
+      assert.deepEqual(f.events().slice(before)
+        .filter((entry) => lifecycleTypes.has(entry.type))
+        .map((entry) => [entry.type, entry.attemptId]),
+      ['attempt.retry_started', 'attempt.started', finalEvent].map((type) => [type, fresh]));
       const active = attempt(f.ledger, { taskId: old.taskId, attemptId: fresh });
-      assert.deepEqual([active.handoff, active.asyncTargetId, active.childId, active.parentSessionId, active.dshSessionId],
-        ['continuable_subagent', CHILD, CHILD, PARENT, PARENT]);
+      const binding = active.binding;
+      assert.ok(binding, '重试必须复制宿主 handoff descriptor');
+      assert.deepEqual(
+        [binding.kind, binding.asyncTargetId, binding.childId, binding.parentSessionId, binding.dshSessionId],
+        ['continuable_subagent', caseChild, caseChild, PARENT, PARENT],
+      );
+      const announcement = announcementFor(f.ledger, { taskId: old.taskId, attemptId: fresh });
       if (expected === 'continuing') {
-        assert.deepEqual([active.state, active.delegated, active.result], ['running', true, undefined]);
+        assert.deepEqual([active.state, binding.delegated, active.result], ['running', true, undefined]);
+        assert.equal(announcement, undefined);
       } else if (expected === 'rejected') {
-        assert.deepEqual([active.state, active.result?.status, active.result?.attemptId, active.delivery?.state, active.delivery?.deliveryId],
-          ['failed', 'failed', fresh, 'pending', `${old.taskId}:${fresh}`]);
+        assert.deepEqual([active.state, active.result?.status, active.result?.attemptId],
+          ['failed', 'failed', fresh]);
+        assert.ok(announcement, '续作被拒必须原子入队一条待播条目');
+        assert.equal(announcement.status, 'pending');
+        assert.deepEqual(announcement.sourceRefs, [{ taskId: old.taskId, attemptId: fresh }]);
       } else {
-        assert.deepEqual([active.state, active.delegated === true, active.result, active.delivery],
-          ['unknown', false, undefined, undefined]);
+        assert.deepEqual([active.state, binding.delegated, active.result],
+          ['unknown', false, undefined]);
+        assert.equal(announcement, undefined);
       }
     }
   }
 });
 
-test('S18.4 非续作任务用原查询与新 attempt 派发，回调沿用新的 deliveryId', async (t) => {
+test('S18.4 非续作任务用原查询与新 attempt 派发，回调沿用新的 announceId', async (t) => {
   const f = await fixture(t);
-  const jobHandoff = { kind: 'job', asyncTargetId: JOB, delegated: true } satisfies HandoffInput;
-  const cases: ReadonlyArray<{ mode: Mode; label: string; handoff?: HandoffInput }> = [
+  const jobHandoff = { kind: 'job', asyncTargetId: JOB, delegated: true } satisfies PersistedHandoffBinding;
+  const cases: ReadonlyArray<{ mode: Mode; label: string; handoff?: PersistedHandoffBinding }> = [
     { mode: 'live', label: 'no-host' },
     { mode: 'cascade', label: 'no-host' },
     { mode: 'live', label: 'job', handoff: jobHandoff },
@@ -514,13 +695,13 @@ test('S18.4 非续作任务用原查询与新 attempt 派发，回调沿用新�
     f.ledger.markUnknown(old.taskId, old.attemptId, 'fixture process lost');
     assert.equal(f.ledger.canContinue(old.taskId), false);
     const before = f.events().length;
-    const atHost: TaskLedgerEvent[][] = [];
+    const atHost: LedgerV2Event[][] = [];
     const host = scriptedDsh(async () => { atHost.push(f.events().slice(before)); return JOB_REPLY; },
       async () => ({ outcome: 'accepted', targetId: CHILD }));
     const pipeline = f.streamingFrom(mode, host);
     const result = await retry(pipeline.agent, old.taskId, 'fixture new execution');
     await nextTurn();
-    assert.equal(result.outcome, 'dispatched');
+    if (result.outcome !== 'dispatched') assert.fail(`期望 dispatched，实际 ${result.outcome}`);
     assert.equal(result.taskId, old.taskId);
     assert.notEqual(result.attemptId, old.attemptId);
     const fresh = { taskId: result.taskId, attemptId: result.attemptId };
@@ -535,64 +716,74 @@ test('S18.4 非续作任务用原查询与新 attempt 派发，回调沿用新�
       ['attempt.retry_started', 'attempt.started', 'attempt.handoff'].map((type) => [type, fresh.taskId, fresh.attemptId]));
     host.emit(fresh, '重新执行的结果', JOB);
     await nextTurn();
-    assert.equal(attempt(f.ledger, fresh).delivery?.deliveryId, deliveryId(fresh));
+    const announcement = announcementFor(f.ledger, fresh);
+    assert.ok(announcement);
+    assert.equal(announcement.status, 'pending');
+    assert.equal(announcement.payload.speech, '重新执行的结果');
     assert.equal(attempt(f.ledger, fresh).result?.summary, '重新执行的结果');
-    assert.deepEqual(f.store.claim().filter((entry) => entry.taskId === fresh.taskId).map((entry) => entry.deliveryId),
-      [deliveryId(fresh)]);
   }
 });
 
 test('S18.5 同 child 的被替代回调无效，历史 pending 与新结果可独立补播', async (t) => {
   const f = await fixture(t);
   const historical = seedRunning(f.ledger, 'history', CHILD_HANDOFF);
-  finish(f.ledger, historical, '历史待播结果');
+  const historicalAnnouncement = finish(f.ledger, historical, '历史待播结果');
+  assert.ok(historicalAnnouncement);
   const superseded = f.ledger.retry(historical.taskId, 'fixture previous retry');
   f.ledger.start(superseded.taskId, superseded.attemptId);
   f.ledger.bindHandoff(superseded.taskId, superseded.attemptId, CHILD_HANDOFF);
   f.ledger.markUnknown(superseded.taskId, superseded.attemptId, 'fixture process lost');
-  assert.equal(f.recover(), 1);
-  const host = scriptedDsh(undefined, async () => ({ outcome: 'unknown', reason: 'fixture disconnected' }));
+  assert.deepEqual(f.ledger.outbox.listPending().map((entry) => entry.announceId),
+    [historicalAnnouncement.announceId]);
+  // 续作 accepted 才会把新 attempt 的 `binding.delegated` 确认为 true；
+  // 只有已确认的 handoff 才接受真实回调（未确认的副本只留给早到暂存）。
+  const host = scriptedDsh(undefined, async () => ({ outcome: 'accepted', targetId: CHILD }));
   const pipeline = f.streamingFrom('cascade', host);
   const result = await retry(pipeline.agent, historical.taskId);
-  assert.equal(result.outcome, 'unknown');
+  if (result.outcome !== 'continuing') assert.fail(`期望 continuing，实际 ${result.outcome}`);
   const fresh = { taskId: result.taskId, attemptId: result.attemptId };
+  assert.equal(attempt(f.ledger, fresh).state, 'running');
+  assert.equal(attempt(f.ledger, fresh).binding?.delegated, true);
   const before = f.bytes();
   host.emit(superseded, '旧 attempt 的迟到结果', CHILD);
   await nextTurn();
   assert.equal(f.bytes(), before);
   assert.equal(attempt(f.ledger, superseded).result, undefined);
-  assert.equal(attempt(f.ledger, fresh).state, 'unknown');
-  assert.deepEqual(f.store.claim().map((entry) => entry.deliveryId), [deliveryId(historical)]);
+  assert.equal(attempt(f.ledger, fresh).state, 'running');
+  assert.deepEqual(f.ledger.outbox.listPending().map((entry) => entry.announceId),
+    [historicalAnnouncement.announceId]);
 
   host.emit(fresh, '新 attempt 的结果', CHILD);
   await nextTurn();
-  const entries = f.store.claim();
-  assert.deepEqual(entries.map((entry) => [entry.deliveryId, entry.text]), [
-    [deliveryId(historical), '历史待播结果'], [deliveryId(fresh), '新 attempt 的结果'],
+  const entries = f.ledger.outbox.listPending();
+  assert.deepEqual(entries.map((entry) => [
+    entry.sourceRefs[0]?.attemptId, entry.payload.speech,
+  ]), [
+    [historical.attemptId, '历史待播结果'], [fresh.attemptId, '新 attempt 的结果'],
   ]);
   const [oldEntry, newEntry] = entries;
   const { shouldSkipAnnounce, onFallbackAnnounceSpoken } = pipeline;
   assert.ok(oldEntry && newEntry && shouldSkipAnnounce && onFallbackAnnounceSpoken);
-  const oldItem = { ...oldEntry, speech: oldEntry.text };
-  const newItem = { ...newEntry, speech: newEntry.text };
+  const oldItem = itemFor(oldEntry);
+  const newItem = itemFor(newEntry);
   assert.equal(shouldSkipAnnounce(oldItem), false);
   assert.doesNotThrow(() => onFallbackAnnounceSpoken(oldItem, false));
   assert.equal(shouldSkipAnnounce(oldItem), true);
   assert.equal(shouldSkipAnnounce(newItem), false);
-  assert.equal(attempt(f.ledger, historical).delivery?.state, 'spoken');
-  assert.equal(attempt(f.ledger, fresh).delivery?.state, 'pending');
+  assert.equal(f.ledger.outbox.get(historicalAnnouncement.announceId)?.status, 'delivered');
+  assert.equal(f.ledger.outbox.get(newEntry.announceId)?.status, 'pending');
   assert.doesNotThrow(() => onFallbackAnnounceSpoken(newItem, false));
-  assert.equal(attempt(f.ledger, fresh).delivery?.state, 'spoken');
+  assert.equal(f.ledger.outbox.get(newEntry.announceId)?.status, 'delivered');
 });
 
-// 覆盖矩阵
+// 覆盖矩阵（v2：执行身份 AttemptRef + 播报身份 announceId/sourceRefs）
 // S17.1 / R2-H1 → Cascade 在交给 dsh 前给每个用户轮传入信封身份，legacy 注记原样传递
-// S17.2 / R2-H1 → Cascade 只持久化有宿主证据的异步移交，并沿用 dsh 注记中的身份
+// S17.2 / R2-H1 → Cascade 只持久化有宿主证据的异步移交，handoff 落在 attempt.binding
 // S17.3 / R2-H1 → Cascade 先严格验回调身份并写结果，再在线播报或离线幂等入队
-// S17.4 / R2-H1 → Cascade 用恢复条目的 deliveryId 结算播完、打断和清空，失败仍待播
+// S17.4 / R2-H1 → Cascade 用 Outbox 恢复条目的 announceId 结算播完、打断和清空，失败仍待播
 // S17.5 / R2-H1 → Cascade dispose 保留执行与取消待确认状态，并吸收迟到回调
-// S18.1 / R2-H2 / R2 新增冻结接口 → Live 与 Cascade 只在有账本时开放重试，并拒绝非法前置状态
+// S18.1 / R2-H2 → Live 与 Cascade 只在有账本时开放重试，并拒绝非法前置状态
 // S18.2 / R2-H2 → 先持久化 retry 与 start，再让宿主看到新的活动尝试
 // S18.3 / R2-H2 → 可续作任务按宿主的 accepted、rejected、unknown 或缺失能力收口
-// S18.4 / R2-H2 → 非续作任务用原查询与新 attempt 派发，回调沿用新的 deliveryId
+// S18.4 / R2-H2 → 非续作任务用原查询与新 attempt 派发，回调沿用新的 announceId
 // S18.5 / R2-H2 → 同 child 的被替代回调无效，历史 pending 与新结果可独立补播

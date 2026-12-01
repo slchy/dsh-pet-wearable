@@ -1,15 +1,29 @@
+/**
+ * 永久契约（Slice 2 / Schema v2）：
+ * - 恢复投影只读 `PersistedBackgroundTaskV2` 的 `attempt.binding` 与
+ *   `ledger.outbox`；投递状态全部由 Outbox 承载，执行域不保存投递字段。
+ * - `LiveOrchestrator.shouldSkipBackgroundReport` 唯一以 Outbox 为准：有
+ *   `announceId` 查单条，无 `announceId` 按 `AttemptRef` 汇总；内存 skip key 已删除。
+ * - 换车道保持 `pending` 不动；无身份的结算只能落在 0 源 Outbox，不能改写
+ *   任何持久任务投影。
+ */
 import assert from 'node:assert/strict';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { test } from 'node:test';
 
-import type { AgentAudioAnswer, AgentProvider } from '../src/providers.ts';
+import {
+  InMemoryAnnouncementOutbox,
+  type AnnouncementOutbox,
+  type PersistedAnnouncement,
+} from '../src/announcement-outbox.ts';
 import type {
-  BackgroundTaskLedger,
-  CreateTaskInput,
-  PersistedAttempt,
-  PersistedBackgroundTask,
-  PersistedResult,
-} from '../src/background-task-ledger.ts';
+  BackgroundTaskLedgerV2,
+  CreateTaskV2Input,
+  PersistedAttemptV2,
+  PersistedBackgroundTaskV2,
+  PersistedExecutionResult,
+} from '../src/background-task-ledger-v2.ts';
+import type { AgentAudioAnswer, AgentProvider } from '../src/providers.ts';
 import type { LiveAudioLane } from '../src/engines/live-voice-engine.ts';
 import { asCommitSeq, asTurnNo } from '../src/causal.ts';
 import type { FastVoiceEngine } from '../src/engine-contract.ts';
@@ -22,31 +36,21 @@ const ATTEMPT_B = 'attempt-b';
 const QUERY = '查一下明天的天气';
 const CHILD = 'fixture-child';
 
-function deliveryId(taskId: string, attemptId: string): string {
-  return `${taskId}:${attemptId}`;
-}
-
 function persistedTask(
   attemptId: string,
-  state: PersistedAttempt['state'],
+  state: PersistedAttemptV2['state'],
   summary: string,
-  deliveryState: 'pending' | 'spoken' | 'interrupted' | 'dropped' | 'silent' = 'pending',
-): PersistedBackgroundTask {
-  const attempt: PersistedAttempt = {
+): PersistedBackgroundTaskV2 {
+  const result: PersistedExecutionResult | undefined = state === 'completed'
+    ? { attemptId, status: 'completed', summary }
+    : state === 'failed'
+      ? { attemptId, status: 'failed', summary }
+      : undefined;
+  const attempt: PersistedAttemptV2 = {
     attemptId,
     state,
     processEpoch: 'fixture-epoch',
-    ...(state === 'completed'
-      ? {
-          result: { attemptId, status: 'completed', summary } satisfies PersistedResult,
-          delivery: {
-            attemptId,
-            deliveryId: deliveryId(TASK_ID, attemptId),
-            state: deliveryState,
-            updatedSeq: 2,
-          },
-        }
-      : {}),
+    ...(result === undefined ? {} : { result }),
   };
   return {
     taskId: TASK_ID,
@@ -54,35 +58,69 @@ function persistedTask(
     query: QUERY,
     source: 'tool_call',
     silent: false,
+    createdAtMs: 0,
+    updatedAtMs: 2,
     attempts: [attempt],
   };
 }
 
+function seedAnnouncement(
+  outbox: AnnouncementOutbox,
+  attemptId: string,
+  summary: string,
+  state: 'pending' | 'spoken' | 'interrupted' | 'dropped' = 'pending',
+): PersistedAnnouncement {
+  const ref = { taskId: TASK_ID, attemptId };
+  const created = outbox.enqueue({
+    sourceRefs: [ref],
+    payload: { speech: summary, query: QUERY },
+  });
+  if (state === 'spoken') {
+    outbox.recordAttempt(created.announceId, { kind: 'spoken' });
+  } else if (state === 'interrupted') {
+    outbox.recordAttempt(created.announceId, {
+      kind: 'interrupted',
+      progress: 'substantial',
+      spokenText: summary.slice(0, 1),
+      remainingText: summary,
+    });
+  } else if (state === 'dropped') {
+    outbox.recordAttempt(created.announceId, { kind: 'dismissed', reason: 'fixture' });
+  }
+  const stored = outbox.get(created.announceId);
+  assert.ok(stored);
+  return stored;
+}
+
 function ledgerPort(
-  overrides: Partial<BackgroundTaskLedger> = {},
-  initialTasks: readonly PersistedBackgroundTask[] = [],
-): BackgroundTaskLedger {
+  overrides: Partial<BackgroundTaskLedgerV2> = {},
+  initialTasks: readonly PersistedBackgroundTaskV2[] = [],
+  outbox: AnnouncementOutbox = new InMemoryAnnouncementOutbox(),
+): BackgroundTaskLedgerV2 {
   const tasks = new Map(initialTasks.map((task) => [task.taskId, task]));
   function unexpected(): never {
     throw new Error('unexpected ledger operation in fixture');
   }
   return {
-    create: (_input: CreateTaskInput) => unexpected(),
+    file: 'fixture-memory-ledger.jsonl',
+    processEpoch: 'fixture-epoch',
+    ledgerSeq: 1,
+    outbox,
+    create: (_input: CreateTaskV2Input) => unexpected(),
     start: () => unexpected(),
     bindHandoff: () => unexpected(),
     recordResult: () => unexpected(),
-    recordDelivery: () => unexpected(),
     markRecoveredUnknown: () => unexpected(),
     markUnknown: () => unexpected(),
     get: (taskId) => tasks.get(taskId),
     list: () => [...tasks.values()],
-    listPendingDeliveries: () => [],
     canContinue: () => false,
     requestCancel: () => unexpected(),
     rejectCancel: () => unexpected(),
     confirmCancelled: () => unexpected(),
     retry: () => unexpected(),
     prune: () => unexpected(),
+    close: () => {},
     ...overrides,
   };
 }
@@ -138,23 +176,27 @@ async function dispatchLive(engine: Pick<FastVoiceEngine, 'respond'>, no: number
   await nextTurn();
 }
 
-function report(taskId: string, attemptId: string, speech: string) {
+function report(taskId: string, attemptId: string, speech: string, announceId?: string) {
   return {
     taskId,
     attemptId,
-    deliveryId: deliveryId(taskId, attemptId),
+    ...(announceId === undefined ? {} : { announceId }),
+    sourceRefs: [{ taskId, attemptId }],
     speech,
     query: QUERY,
   };
 }
 
-test('S16.1 identity-less announce.settled leaves a durable Live projection pending (R2-H11)', async () => {
+test('S16.1 identity-less announce settlement cannot rewrite a durable Live projection (R2-H11)', async () => {
   const module = await import('../src/pipelines/live-orchestrator.ts');
   assert.equal(typeof module.LiveOrchestrator, 'function', 'LiveOrchestrator runtime export');
   const snapshots: string[] = [];
+  const outbox = new InMemoryAnnouncementOutbox();
+  const ledger = ledgerPort({}, [persistedTask(ATTEMPT_A, 'completed', '尚未播出的持久结果')], outbox);
+  const seeded = seedAnnouncement(ledger.outbox, ATTEMPT_A, '尚未播出的持久结果');
   const orchestrator = new module.LiveOrchestrator({
     inner: host().agent,
-    ledger: ledgerPort({}, [persistedTask(ATTEMPT_A, 'completed', '尚未播出的持久结果')]),
+    ledger,
   });
   try {
     orchestrator.seedRecoveredTasks();
@@ -162,10 +204,12 @@ test('S16.1 identity-less announce.settled leaves a durable Live projection pend
     const before = snapshots.at(-1);
     assert.equal(orchestrator.shouldSkipBackgroundReport(report(TASK_ID, ATTEMPT_A, '尚未播出的持久结果')), false);
 
-    orchestrator.settleAnnounceDropped({ taskId: TASK_ID, speech: '尚未播出的持久结果' });
+    // 没有任何投递身份：只能结算 0 源 Outbox，不能把 durable 待播任务投影改成 dropped。
+    orchestrator.settleAnnounceDropped({ speech: '无身份的结算' });
 
     assert.equal(snapshots.at(-1), before, 'a settlement without delivery identity cannot rewrite the seeded task');
     assert.equal(orchestrator.shouldSkipBackgroundReport(report(TASK_ID, ATTEMPT_A, '尚未播出的持久结果')), false);
+    assert.equal(ledger.outbox.get(seeded.announceId)?.status, 'pending');
   } finally {
     orchestrator.dispose();
   }
@@ -175,12 +219,19 @@ test('S16.2 stale queued lifecycle cannot replace the ledger active attempt (R2-
   const module = await import('../src/pipelines/live-orchestrator.ts');
   assert.equal(typeof module.LiveOrchestrator, 'function', 'LiveOrchestrator runtime export');
   const snapshots: string[] = [];
+  const outbox = new InMemoryAnnouncementOutbox();
   const current = persistedTask(ATTEMPT_B, 'completed', '新 attempt 的持久结论');
   const ledger = ledgerPort({
     create: () => ({ taskId: TASK_ID, attemptId: ATTEMPT_A }),
     start: () => {},
-    recordResult: () => ({ outcome: 'recorded', deliveryId: deliveryId(TASK_ID, ATTEMPT_A) }),
-  }, [current]);
+    recordResult: (taskId, attemptId, result) => {
+      const announcement = outbox.enqueue({
+        sourceRefs: [{ taskId, attemptId }],
+        payload: { speech: result.speech ?? result.summary },
+      });
+      return { outcome: 'recorded', announcement };
+    },
+  }, [current], outbox);
   const orchestrator = new module.LiveOrchestrator({
     inner: host(async () => ({ text: '旧 queued 的执行结果', speech: '旧 queued 的执行结果' })).agent,
     ledger,
@@ -199,10 +250,11 @@ test('S16.2 stale queued lifecycle cannot replace the ledger active attempt (R2-
   }
 });
 
-test('S16.3 lane replacement preserves a current pending delivery for the next lane (R2-H13)', async () => {
+test('S16.3 lane replacement preserves a current pending outbox announcement for the next lane (R2-H13)', async () => {
   const module = await import('../src/pipelines/live-orchestrator.ts');
   assert.equal(typeof module.LiveOrchestrator, 'function', 'LiveOrchestrator runtime export');
-  const records = new Map<string, PersistedBackgroundTask>();
+  const records = new Map<string, PersistedBackgroundTaskV2>();
+  const outbox = new InMemoryAnnouncementOutbox();
   let nextAttempt = 0;
   const ledger = ledgerPort({
     get: (taskId) => records.get(taskId),
@@ -211,16 +263,20 @@ test('S16.3 lane replacement preserves a current pending delivery for the next l
       nextAttempt += 1;
       const attemptId = `lane-attempt-${nextAttempt}`;
       const previous = records.get(TASK_ID);
+      const queued: PersistedAttemptV2 = {
+        attemptId,
+        state: 'queued',
+        processEpoch: 'fixture-epoch',
+      };
       records.set(TASK_ID, {
         taskId: TASK_ID,
         activeAttemptId: attemptId,
         query: input.query,
         source: input.source,
         silent: input.silent,
-        attempts: [
-          ...(previous?.attempts ?? []),
-          { attemptId, state: 'queued', processEpoch: 'fixture-epoch' },
-        ],
+        createdAtMs: 0,
+        updatedAtMs: 0,
+        attempts: [...(previous?.attempts ?? []), queued],
       });
       return { taskId: TASK_ID, attemptId };
     },
@@ -229,7 +285,7 @@ test('S16.3 lane replacement preserves a current pending delivery for the next l
       assert.ok(task);
       records.set(taskId, {
         ...task,
-        attempts: task.attempts.map((attempt) => attempt.attemptId === attemptId
+        attempts: task.attempts.map((attempt): PersistedAttemptV2 => attempt.attemptId === attemptId
           ? { ...attempt, state: 'running' }
           : attempt),
       });
@@ -239,23 +295,18 @@ test('S16.3 lane replacement preserves a current pending delivery for the next l
       assert.ok(task);
       records.set(taskId, {
         ...task,
-        attempts: task.attempts.map((attempt) => attempt.attemptId === attemptId
-          ? {
-              ...attempt,
-              state: result.status,
-              result,
-              delivery: {
-                attemptId,
-                deliveryId: deliveryId(taskId, attemptId),
-                state: 'pending',
-                updatedSeq: 2,
-              },
-            }
+        updatedAtMs: 2,
+        attempts: task.attempts.map((attempt): PersistedAttemptV2 => attempt.attemptId === attemptId
+          ? { ...attempt, state: result.status, result }
           : attempt),
       });
-      return { outcome: 'recorded', deliveryId: deliveryId(taskId, attemptId) };
+      const announcement = outbox.enqueue({
+        sourceRefs: [{ taskId, attemptId }],
+        payload: { speech: result.speech ?? result.summary, query: result.query },
+      });
+      return { outcome: 'recorded', announcement };
     },
-  });
+  }, [], outbox);
   const orchestrator = new module.LiveOrchestrator({
     inner: host(async () => ({ text: '本轮后台结果', speech: '本轮后台结果' })).agent,
     ledger,
@@ -267,7 +318,10 @@ test('S16.3 lane replacement preserves a current pending delivery for the next l
     const completedTask = records.get(TASK_ID);
     assert.ok(completedTask);
     const attemptId = completedTask.activeAttemptId;
-    assert.equal(completedTask.attempts[0]?.delivery?.state, 'pending');
+    const firstPending = outbox.listPending().find((announcement) =>
+      announcement.sourceRefs.some((ref) => ref.attemptId === attemptId));
+    assert.ok(firstPending);
+    assert.equal(firstPending.status, 'pending');
 
     orchestrator.attachAudioLane(liveLane({ injected }));
     assert.equal(
@@ -278,46 +332,58 @@ test('S16.3 lane replacement preserves a current pending delivery for the next l
     await dispatchLive(orchestrator.toEngine(), 2);
 
     assert.deepEqual(injected, ['本轮后台结果']);
-    assert.equal(
-      records.get(TASK_ID)?.attempts.find((attempt) => attempt.attemptId === attemptId)?.delivery?.state,
-      'pending',
-    );
+    assert.equal(outbox.get(firstPending.announceId)?.status, 'pending');
   } finally {
     orchestrator.dispose();
   }
 });
 
-test('S16.4 ledger-pending delivery overrides a stale in-memory settled skip key (R2-M1)', async () => {
+test('S16.4 failed durable settlement never creates an in-memory skip key (R2-M1)', async () => {
   const module = await import('../src/pipelines/live-orchestrator.ts');
   assert.equal(typeof module.LiveOrchestrator, 'function', 'LiveOrchestrator runtime export');
-  let durableState: 'pending' | 'spoken' = 'pending';
-  const ledger = ledgerPort({
-    get: () => {
-      const task = persistedTask(ATTEMPT_A, 'completed', 'already heard', durableState);
-      return task;
+  const outbox = new InMemoryAnnouncementOutbox();
+  const failingOutbox = new Proxy(outbox, {
+    get(target, property) {
+      if (property === 'recordAttempt') {
+        return () => { throw new Error('fixture models a failed durable settlement write'); };
+      }
+      const value = Reflect.get(target, property, target) as unknown;
+      return typeof value === 'function' ? value.bind(target) : value;
     },
-    recordDelivery: () => { throw new Error('fixture models a failed durable settlement write'); },
-  }, [persistedTask(ATTEMPT_A, 'completed', 'already heard')]);
+  });
+  const ledger = ledgerPort(
+    {},
+    [persistedTask(ATTEMPT_A, 'completed', 'already heard')],
+    failingOutbox,
+  );
+  const seeded = seedAnnouncement(ledger.outbox, ATTEMPT_A, 'already heard');
   const logs: string[] = [];
-  const orchestrator = new module.LiveOrchestrator({ inner: host().agent, ledger, log: (line) => logs.push(line) });
+  const orchestrator = new module.LiveOrchestrator({
+    inner: host().agent,
+    ledger,
+    log: (line) => logs.push(line),
+  });
   try {
     orchestrator.noteFallbackAnnounceSpoken(report(TASK_ID, ATTEMPT_A, 'already heard'), false);
 
     assert.equal(orchestrator.shouldSkipBackgroundReport(report(TASK_ID, ATTEMPT_A, 'already heard')), false);
-    durableState = 'spoken';
+    assert.equal(outbox.get(seeded.announceId)?.status, 'pending');
+    outbox.recordAttempt(seeded.announceId, { kind: 'spoken' });
     assert.equal(orchestrator.shouldSkipBackgroundReport(report(TASK_ID, ATTEMPT_A, 'already heard')), true);
-    assert.ok(logs.some((line) => line.includes(deliveryId(TASK_ID, ATTEMPT_A))));
+    assert.ok(logs.some((line) => line.includes(seeded.announceId)));
   } finally {
     orchestrator.dispose();
   }
 });
 
-test('S16.5 duplicate delivery already in progress is not enqueued or evicted as dropped (R2-M2)', async () => {
+test('S16.5 duplicate in-flight announcement is not enqueued or evicted as dropped (R2-M2)', async () => {
   const module = await import('../src/app/announce-scheduler.ts');
   assert.equal(typeof module.AnnounceScheduler, 'function', 'AnnounceScheduler runtime export');
   const clock = new VirtualClock();
-  const firstItem = report(TASK_ID, ATTEMPT_A, '同一条 durable 播报');
-  const queuedItem = report('other-task', 'attempt-b', '队列中另一条 durable 播报');
+  const firstAnnounceId = 'announce-first';
+  const queuedAnnounceId = 'announce-queued';
+  const firstItem = report(TASK_ID, ATTEMPT_A, '同一条 durable 播报', firstAnnounceId);
+  const queuedItem = report('other-task', 'attempt-b', '队列中另一条 durable 播报', queuedAnnounceId);
   const started: string[] = [];
   const dropped: string[] = [];
   let finishFirst!: (outcome: 'spoken') => void;
@@ -331,7 +397,7 @@ test('S16.5 duplicate delivery already in progress is not enqueued or evicted as
     presence: false,
     foregroundPhase: () => 'listening',
     speakAnnounce: (item) => {
-      started.push(item.deliveryId ?? 'legacy');
+      started.push(item.announceId ?? 'legacy');
       return started.length === 1 ? firstPlayback : Promise.resolve('spoken');
     },
     onAnnounce: (pending) => {
@@ -340,21 +406,21 @@ test('S16.5 duplicate delivery already in progress is not enqueued or evicted as
         finishIdle();
       }
     },
-    onAnnounceDropped: (item) => { dropped.push(item.deliveryId ?? 'legacy'); },
+    onAnnounceDropped: (item) => { dropped.push(item.announceId ?? 'legacy'); },
     speakCanned: async () => {},
     emitAnnounceText: () => {},
     log: () => {},
   });
   try {
     scheduler.enqueue(firstItem);
-    assert.deepEqual(started, [deliveryId(TASK_ID, ATTEMPT_A)]);
+    assert.deepEqual(started, [firstAnnounceId]);
     scheduler.enqueue(queuedItem);
     scheduler.enqueue({ ...firstItem });
 
     finishFirst('spoken');
     await idle;
 
-    assert.deepEqual(started, [deliveryId(TASK_ID, ATTEMPT_A), queuedItem.deliveryId]);
+    assert.deepEqual(started, [firstAnnounceId, queuedAnnounceId]);
     assert.deepEqual(dropped, []);
   } finally {
     finishFirst('spoken');
@@ -380,14 +446,18 @@ test('S16.6 rejected callback body is absent from logs before host-attribution v
     query: QUERY,
     source: 'tool_call',
     silent: false,
+    createdAtMs: 0,
+    updatedAtMs: 0,
     attempts: [{
       attemptId: ATTEMPT_A,
       state: 'running',
       processEpoch: 'fixture-epoch',
-      handoff: 'continuable_subagent',
-      asyncTargetId: CHILD,
-      childId: CHILD,
-      delegated: true,
+      binding: {
+        kind: 'continuable_subagent',
+        asyncTargetId: CHILD,
+        delegated: true,
+        childId: CHILD,
+      },
     }],
   }]);
   const orchestrator = new liveModule.LiveOrchestrator({
@@ -411,10 +481,10 @@ test('S16.6 rejected callback body is absent from logs before host-attribution v
   }
 });
 
-// Coverage matrix
-// S16.1 / R2-H11 -> S16.1 identity-less announce.settled leaves a durable Live projection pending
-// S16.2 / R2-H12 -> S16.2 stale queued lifecycle cannot replace the ledger active attempt
-// S16.3 / R2-H13 -> S16.3 lane replacement preserves a current pending delivery for the next lane
-// S16.4 / R2-M1  -> S16.4 ledger-pending delivery overrides a stale in-memory settled skip key
-// S16.5 / R2-M2  -> S16.5 duplicate delivery already in progress is not enqueued or evicted as dropped
-// S16.6 / R2-M6  -> S16.6 rejected callback body is absent from logs before host-attribution validation
+// Coverage matrix (Slice 2 / Schema v2)
+// S16.1 / R2-H11 -> identity-less settlement cannot rewrite a durable Live projection
+// S16.2 / R2-H12 -> stale queued lifecycle cannot replace the ledger active attempt
+// S16.3 / R2-H13 -> lane replacement preserves a current pending outbox announcement
+// S16.4 / R2-M1  -> failed durable settlement never creates an in-memory skip key
+// S16.5 / R2-M2  -> duplicate in-flight announcement is not enqueued or evicted as dropped
+// S16.6 / R2-M6  -> rejected callback body is absent from logs before host-attribution validation

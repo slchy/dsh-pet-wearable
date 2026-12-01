@@ -1,8 +1,9 @@
 # 状态机一览
 
-以**当前代码**为准（2026-11-28）。旧记录见 [ADR-0001](adr/0001-app-layer-and-pet.md)、
+以**当前代码**为准（2026-12-01）。设计决策见 [ADR-0001](adr/0001-app-layer-and-pet.md)、
 [ADR-0002](adr/0002-virtual-time-simulator.md)、[ADR-0003](adr/0003-deterministic-kernel.md)、
-[ADR-0004](adr/0004-flattened-pipelines.md)；
+[ADR-0004](adr/0004-flattened-pipelines.md)、[ADR-0005](adr/0005-persistent-background-task-ledger.md)（v1 归档）与
+[ADR-0006](adr/0006-ledger-v2-outbox-correlation-compaction.md)（现行后台账本 v2）；
 与本文件冲突的地方已在各自文件里标注取代关系。
 
 这份文档回答四个问题：每台机器有哪些状态、什么事件推动它、转移条件是什么、
@@ -25,8 +26,8 @@
 | 快车道闸门 | `FrontedAgent.innerMode`（`pass` / `buffer` / `drop`） | dsh 的流式增量按闸门决定直通、缓冲还是丢弃 |
 | 委派回执 | `TurnRunner.receipt`（+ `receiptPlaying` / `firstAudioSeen`） | 出声前锁存票据，`receiptStarted(ticket)` / `receiptEnded(ticket)` 由内核按 `{no, gen}` 核对。自然播完先在 `this.receipt === current` 时把引用清掉，再 `receiptEnded`。过期票是空操作 |
 | 宠物状态 | `PetSession.state`（`PetState`） | 纯函数 `brain.step` 产出；执行器无判断 |
-| 后台汇报什么时候开口 | `AnnounceScheduler`（[`src/app/announce-scheduler.ts`](../src/app/announce-scheduler.ts)）的队列 + `AnnounceFsm.phase`（`empty` / `queued` / `opening_mic` / `speaking` / `deferred`）+ 四道闸；Pure Live 的开口结果在 `speakAnnounce`。**播报状态机与调度已从 `src/app/dialog.ts` 独立抽取**（`AnnounceFsm` + `AnnounceScheduler`），`DialogRuntime` 只作对外门面委托 | `queue.length > 0` → 宠物闸门 `floorFree` 不通过（`announcePending`），宠物自己不说话；`announce` 抢不动 `reply`。开口三态见 §5.7：`spoken` / `defer`（排回队首）/ `fallback`（`allowTtsFallback !== false` 时逐字 TTS，再静默回注；Pure Live 只展示文字）；清空时尚未开始的条目另结算 `dropped`，`speakAnnounce` 抛错只记失败并保持 `pending`。`AnnounceFsm` 与纯决策函数 `decideAnnounceFlush` / `decideAnnounceFinish` 由 [`tests/announce-fsm-verify.ts`](../tests/announce-fsm-verify.ts) 纳入 `npm run verify:formal` 穷举验证（可达状态空间 + INV-A1..A8）。见 §5.5 |
-| 后台任务跑到哪 | `BackgroundTaskBus` 上每条任务的 `state` | `queued → running → completed \| failed \| cancelled`。同一 `turnNo` 上 `early_rule` 与 `tool_call` 去重，还在排队时 `tool_call` 升级查询；`memory_silent` 不进这张去重表、也不播报。插话不取消，显式取消才停，迟到结果不再汇报。见 §5.7 |
+| 后台汇报什么时候开口 | `AnnounceScheduler`（[`src/app/announce-scheduler.ts`](../src/app/announce-scheduler.ts)）的队列 + `AnnounceFsm.phase`（`empty` / `queued` / `opening_mic` / `speaking` / `deferred`）+ 四道闸；持久化唯一真相在 `AnnouncementOutbox`（`FileBackgroundTaskLedgerV2.outbox` / `InMemoryAnnouncementOutbox`，见 [ADR-0006](adr/0006-ledger-v2-outbox-correlation-compaction.md)）；Pure Live 的开口结果在 `speakAnnounce`。**播报状态机与调度已从 `src/app/dialog.ts` 独立抽取**（`AnnounceFsm` + `AnnounceScheduler`），`DialogRuntime` 只作对外门面委托 | `queue.length > 0` → 宠物闸门 `floorFree` 不通过（`announcePending`），宠物自己不说话；`announce` 抢不动 `reply`。开口三态见 §5.7：`spoken` / `defer`（排回队首）/ `fallback`（`allowTtsFallback !== false` 时逐字 TTS，再静默回注；Pure Live 只展示文字）；清空时尚未开始的条目另结算 `dropped`，`speakAnnounce` 抛错只记失败并保持 `pending`，所有播报出口统一经 `outbox.recordAttempt` 回写。`AnnounceFsm`、纯决策函数与耦合不变量由 [`tests/announce-fsm-verify.ts`](../tests/announce-fsm-verify.ts) 和 [`tests/fsm-verify.ts`](../tests/fsm-verify.ts) 纳入 `npm run verify:formal` 穷举验证（可达状态空间 + **INV-A1..A9**）。见 §5.5 |
+| 后台任务跑到哪 | 持久化唯一真相在 `FileBackgroundTaskLedgerV2`（[ADR-0006](adr/0006-ledger-v2-outbox-correlation-compaction.md)），内存投影在 `BackgroundTaskBus`（单一六态 `TaskExecutionState`：`src/task-identity.ts`） | `queued → running → completed \| failed \| cancelled \| unknown`。同一 `turnNo` 上 `early_rule` 与 `tool_call` 去重，还在排队时 `tool_call` 升级查询；`fallbackDsh` 异步移交经 `adoptDispatched` 收编；宿主原生 `job/settled` / `subagent.finished` 按策略 A1 立即落执行终态（`enqueue: false`），自发轮正文 Phase B 入 Outbox；`memory_silent` 不进去重表也不播报。插话不取消，显式取消才停，迟到结果不再汇报。见 §5.7 |
 | 这一轮的出话泵 | `TurnRunner` 持有的那一个 `FastVoiceEngine` | `run()` 只 `for await` `respond()`。`VOICE_PIPELINE=live\|cascade` 启动时二选一，会话内不换泵。见 §5.9 与 [ADR-0004](adr/0004-flattened-pipelines.md) |
 | omni 车道状态 | `VoiceConnection.omni`（`OmniShadow.state`：`idle`/`connecting`/`ready`/`busy`/`broken`） | `FrontedAgent.audioLane.willServe()` / `explain()`；宿主只经这两个入口读，不复制状态 |
 | omni 那一份音频归谁 | `OmniShadow.claimedResp`（认领时绑定） | `AgentAudioAnswer.chunks` / `transcript()` 的闭包；**不许事后去 `resp` 里找**（见 §5.6） |
@@ -671,12 +672,7 @@ Pure Live（`VOICE_PIPELINE=live`）过了这四道闸之后不直接合成：�
 先等 `PRESENCE_GRACE_MS`（500 ms）防抢跑：`t = 0` 不出声；期间报来 `presence: true` 立刻取消
 静候窗开播，报来 `false` 转入暂缓，满 500 ms 仍未报则按未知放行。`VoiceConnection` 收到 v2
 `presence` 事件时**无条件**调 `dialog.onPresenceChanged(wearing)`（宠物关闭也生效），
-`onPresenceChanged(true)` 取消暂缓并立刻补播队首。`onClose()` 在 `dispose()` 之前调
-`drainUnsentAnnounces()`（门面委托 `AnnounceScheduler.drainUnsent()`），把尚未出声的
-排队条目与 `opening_mic` 活动条（跳过 `shouldSkipAnnounce`）逐条回灌
-`announceStore.push(speech, emotion, taskId, extra?)`，不触发 `onAnnounceDropped`。
-`extra` 同时保真 `verbatim`、`needsConfirm`、`query`（`verbatim !== true` 或空串不落键）；
-下次建连 `start()` 再经 `claim()` 把同一组字段原样还原进 `enqueueAnnounce`，戴着后可补播。
+`onPresenceChanged(true)` 取消暂缓并立刻补播队首。`onClose()` 走 `dispose()` 仅作废本连接的内存调度队列，不再回灌已退役的 `announce.jsonl`（也不触发 `onAnnounceDropped`）：所有尚未确认播报的条目始终以 `pending` 留在统一 `AnnouncementOutbox`（`FileBackgroundTaskLedgerV2.outbox` / `InMemoryAnnouncementOutbox`，保真 `speech` / `verbatim` / `emotion` / `needsConfirm` / `query` / `sourceRefs`）；下次建连 `start()` 直接从 `outbox.listPending()` 恢复进 `enqueueAnnounce`，戴着后按同一 `announceId` 补播并回写 `outbox.recordAttempt`。`drainUnsentAnnounces()` 仍保留为无副作用读出未播条目的工具口（跳过 `shouldSkipAnnounce`，不触发 `dropped`）。
 
 **清空与失败是两个不同结局**：
 
@@ -698,13 +694,14 @@ Pure Live（`VOICE_PIPELINE=live`）过了这四道闸之后不直接合成：�
   不开麦、不记出过声。
 
 **形式验证**：`AnnounceFsm` 与两个纯决策函数 `decideAnnounceFlush` / `decideAnnounceFinish`
-已由 [`tests/announce-fsm-verify.ts`](../tests/announce-fsm-verify.ts) 纳入 `npm run verify:formal`
-（与 `fsm-verify` / `backchannel-verify` 串行）：黑盒重放穷举 `AnnounceFsm` 的可达状态空间，
-并穷举两个决策函数的全部输入组合，检查 8 条不变量 **INV-A1..A8** —— `disposed` 吸收、
+已由 [`tests/announce-fsm-verify.ts`](../tests/announce-fsm-verify.ts) 与 [`tests/fsm-verify.ts`](../tests/fsm-verify.ts) 纳入 `npm run verify:formal`
+（与 `backchannel-verify` 串行）：黑盒重放穷举 `AnnounceFsm` 的可达状态空间与 `DialogFsm × live-session-store × AnnounceFsm` 耦合状态空间，
+并穷举两个决策函数的全部输入组合，检查 9 条不变量 **INV-A1..A9** —— `disposed` 吸收、
 未佩戴永不 `start` 且零 800 ms 空转、`grace` 不 `start` 且 `retryMs >= 1`、前台非
 `listening` 不 `start`、`busy` 单协程互斥、`beginDrain()` / `dispose()` 不动
 `clearGeneration` 因而不误结算 `dropped`、失败或已出声不重复结算 `dropped`、
-`clearGeneration <= generation` 且所有迁移受 `canTransitionAnnouncePhase` 守护。
+`clearGeneration <= generation` 且所有迁移受 `canTransitionAnnouncePhase` 守护，以及
+**INV-A9**（`bargeIn` / 非取消 `userSpeech` 抢占前台播音时绝不取消已派发后台任务、未播完汇报只推迟至安静窗不静默丢弃；有且仅有显式取消 `isCancelRequest → cancelAll` 路径才允许任务进入 `cancelled` 或推进 `clearGeneration`，同时在 `src/pet/sim/` 虚拟时间仿真场景与 500 轮随机探索中校验）。
 违例时打印反例并以退出码 1 失败。
 
 生产装配（`assembleStreamingAgent()` → `VoiceConnection` → `DialogRuntime`）把这两个口
@@ -1036,7 +1033,7 @@ reducer 的 state。快照字符串没变就不发 `sync_omni_snapshot`。空快
 | `task.failed` | 同样不可逆 | 非静默则 `deliver_report` |
 | `announce.settled` | `spoken` / `interrupted` 是播出结局；`dropped` 是**从未开始**就被用户 `clearAnnounce()` 清掉的结局（断连 `dispose()` 不产生 `dropped`）。`dropped` 只改仍是 `pending` 的条目，已经 `spoken` / `interrupted` 的不会被迟到的 `dropped` 改写；同一结局重复到达不推进 `seq` | 无额外意图；投影快照变了才由 reducer 结尾追加 `sync_omni_snapshot` |
 
-任务执行态与总线那一节相同：`queued` → `running` → `completed` / `failed` / `cancelled`。
+任务执行态统一收敛为单一六态 `TaskExecutionState`（`src/task-identity.ts`）：`queued` / `running` / `completed` / `failed` / `cancelled` / `unknown`（详见 [ADR-0006](adr/0006-ledger-v2-outbox-correlation-compaction.md)）。
 `[原意: …]` 由 `background-task-bus.ts` 从结论第一行剥下来，写进 `canonicalUser`。
 快照里的纠偏行是「已核实说法：第 N 轮「原转写」→「原意」」。静默记忆不进这份快照。
 

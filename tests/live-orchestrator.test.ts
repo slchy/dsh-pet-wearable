@@ -2399,7 +2399,9 @@ test('已有核实上下文时，显式要求细查仍走守卫轮', async () =>
 // ---------------------------------------------------------------- 异步移交（asyncDispatched）
 
 test('asyncDispatched 异步移交：任务保持 running，第二条并发派单，回调后按原任务结算', async () => {
-  const dsh = fakeDsh({ text: '', speech: '', asyncDispatched: true });
+  const dsh = fakeDsh({
+    text: '', speech: '', asyncDispatched: true, asyncTargetId: 'child-1',
+  });
   const voice = scriptedTts();
   let phase = 0;
   const lane = ssotLane({
@@ -2428,7 +2430,8 @@ test('asyncDispatched 异步移交：任务保持 running，第二条并发派�
   assert.match(lastSnapshot(lane), /任务 bg-1/);
   assert.match(lastSnapshot(lane), /状态=running（未执行完）/);
 
-  // 第二条并发派单，不等第一条的回调
+  // 第二条并发派单，不等第一条的回调；宿主给出另一个显式目标。
+  dsh.setResult({ text: '', speech: '', asyncDispatched: true, asyncTargetId: 'child-2' });
   await collect(engine.respond(
     turnOf('查一下英伟达新闻', { no: 2 }),
     new AbortController().signal,
@@ -2438,11 +2441,11 @@ test('asyncDispatched 异步移交：任务保持 running，第二条并发派�
   assert.match(lastSnapshot(lane), /任务 bg-2/);
   assert.equal(reports.length, 0);
 
-  // dsh 自己的回调轮把第一条结论送回来
+  // dsh 自己的回调轮把第一条结论送回来：显式 targetId 才唯一结算 bg-1。
   const push = dsh.announcer();
   assert.ok(push !== null, '构造时要把 announcer 接到 dsh 上');
   const answer = '北之战是漫画《大剑》的最终战役，克蕾雅与米里雅率领七剑对抗觉醒者与深渊者，组织真相也随之揭开。';
-  push(`[VERBATIM]${answer}`);
+  push(`[VERBATIM]${answer}`, undefined, { targetId: 'child-1' });
   await settle();
 
   assert.equal(reports.length, 1, '回调只结算一次，不得双播');

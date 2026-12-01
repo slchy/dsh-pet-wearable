@@ -2,10 +2,10 @@
  * 后台总线的任务相位（S23）。
  *
  * 这是纯模块：没有 I/O、没有时钟、没有随机，也没有模块级可变状态。
- * `BackgroundTaskState` 只是对外的生命周期视图，这里用 `import type` 引入，
- * 不会和 `background-task-bus.ts` 形成运行时环。
+ * 对外生命周期状态统一使用全仓 `TaskExecutionState`，这里只做相位映射，
+ * 不依赖 `background-task-bus.ts`，避免运行时/类型环。
  */
-import type { BackgroundTaskState } from './background-task-bus.ts';
+import { isTerminalTaskState, type TaskExecutionState } from './task-identity.ts';
 
 /** 已经离开排队、但仍算「这条任务还活着」的相位。 */
 export type BusActivePhase =
@@ -98,7 +98,7 @@ export function transitionBusTask(phase: BusTaskPhase, event: BusTaskEvent): Bus
 }
 
 /** 对外生命周期状态；`cancelling` 仍算 running。 */
-export function lifecycleStateOf(phase: BusTaskPhase): BackgroundTaskState {
+export function lifecycleStateOf(phase: BusTaskPhase): TaskExecutionState {
   switch (phase.kind) {
     case 'queued': return 'queued';
     case 'running_local':
@@ -117,5 +117,5 @@ export function lifecycleStateOf(phase: BusTaskPhase): BackgroundTaskState {
 
 /** 终态相位；进入后不再接受任何事件。 */
 export function isTerminalBusPhase(phase: BusTaskPhase): boolean {
-  return phase.kind === 'completed' || phase.kind === 'failed' || phase.kind === 'cancelled';
+  return isTerminalTaskState(lifecycleStateOf(phase));
 }

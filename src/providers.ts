@@ -12,6 +12,13 @@
  */
 import type { CommitSeq, TicketCoordinate } from './causal.ts';
 import type { TurnTicket } from './dialog-fsm.ts';
+import type { AttemptRef } from './task-identity.ts';
+import type {
+  AnnounceEvidence,
+  AnnounceSourceKind,
+  HostSettledEvent,
+  HostSettledStatus,
+} from './session/types.ts';
 import type { AsrCommitRecord } from './voice/asr-commit-history.ts';
 import type { ContinuationInput, ContinuationResult } from './subagent-continuation.ts';
 
@@ -206,8 +213,14 @@ export interface AnnounceMeta {
   readonly targetId?: string;
   readonly taskId?: string;
   readonly attemptId?: string;
-  readonly deliveryId?: string;
+  readonly announceId?: string;
+  readonly sourceRefs?: readonly AttemptRef[];
   readonly childId?: string;
+  readonly sourceKind?: AnnounceSourceKind;
+  readonly noticeId?: string;
+  readonly isProgress?: boolean;
+  readonly status?: HostSettledStatus;
+  readonly evidences?: readonly AnnounceEvidence[];
 }
 
 /**
@@ -304,7 +317,8 @@ export type BackgroundTaskSource =
 export interface BackgroundTaskReport {
   readonly taskId: string;
   readonly attemptId?: string;
-  readonly deliveryId?: string;
+  readonly announceId?: string;
+  readonly sourceRefs?: readonly AttemptRef[];
   readonly source: BackgroundTaskSource;
   /** 触发这条任务的用户原话/意图（用于指代对齐与上下文回注） */
   readonly query: string;
@@ -592,6 +606,8 @@ export interface AgentProvider {
    * 汇报的语气标签在这里就被截掉了 —— 模型写 `[开心]跑完了`，播出来还是平静。
    */
   setAnnouncer?(cb: AgentAnnouncer | null): void;
+  /** 可选：宿主原生终局事件（`job/settled` / `subagent.finished`）到达时即时通知执行层落账。 */
+  setNativeSettledHandler?(cb: ((event: HostSettledEvent) => void) | null): void;
   /**
    * 可选能力：**放手那一轮**（委派轮被打断、但没取消）跑完之后，把答案交出来。
    *

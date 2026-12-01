@@ -5,7 +5,8 @@
  */
 import type { Clock } from '../app/clock.ts';
 import type { AnnounceItem } from '../app/dialog.ts';
-import type { AnnounceStore } from '../announce-store.ts';
+import type { AnnounceSchedulerOptions } from '../app/announce-scheduler.ts';
+import type { AnnouncementOutbox } from '../announcement-outbox.ts';
 import type { FastVoiceEngine } from '../engine-contract.ts';
 import type { OmniShadowOptions } from '../omni-shadow.ts';
 import type { VoicePipelineMode } from '../pipeline-mode.ts';
@@ -288,8 +289,10 @@ export interface VoiceSessionOptions {
   readonly confirmTimeoutMs?: number;
   /** 默认的识图提问 */
   readonly imageQuestion: string;
-  /** 离线时的后台汇报队列（null / 不给 = 不持久化） */
-  readonly announceStore?: AnnounceStore | null;
+  /** 统一播报 Outbox（Slice 2 唯一播报状态源，替代旧离线队列）。 */
+  readonly outbox?: AnnouncementOutbox;
+  /** 统一 Outbox 结算出口；未提供时连接层直接回写 `outbox.recordAttempt`。 */
+  readonly onAnnounceOutcome?: AnnounceSchedulerOptions['onAnnounceOutcome'];
   /** 可选时钟注入（缺省为 SystemClock；测试与模拟器可注入 VirtualClock） */
   readonly clock?: Clock;
 

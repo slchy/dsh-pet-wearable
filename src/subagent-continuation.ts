@@ -29,12 +29,14 @@ export interface SubagentContinuationHost {
     readonly sessionId: string | null;
     readonly resumed: boolean;
     /**
-     * 成功 resume 时锁定的续作租约（S22）。可选：旧宿主可以不给，此时
-     * `askContinuation` 走无参兼容路径。失败时必须缺席。
+     * 成功 resume 时锁定的续作租约（S22）。**续作必需**：缺失或空白时适配器
+     * 直接按 `missing_lease` 拒绝，绝不调用 `askContinuation`（S9.2）。失败时缺席。
      */
     readonly leaseId?: string;
   }>;
   askContinuation(prompt: string, leaseId?: string): Promise<ContinuationAskResult>;
+  /** 宿主已知目标子代理仍在运行（已 `subagent.started` 尚未 `subagent.finished`）时返回 true。 */
+  isChildBusy?(childId: string): boolean;
 }
 
 export interface ContinuationInput {
@@ -83,65 +85,84 @@ function outcomeForHostError(error: unknown): 'rejected' | 'unknown' {
 
 export class SubagentContinuationAdapter {
   private readonly host: SubagentContinuationHost;
+  /** 本适配器进程内正在续作的 child；并发后到的同 child 请求直接拒绝（S9.1）。 */
+  private readonly inFlightChildren = new Set<string>();
 
   constructor(host: SubagentContinuationHost) {
     this.host = host;
   }
 
   async continue(input: ContinuationInput): Promise<ContinuationResult> {
-    let resumed: {
-      readonly sessionId: string | null;
-      readonly resumed: boolean;
-      readonly leaseId?: string;
-    } | null = null;
+    // 入口同步检查：宿主已知 child 还在跑、或本适配器已有同 child 在途，都不再发第二条。
+    if (
+      this.host.isChildBusy?.(input.childId) === true
+      || this.inFlightChildren.has(input.childId)
+    ) {
+      return { outcome: 'rejected', reason: 'child_busy' };
+    }
+    this.inFlightChildren.add(input.childId);
     try {
-      resumed = await this.host.resumeForContinuation(input.parentSessionId);
-    } catch (error) {
-      return { outcome: outcomeForHostError(error) };
-    }
-    if (resumed === null) return { outcome: 'unknown' };
-    // 恢复到了另一个主会话、或宿主明确没恢复：不得退化成普通 ask 或新会话。
-    if (resumed.resumed !== true || resumed.sessionId !== input.parentSessionId) {
-      return { outcome: 'rejected' };
-    }
+      let resumed: {
+        readonly sessionId: string | null;
+        readonly resumed: boolean;
+        readonly leaseId?: string;
+      } | null = null;
+      try {
+        resumed = await this.host.resumeForContinuation(input.parentSessionId);
+      } catch (error) {
+        return { outcome: outcomeForHostError(error) };
+      }
+      if (resumed === null) return { outcome: 'unknown' };
+      // 恢复到了另一个主会话、或宿主明确没恢复：不得退化成普通 ask 或新会话。
+      if (resumed.resumed !== true || resumed.sessionId !== input.parentSessionId) {
+        return { outcome: 'rejected' };
+      }
+      // S9.2 / R5 G1：没有有效租约就绝不调用 askContinuation —— 无租约的“当前
+      // parent”会让并发的另一条续作串到同一个会话上。
+      const leaseId = resumed.leaseId;
+      if (typeof leaseId !== 'string' || leaseId.trim() === '') {
+        return { outcome: 'rejected', reason: 'missing_lease' };
+      }
 
-    let asked: ContinuationAskResult | null = null;
-    try {
-      // S22：租约随成功 resume 一起返回，必须原样交给 askContinuation ——
-      // 否则并发的另一条续作会共用同一个“当前 parent”。
-      asked = await this.host.askContinuation(buildContinuationPrompt(input), resumed.leaseId);
-    } catch (error) {
-      return { outcome: outcomeForHostError(error) };
-    }
-    if (asked === null) return { outcome: 'unknown' };
+      let asked: ContinuationAskResult | null = null;
+      try {
+        // S22：租约随成功 resume 一起返回，必须原样交给 askContinuation。
+        asked = await this.host.askContinuation(buildContinuationPrompt(input), leaseId);
+      } catch (error) {
+        return { outcome: outcomeForHostError(error) };
+      }
+      if (asked === null) return { outcome: 'unknown' };
 
-    // askContinuation 也必须仍在本轮预期主会话上；换了会话就不是同一次续作。
-    if (asked.resumed !== true || asked.sessionId !== input.parentSessionId) {
-      return { outcome: 'rejected' };
-    }
+      // askContinuation 也必须仍在本轮预期主会话上；换了会话就不是同一次续作。
+      if (asked.resumed !== true || asked.sessionId !== input.parentSessionId) {
+        return { outcome: 'rejected' };
+      }
 
-    const sends = (asked.toolReceipts ?? []).filter((item) => item.name === 'send_message');
-    const noCallIdSends = sends.filter((item) => item.callId === undefined || item.callId === '');
-    // 多条无 callId 的 send_message 无法判定哪一条对应哪个结果：归属不明。
-    if (noCallIdSends.length > 1) {
-      return { outcome: 'unknown' };
-    }
-    // S26.2：无 callId 的结果只有在“本轮恰好 1 个 send_message 调用”时才能配对。
-    // 本轮还有别的 send_message 时它不构成成功投递证据，按拒绝交回（不是 unknown）。
-    if (noCallIdSends.length === 1 && sends.length > 1) {
-      return { outcome: 'rejected' };
-    }
+      const sends = (asked.toolReceipts ?? []).filter((item) => item.name === 'send_message');
+      const noCallIdSends = sends.filter((item) => item.callId === undefined || item.callId === '');
+      // 多条无 callId 的 send_message 无法判定哪一条对应哪个结果：归属不明。
+      if (noCallIdSends.length > 1) {
+        return { outcome: 'unknown' };
+      }
+      // S26.2：无 callId 的结果只有在“本轮恰好 1 个 send_message 调用”时才能配对。
+      // 本轮还有别的 send_message 时它不构成成功投递证据，按拒绝交回（不是 unknown）。
+      if (noCallIdSends.length === 1 && sends.length > 1) {
+        return { outcome: 'rejected' };
+      }
 
-    const delivered = sends.some((item) =>
-      item.resultObserved === true
-      && item.isError !== true
-      && item.accepted !== false
-      && item.targetId === input.childId);
+      const delivered = sends.some((item) =>
+        item.resultObserved === true
+        && item.isError !== true
+        && item.accepted !== false
+        && item.targetId === input.childId);
 
-    if (!isAsyncOnly(asked.text)) return { outcome: 'rejected' };
-    return delivered
-      ? { outcome: 'accepted', targetId: input.childId }
-      : { outcome: 'rejected' };
+      if (!isAsyncOnly(asked.text)) return { outcome: 'rejected' };
+      return delivered
+        ? { outcome: 'accepted', targetId: input.childId }
+        : { outcome: 'rejected' };
+    } finally {
+      this.inFlightChildren.delete(input.childId);
+    }
   }
 }
 

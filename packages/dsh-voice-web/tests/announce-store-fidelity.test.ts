@@ -1,160 +1,96 @@
 /**
- * S5：Web 同步包里的 `AnnounceStore` 全字段保真。
+ * Web 同步包里的 Schema v2 单文件账本 + AnnouncementOutbox 全字段往返保真。
  *
- * `npm run test:web` 会先执行 `sync:voice`，把仓根 `src/announce-store.ts` 复制到
- * `src/voice/announce-store.ts`；本文件直接 import 同步副本，保证 Web 包随 tarball
- * 发布的队列实现与 CLI / 部署侧是同一份，而不是一份停更的旧拷贝。
- *
- * 覆盖往返保真、假值过滤与旧行兼容三条核心契约。
+ * `npm run test:web` 会先执行 `sync:voice`，把仓根 `src/background-task-ledger-v2.ts`
+ * 与 `src/announcement-outbox.ts` 同步到 `src/voice/`；本测试直接验证同步副本的持久
+ * payload 保真、状态迁移与跨重启恢复，确保 Web 包随 tarball 发布的实现与 CLI 一致。
  */
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-import { AnnounceStore, type AnnounceExtra } from '../src/voice/announce-store.ts';
+import { InMemoryAnnouncementOutbox } from '../src/voice/announcement-outbox.ts';
+import { FileBackgroundTaskLedgerV2 } from '../src/voice/background-task-ledger-v2.ts';
 
-function openStore(file: string): AnnounceStore {
-  const store = AnnounceStore.open({ file, log: () => {} });
-  assert.ok(store, 'file 非空时 open 必须返回实例');
-  return store;
-}
-
-/** 直接看磁盘上的 JSONL，证明字段是落盘的而不是只在内存里转了一圈。 */
-function rawLines(file: string): Record<string, unknown>[] {
-  return readFileSync(file, 'utf8')
-    .split('\n')
-    .filter((line) => line.trim() !== '')
-    .map((line) => JSON.parse(line) as Record<string, unknown>);
-}
-
-test('push 的 verbatim / needsConfirm / query 在重新 open 后完整保真', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'announce-web-fidelity-'));
-  const file = join(dir, 'announce.jsonl');
-  const extra: AnnounceExtra = {
-    verbatim: true,
-    needsConfirm: '要确认吗',
-    query: '查日程',
-  };
+test('同步的 FileBackgroundTaskLedgerV2 outbox 跨重启完整保留 speech / verbatim / needsConfirm / query', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'outbox-web-fidelity-'));
+  const file = join(dir, 'background-tasks.jsonl');
   try {
-    const first = openStore(file);
-    assert.equal(first.push('逐字内容', 'happy', 'web-bg-1', extra), 1);
-
-    // 新的实例 = 模拟进程重启：只能从 JSONL 读回，不能靠进程内的残留状态。
-    const reopened = openStore(file);
-    const entries = reopened.claim();
-    assert.equal(entries.length, 1);
-    const entry = entries[0];
-    assert.ok(entry, '重新 open 后应当能 claim 到一条');
-    assert.equal(entry.text, '逐字内容');
-    assert.equal(entry.emotion, 'happy');
-    assert.equal(entry.taskId, 'web-bg-1');
-    assert.equal(entry.verbatim, true, 'verbatim 必须原样落盘并读回');
-    assert.equal(entry.needsConfirm, '要确认吗');
-    assert.equal(entry.query, '查日程');
-
-    const raw = rawLines(file);
-    assert.equal(raw.length, 1);
-    const line = raw[0];
-    assert.ok(line);
-    assert.equal(line['verbatim'], true);
-    assert.equal(line['needsConfirm'], '要确认吗');
-    assert.equal(line['query'], '查日程');
-
-    reopened.commit([entry.id]);
-    assert.equal(reopened.claim().length, 0, 'commit 之后队列应当清空');
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('verbatim: false 与空串不落盘多余键', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'announce-web-blank-'));
-  const file = join(dir, 'announce.jsonl');
-  const blank: AnnounceExtra = { verbatim: false, needsConfirm: '', query: '' };
-  try {
-    const store = openStore(file);
-    store.push('不需要逐字也不必确认的一条', 'calm', 'web-bg-2', blank);
-
-    const raw = rawLines(file);
-    assert.equal(raw.length, 1);
-    const line = raw[0];
-    assert.ok(line);
-    // 既有字段照常落盘，只是三个新键一个都不许多出来。
-    assert.equal(line['text'], '不需要逐字也不必确认的一条');
-    assert.equal(line['emotion'], 'calm');
-    assert.equal(line['taskId'], 'web-bg-2');
-    assert.equal('verbatim' in line, false, 'verbatim: false 不应落盘');
-    assert.equal('needsConfirm' in line, false, '空串 needsConfirm 不应落盘');
-    assert.equal('query' in line, false, '空串 query 不应落盘');
-
-    const entries = openStore(file).claim();
-    assert.equal(entries.length, 1);
-    const entry = entries[0];
-    assert.ok(entry);
-    assert.equal(entry.verbatim, undefined);
-    assert.equal(entry.needsConfirm, undefined);
-    assert.equal(entry.query, undefined);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('不含新字段的旧 JSONL 行仍可 claim，三个新字段均为 undefined', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'announce-web-legacy-'));
-  const file = join(dir, 'announce.jsonl');
-  try {
-    writeFileSync(file, [
-      JSON.stringify({
-        id: 'legacy-1',
-        t: 1,
-        text: '旧格式的一条',
+    const first = FileBackgroundTaskLedgerV2.open({ file, processEpoch: 'web-epoch-1' });
+    let announceId = '';
+    try {
+      const ref = first.create({
+        taskId: 'web-bg-1',
+        attemptId: 'attempt-1',
+        query: '查日程',
+        source: 'tool_call',
+        silent: false,
+      });
+      first.start(ref.taskId, ref.attemptId);
+      const recorded = first.recordResult(ref.taskId, ref.attemptId, {
+        attemptId: ref.attemptId,
+        status: 'completed',
+        summary: '日程摘要',
+        speech: '逐字内容',
+        verbatim: '逐字内容',
         emotion: 'happy',
-        taskId: 'old-task',
-      }),
-      // 更旧的行连 id 都没有：仍按「位置 + 内容」稳定派生。
-      JSON.stringify({ t: 2, text: '没有 id 的旧行' }),
-      // 旧行里带着假值：读出来统一归一成「没有」，不能变成 false / 空串。
-      JSON.stringify({
-        id: 'legacy-3',
-        t: 3,
-        text: '旧行带着假值',
-        verbatim: false,
-        needsConfirm: '',
-        query: '',
-      }),
-      '',
-    ].join('\n'));
+        query: '查日程',
+        needsConfirm: '要确认吗',
+        verbatimRequired: true,
+      });
+      assert.equal(recorded.outcome, 'recorded');
+      assert.ok(recorded.announcement !== undefined);
+      announceId = recorded.announcement.announceId;
+    } finally {
+      first.close();
+    }
 
-    const entries = openStore(file).claim();
-    assert.equal(entries.length, 3);
+    const raw = readFileSync(file, 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.ok(raw.some((row) => row['type'] === 'announce.enqueued'));
 
-    const first = entries[0];
-    assert.ok(first);
-    assert.equal(first.id, 'legacy-1');
-    assert.equal(first.text, '旧格式的一条');
-    assert.equal(first.emotion, 'happy');
-    assert.equal(first.taskId, 'old-task');
-    assert.equal(first.verbatim, undefined, '旧行没有 verbatim，读出来应当是 undefined');
-    assert.equal(first.needsConfirm, undefined);
-    assert.equal(first.query, undefined);
+    const reopened = FileBackgroundTaskLedgerV2.open({ file, processEpoch: 'web-epoch-2' });
+    try {
+      const pending = reopened.outbox.listPending();
+      assert.equal(pending.length, 1);
+      const entry = pending[0];
+      assert.ok(entry);
+      assert.equal(entry.announceId, announceId);
+      assert.deepEqual(entry.sourceRefs, [{ taskId: 'web-bg-1', attemptId: 'attempt-1' }]);
+      assert.equal(entry.payload.speech, '逐字内容');
+      assert.equal(entry.payload.emotion, 'happy');
+      assert.equal(entry.payload.verbatim, '逐字内容');
+      assert.equal(entry.payload.verbatimRequired, true);
+      assert.equal(entry.payload.needsConfirm, '要确认吗');
+      assert.equal(entry.payload.query, '查日程');
 
-    const second = entries[1];
-    assert.ok(second);
-    assert.match(second.id, /^legacy-/u, '没有 id 的旧行仍应派生 id');
-    assert.equal(second.text, '没有 id 的旧行');
-    assert.equal(second.verbatim, undefined);
-    assert.equal(second.needsConfirm, undefined);
-    assert.equal(second.query, undefined);
-
-    const third = entries[2];
-    assert.ok(third);
-    assert.equal(third.text, '旧行带着假值');
-    assert.equal(third.verbatim, undefined, 'verbatim: false 读回来就是「没有」');
-    assert.equal(third.needsConfirm, undefined);
-    assert.equal(third.query, undefined);
+      reopened.outbox.recordAttempt(entry.announceId, { kind: 'spoken' });
+      assert.equal(reopened.outbox.listPending().length, 0);
+    } finally {
+      reopened.close();
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('同步的 InMemoryAnnouncementOutbox 保持待播与部分投递注记隔离', () => {
+  const outbox = new InMemoryAnnouncementOutbox();
+  const created = outbox.enqueue({
+    sourceRefs: [],
+    payload: { speech: '不需要逐字也不必确认的一条', emotion: 'calm' },
+  });
+  assert.equal(outbox.listPending().length, 1);
+  assert.equal(created.payload.verbatim, undefined);
+  assert.equal(created.payload.needsConfirm, undefined);
+  assert.equal(created.payload.query, undefined);
+
+  outbox.recordAttempt(created.announceId, {
+    kind: 'interrupted',
+    progress: 'substantial',
+    remainingText: '后半段内容',
+  });
+  assert.equal(outbox.listPending().length, 0);
+  assert.equal(outbox.listPartialNotes()[0]?.remainingText, '后半段内容');
 });

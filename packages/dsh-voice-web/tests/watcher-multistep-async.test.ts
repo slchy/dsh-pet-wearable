@@ -335,7 +335,7 @@ watcherTest('S4a 已取消子代理的结算不覆盖同轮其他子代理的结
 
 watcherTest('S4b 已去重子代理的结算不覆盖同轮其他子代理的结果', async (fixture) => {
   await fixture.runTurn([
-    childMessage('agent-message', 'child-C'),
+    childMessage('subagent-settled', 'child-C'),
     assistantMessage('任务C完成'),
   ]);
   assertAnnouncement(fixture.announced, '任务C完成', 'child-C');

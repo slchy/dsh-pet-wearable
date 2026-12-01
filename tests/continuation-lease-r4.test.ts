@@ -266,20 +266,21 @@ test('S28.1.2c parent switch between resume and ask rejects without a continuati
   assert.deepEqual(promptRequests(h.records), [{ sessionId: REPLACEMENT_PARENT, prompt: ORDINARY_PROMPT }]);
 });
 
-test('S28.1.1 legacy host without lease keeps the successful adapter path', async () => {
+test('S28.1.1 missing lease is rejected as missing_lease without asking', async () => {
+  let asks = 0;
   const host: SubagentContinuationHost = {
     async resumeForContinuation() {
+      // S9.2：即使 resume 声称成功，没有 leaseId 也不再有无租约兼容路径。
       return { sessionId: PARENT, resumed: true };
     },
-    async askContinuation(prompt, leaseId) {
-      assert.equal(leaseId, undefined, 'legacy resume does not supply a lease');
-      assert.match(prompt, /r4-task/);
+    async askContinuation() {
+      asks += 1;
       return {
         text: '[ASYNC]',
         sessionId: PARENT,
         resumed: true,
         toolReceipts: [{
-          callId: 'legacy-send',
+          callId: 'missing-lease-send',
           name: 'send_message',
           targetId: CHILD,
           resultObserved: true,
@@ -298,16 +299,18 @@ test('S28.1.1 legacy host without lease keeps the successful adapter path', asyn
     parentSessionId: PARENT,
     query: 'continue the task',
     reason: 'user_retry',
-  }), { outcome: 'accepted', targetId: CHILD });
+  }), { outcome: 'rejected', reason: 'missing_lease' });
+  assert.equal(asks, 0, 'missing lease must not reach askContinuation');
 });
 
-test('S28.1.1 legacy no-lease path still rejects an ask result attributed to another parent', async () => {
+test('S28.1.1 blank lease is rejected as missing_lease without asking', async () => {
+  let asks = 0;
   const host: SubagentContinuationHost = {
     async resumeForContinuation() {
-      return { sessionId: PARENT, resumed: true };
+      return { sessionId: PARENT, resumed: true, leaseId: '   ' };
     },
-    async askContinuation(_prompt, leaseId) {
-      assert.equal(leaseId, undefined, 'legacy resume does not supply a lease');
+    async askContinuation() {
+      asks += 1;
       return {
         text: '[ASYNC]',
         sessionId: REPLACEMENT_PARENT,
@@ -332,5 +335,6 @@ test('S28.1.1 legacy no-lease path still rejects an ask result attributed to ano
     parentSessionId: PARENT,
     query: 'continue the task',
     reason: 'user_retry',
-  }), { outcome: 'rejected' });
+  }), { outcome: 'rejected', reason: 'missing_lease' });
+  assert.equal(asks, 0, 'blank lease must not reach askContinuation');
 });

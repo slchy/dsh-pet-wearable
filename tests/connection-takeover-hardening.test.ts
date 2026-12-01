@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import type { AnnounceEntry } from '../src/announce-store.ts';
+import type { AnnounceItem } from '../src/app/dialog.ts';
+import {
+  InMemoryAnnouncementOutbox,
+  type AnnouncementOutbox,
+} from '../src/announcement-outbox.ts';
 import { SystemClock } from '../src/app/clock.ts';
 import { asCommitSeq, nextCommitSeq } from '../src/causal.ts';
 import type {
@@ -156,62 +160,6 @@ function makeStt(): SttProvider {
   };
 }
 
-function makeStore(): {
-  readonly store: NonNullable<VoiceSessionOptions['announceStore']>;
-  readonly pushes: AnnounceEntry[];
-  readonly claims: AnnounceEntry[][];
-  readonly commits: string[][];
-} {
-  const entries: AnnounceEntry[] = [];
-  const pushes: AnnounceEntry[] = [];
-  const claims: AnnounceEntry[][] = [];
-  const commits: string[][] = [];
-  let nextId = 0;
-
-  const store = {
-    push(
-      text: string,
-      emotion?: string,
-      taskId?: string,
-      extra?: {
-        readonly verbatim?: boolean;
-        readonly needsConfirm?: string;
-        readonly query?: string;
-      },
-    ): number {
-      const entry: AnnounceEntry = {
-        id: `entry-${nextId++}`,
-        t: 0,
-        text,
-        ...(emotion === undefined ? {} : { emotion }),
-        ...(taskId === undefined ? {} : { taskId }),
-        ...(extra?.verbatim === true ? { verbatim: true } : {}),
-        ...(extra?.needsConfirm === undefined ? {} : { needsConfirm: extra.needsConfirm }),
-        ...(extra?.query === undefined ? {} : { query: extra.query }),
-      };
-      entries.push(entry);
-      pushes.push(entry);
-      return entries.length;
-    },
-    claim(): AnnounceEntry[] {
-      const snapshot = entries.map((entry) => ({ ...entry }));
-      claims.push(snapshot);
-      return snapshot;
-    },
-    commit(ids: readonly string[]): void {
-      commits.push([...ids]);
-      const wanted = new Set(ids);
-      for (let index = entries.length - 1; index >= 0; index -= 1) {
-        if (wanted.has(entries[index]!.id)) {
-          entries.splice(index, 1);
-        }
-      }
-    },
-  } as unknown as NonNullable<VoiceSessionOptions['announceStore']>;
-
-  return { store, pushes, claims, commits };
-}
-
 function makeService(log: string[]): VoiceService {
   const control = {
     setHandlers(next: unknown) {
@@ -227,7 +175,7 @@ function makeService(log: string[]): VoiceService {
 
 function makeOptions(
   agent: AgentProvider,
-  store?: VoiceSessionOptions['announceStore'],
+  outbox?: AnnouncementOutbox,
   overrides: Record<string, unknown> = {},
 ): VoiceSessionOptions {
   return {
@@ -252,7 +200,7 @@ function makeOptions(
     controlPort: 0,
     photoTimeoutMs: 5_000,
     imageQuestion: '这张图里有什么？',
-    announceStore: store,
+    ...(outbox === undefined ? {} : { outbox }),
     clock: new SystemClock(),
     proactive: null,
     ...overrides,
@@ -302,18 +250,29 @@ test('handshake evicts the previous connection before constructing and starting 
   assert.strictEqual(service.activeSlot.current, next);
 });
 
-test('evict synchronously returns unsent announcements for immediate takeover replay', async () => {
+test('evicted in-flight announcement stays pending in the shared outbox and replays on takeover', async () => {
   const sharedLog: string[] = [];
   const probe = makeAgent(sharedLog);
-  const memory = makeStore();
+  const outbox = new InMemoryAnnouncementOutbox();
   const pendingSpeech = deferred<'spoken'>();
+  const spokenItems: AnnounceItem[] = [];
+  let startedA = 0;
 
-  const optionsA = makeOptions(probe.agent, memory.store, {
-    speakAnnounce: async () => pendingSpeech.promise,
-  });
-  const optionsB = makeOptions(probe.agent, memory.store, {
-    speakAnnounce: async () => pendingSpeech.promise,
-  });
+  // 被顶替的旧连接只停在「已开始播」；新连接负责真正出声并写回 Outbox。
+  const speakA = async (): Promise<'spoken' | 'defer' | 'fallback'> => {
+    startedA += 1;
+    return pendingSpeech.promise;
+  };
+  const speakB = async (item: AnnounceItem): Promise<'spoken' | 'defer' | 'fallback'> => {
+    spokenItems.push(item);
+    const verdict = await pendingSpeech.promise;
+    if (verdict === 'spoken' && item.announceId !== undefined) {
+      outbox.recordAttempt(item.announceId, { kind: 'spoken' });
+    }
+    return verdict;
+  };
+  const optionsA = makeOptions(probe.agent, outbox, { speakAnnounce: speakA });
+  const optionsB = makeOptions(probe.agent, outbox, { speakAnnounce: speakB });
 
   const service = makeService(sharedLog);
   const wireA = new FakeWire('A');
@@ -327,24 +286,49 @@ test('evict synchronously returns unsent announcements for immediate takeover re
 
     const announcer = probe.getAnnouncer();
     assert.ok(announcer);
+    // S5.3：无 announceId 的独立播报先入 Outbox，再进调度队列。
     announcer('后台任务已完成', 'calm');
     await Promise.resolve();
+
+    const announced = outbox.listPending();
+    assert.equal(announced.length, 1, '独立播报必须先落到 Outbox 为 pending');
+    assert.equal(announced[0]?.payload.speech, '后台任务已完成');
+    assert.equal(announced[0]?.payload.emotion, 'calm');
+    const announceId = announced[0]?.announceId;
+    if (announceId === undefined) {
+      assert.fail('独立播报必须先落到 Outbox 为 pending');
+    }
+    assert.equal(startedA, 1, '本连接已经开始播这一条');
 
     service.activeSlot.current = connectionB;
     connectionA.evict();
 
-    assert.equal(memory.pushes.length, 1);
-    assert.equal(memory.pushes[0]?.text, '后台任务已完成');
+    // 顶替不是用户清空：既不补 dropped，也不把条目复制/回灌成第二条。
+    assert.equal(outbox.listAll().length, 1);
+    assert.equal(outbox.listPending().length, 1);
+    assert.equal(outbox.get(announceId)?.attempts.length, 0, '未出声的条目不得被结算');
 
     connectionB.start();
+    await Promise.resolve();
 
-    const replay = memory.claims.at(-1) ?? [];
-    assert.equal(replay.length, 1);
-    assert.equal(replay[0]?.text, '后台任务已完成');
+    assert.equal(spokenItems.length, 1, '新连接 start() 必须立刻从 listPending 投影补播');
+    assert.equal(spokenItems[0]?.announceId, announceId, '补播沿用同一条 Outbox 身份');
+    assert.equal(spokenItems[0]?.speech, '后台任务已完成');
+    assert.equal(spokenItems[0]?.emotion, 'calm');
+    assert.equal(outbox.listAll().length, 1, '重连补播不得新增第二条投递');
 
-    const pushesBeforeLateClose = memory.pushes.length;
+    const countBeforeLateClose = outbox.listAll().length;
     wireA.close();
-    assert.equal(memory.pushes.length, pushesBeforeLateClose);
+    assert.equal(outbox.listAll().length, countBeforeLateClose, '旧连接迟到的 close 不得再写 Outbox');
+
+    pendingSpeech.resolve('spoken');
+    await pendingSpeech.promise;
+    await Promise.resolve();
+
+    const settled = outbox.get(announceId);
+    assert.equal(settled?.status, 'delivered', '真正出声后由连接层回写 spoken');
+    assert.equal(settled?.attempts.length, 1, '旧连接被顶替的尝试不得重复结算');
+    assert.equal(settled?.attempts[0]?.outcome.kind, 'spoken');
   } finally {
     pendingSpeech.resolve('spoken');
     await pendingSpeech.promise;

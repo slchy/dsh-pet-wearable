@@ -480,15 +480,37 @@ test('S8-H5 旧 SDK 代次迟到的 tool 事件不能进入新轮 receipts', { t
 test('S8-H6 askContinuation 复用 ask 队列，不并发发送 prompt', { timeout: 10_000 }, async () => {
   const h = await makeHarness();
   try {
-    await h.session.ask('queue seed');
+    const seed = await h.session.ask('queue seed');
+    const parentSessionId = seed.sessionId;
+    assert.ok(parentSessionId, 'seed ask must expose the parent session');
     h.configure({ plans: {
       'first continuation': { hold: true, text: '[ASYNC]' },
       'second continuation': { text: '[ASYNC]' },
       'ordinary ask': { text: '普通答复' },
     } });
     const continuationHost = h.session as unknown as SubagentContinuationHost;
+    const resumeForContinuation = (h.session as unknown as {
+      resumeForContinuation?: (expectedParentSessionId: string) => Promise<{
+        readonly sessionId: string | null;
+        readonly resumed: boolean;
+        readonly leaseId?: string;
+      }>;
+    }).resumeForContinuation;
+    assert.equal(typeof resumeForContinuation, 'function', 'S8 requires DshSession.resumeForContinuation');
+    const resume = resumeForContinuation as NonNullable<typeof resumeForContinuation>;
+    // S9.3：每次续作都必须有自己的未消费 leaseId；两条排队续作各申请一条。
+    const firstResume = await resume.call(continuationHost, parentSessionId);
+    const secondResume = await resume.call(continuationHost, parentSessionId);
+    const firstLeaseId = firstResume.leaseId;
+    const secondLeaseId = secondResume.leaseId;
+    assert.equal(firstResume.resumed, true, 'first resume should succeed for the seeded parent');
+    assert.equal(secondResume.resumed, true, 'second resume should succeed for the seeded parent');
+    assert.ok(typeof firstLeaseId === 'string' && firstLeaseId !== '', 'first continuation needs a lease');
+    assert.ok(typeof secondLeaseId === 'string' && secondLeaseId !== '', 'second continuation needs a lease');
+    assert.notEqual(firstLeaseId, secondLeaseId, 'each continuation must use its own lease');
+
     const askContinuation = (h.session as unknown as {
-      askContinuation?: (prompt: string) => Promise<{
+      askContinuation?: (prompt: string, leaseId?: string) => Promise<{
         readonly text: string;
         readonly toolReceipts: readonly SessionToolReceipt[];
       }>;
@@ -496,10 +518,10 @@ test('S8-H6 askContinuation 复用 ask 队列，不并发发送 prompt', { timeo
     assert.equal(typeof askContinuation, 'function', 'S8 requires DshSession.askContinuation');
     const ask = askContinuation as NonNullable<typeof askContinuation>;
 
-    const first = ask.call(continuationHost, 'first continuation');
+    const first = ask.call(continuationHost, 'first continuation', firstLeaseId);
     void first.catch(() => {});
     await h.waitForPrompt('first continuation');
-    const second = ask.call(continuationHost, 'second continuation');
+    const second = ask.call(continuationHost, 'second continuation', secondLeaseId);
     void second.catch(() => {});
     const ordinary = h.session.ask('ordinary ask');
     void ordinary.catch(() => {});

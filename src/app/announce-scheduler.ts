@@ -20,7 +20,12 @@
  */
 import { closeAnnounceMic, speakAnnouncement } from './announce.ts';
 import type { Cancel, Clock } from './clock.ts';
+import type {
+  DeliveryAttemptOutcome,
+  PersistedAnnouncement,
+} from '../announcement-outbox.ts';
 import type { DeviceCall } from '../devices/primitives.ts';
+import type { AttemptRef } from '../task-identity.ts';
 
 /** 用户最后一次开口之后，要安静这么久才敢播报。 */
 export const ANNOUNCE_QUIET_MS = 800;
@@ -73,12 +78,14 @@ export interface AnnounceFinishDecision {
 export interface AnnounceItem {
   readonly speech: string;
   readonly emotion?: string;
+  /** Outbox 独立投递身份（Schema v2）。 */
+  readonly announceId?: string;
+  /** 关联的执行尝试源引用（支持 0 / 1 / N 源合批）。 */
+  readonly sourceRefs?: readonly AttemptRef[];
   /** 后台任务标识（Pure Live 模式用于防重复回注与上下文关联） */
   readonly taskId?: string;
-  /** ADR-0005 执行身份；有它时去重/结算按 attempt 而不是只看 taskId。 */
+  /** ADR-0006 执行身份；用于关联与补播，队列去重只看 `announceId`。 */
   readonly attemptId?: string;
-  /** `taskId + ':' + attemptId`；跨 attempt 的播报门控优先用它。 */
-  readonly deliveryId?: string;
   /** 触发任务的用户原问（供前台汇报对齐指代） */
   readonly query?: string;
   /** 为真时必须走逐字朗读路径（如精确数字/端口/长报告），不交给对话态 Omni 自由转述 */
@@ -129,6 +136,11 @@ export interface AnnounceSchedulerOptions {
   readonly shouldSkipAnnounce?: (item: AnnounceItem) => boolean;
   /** 条目尚未开始就被 `clear()` 清掉时的结算口（每条 `taskId` 恰好一次） */
   readonly onAnnounceDropped?: (item: AnnounceItem) => void;
+  /** 统一 Outbox 结算回调（Slice 2）：所有播报出口均回报结构化 DeliveryAttemptOutcome。 */
+  readonly onAnnounceOutcome?: (
+    item: AnnounceItem,
+    outcome: DeliveryAttemptOutcome,
+  ) => PersistedAnnouncement | void;
   /** `onAnnounceDropped` 没接时的通用回落口 */
   readonly onAnnounceSettled?: (
     item: AnnounceItem,
@@ -381,7 +393,7 @@ export class AnnounceFsm {
  *
  * 一个实例只有一条播报协程：相位是 `opening_mic` / `speaking` 时所有重入都
  * 直接 noop；队列只是货，相位才是「现在在干什么」。活动条目在开麦前就
- * `shift()` 出队，断连回灌只能从 {@link AnnounceScheduler.drainUnsent} 取到。
+ * `shift()` 出队，兼容取回只能从 {@link AnnounceScheduler.drainUnsent} 拿到。
  */
 export class AnnounceScheduler {
   private readonly options: AnnounceSchedulerOptions;
@@ -395,7 +407,7 @@ export class AnnounceScheduler {
   private presenceKnown = false;
   /**
    * 已经取出、但**尚未确认出声**的那一条尝试（`opening_mic` 或 `await speakAnnounce`
-   * 期间）。`drained` 记录该条是否已被 `drainUnsent()` 交接给离线存储，避免后续
+   * 期间）。`drained` 记录该条是否已被 `drainUnsent()` 交给旧兼容取回，避免后续
    * `clear()` 误把它按 `dropped` 再结算一次。
    */
   private activeAttempt: { readonly item: AnnounceItem; drained: boolean } | null = null;
@@ -459,10 +471,10 @@ export class AnnounceScheduler {
     const item: AnnounceItem = typeof speechOrItem === 'string'
       ? { speech: speechOrItem, ...(emotion === undefined ? {} : { emotion }) }
       : speechOrItem;
-    // S16.5 / R2-M2：同一 deliveryId 已在播或已在队列时不再入第二份。
-    // 重复副本会挤掉队列里的正常条目，还可能把同一 delivery 结算成 dropped。
-    if (this.hasDeliveryInFlight(item.deliveryId)) {
-      this.options.log(`  播报    重复 delivery 已在播或排队，忽略 ${item.deliveryId ?? ''}`);
+    // S4.3：投递身份按 `announceId` 去重；同一 task/attempt 的不同播报是 1:N，
+    // 必须都允许入队。无 `announceId` 的 legacy 条目不做去重（无法安全判定重复）。
+    if (this.hasAnnounceInFlight(item.announceId)) {
+      this.options.log(`  播报    重复 announceId 已在播或排队，忽略 ${item.announceId ?? ''}`);
       return;
     }
     this.queue.push(item);
@@ -653,6 +665,13 @@ export class AnnounceScheduler {
               ? '  播报    live 路径禁用外部 TTS，仅展示文字不降级朗读'
               : '  播报    live 路径禁用外部 TTS，跳过外部合成');
             this.options.emitAnnounceText(text, item.emotion);
+            // 只展示文字不算播完：保留全文作为未完部分，供 Outbox 记入前台注记。
+            // 先结算 Outbox，再通知旧回调；旧回调抛错也不会漏结算。
+            this.emitAnnounceOutcome(item, {
+              kind: 'interrupted',
+              progress: 'substantial',
+              remainingText: item.speech,
+            });
             this.options.onFallbackAnnounceSpoken?.(item, true);
             return;
           }
@@ -671,6 +690,14 @@ export class AnnounceScheduler {
           }
           const interrupted = this.options.foregroundPhase() !== 'listening'
             || this.options.clock.now() - this.lastUserSpeechAt < ANNOUNCE_QUIET_MS;
+          // 外部 TTS 口没有逐字进度：播完记 spoken，被插话打断只记早段（可补播）。
+          // 先结算 Outbox，再通知旧回调；旧回调抛错也不会漏结算。
+          this.emitAnnounceOutcome(
+            item,
+            interrupted
+              ? { kind: 'interrupted', progress: 'early' }
+              : { kind: 'spoken' },
+          );
           this.options.onFallbackAnnounceSpoken?.(item, interrupted);
         };
 
@@ -716,8 +743,8 @@ export class AnnounceScheduler {
         }
 
         // clear / drain / dispose 在活动条挂起期间发生过：这条尝试属于旧代次。
-        // 失败已经由 `speak` 的 catch 报过一次；若已在 `drainUnsent()` 中交接给
-        // 离线队列，则即使后续又调用了 `clear()` 也不得补结算为 `dropped`。
+        // 失败已经由 `speak` 的 catch 报过一次；若已由 `drainUnsent()` 兼容取回，
+        // 则即使后续又调用了 `clear()` 也不得补结算为 `dropped`。
         if (attemptGeneration !== this.fsm.generation) {
           if (
             !attemptRecord.drained
@@ -729,7 +756,7 @@ export class AnnounceScheduler {
               spoke,
             )
           ) {
-            this.settleAnnounceDropped(item);
+            this.settleAnnounceDismissed(item, 'cleared');
           }
           break;
         }
@@ -789,10 +816,10 @@ export class AnnounceScheduler {
     // 不在这个数组里 —— 它由自己的播出结局结算，这里绝不按 dropped 再记一次。
     const dropped = this.queue.splice(0, this.queue.length);
     for (const item of dropped) {
-      this.settleAnnounceDropped(item);
+      this.settleAnnounceDismissed(item, 'cleared');
     }
     // 活动条不在队列里，由它自己的旧代次结局结算；这里只摘引用 ——
-    // 否则紧接着的 `drainUnsent()` 会把用户刚清掉的条目又回灌到离线队列。
+    // 否则后续兼容取回会把用户刚清掉的条目又交出去。
     this.activeAttempt = null;
     this.announceRetryNotBefore = Number.NEGATIVE_INFINITY;
     this.cancelAnnounceRetry();
@@ -834,8 +861,10 @@ export class AnnounceScheduler {
   }
 
   /**
-   * 取出**尚未出声**的排队 / 开麦中播报条目，供断连回灌 `announceStore`。
+   * 取出**尚未出声**的排队 / 开麦中播报条目，供兼容调用方取回。
    *
+   * Slice 2 的断连补播不再走这里：未出声条目直接留在 `outbox` 为 `pending`，
+   * 重连时由 `VoiceConnection.start()` 读取。本方法保留给旧测试 / 旧宿主。
    * 与 {@link clear} 的关键区别：断连不是用户放弃，所以只作废在途尝试、
    * **不递增**清空代次，不会触发 `onAnnounceDropped`；也绝不重置失败退避。
    * 返回顺序是「开麦中的活动条 → 排队条」，并跳过 `shouldSkipAnnounce` 命中项。
@@ -957,18 +986,17 @@ export class AnnounceScheduler {
         break;
       }
       this.options.log(`  播报    队列超过上限 ${this.maxQueue}，淘汰最旧条目`);
-      // 只结算真正被淘汰的那一份；同一 deliveryId 若还有副本在播/在队，
-      // 不得把它提前结算成 dropped（S16.5）。
-      if (this.hasDeliveryInFlight(evicted.deliveryId)) continue;
-      this.settleAnnounceDropped(evicted);
+      // `announceId` 已在入队时排重，淘汰的这条就是唯一副本；按 Outbox 的
+      // `dismissed` 结算，重连时不会再把被淘汰的旧播报补回来。
+      this.settleAnnounceDismissed(evicted, 'queue_overflow');
     }
   }
 
-  /** 该 deliveryId 是否仍挂在正在播的活动条或队列里。无 deliveryId 的 legacy 不算。 */
-  private hasDeliveryInFlight(deliveryId: string | undefined): boolean {
-    if (deliveryId === undefined || deliveryId === '') return false;
-    if (this.activeAttempt?.item.deliveryId === deliveryId) return true;
-    return this.queue.some((item) => item.deliveryId === deliveryId);
+  /** 该 `announceId` 是否仍挂在正在播的活动条或队列里。无 id 的 legacy 条目不算。 */
+  private hasAnnounceInFlight(announceId: string | undefined): boolean {
+    if (announceId === undefined || announceId === '') return false;
+    if (this.activeAttempt?.item.announceId === announceId) return true;
+    return this.queue.some((item) => item.announceId === announceId);
   }
 
   /** 将未出声条目排回队首，同时维持 `queue.length <= maxQueue` 硬上限。 */
@@ -1000,11 +1028,16 @@ export class AnnounceScheduler {
   }
 
   /**
-   * 一个**尚未开始**的条目被清掉。每个带 `taskId` 的条目恰好一个结算出口：
-   * 优先专用的 `onAnnounceDropped`，否则退回通用 `onAnnounceSettled`。
+   * 一个**尚未开始**的条目被清掉。所有条目（含 0 源系统播报）都先经
+   * `onAnnounceOutcome` 记 `dismissed`；带 `taskId` 的再按既有兼容口结算一次：
+   * 优先专用的 `onAnnounceDropped`，否则退回通用 `onAnnounceSettled('dropped')`。
    * 没有 `taskId` 的条目不参与 Live 结算。
    */
-  private settleAnnounceDropped(item: AnnounceItem): void {
+  private settleAnnounceDismissed(
+    item: AnnounceItem,
+    reason: 'cleared' | 'queue_overflow',
+  ): void {
+    this.emitAnnounceOutcome(item, { kind: 'dismissed', reason });
     if (item.taskId === undefined) {
       return;
     }
@@ -1021,6 +1054,21 @@ export class AnnounceScheduler {
       this.options.onAnnounceSettled?.(item, 'dropped');
     } catch (error) {
       this.options.log(`  播报    结算 dropped 回调异常：${errorMessage(error)}`);
+    }
+  }
+
+  /** 统一 Outbox 结算出口；回调异常只记日志，绝不让播报协程因此中断。 */
+  private emitAnnounceOutcome(
+    item: AnnounceItem,
+    outcome: DeliveryAttemptOutcome,
+  ): void {
+    if (this.options.onAnnounceOutcome === undefined) {
+      return;
+    }
+    try {
+      this.options.onAnnounceOutcome(item, outcome);
+    } catch (error) {
+      this.options.log(`  播报    Outbox 结算回调异常：${errorMessage(error)}`);
     }
   }
 

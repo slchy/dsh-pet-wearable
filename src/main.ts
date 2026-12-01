@@ -17,11 +17,11 @@ import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-import { AnnounceStore, DEFAULT_ANNOUNCE_MAX } from './announce-store.ts';
 import {
-  PersistentTaskLedger,
-  recoverPendingAnnouncements,
-} from './background-task-ledger.ts';
+  InMemoryAnnouncementOutbox,
+  type AnnouncementOutbox,
+} from './announcement-outbox.ts';
+import { FileBackgroundTaskLedgerV2 } from './background-task-ledger-v2.ts';
 import { DEVICE_MODELS, describeCapabilities, resolveV1Device } from './devices/index.ts';
 import { FrontedAgent } from './fronted-agent.ts';
 import { DEFAULT_KEEPALIVE_MS, installHttpAgent } from './http-agent.ts';
@@ -386,36 +386,25 @@ async function main(): Promise<void> {
 
   let agent: AgentProvider | null = null;
   let dshSession: DshSession | null = null;
-  /**
-   * 离线时的后台汇报队列。放 `~/.voice-agent/` 旁边（和会话 id 一个目录），
-   * 路径可用 `MIAI_ANNOUNCE_FILE` 覆盖；空串 = 不持久化。
-   */
-  const announceStore = AnnounceStore.open({
-    file: process.env['MIAI_ANNOUNCE_FILE'] ?? join(homedir(), '.voice-agent', 'announce.jsonl'),
-    maxItems: envNumber('MIAI_ANNOUNCE_MAX', DEFAULT_ANNOUNCE_MAX),
-    log: (line) => { console.log(line); },
-  });
 
   /**
-   * ADR-0005 持久账本。`MIAI_TASK_LEDGER_FILE` 可覆盖路径，缺省放在
+   * ADR-0006 持久账本（Schema v2）。`MIAI_TASK_LEDGER_FILE` 可覆盖路径，缺省放在
    * `~/.voice-agent/` 下；**空串显式关闭**（不创建文件、不拿锁）。
    *
-   * 顺序不能换：先打开并回放，再把上一进程遗留的 queued/running 收成
-   * unknown，随后把所有 attempt 的 pending 结果补进 AnnounceStore。做完这些
-   * 才构造 dsh 会话和 Live 装配，所以启动恢复本身不会 spawn dsh，也不会自动
-   * 续作 child。锁冲突直接退出，绝不退化成第二个写者。
+   * 顺序不能换：先打开并回放，再把上一进程遗留的 queued/running 收成 unknown。
+   * 账本内的 `outbox` 就是全进程唯一播报状态源，启动恢复不再跨文件搬运待播条目。
+   * 锁冲突直接退出，绝不退化成第二个写者。
    */
-  let taskLedger: PersistentTaskLedger | null = null;
+  let taskLedger: FileBackgroundTaskLedgerV2 | null = null;
   const ledgerFile = process.env['MIAI_TASK_LEDGER_FILE'];
   if (ledgerFile !== '') {
     try {
-      const opened = PersistentTaskLedger.open({
+      const opened = FileBackgroundTaskLedgerV2.open({
         file: ledgerFile ?? join(homedir(), '.voice-agent', 'background-tasks.jsonl'),
         log: (line) => { console.log(line); },
       });
       taskLedger = opened;
       opened.markRecoveredUnknown(opened.processEpoch);
-      recoverPendingAnnouncements(opened, announceStore);
     } catch (error) {
       // 只关闭本次真正拿到的账本；锁冲突时 `open` 没有返回句柄，不能碰别人的锁。
       try { taskLedger?.close(); } catch { /* 退出路径上不再制造第二个错误 */ }
@@ -432,6 +421,12 @@ async function main(): Promise<void> {
     });
   }
 
+  /**
+   * 全进程唯一共享的播报 Outbox：有持久账本时复用 `ledger.outbox` 同一引用，
+   * 否则退化为进程内实例。连接、装配、调度器与重连补播都只认这一份。
+   */
+  const outbox: AnnouncementOutbox = taskLedger?.outbox ?? new InMemoryAnnouncementOutbox();
+
   try {
     ({ agent, dsh: dshSession } = await buildAgent(agentSpec, {
       workDir,
@@ -439,7 +434,7 @@ async function main(): Promise<void> {
       provider: opt('--provider', 'deepseek-official'),
       model: opt('--model', 'deepseek-flash'),
       log: (line) => { console.log(line); },
-    }, announceStore));
+    }, outbox));
   } catch (error) {
     console.error(`agent 装配失败: ${(error as Error).message}`);
     process.exit(2);
@@ -654,7 +649,7 @@ async function main(): Promise<void> {
       taskStatus: pending.taskStatus,
       audit: (name, data) => { auditSlot.emit(name, data); },
       speculate: pending.speculate,
-      announceStore,
+      outbox,
       ...(taskLedger === null ? {} : { ledger: taskLedger }),
       log, memorySummary: pending.memorySummary, asrCorpusText: pending.asrCorpusText, asrLanguage: pending.asrLanguage,
     });
@@ -1007,7 +1002,7 @@ async function main(): Promise<void> {
       photoTimeoutMs: voice.photoTimeoutMs,
       confirmTimeoutMs: voice.confirmTimeoutMs,
       imageQuestion: voice.imageQuestion,
-      announceStore,
+      outbox,
       tls,
       authenticate,
       idleTimeoutMs: voice.idleTimeoutMs,

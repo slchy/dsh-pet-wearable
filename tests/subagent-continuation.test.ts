@@ -63,7 +63,8 @@ function fixedHost(result: ContinuationAskResult): {
   const host: SubagentContinuationHost = {
     resumeForContinuation: async (expectedParentSessionId) => {
       calls.resume.push(expectedParentSessionId);
-      return { sessionId: INPUT.parentSessionId, resumed: true };
+      // S9.2：成功 resume 必须带回非空 leaseId，否则 adapter 会在 ask 前按 missing_lease 拒绝。
+      return { sessionId: INPUT.parentSessionId, resumed: true, leaseId: 'test-lease' };
     },
     askContinuation: async (prompt) => {
       calls.prompts.push(prompt);
@@ -203,7 +204,11 @@ test('S7-P6 多条无 callId 的 send_message 结果归属不明，返回 unknow
     receipt({ callId: undefined, resultObserved: false }),
   ];
   const host: SubagentContinuationHost = {
-    resumeForContinuation: async () => ({ sessionId: INPUT.parentSessionId, resumed: true }),
+    resumeForContinuation: async () => ({
+      sessionId: INPUT.parentSessionId,
+      resumed: true,
+      leaseId: 'test-lease',
+    }),
     askContinuation: async () => {
       calls.ask += 1;
       return askResult('[ASYNC]', ambiguous);
@@ -220,7 +225,11 @@ test('S7-P6 timeout 与 disconnected 均为 unknown，不自动重发', async (t
     await t.test(kind, async () => {
       let asks = 0;
       const host: SubagentContinuationHost = {
-        resumeForContinuation: async () => ({ sessionId: INPUT.parentSessionId, resumed: true }),
+        resumeForContinuation: async () => ({
+          sessionId: INPUT.parentSessionId,
+          resumed: true,
+          leaseId: 'test-lease',
+        }),
         askContinuation: async () => {
           asks += 1;
           throw new DshError('host transport ended', { kind });

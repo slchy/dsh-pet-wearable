@@ -6,17 +6,19 @@
  * - 少造一个 `FrontedAgent`，omni 车道整晚不接管（日志里只有「快车道 关」）；
  * - 审计槽位被旧连接摘掉，档案里从此没有任何 `agent.*` / `tts.*`；
  * - 顶层 `import` 回 `legacy-pipeline.ts`，每次启动多付 VAD/ONNX 的加载钱；
- * - 流式 `live` / `cascade` 焊错，旁路探针开始出声，或者离线汇报没人存。
+ * - 流式 `live` / `cascade` 焊错，旁路探针开始出声，或者后台汇报没进 Outbox。
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
-import { AnnounceStore } from '../src/announce-store.ts';
+import {
+  InMemoryAnnouncementOutbox,
+  type AnnouncementOutbox,
+} from '../src/announcement-outbox.ts';
 import { newActivityState, type ActivityState } from '../src/keepalive.ts';
 import {
   assemblePipelinePlan,
@@ -337,7 +339,8 @@ function streamingFrom(
   env: Record<string, string | undefined>,
   hooks?: {
     readonly activity?: ActivityState;
-    readonly announceStore?: AnnounceStore | null;
+    /** 统一播报 Outbox（Slice 2 唯一播报状态源）。 */
+    readonly outbox?: AnnouncementOutbox | null;
     readonly dsh?: ReturnType<typeof scriptedDsh>;
     readonly log?: (line: string) => void;
     readonly onReply?: () => void;
@@ -355,6 +358,7 @@ function streamingFrom(
   const lines: string[] = [];
   const activity = hooks?.activity ?? newActivityState(0);
   const dsh = hooks?.dsh ?? scriptedDsh(hooks?.onReply);
+  const outbox = hooks?.outbox ?? null;
   const plan = assemblePipelinePlan(env, { sttName: 'qwen-realtime', strict: true });
   const deps: AssembleStreamingAgentDeps = {
     plan,
@@ -366,7 +370,7 @@ function streamingFrom(
     taskStatus: () => '',
     audit: () => {},
     speculate: false,
-    announceStore: hooks?.announceStore ?? null,
+    ...(outbox === null ? {} : { outbox }),
     log: hooks?.log ?? ((line) => { lines.push(line); }),
     ...(hooks?.memorySummary === undefined ? {} : { memorySummary: hooks.memorySummary }),
     ...(hooks?.clockContext === undefined ? {} : { clockContext: hooks.clockContext }),
@@ -459,8 +463,8 @@ test('assembleStreamingAgent：live 全量出声，trackActivity 透传车道和
       assert.equal(verdict, 'defer');
       assembled.cancelAnnounce?.();
       assert.equal(cancelled, 1);
-      assembled.onFallbackAnnounceSpoken?.({ speech: '到了', taskId: 't1' }, false);
-      assembled.onFallbackAnnounceSpoken?.({ speech: '到了', taskId: 't1' }, false);
+      assembled.onFallbackAnnounceSpoken?.({ speech: '到了', taskId: 't1', attemptId: 'a1' }, false);
+      assembled.onFallbackAnnounceSpoken?.({ speech: '到了', taskId: 't1', attemptId: 'a1' }, false);
       assert.equal(injected, 1, '同一条后台汇报只回注一次');
     } finally {
       assembled.dispose();
@@ -469,43 +473,62 @@ test('assembleStreamingAgent：live 全量出声，trackActivity 透传车道和
   });
 });
 
-test('assembleStreamingAgent：live 没人接汇报时写入 announceStore', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'miai-asm-'));
-  const opened = AnnounceStore.open({ file: join(dir, 'announce.jsonl'), log: () => {} });
-  assert.ok(opened, '临时队列应当能打开');
-  const store = opened;
+test('assembleStreamingAgent：live 没人接汇报时留在共享 outbox，接上后按 spoken 结算', async () => {
+  const outbox = new InMemoryAnnouncementOutbox();
+  const { dsh, assembled } = streamingFrom({
+    VOICE_PIPELINE: 'live',
+    DASHSCOPE_API_KEY: 'sk-omni',
+  }, { outbox, log: () => {} });
   try {
-    const { dsh, assembled } = streamingFrom({
-      VOICE_PIPELINE: 'live',
-      DASHSCOPE_API_KEY: 'sk-omni',
-    }, { announceStore: store, log: () => {} });
-    try {
-      dsh.announce('查好了', 'happy');
-      assert.equal(store.size, 1, '还没有连接时，dsh 的后台播报要直接进队列');
+    assert.strictEqual(assembled.outbox, outbox, '装配必须复用注入的同一个 Outbox');
 
-      const caught: string[] = [];
-      assembled.agent.setTaskReporter?.((report) => { caught.push(report.summary); });
-      dsh.announce('别存');
-      assert.deepEqual(caught, ['别存']);
-      assert.equal(store.size, 1, '接上 reporter 之后不该再往队列里写');
+    dsh.announce('查好了', 'happy');
+    const queued = outbox.listPending();
+    assert.equal(queued.length, 1, '还没有连接时，dsh 的后台播报要直接进 Outbox');
+    assert.equal(queued[0]?.payload.speech, '查好了');
+    assert.equal(queued[0]?.payload.emotion, 'happy');
+    assert.deepEqual(queued[0]?.sourceRefs, [], '0 源独立播报同样享受去重、断连保留与结算');
 
-      assembled.agent.setTaskReporter?.(null);
-      dsh.announce('快递到了', 'surprised');
-      const pending = store.drain();
-      assert.deepEqual(pending, [
+    const caught: Array<{ readonly announceId?: string; readonly summary: string }> = [];
+    assembled.agent.setTaskReporter?.((report) => {
+      caught.push({
+        ...(report.announceId === undefined ? {} : { announceId: report.announceId }),
+        summary: report.summary,
+      });
+    });
+    dsh.announce('别存');
+    assert.deepEqual(caught.map((report) => report.summary), ['别存']);
+    const deliveredAnnounceId = caught[0]?.announceId;
+    if (deliveredAnnounceId === undefined) {
+      assert.fail('交给连接的汇报必须带独立 announceId');
+    }
+    // 汇报交给 reporter 只是「连接接住了」，真正结算仍由播出结局写回同一条 Outbox。
+    assert.equal(outbox.get(deliveredAnnounceId)?.status, 'pending');
+    outbox.recordAttempt(deliveredAnnounceId, { kind: 'spoken' });
+    assert.equal(outbox.get(deliveredAnnounceId)?.status, 'delivered');
+
+    assembled.agent.setTaskReporter?.(null);
+    dsh.announce('快递到了', 'surprised');
+    assert.deepEqual(
+      outbox.listPending().map((announcement) => ({
+        text: announcement.payload.speech,
+        emotion: announcement.payload.emotion,
+      })),
+      [
         { text: '查好了', emotion: 'happy' },
         { text: '快递到了', emotion: 'surprised' },
-      ]);
+      ],
+      '已由 reporter 结算的那条不再出现在待播里，没人接的仍保持 pending',
+    );
 
-      assert.doesNotThrow(() => { assembled.dispose(); });
-      assert.doesNotThrow(() => { assembled.dispose(); });
-      assert.doesNotThrow(() => { dsh.announce('释放后忽略'); });
-      assert.equal(store.size, 0, 'dispose 之后总线不再把播报写进队列');
-    } finally {
-      assembled.dispose();
-    }
+    const allBeforeDispose = outbox.listAll().length;
+    assert.doesNotThrow(() => { assembled.dispose(); });
+    assert.doesNotThrow(() => { assembled.dispose(); });
+    assert.doesNotThrow(() => { dsh.announce('释放后忽略'); });
+    assert.equal(outbox.listAll().length, allBeforeDispose, 'dispose 之后总线不再把播报写进 Outbox');
+    assert.equal(outbox.listPending().length, 2, '断连不是用户放弃，待播条目天然保持 pending');
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    assembled.dispose();
   }
 });
 

@@ -186,12 +186,12 @@ deploy ALL=(root) NOPASSWD: /bin/systemctl restart <附加服务>, \
 │   ├── plugins/             # 可选
 │   ├── camera.yml           # 可选；有就覆盖模板
 │   ├── camera.delegate.yml  # 可选；有就链进 release
-│   └── announce.jsonl
+│   └── background-tasks.jsonl
 └── current -> releases/<release-id>
 ```
 
 `remote-deploy.sh` 会把 `shared/` 里存在的 `.env`、`models`、`tokens.txt`、`MEMORY.md`、
-`archives`、`certs`、`tls`、`plugins`、`announce.jsonl` **软链**到新 release；`camera.yml`
+`archives`、`certs`、`tls`、`plugins`、`background-tasks.jsonl` **软链**到新 release；`camera.yml`
 和 `camera.delegate.yml` 有 shared 版本就用 shared，否则把部署包模板里的
 `/path/to/dsh-pet-wearable` 字面替换成 `<DEPLOY_PATH>/current`。它**不会**创建
 `shared/.env`、`shared/models/`、`tokens.txt` 等资产；首次部署前要自己放好。
@@ -286,9 +286,9 @@ RestartSec=3
 5. `mcp/mcp-sessions.mjs` 缺省扫 `SESSION_SEARCH_ROOT ?? ~/.dsh/sessions`；
    `src/session.ts` 的 superseded 清理也只看进程的 `~/.dsh/sessions`。它们都不读
    `DEPLOY_DSH_HOME`。dsh 的会话若放在别处，搜索根和清理根都会错位。
-6. 会话指针 `~/.voice-agent/session.json`、待补播 `~/.voice-agent/announce.jsonl`
+6. 会话指针 `~/.voice-agent/session.json`、后台任务账本 `~/.voice-agent/background-tasks.jsonl`
    同样按进程的 `homedir()` 定位；需要换位置时用 `VOICE_AGENT_SESSION` /
-   `MIAI_ANNOUNCE_FILE`，不是 `DEPLOY_DSH_HOME`。
+   `MIAI_TASK_LEDGER_FILE`，不是 `DEPLOY_DSH_HOME`。
 
 **所以规则只有一句：`DEPLOY_DSH_HOME` 必须等于服务用户实际读取的 dsh 目录。
 现行脚本不会因为不一致而失败**：安装失败只是一行警告，部署照样切版本。发现不一致必须
@@ -340,7 +340,7 @@ sudo mkdir -p "<DEPLOY_PATH>/releases" "<DEPLOY_PATH>/shared"
 # 持久资产搬进 shared/
 cd "${APP_NAME}-inplace"
 for item in .env models tokens.txt MEMORY.md archives certs tls plugins \
-            camera.yml camera.delegate.yml announce.jsonl; do
+            camera.yml camera.delegate.yml background-tasks.jsonl; do
   [ -e "$item" ] && sudo mv "$item" "<DEPLOY_PATH>/shared/"
 done
 cd ..
@@ -352,7 +352,7 @@ sudo ln -sfn "<DEPLOY_PATH>/releases/legacy" "<DEPLOY_PATH>/current"
 # 旧 release 里补上软链，保证迁移后立刻能启动
 cd "<DEPLOY_PATH>/releases/legacy"
 for item in .env models tokens.txt MEMORY.md archives certs tls plugins \
-            camera.yml camera.delegate.yml announce.jsonl; do
+            camera.yml camera.delegate.yml background-tasks.jsonl; do
   [ -e "<DEPLOY_PATH>/shared/$item" ] && sudo ln -sfn "<DEPLOY_PATH>/shared/$item" "$item"
 done
 
@@ -363,7 +363,7 @@ sudo systemctl start <服务名>
 `releases/legacy` 会在清理旧版本时被保留到超出 `DEPLOY_KEEP_RELEASES` 为止。
 
 > 迁移不会删除 `.env` / `models/*.onnx` / `tokens.txt` / 证书 / `MEMORY.md` /
-> `archives/` / `announce.jsonl`；它们只在 `shared/` 里存在，部署包本身也**禁止**
+> `archives/` / `background-tasks.jsonl`；它们只在 `shared/` 里存在，部署包本身也**禁止**
 > 包含这些文件（打包时就会失败）。
 
 ## 四、日常操作
@@ -492,8 +492,8 @@ GitHub 侧：
 - 代码 release 由脚本设成 `u+rwX,go+rX,go-w`；`profile patch` 只是人设配置，不是密钥，
   不要求 `600`；
 - `DEPLOY_DSH_HOME` 指向的目录必须让 SSH 用户可进入、可写，否则安装静默失败；
-- `session.json` / `announce.jsonl` 及其目录要对**服务用户**可写，否则会话指针保存
-  失败或待补播队列读不出来。
+- `session.json` / `background-tasks.jsonl` 及其目录要对**服务用户**可写，否则会话指针保存
+  失败或后台任务账本与待补播 Outbox 无法落盘。
 
 ## 五、失败时看什么
 

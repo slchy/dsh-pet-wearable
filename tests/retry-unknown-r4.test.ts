@@ -1,10 +1,22 @@
+/**
+ * 永久契约（Slice 2 / Schema v2）：
+ * - 唯一持久账本是 `FileBackgroundTaskLedgerV2`；不得回退到已删除的 v1 账本类型。
+ * - handoff 身份只在 `PersistedAttemptV2.binding`（`PersistedHandoffBinding`）下；
+ *   `BackgroundTaskRetrier` 的全部读写都走 v2 端口。
+ * - 重试后新 attempt 若 start/续作/派发任一环节失败，必须收为 `unknown`，
+ *   绝不允许永久滞留 `running`。
+ */
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 
-import type { BackgroundTaskLedger, HandoffInput, PersistentTaskLedger } from '../src/background-task-ledger.ts';
+import {
+  FileBackgroundTaskLedgerV2,
+  type BackgroundTaskLedgerV2,
+  type PersistedHandoffBinding,
+} from '../src/background-task-ledger-v2.ts';
 import type { AgentProvider, BackgroundRetryOutcome } from '../src/providers.ts';
 
 const QUERY = 'fixture query that must not enter logs';
@@ -12,32 +24,32 @@ const CHILD = 'fixture-child';
 const PARENT = 'fixture-parent';
 const TASK = 'retry-unknown-r4';
 
-type LedgerOverrides = Partial<Pick<BackgroundTaskLedger,
+type LedgerOverrides = Partial<Pick<BackgroundTaskLedgerV2,
   'start' | 'markUnknown' | 'get' | 'canContinue' | 'bindHandoff' | 'recordResult'>>;
 
 async function loadModules() {
-  let ledgerModule: typeof import('../src/background-task-ledger.ts') | undefined;
+  let ledgerModule: typeof import('../src/background-task-ledger-v2.ts') | undefined;
   let busModule: typeof import('../src/background-task-bus.ts') | undefined;
   try {
     [ledgerModule, busModule] = await Promise.all([
-      import('../src/background-task-ledger.ts'),
+      import('../src/background-task-ledger-v2.ts'),
       import('../src/background-task-bus.ts'),
     ]);
   } catch (error) {
     throw new Error('S28.2 test runtime module import failed', { cause: error });
   }
-  assert.equal(typeof ledgerModule.PersistentTaskLedger, 'function');
+  assert.equal(typeof ledgerModule.FileBackgroundTaskLedgerV2, 'function');
   assert.equal(typeof busModule.BackgroundTaskRetrier, 'function');
   return { ledgerModule, busModule };
 }
 
 async function fixture(t: TestContext): Promise<{
-  readonly ledger: PersistentTaskLedger;
+  readonly ledger: BackgroundTaskLedgerV2;
   readonly Retrier: typeof import('../src/background-task-bus.ts')['BackgroundTaskRetrier'];
 }> {
   const { ledgerModule, busModule } = await loadModules();
   const dir = mkdtempSync(join(tmpdir(), 'retry-unknown-r4-'));
-  const ledger = ledgerModule.PersistentTaskLedger.open({
+  const ledger = ledgerModule.FileBackgroundTaskLedgerV2.open({
     file: join(dir, 'tasks.jsonl'),
     processEpoch: 'retry-unknown-r4',
   });
@@ -51,15 +63,19 @@ async function fixture(t: TestContext): Promise<{
   return { ledger, Retrier: busModule.BackgroundTaskRetrier };
 }
 
-function seedRetryable(ledger: BackgroundTaskLedger, taskId: string, handoff?: HandoffInput) {
+function seedRetryable(
+  ledger: BackgroundTaskLedgerV2,
+  taskId: string,
+  binding?: PersistedHandoffBinding,
+) {
   const old = ledger.create({ taskId, attemptId: `${taskId}-old`, query: QUERY, source: 'tool_call', silent: false });
   ledger.start(old.taskId, old.attemptId);
-  if (handoff !== undefined) ledger.bindHandoff(old.taskId, old.attemptId, handoff);
+  if (binding !== undefined) ledger.bindHandoff(old.taskId, old.attemptId, binding);
   ledger.markUnknown(old.taskId, old.attemptId, 'fixture previous attempt lost');
   return old;
 }
 
-function handoff(overrides: Partial<HandoffInput> = {}): HandoffInput {
+function handoff(overrides: Partial<PersistedHandoffBinding> = {}): PersistedHandoffBinding {
   return {
     kind: 'continuable_subagent',
     asyncTargetId: CHILD,
@@ -71,7 +87,10 @@ function handoff(overrides: Partial<HandoffInput> = {}): HandoffInput {
   };
 }
 
-function wrappedLedger(ledger: PersistentTaskLedger, overrides: LedgerOverrides = {}): BackgroundTaskLedger {
+function wrappedLedger(
+  ledger: BackgroundTaskLedgerV2,
+  overrides: LedgerOverrides = {},
+): BackgroundTaskLedgerV2 {
   const replacement = overrides as Partial<Record<PropertyKey, unknown>>;
   return new Proxy(ledger, {
     get(target, property) {
@@ -82,7 +101,7 @@ function wrappedLedger(ledger: PersistentTaskLedger, overrides: LedgerOverrides 
   });
 }
 
-function stateOf(ledger: BackgroundTaskLedger, taskId: string, attemptId: string): string | undefined {
+function stateOf(ledger: BackgroundTaskLedgerV2, taskId: string, attemptId: string): string | undefined {
   return ledger.get(taskId)?.attempts.find((attempt) => attempt.attemptId === attemptId)?.state;
 }
 
@@ -96,7 +115,7 @@ function assertUnknown(
   result: BackgroundRetryOutcome,
   taskId: string,
   oldAttemptId: string,
-  ledger: BackgroundTaskLedger,
+  ledger: BackgroundTaskLedgerV2,
 ): Extract<BackgroundRetryOutcome, { readonly outcome: 'unknown' }> {
   assert.ok(result.outcome === 'unknown');
   assert.equal(result.taskId, taskId);
@@ -125,7 +144,7 @@ test('S28.2.1 start failure marks the fresh attempt unknown', async (t) => {
   assert.match(unknown.reason, /start failure/u);
 });
 
-// Main（2026-12-01，规格 S28.7.4）：S28.2.2–S28.2.4 无具体复现，作者原稿中的这三条测试已由 Main 在锁定前删除；其余测试一字未改。原稿：repair-logs/r4/codex/retry-unknown-r4.original.test.ts
+// Main（2026-12-01，规格 S28.7.4）：S28.2.2–S28.2.4 无具体复现，作者原稿中的这三条测试已由 Main 在锁定前删除。Slice 2 迁移只把账本端口切到 v2，保留其余测试的原始意图与断言。原稿：repair-logs/r4/codex/retry-unknown-r4.original.test.ts
 
 test('S28.2.5 non-accepted dispatch settles only a still-active fresh attempt as unknown', async (t) => {
   const f = await fixture(t);

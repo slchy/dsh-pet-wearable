@@ -1,3 +1,12 @@
+/**
+ * 永久契约（Slice 2 / Schema v2）：
+ * - 账本是 `FileBackgroundTaskLedgerV2`；执行域不再携带任何投递字段，
+ *   handoff 身份只在 `attempt.binding`（`PersistedHandoffBinding`）。
+ * - 每个非静默结果由同一次原子批写生成独立 `announceId` + `sourceRefs`
+ *   （`ledger.outbox`），汇报身份只能从 `recordResult` 返回的 announcement 取。
+ * - 取消待决的结果先落 `deferredResult`；宿主明确拒绝取消时由
+ *   `rejectCancel` 原子补写 `[attempt.cancel_rejected, announce.enqueued]`。
+ */
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,11 +21,13 @@ import type {
   BackgroundTaskLifecycleEvent,
   BackgroundTaskRunner,
 } from '../src/background-task-bus.ts';
-import type {
-  BackgroundTaskLedger,
-  PersistentTaskLedger,
-  TaskLedgerEvent,
-} from '../src/background-task-ledger.ts';
+import {
+  FileBackgroundTaskLedgerV2,
+  type BackgroundTaskLedgerV2,
+  type LedgerV2Event,
+  type PersistedAttemptV2,
+} from '../src/background-task-ledger-v2.ts';
+import type { PersistedAnnouncement } from '../src/announcement-outbox.ts';
 import { asCommitSeq, asTurnNo } from '../src/causal.ts';
 import type { LiveAudioLane } from '../src/engines/live-voice-engine.ts';
 import { VirtualClock } from '../src/pet/sim/clock.ts';
@@ -44,28 +55,31 @@ function keyOf(handle: BackgroundTaskHandle): TaskKey {
   return { taskId: handle.taskId, attemptId: handle.attemptId };
 }
 
-function attemptOf(ledger: BackgroundTaskLedger, { taskId, attemptId }: TaskKey) {
+function attemptOf(ledger: BackgroundTaskLedgerV2, { taskId, attemptId }: TaskKey): PersistedAttemptV2 {
   const attempt = ledger.get(taskId)?.attempts.find((entry) => entry.attemptId === attemptId);
   assert.ok(attempt, `账本缺少 ${taskId}:${attemptId}`);
   return attempt;
 }
 
-function deliveryId(key: TaskKey): string {
-  return `${key.taskId}:${key.attemptId}`;
+function pendingFor(ledger: BackgroundTaskLedgerV2, key: TaskKey): PersistedAnnouncement {
+  const found = ledger.outbox.listPending().find((announcement) =>
+    announcement.sourceRefs.some((ref) => ref.taskId === key.taskId && ref.attemptId === key.attemptId));
+  assert.ok(found, `Outbox 缺少 ${key.taskId}:${key.attemptId} 的 pending 播报`);
+  return found;
 }
 
 function envelope(key: TaskKey, body: string, childId = CHILD): string {
   return `【TASK_RESULT】\ntaskId=${key.taskId}\nattemptId=${key.attemptId}\nchildId=${childId}\nbody=${body}`;
 }
 
-function eventsIn(file: string): TaskLedgerEvent[] {
+function eventsIn(file: string): LedgerV2Event[] {
   return readFileSync(file, 'utf8').trimEnd().split(/\r?\n/u)
-    .map((line) => JSON.parse(line) as TaskLedgerEvent);
+    .map((line) => JSON.parse(line) as LedgerV2Event);
 }
 
 async function ledgerFixture(t: TestContext) {
-  const runtime = await import('../src/background-task-ledger.ts');
-  assert.equal(typeof runtime.PersistentTaskLedger, 'function');
+  const runtime = await import('../src/background-task-ledger-v2.ts');
+  assert.equal(typeof runtime.FileBackgroundTaskLedgerV2, 'function');
   const dir = mkdtempSync(join(tmpdir(), 'task-bus-ledger-r2-'));
   const file = join(dir, 'tasks.jsonl');
   const cleanup: Array<() => void | Promise<void>> = [];
@@ -81,8 +95,10 @@ async function ledgerFixture(t: TestContext) {
     file,
     release: (dispose: () => void | Promise<void>) => { cleanup.push(dispose); },
     open(processEpoch = 'bus-r2') {
-      let ledger!: PersistentTaskLedger;
-      assert.doesNotThrow(() => { ledger = runtime.PersistentTaskLedger.open({ file, processEpoch }); });
+      let ledger!: FileBackgroundTaskLedgerV2;
+      assert.doesNotThrow(() => {
+        ledger = runtime.FileBackgroundTaskLedgerV2.open({ file, processEpoch });
+      });
       cleanup.push(() => { ledger.close(); });
       return ledger;
     },
@@ -101,14 +117,17 @@ async function makeBus(options: BackgroundTaskBusOptions, release: Release) {
 test('S15.1 首份早到回调在 handoff 后复核，匹配才先落盘再汇报', async (t) => {
   const fixture = await ledgerFixture(t);
   const ledger = fixture.open();
-  const reports: Array<[string | undefined, string, string | undefined]> = [];
+  const reports: Array<{
+    readonly report: BackgroundTaskReport;
+    readonly lastEvent: string | undefined;
+  }> = [];
   const replies: Array<(reply: RunnerResult) => void> = [];
   fixture.release(() => { for (const resolve of replies) resolve({ text: '' }); });
   const bus = await makeBus({
     ledger,
     runner: { execute: () => new Promise((resolve) => { replies.push(resolve); }) },
     onReport(report) {
-      reports.push([report.deliveryId, report.summary, eventsIn(fixture.file).at(-1)?.type]);
+      reports.push({ report, lastEvent: eventsIn(fixture.file).at(-1)?.type });
     },
   }, fixture.release);
 
@@ -124,7 +143,7 @@ test('S15.1 首份早到回调在 handoff 后复核，匹配才先落盘再汇�
     const resolve = replies[0];
     assert.ok(resolve, 'runner 开始后由测试控制 handoff 时刻');
     assert.equal(attemptOf(ledger, key).state, 'running');
-    assert.equal(attemptOf(ledger, key).handoff, undefined);
+    assert.equal(attemptOf(ledger, key).binding, undefined);
     const before = readFileSync(fixture.file);
     const reportCount = reports.length;
     assert.doesNotThrow(() => {
@@ -144,10 +163,24 @@ test('S15.1 首份早到回调在 handoff 后复核，匹配才先落盘再汇�
       assert.equal(reports.length, reportCount);
     } else {
       assert.equal(attemptOf(ledger, key).result?.summary, body);
-      assert.deepEqual(reports.slice(reportCount), [[deliveryId(key), body, 'attempt.result']]);
+      const fresh = reports.slice(reportCount);
+      assert.equal(fresh.length, 1);
+      const delivered = fresh[0];
+      assert.ok(delivered);
+      assert.equal(delivered.report.taskId, key.taskId);
+      assert.equal(delivered.report.attemptId, key.attemptId);
+      assert.equal(delivered.report.summary, body);
+      assert.deepEqual(delivered.report.sourceRefs, [key]);
+      const announceId = delivered.report.announceId;
+      assert.ok(announceId);
+      assert.equal(ledger.outbox.get(announceId)?.status, 'pending');
+      assert.deepEqual(ledger.outbox.get(announceId)?.sourceRefs, [key]);
+      assert.equal(delivered.lastEvent, 'announce.enqueued');
       if ('asyncDispatched' in scenario.reply) {
         assert.deepEqual(eventsIn(fixture.file).filter((event) => event.taskId === key.taskId)
-          .map((event) => event.type), ['task.created', 'attempt.started', 'attempt.handoff', 'attempt.result']);
+          .map((event) => event.type), [
+          'task.created', 'attempt.started', 'attempt.handoff', 'attempt.result', 'announce.enqueued',
+        ]);
       }
     }
   }
@@ -158,6 +191,7 @@ test('S15.2 底层明确拒绝取消后原子结算暂存结果并汇报', async
   const ledger = fixture.open();
   const lifecycle: BackgroundTaskLifecycleEvent[] = [];
   const trace: unknown[] = [];
+  const reports: BackgroundTaskReport[] = [];
   const bus: BackgroundTaskBus = await makeBus({
     ledger,
     runner: {
@@ -171,15 +205,12 @@ test('S15.2 底层明确拒绝取消后原子结算暂存结果并汇报', async
       },
     },
     onLifecycle: (event) => { lifecycle.push(event); },
-    onReport(report) {
-      trace.push(['report', report.taskId, report.attemptId, report.deliveryId, report.summary,
-        eventsIn(fixture.file).at(-1)?.type]);
-    },
+    onReport(report) { reports.push(report); },
   }, fixture.release);
   const handle = bus.dispatch({ query: QUERY, source: 'tool_call' });
   const key = keyOf(handle);
   await flush();
-  assert.equal(attemptOf(ledger, key).handoff, 'continuable_subagent');
+  assert.equal(attemptOf(ledger, key).binding?.kind, 'continuable_subagent');
   const beforeCancel = eventsIn(fixture.file).length;
   assert.doesNotThrow(() => { bus.cancelAll('user_cancel'); });
   await flush();
@@ -187,13 +218,20 @@ test('S15.2 底层明确拒绝取消后原子结算暂存结果并汇报', async
   assert.deepEqual(trace, [
     ['host cancel', 'attempt.cancel_requested'],
     ['host refusal', 'attempt.result_deferred'],
-    ['report', key.taskId, key.attemptId, deliveryId(key), '取消待决期间到达的结果', 'attempt.cancel_rejected'],
   ]);
   assert.deepEqual(eventsIn(fixture.file).slice(beforeCancel).map((event) => event.type), [
-    'attempt.cancel_requested', 'attempt.result_deferred', 'attempt.cancel_rejected',
+    'attempt.cancel_requested', 'attempt.result_deferred', 'attempt.cancel_rejected', 'announce.enqueued',
   ]);
   assert.equal(handle.state(), 'completed');
-  assert.equal(attemptOf(ledger, key).delivery?.state, 'pending');
+  assert.equal(reports.length, 1);
+  const report = reports[0];
+  assert.ok(report);
+  assert.equal(report.summary, '取消待决期间到达的结果');
+  assert.deepEqual(report.sourceRefs, [key]);
+  const pending = pendingFor(ledger, key);
+  assert.equal(report.announceId, pending.announceId);
+  assert.equal(pending.status, 'pending');
+  assert.deepEqual(pending.sourceRefs, [key]);
   assert.ok(lifecycle.every((event) => event.type !== 'cancelled'));
 });
 
@@ -328,13 +366,15 @@ test('S15.5 无信封回调只兼容可唯一归属的当进程首次派发', as
   });
   const ledger = fixture.open();
   assert.doesNotThrow(() => { ledger.markRecoveredUnknown(ledger.processEpoch); });
-  const reported: unknown[] = [];
+  const reported: Array<{
+    readonly report: BackgroundTaskReport;
+    readonly lastEvent: string | undefined;
+  }> = [];
   const bus = await makeBus({
     ledger,
     runner: { async execute(req) { return childReply(req.query); } },
     onReport(report) {
-      reported.push([report.taskId, report.attemptId, report.deliveryId, report.summary,
-        eventsIn(fixture.file).at(-1)?.type]);
+      reported.push({ report, lastEvent: eventsIn(fixture.file).at(-1)?.type });
     },
   }, fixture.release);
   const a = keyOf(bus.dispatch({ source: 'tool_call', query: CHILD }));
@@ -347,7 +387,7 @@ test('S15.5 无信封回调只兼容可唯一归属的当进程首次派发', as
     bus.ingestExternalAnnouncement('同 child 的多条执行无法区分', 'happy', undefined, CHILD);
   });
   assert.deepEqual(readFileSync(fixture.file), before);
-  assert.deepEqual(reported, []);
+  assert.equal(reported.length, 0);
   assert.equal(attemptOf(ledger, recovered).state, 'unknown');
   assert.deepEqual([attemptOf(ledger, a).state, attemptOf(ledger, b).state], ['running', 'running']);
 
@@ -355,19 +395,42 @@ test('S15.5 无信封回调只兼容可唯一归属的当进程首次派发', as
   const fifo = keyOf(bus.dispatch({ source: 'tool_call', query: 'fifo-child' }));
   const later = keyOf(bus.dispatch({ source: 'tool_call', query: 'later-child' }));
   await flush();
-  // 清出另两条执行，再用没有 target 的回调走旧 FIFO 路径。
+  // 清出另两条执行后，fifo/later 仍在等各自的宿主回调。
   assert.doesNotThrow(() => {
     bus.ingestExternalAnnouncement(envelope(a, '甲任务完成'), 'happy', undefined, CHILD);
     bus.ingestExternalAnnouncement(envelope(b, '乙任务完成'), 'happy', undefined, CHILD);
-    bus.ingestExternalAnnouncement('已经整理好', 'happy');
+  });
+  const reportsBeforeNoTarget = reported.length;
+  const bytesBeforeNoTarget = readFileSync(fixture.file);
+  const pendingBeforeNoTarget = ledger.outbox.listPending().length;
+  // S8.1：没有显式 targetId 的回调不得按 FIFO 认领 fifo；两条都保持 running，
+  // 也不得写账或入队播报。
+  assert.doesNotThrow(() => { bus.ingestExternalAnnouncement('已经整理好', 'happy'); });
+  assert.deepEqual(readFileSync(fixture.file), bytesBeforeNoTarget, '无目标回调不得写账');
+  assert.equal(reported.length, reportsBeforeNoTarget, '无目标回调不得汇报');
+  assert.equal(ledger.outbox.listPending().length, pendingBeforeNoTarget, '无目标回调不得入队');
+  assert.deepEqual(
+    [attemptOf(ledger, fifo).state, attemptOf(ledger, later).state],
+    ['running', 'running'],
+    '无目标回调不得结算任何一条',
+  );
+  // 只有宿主给出显式目标，才唯一结算 fifo（later 仍 running）。
+  assert.doesNotThrow(() => {
+    bus.ingestExternalAnnouncement('已经整理好', 'happy', undefined, 'fifo-child');
   });
   const expected: ReadonlyArray<readonly [TaskKey, string]> = [
     [targetMatch, '已经核对清楚'], [a, '甲任务完成'], [b, '乙任务完成'], [fifo, '已经整理好'],
   ];
-  assert.deepEqual(reported, expected.map(([key, summary]) =>
-    [key.taskId, key.attemptId, deliveryId(key), summary, 'attempt.result']));
-  assert.equal(attemptOf(ledger, targetMatch).delivery?.state, 'pending');
-  assert.equal(attemptOf(ledger, fifo).delivery?.state, 'pending');
+  assert.deepEqual(reported.map(({ report, lastEvent }) =>
+    [report.taskId, report.attemptId, report.summary, lastEvent]), expected.map(([key, summary]) =>
+    [key.taskId, key.attemptId, summary, 'announce.enqueued']));
+  for (const { report } of reported) {
+    const announceId = report.announceId;
+    assert.ok(announceId);
+    assert.equal(ledger.outbox.get(announceId)?.status, 'pending');
+  }
+  assert.equal(pendingFor(ledger, targetMatch).status, 'pending');
+  assert.equal(pendingFor(ledger, fifo).status, 'pending');
   assert.equal(attemptOf(ledger, later).state, 'running');
 });
 
@@ -382,8 +445,12 @@ test('S15.5 无账本 runner 的默认 note 保持 undefined', async (t) => {
   const second = bus.dispatch({ query: QUERY, source: 'tool_call', note: '保留注记' });
   await flush();
   assert.deepEqual([first.state(), second.state()], ['completed', 'completed']);
-  assert.deepEqual(reports.map((report) => [report.taskId, report.attemptId, report.deliveryId]),
-    [first, second].map(({ taskId }) => [taskId, undefined, undefined]));
+  assert.deepEqual(reports.map((report) => [report.taskId, report.attemptId]),
+    [first, second].map(({ taskId }) => [taskId, undefined]));
+  for (const report of reports) {
+    assert.ok(report.announceId, '无账本也统一走 Outbox，必须拿到独立 announceId');
+    assert.deepEqual(report.sourceRefs, []);
+  }
   assert.deepEqual(notes, [undefined, '保留注记']);
 });
 
@@ -450,7 +517,8 @@ test('S15.6 生产 Live 首次 handoff 持久化双会话索引并支持续作',
   }
   assert.equal(calls, scenarios.length);
   const [complete, missingParent, missingSession] = scenarios.map(({ child }) => {
-    const task = ledger.list().find((entry) => entry.attempts.some((attempt) => attempt.childId === child));
+    const task = ledger.list().find((entry) =>
+      entry.attempts.some((attempt) => attempt.binding?.childId === child));
     assert.ok(task, `生产派发应持久绑定 ${child}`);
     assert.doesNotThrow(() => {
       ledger.markUnknown(task.taskId, task.activeAttemptId, 'fixture host detached');
@@ -460,13 +528,16 @@ test('S15.6 生产 Live 首次 handoff 持久化双会话索引并支持续作',
     return { attempt, canContinue: ledger.canContinue(task.taskId) };
   });
   assert.ok(complete && missingParent && missingSession);
-  assert.deepEqual([complete.attempt.parentSessionId, complete.attempt.dshSessionId, complete.canContinue],
-    [PARENT, DSH, true]);
-  assert.deepEqual([missingParent.attempt.parentSessionId, missingParent.canContinue], [undefined, false]);
-  assert.deepEqual([missingSession.attempt.dshSessionId, missingSession.canContinue], [undefined, false]);
+  assert.deepEqual([
+    complete.attempt.binding?.parentSessionId,
+    complete.attempt.binding?.dshSessionId,
+    complete.canContinue,
+  ], [PARENT, DSH, true]);
+  assert.deepEqual([missingParent.attempt.binding?.parentSessionId, missingParent.canContinue], [undefined, false]);
+  assert.deepEqual([missingSession.attempt.binding?.dshSessionId, missingSession.canContinue], [undefined, false]);
 });
 
-// 覆盖矩阵
+// 覆盖矩阵（Slice 2 / Schema v2）
 // S15.1 / R2-H6 → S15.1 首份早到回调在 handoff 后复核，匹配才先落盘再汇报
 // S15.2 / R2-H7（拒绝分支） → S15.2 底层明确拒绝取消后原子结算暂存结果并汇报
 // S15.3 / R2-H8 → S15.3 dispose 保留在途和 unknown 的账本事实，迟到回调只审计

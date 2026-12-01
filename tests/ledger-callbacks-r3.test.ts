@@ -1,3 +1,12 @@
+/**
+ * 永久契约（Slice 2 / Schema v2）：
+ * - `VoiceAgent` 不再持有任何进程内暂存队列或旧的离线存储；构造参数第三位是
+ *   统一 `AnnouncementOutbox`（可选）。
+ * - 带账本信封的回调只负责把身份交给播报出口，持久化、去重与断线补播全部归
+ *   `ledger.outbox`；没有出口时只记身份，绝不在进程内私藏一份。
+ * - `CascadeLedgerBridge` 在 `create/start/bindHandoff` 落盘前预登记早到回调，
+ *   落盘成功后重放第一份；`recordResult` 与 `announce.enqueued` 原子批写。
+ */
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -5,8 +14,11 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 
 import { VoiceAgent } from '../src/agent.ts';
-import { AnnounceStore } from '../src/announce-store.ts';
-import { PersistentTaskLedger, type TaskLedgerEvent } from '../src/background-task-ledger.ts';
+import { InMemoryAnnouncementOutbox } from '../src/announcement-outbox.ts';
+import {
+  FileBackgroundTaskLedgerV2,
+  type LedgerV2Event,
+} from '../src/background-task-ledger-v2.ts';
 import { CascadeLedgerBridge } from '../src/pipelines/cascade-agent.ts';
 import type { DshSession } from '../src/session.ts';
 import type { AgentAnnouncer, AgentProvider, AgentReplyView, AnnounceMeta } from '../src/providers.ts';
@@ -53,10 +65,10 @@ function mockHost(): MockHost {
   };
 }
 
-function ledgerEvents(file: string): TaskLedgerEvent[] {
+function ledgerEvents(file: string): LedgerV2Event[] {
   return readFileSync(file, 'utf8').trimEnd().split(/\r?\n/u)
     .filter((line) => line !== '')
-    .map((line) => JSON.parse(line) as TaskLedgerEvent);
+    .map((line) => JSON.parse(line) as LedgerV2Event);
 }
 
 function deferred<T>() {
@@ -73,17 +85,25 @@ async function flushCallbacks(): Promise<void> {
   await new Promise<void>((resolve) => { setImmediate(resolve); });
 }
 
-test('S24 VoiceAgent buffers ledger callbacks offline and flushes the first copy in FIFO order', (t) => {
+test('S4.4/S6.3 VoiceAgent sends offline non-ledger notices to the unified outbox and never stages deleted ledger callbacks', (t) => {
   const directory = temporaryDirectory(t, 'ledger-callbacks-r3-voice-');
-  const store = AnnounceStore.open({ file: join(directory, 'announcements.jsonl'), maxItems: 2 });
-  assert.ok(store);
+  const outbox = new InMemoryAnnouncementOutbox();
   const logs: string[] = [];
   const session: Pick<DshSession, 'onAnnounce'> = { onAnnounce: null };
-  const voice = new VoiceAgent(session as DshSession, (line) => { logs.push(line); }, store);
+  const voice = new VoiceAgent(session as DshSession, (line) => { logs.push(line); }, outbox);
   const onAnnounce = session.onAnnounce;
   assert.ok(onAnnounce);
 
+  // 非账本普通通知：没有连接时进入统一 Outbox，重连后按 pending 补播。
   onAnnounce('【开心】旧版离线播报');
+  const pending = outbox.listPending();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0]?.payload.speech, '旧版离线播报');
+  assert.equal(pending[0]?.payload.emotion, 'happy');
+  assert.deepEqual(pending[0]?.sourceRefs, []);
+
+  // 账本信封回调不再由 VoiceAgent 私自暂存/去重/截断：没有播报出口时只记身份，
+  // 持久化与投递全部归 `ledger.outbox`（S4.4 / S6.3）。
   for (let index = 0; index < 34; index += 1) {
     const key = { taskId: `voice-task-${index}`, attemptId: `voice-attempt-${index}` };
     onAnnounce(resultEnvelope(key, `voice-child-${index}`, `[开心]结果正文 ${index}`));
@@ -91,36 +111,31 @@ test('S24 VoiceAgent buffers ledger callbacks offline and flushes the first copy
       onAnnounce(resultEnvelope(key, 'voice-child-2', '[担心]重复结果不能覆盖首份'));
     }
   }
-  assert.equal(store.claim().length, 1, '仅 legacy 文本进入 AnnounceStore');
-  assert.equal(store.claim()[0]?.text, '旧版离线播报');
-  assert.equal(readFileSync(join(directory, 'announcements.jsonl'), 'utf8').includes('结果正文'), false);
-  assert.ok(logs.some((line) => line.includes('voice-task-0') && line.includes('voice-attempt-0')));
+  assert.equal(outbox.listAll().length, 1, '账本信封不得进入普通通知 Outbox');
   assert.equal(logs.some((line) => line.includes('结果正文') || line.includes('重复结果')), false);
+  assert.ok(logs.some((line) => line.includes('voice-task-0') && line.includes('voice-attempt-0')));
 
+  // 在线后普通通知直接交播报口；离线条目仍留在 Outbox 等重连补播。
   const calls: Array<Parameters<AgentAnnouncer>> = [];
-  voice.setAnnouncer(null);
   voice.setAnnouncer((...args) => { calls.push(args); });
+  onAnnounce('【担心】在线普通播报');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.[0], '在线普通播报');
+  assert.equal(calls[0]?.[1], 'worried');
+  assert.equal(outbox.listPending().length, 1);
+  assert.equal(outbox.listPending()[0]?.payload.speech, '旧版离线播报');
 
-  assert.equal(calls.length, 32, '容量上限为 32，溢出后只保留最新 32 条');
-  assert.deepEqual(calls.map(([, , meta]) => meta?.taskId),
-    Array.from({ length: 32 }, (_, index) => `voice-task-${index + 2}`));
-  assert.deepEqual(calls.map(([speech, emotion]) => [speech, emotion]),
-    Array.from({ length: 32 }, (_, index) => [`结果正文 ${index + 2}`, 'happy']));
-  assert.deepEqual(calls[0]?.[2], {
-    taskId: 'voice-task-2',
-    attemptId: 'voice-attempt-2',
-    deliveryId: 'voice-task-2:voice-attempt-2',
-    childId: 'voice-child-2',
-  } satisfies AnnounceMeta);
-
+  // 关闭后不再接受任何出口；已入 Outbox 的离线条目保持 pending，交给下次重连。
   voice.setAnnouncer(null);
   const closingKey = { taskId: 'voice-closing-task', attemptId: 'voice-closing-attempt' };
   onAnnounce(resultEnvelope(closingKey, 'voice-closing-child', '关闭前暂存内容'));
   const dispose: unknown = Reflect.get(voice, 'dispose');
-  assert.equal(typeof dispose, 'function', 'VoiceAgent 需要在关闭时清理暂存回调');
+  assert.equal(typeof dispose, 'function', 'VoiceAgent 需要在关闭时清理播报出口');
   if (typeof dispose === 'function') dispose.call(voice);
+  onAnnounce('关闭后的普通通知');
   voice.setAnnouncer((...args) => { calls.push(args); });
-  assert.equal(calls.length, 32, 'dispose 丢弃剩余暂存，不能再向后续出口交出');
+  assert.equal(calls.length, 1, 'dispose 后不能再向后续出口交出');
+  assert.equal(outbox.listPending().length, 1);
   assert.ok(logs.some((line) => line.includes(closingKey.taskId) && line.includes(closingKey.attemptId)));
   assert.equal(logs.some((line) => line.includes('关闭前暂存内容')), false);
 });
@@ -128,13 +143,11 @@ test('S24 VoiceAgent buffers ledger callbacks offline and flushes the first copy
 test('S25 Cascade stages an early callback until handoff is durable, then settles and emits it once', async (t) => {
   const directory = temporaryDirectory(t, 'ledger-callbacks-r3-cascade-');
   const file = join(directory, 'tasks.jsonl');
-  const ledger = PersistentTaskLedger.open({ file, processEpoch: 'r3-cascade' });
+  const ledger = FileBackgroundTaskLedgerV2.open({ file, processEpoch: 'r3-cascade' });
   t.after(() => { ledger.close(); });
   const host = mockHost();
   const logs: string[] = [];
-  const store = AnnounceStore.open({ file: join(directory, 'announcements.jsonl') });
-  assert.ok(store);
-  const bridge = new CascadeLedgerBridge({ ledger, inner: host.agent, announceStore: store, log: (line) => logs.push(line) });
+  const bridge = new CascadeLedgerBridge({ ledger, inner: host.agent, log: (line) => logs.push(line) });
   t.after(() => { bridge.dispose(); });
   const outputLog: {
     values: Array<{
@@ -154,7 +167,6 @@ test('S25 Cascade stages an early callback until handoff is durable, then settle
   const early = {
     taskId: turn.taskId,
     attemptId: turn.attemptId,
-    deliveryId: `${turn.taskId}:${turn.attemptId}`,
     childId: 'fixture-child',
     targetId: 'fixture-child',
   };
@@ -163,7 +175,7 @@ test('S25 Cascade stages an early callback until handoff is durable, then settle
 
   assert.equal(existsSync(file), false, 'handoff 尚未落账时不能创建 ledger');
   assert.equal(outputLog.values.length, 0, '暂存期间不能播报');
-  assert.deepEqual(store.claim(), [], '暂存期间不能进入 AnnounceStore');
+  assert.deepEqual(ledger.outbox.listAll(), [], '暂存期间不能进入 Outbox');
 
   reply.resolve({
     text: '[ASYNC]',
@@ -180,32 +192,41 @@ test('S25 Cascade stages an early callback until handoff is durable, then settle
   assert.ok(task);
   const attempt = task.attempts.find((entry) => entry.attemptId === turn.attemptId);
   assert.ok(attempt);
-  assert.equal(attempt.handoff, 'continuable_subagent');
+  assert.equal(attempt.binding?.kind, 'continuable_subagent');
+  assert.equal(attempt.binding?.asyncTargetId, 'fixture-child');
   assert.equal(attempt.result?.summary, '首份早到结果');
   assert.equal(attempt.result?.emotion, 'happy');
-  assert.equal(attempt.delivery?.deliveryId, `${turn.taskId}:${turn.attemptId}`);
-  const firstOutput = (): typeof outputLog.values[number] | undefined => outputLog.values[0];
-  const delivered = firstOutput();
+  const ref = { taskId: turn.taskId, attemptId: turn.attemptId };
+  const pending = ledger.outbox.listPending();
+  assert.equal(pending.length, 1);
+  const announcement = pending[0];
+  assert.ok(announcement);
+  assert.deepEqual(announcement.sourceRefs, [ref]);
+  assert.equal(announcement.payload.speech, '首份早到结果');
+  assert.equal(announcement.payload.emotion, 'happy');
+
+  const delivered = outputLog.values[0];
   assert.ok(delivered);
   assert.deepEqual(delivered.meta, {
     taskId: turn.taskId,
     attemptId: turn.attemptId,
-    deliveryId: `${turn.taskId}:${turn.attemptId}`,
+    announceId: announcement.announceId,
+    sourceRefs: [ref],
   });
   assert.deepEqual(outputLog.values.map(({ speech, emotion, lastEvent }) => [speech, emotion, lastEvent]), [
-    ['首份早到结果', 'happy', 'attempt.result'],
+    ['首份早到结果', 'happy', 'announce.enqueued'],
   ]);
   assert.deepEqual(ledgerEvents(file).map(({ type }) => type), [
-    'task.created', 'attempt.started', 'attempt.handoff', 'attempt.result',
+    'task.created', 'attempt.started', 'attempt.handoff', 'attempt.result', 'announce.enqueued',
   ]);
-  assert.equal(store.claim().length, 0);
+  assert.equal(ledger.outbox.get(announcement.announceId)?.status, 'pending');
   assert.equal(logs.some((line) => line.includes('首份早到结果') || line.includes('重复回调')), false);
 });
 
 test('S25 Cascade drops an early callback when the reply is synchronous or the bridge is disposed', async (t) => {
   const directory = temporaryDirectory(t, 'ledger-callbacks-r3-cascade-drop-');
   const file = join(directory, 'tasks.jsonl');
-  const ledger = PersistentTaskLedger.open({ file, processEpoch: 'r3-cascade-drop' });
+  const ledger = FileBackgroundTaskLedgerV2.open({ file, processEpoch: 'r3-cascade-drop' });
   t.after(() => { ledger.close(); });
   const host = mockHost();
   const logs: string[] = [];
@@ -219,7 +240,6 @@ test('S25 Cascade drops an early callback when the reply is synchronous or the b
   host.emit('同步回复前的回调', 'happy', {
     taskId: syncTurn.taskId,
     attemptId: syncTurn.attemptId,
-    deliveryId: `${syncTurn.taskId}:${syncTurn.attemptId}`,
     childId: 'fixture-child',
     targetId: 'fixture-child',
   });
@@ -232,7 +252,6 @@ test('S25 Cascade drops an early callback when the reply is synchronous or the b
   host.emit('释放前暂存', 'happy', {
     taskId: disposedTurn.taskId,
     attemptId: disposedTurn.attemptId,
-    deliveryId: `${disposedTurn.taskId}:${disposedTurn.attemptId}`,
     childId: 'fixture-child',
     targetId: 'fixture-child',
   });
@@ -254,7 +273,7 @@ test('S25 Cascade drops an early callback when the reply is synchronous or the b
 test('S25 retry dispatch also stages the callback before persisting its new handoff', async (t) => {
   const directory = temporaryDirectory(t, 'ledger-callbacks-r3-retry-');
   const file = join(directory, 'tasks.jsonl');
-  const ledger = PersistentTaskLedger.open({ file, processEpoch: 'r3-retry' });
+  const ledger = FileBackgroundTaskLedgerV2.open({ file, processEpoch: 'r3-retry' });
   t.after(() => { ledger.close(); });
   const old = ledger.create({
     taskId: 'retry-task', attemptId: 'retry-old', query: '重新检查状态', source: 'early_rule', silent: false,
@@ -275,7 +294,6 @@ test('S25 retry dispatch also stages the callback before persisting its new hand
       callback?.('重试分支早到结果', 'happy', {
         taskId: old.taskId,
         attemptId: active,
-        deliveryId: `${old.taskId}:${active}`,
         targetId: 'fixture-job',
       });
       return Promise.resolve({
@@ -302,9 +320,17 @@ test('S25 retry dispatch also stages the callback before persisting its new hand
   const active = task.attempts.find((attempt) => attempt.attemptId === task.activeAttemptId);
   assert.ok(active);
   assert.notEqual(active.attemptId, old.attemptId);
-  assert.equal(active.handoff, 'job');
+  assert.equal(active.binding?.kind, 'job');
   assert.equal(active.result?.summary, '重试分支早到结果');
-  assert.equal(active.delivery?.deliveryId, `${old.taskId}:${active.attemptId}`);
+  const pending = ledger.outbox.listPending();
+  assert.equal(pending.length, 1);
+  const announcement = pending[0];
+  assert.ok(announcement);
+  assert.deepEqual(announcement.sourceRefs, [{
+    taskId: old.taskId,
+    attemptId: active.attemptId,
+  }]);
+  assert.equal(announcement.payload.speech, '重试分支早到结果');
   assert.deepEqual(outputLog, ['重试分支早到结果']);
   assert.equal(logs.some((line) => line.includes('重试分支早到结果')), false);
 });
@@ -312,7 +338,7 @@ test('S25 retry dispatch also stages the callback before persisting its new hand
 test('S25 awaitingEntry keeps the newest 64 identities and audits the evicted identity', async (t) => {
   const directory = temporaryDirectory(t, 'ledger-callbacks-r3-capacity-');
   const file = join(directory, 'tasks.jsonl');
-  const ledger = PersistentTaskLedger.open({ file, processEpoch: 'r3-capacity' });
+  const ledger = FileBackgroundTaskLedgerV2.open({ file, processEpoch: 'r3-capacity' });
   t.after(() => { ledger.close(); });
   const host = mockHost();
   const logs: string[] = [];
@@ -329,7 +355,6 @@ test('S25 awaitingEntry keeps the newest 64 identities and audits the evicted id
     host.emit('早到结果', 'happy', {
       taskId: turn.taskId,
       attemptId: turn.attemptId,
-      deliveryId: `${turn.taskId}:${turn.attemptId}`,
       childId: targetId,
       targetId,
     });
@@ -347,6 +372,7 @@ test('S25 awaitingEntry keeps the newest 64 identities and audits the evicted id
   assert.equal(ledger.get(turns[0]!.taskId)?.attempts[0]?.result, undefined,
     '被容量淘汰的最早身份不能再结算');
   assert.equal(ledger.get(turns[64]!.taskId)?.attempts[0]?.result?.summary, '早到结果');
+  assert.equal(ledger.outbox.listPending().length, 64);
   assert.equal(outputLog.length, 64);
   assert.ok(logs.some((line) => line.includes(turns[0]!.taskId) && line.includes(turns[0]!.attemptId)));
 });

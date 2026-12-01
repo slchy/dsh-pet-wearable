@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 
 import { VoiceAgent } from '../agent.ts';
 import { aliyunStt } from '../aliyun-asr.ts';
-import type { AnnounceStore } from '../announce-store.ts';
+import type { AnnouncementOutbox } from '../announcement-outbox.ts';
 import { cosyVoiceTts, DEFAULT_COSYVOICE_EMOTION_MODE } from '../cosyvoice.ts';
 import { EMOTIONS } from '../emotion.ts';
 import { EVENTS } from '../events.ts';
@@ -328,7 +328,7 @@ interface AgentBundle {
 export async function buildAgent(
   spec: string,
   dsh: { workDir: string; useSdk: boolean; provider: string; model: string; log: (line: string) => void },
-  announceStore: AnnounceStore | null,
+  outbox?: AnnouncementOutbox | null,
 ): Promise<AgentBundle> {
   if (spec === 'none' || spec === '') {
     return { agent: null, dsh: null };
@@ -367,7 +367,7 @@ export async function buildAgent(
       }
     };
 
-    return { agent: new VoiceAgent(session, dsh.log, announceStore), dsh: session };
+    return { agent: new VoiceAgent(session, dsh.log, outbox ?? null), dsh: session };
   }
   return { agent: await loadProvider<AgentProvider>(spec, 'agent', validateAgentProvider), dsh: null };
 }

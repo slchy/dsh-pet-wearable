@@ -207,7 +207,7 @@ node scripts/probe-omni-inject-speak.mjs          # 真 DashScope 后台同嗓�
 | 主题 | 文档 | 内容 |
 |:---|:---|:---|
 | **架构与决策** | [CLOUD-ARCHITECTURE.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/CLOUD-ARCHITECTURE.md) | 模块分层、单向依赖图与并发模型 |
-| | [ADR-0003](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/adr/0003-deterministic-kernel.md) · [ADR-0004](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/adr/0004-flattened-pipelines.md) | 确定性内核（三把尺子）与双管道拍扁决策 |
+| | [ADR-0003](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/adr/0003-deterministic-kernel.md) · [ADR-0004](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/adr/0004-flattened-pipelines.md) · [ADR-0005](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/adr/0005-persistent-background-task-ledger.md) · [ADR-0006](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/adr/0006-ledger-v2-outbox-correlation-compaction.md) | 确定性内核、双管道拍扁、后台任务账本 v2（Outbox 解耦、宿主关联、原生 settled 与原子压缩） |
 | **状态机** | [state-machines.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/state-machines.md) | 对话、话筒、后台总线与空窗播报状态转移真值表 |
 | **QoS 与实时车道** | [QOS.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/QOS.md) · [TIME-KNOBS.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/TIME-KNOBS.md) | 延迟口径、六条原则、四层回归闸门与时间旋钮 |
 | | [OMNI-LANE.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/OMNI-LANE.md) | Omni 音频车道协议实测、延迟账与排障手册 |

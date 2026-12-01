@@ -1,0 +1,176 @@
+# ADR-0006 后台任务账本 v2：Outbox 解耦、宿主显式关联与原子压缩
+
+- 状态：已落地实施
+- 替代：[ADR-0005 持久化后台任务账本与子代理续作](./0005-persistent-background-task-ledger.md)
+- 对应切片规格：
+  - [Slice 1：执行与投递解耦 + 独立 Announcement Outbox + Schema v2](../../agents/specs/ledger-v2-slice1-outbox.md)
+  - [Slice 2：账本唯一真相 + 统一播报结算 + 退役 v1 与 `announce.jsonl`](../../agents/specs/ledger-v2-slice2-ssot.md)
+  - [Slice 3：显式宿主关联 + Per-Child Single-Flight](../../agents/specs/ledger-v2-slice3-correlation.md)
+  - [Slice 4：原子账本压缩（Bounded WAL）](../../agents/specs/ledger-v2-slice4-compaction.md)
+  - [Slice 5：Web 自发轮证据透传与离线直连](../../agents/specs/ledger-v2-slice5-web-progress-fallback.md)
+  - [Slice 6：原生 settled 即时落账 + 零回退 + 执行状态并集](../../agents/specs/ledger-v2-slice6-native-settled-unify.md)
+- 适用范围：后台任务执行账本、播报投递、宿主回调归属、子代理续作与账本压缩
+
+本 ADR 保留 ADR-0005 关于跨进程事实、attempt 级身份、`unknown` 状态、单写者锁和显式取消的结论；改变的是执行与投递的建模、真相源数量、回调归属协议以及 WAL 的生命周期。
+
+## 1. 问题背景
+
+### 1.1 执行与投递混绑
+
+ADR-0005 把投递身份定义为 `deliveryId = taskId + ":" + attemptId`。这等于把「用户是否听到」压进「哪一次执行」里，隐含三个实际不成立的假设：一次 attempt 只产生一条播报；一条播报只覆盖一个 attempt；投递状态可以回写到执行记录。
+
+- **合批 N:1 没有稳定身份。** 同一 turn 两个 job 结束，要么各自入队，要么临时拼一个不属于任何 attempt 的 `deliveryId`；后续无法用统一身份表达「这两份结果已经一起播过」。
+- **1:N 无法表达。** 同一结果需要先播摘要再补细节，或重连后再次播报时，同一个 `deliveryId` 会被当成重复而吞掉。
+- **分级补播与部分覆盖困难。** 打断后要按 `early` / `substantial` 决定自动重播还是保留剩余文本，但 `deliveryId` 绑死 attempt；执行重试就改变投递身份，旧 `pending` 无法独立留存。前台已经代播一部分时，也没有字段能在同一个投递身份上记录 `coveredRefs`。
+
+### 1.2 账本不是唯一真相
+
+在 ADR-0005 的实现里，`BackgroundTaskBus` 维护任务与尝试的内存投影，`AnnounceScheduler` 维护播报队列，`LiveOrchestrator` 另持有 `settledSkipKeys`、`directSpokenKeys`、`legacyInjectedIds` 等结算缓存，`AnnounceStore` 又把待播条目写进 `announce.jsonl`。
+
+结果是至少两条写路径：`attempt.result` 落账本，同时把播报写入 `announce.jsonl`；重连补播、`clear()`、队列淘汰、前台代播覆盖等出口有的只改内存，有的只改 `announce.jsonl`，不回写账本。崩溃、换车道或进程重启后，内存、账本与 `announce.jsonl` 三者可以给出不同答案：同一结果可能重复播，也可能在账本里永远停在 `pending`。
+
+### 1.3 归属靠猜测且 WAL 无界增长
+
+`BackgroundTaskBus` 曾用 `pickByOverlap` / `overlapScore` / `bigramsOf` 按字符二元组重合度挑任务；无目标时用 FIFO；只剩一个候选时直接认领。真实宿主事件流里，这三招都会误归属：
+
+- 活跃 child 的 `agent-message` 进度消息先到，`subagent.finished` 后到；进度消息被当成终局，任务提前结算。
+- 同一 turn 两个 `tool-jobs` 先后结束；FIFO 或单候选把第二份结果记到第一个任务上。
+- 迟到回调文本相似或 `childId` 相同；重合度把旧尝试或别的任务的结果写进当前账本。
+
+误归属不是日志噪声：错误结果会以正确任务的名义播出，真正的结果则永远丢失。
+
+同时，ADR-0005 明确只追加、不压缩。长期运行的账本只增不减，启动回放随事件数线性变慢，磁盘占用没有上界；而压缩又不能简单截断，因为 `pending` 公告、活跃 / `unknown` 任务和被公告引用的任务都必须保留。
+
+## 2. 核心架构决策
+
+### 2.1 执行域与投递域解耦（Schema v2 单文件账本 + `AnnouncementOutbox`）
+
+**单一文件与严格版本。** 全仓唯一持久化账本为 `~/.voice-agent/background-tasks.jsonl`，事件常量 `LEDGER_SCHEMA_VERSION = 2`。打开文件时，任何完整行 `schema !== 2`（包括旧 `schema: 1`）立即抛 `LedgerSchemaMismatchError`，不做迁移、不跳行、不降级。多事件事务由 `tx: { id, index, total }` 信封标识；尾部未凑齐的事务整体回滚，并截断到 `tx.index === 0` 的起始字节偏移。
+
+**执行域不携带投递字段。** `PersistedBackgroundTaskV2` 与 `PersistedAttemptV2` 只记录任务、尝试、状态、绑定、结果、取消与 `deferredResult` 等执行事实；`PersistedAttemptV2.state` 为 `queued | running | completed | failed | cancelled | unknown`。任何 `delivery`、`deliveryId` 字段都不再出现在执行记录中。
+
+**投递域独立建模。** `AnnouncementOutbox` / `PersistedAnnouncement` 以独立随机 `announceId` 标识一条播报，`sourceRefs: AttemptRef[]` 关联来源，`coveredRefs` 记录前台已代播部分，`idempotencyKey` 承接宿主通知重放。关系不再是一对一：
+
+| 关系 | 含义 | 典型场景 |
+| --- | --- | --- |
+| `1:1` | 一个 attempt 一条公告 | 单个后台任务结果 |
+| `N:1` | 多个 attempt 合成一条公告 | 同 turn 两个 `tool-jobs` 合批 |
+| `1:N` | 一个 attempt 多条公告 | 结果、补充说明、独立进度通告 |
+| `0` | `sourceRefs: []` 的系统播报 | 无任务来源的通告 |
+
+`payload.speech` 必填非空；`summary` / `verbatim` / `emotion` / `query` / `needsConfirm` / `verbatimRequired` 可选保真透传。`sourceRefs` 为空表示纯系统播报；同一 `(taskId, attemptId)` 可以对应多条不同 `announceId`，不会被去重吞掉；只有显式 `idempotencyKey` 才做幂等。
+
+**原子提交。** `recordResult` 在正常路径上以单次 `appendBatch` 原子写入 `[attempt.result, announce.enqueued]`，二者同生共死。`cancelRequested === true` 时只写 `[attempt.result_deferred]`；`rejectCancel` 在存在 `deferredResult` 且非静默时再原子补写 `[attempt.cancel_rejected, announce.enqueued]`。`silent` 任务或显式 `{ enqueue: false }` 只写 `[attempt.result]`，不产生 Outbox 条目。
+
+**分级中断。** `classifyInterruptProgress` 的判定是：未确认出声为 `none`；已确认出声且有进度时，`>= 0.5` 为 `substantial`，否则为 `early`；有出声但无进度数据时保守判 `early`。`none` / `early` 且 `earlyInterruptCount <= maxEarlyRetries`（默认 `2`）保持 `pending`，由调度器在下个安静窗自动重播；`substantial` 或超出早断限额转 `partially_delivered`，保留 `remainingText`（优先取打断结果，依次回退 `verbatim` / `summary` / `speech`），由 `listPartialNotes()` 注入前台上下文，不再自动重播。
+
+**旧路径退役。** `AnnounceStore`、`announce.jsonl` 与环境变量 `MIAI_ANNOUNCE_MAX` 全部删除；Web、测试和无持久化账本的环境统一使用 `InMemoryAnnouncementOutbox`，接口与持久实现相同。
+
+### 2.2 Ledger-first 单一真相源与统一播报结算
+
+**共享结算口。** `BackgroundTaskBus`、`LiveOrchestrator`、`AnnounceScheduler`、`CascadeAgent`（经 `CascadeLedgerBridge`）与 `VoiceConnection` 接入同一个 `AnnouncementOutbox`。`AnnounceScheduler` 只按 `announceId` / `sourceRefs` 调度，并把打断结果交回统一结算口，不维护第二份持久化待播状态。
+
+**所有出口回写。** Omni `speakBackgroundReport`、Cascade / 回落 `speakCanned`、仅文字降级 `emitAnnounceText`、重连 `VoiceConnection.start()`、`clear()` / `trimQueueToLimit`、前台代播 `markSourceCovered`、显式取消 `dismissPending` 都必须结算 Outbox；任何一条出口不得只改内存或只改队列。
+
+**重连零搬运。** `VoiceConnection.start()` 直接读取 `outbox.listPending()` 投影进播报队列；没有 `claim()` / `commit()`，条目在真正出声或覆盖前保持 `pending`。`evict()` / `onClose()` 只终止本连接的在途协程，不把队列回灌文件；下次重连自然补播。未带 `announceId` 的独立播报先 `outbox.enqueue({ sourceRefs, payload })` 取得身份，再进入调度。
+
+**Ledger-first。** `BackgroundTaskBus` 的 `create` / `start` / `bindHandoff` / `recordResult` / `markUnknown` / `cancel` / `retry` 一律先写账本，再更新内存投影；`ledger.start()` 失败时不得单方面推进内存或伪造终态，异步移交缺少 `asyncTargetId` 时直接 `markUnknown`。挂载持久账本后，`pruneCompleted` / `trimUnknownTasks` 不得删掉账本未剪枝的活跃或待播任务。`shouldSkipBackgroundReport` 只以 Outbox 为准，`settledSkipKeys` / `directSpokenKeys` / `legacyInjectedIds` 与 `dropPendingDeliveries` 均已删除；`LiveSessionState.partialNotes` 与 Omni 快照直接投影 `listPartialNotes()` 和 `unknown` 任务。
+
+**失败语义。** 写路径使用只记录本次触及 key 的 O(1) 增量视图 `LedgerOverlay`；`appendBatch` 失败时立即截断回 `sizeBefore`，delta 从未提交，内存视图保持原样；若截断也无法确认，账本转 `readOnly` 并抛错（fail-closed），绝不带着半写状态继续。静默任务严格使用 `{ enqueue: false }`，不向 Outbox 泄漏播报。
+
+### 2.3 宿主显式关联与 Per-Child Single-Flight
+
+**宿主生命周期。** `DshSession` 消费宿主 RPC 通知 `subagent.started` / `subagent.finished`，只在 `parentSessionId === openSessionId` 时送入 `TurnRouter.observeSubagentLifecycle(...)`，按当前主会话和 SDK 代次维护 `activeSubagents`；`clearTurnState()` / `reset()` / 换代清空。`TurnRouter.isChildActive(childSessionId)` 回答 child 是否仍在运行，`DshSession.isChildBusy(childId)` 转发同一判定。
+
+前台 turn 窗口内观察到的 `subagent.started` 与 `subagent/catalog` 一样构成 `continuable_subagent` 的派发证据；指向同一 `childSessionId` 时合并去重，不判冲突。
+
+**证据透传。** `AnnounceEvidence` 携带 `sourceKind`（`tool-jobs` / `agent-message` / `subagent-settled`）、`noticeId`（宿主 `user/message.data.id`）与 `isProgress`；`AnnounceMeta` 透传这些字段，并携带本轮全部证据 `evidences[]`。`noticeId` 作为 `recordResult` / Outbox 的幂等键；多源合批用排序后的 `noticeId` 组合键，防止同一宿主通知重放导致重复入队。
+
+**进度不结算。** 活跃 child 的 `agent-message` 标 `isProgress: true`，`BackgroundTaskBus` / `CascadeLedgerBridge` 收到后只记审计或发独立进度通告（`sourceRefs: []`），绝不写 `attempt.result`、绝不提前结清任务。同一 turn 后续 `subagent-settled` 将同一 sender 的进度记录升级为终结证据；主证据优先选非进度的终局证据，`evidences[]` 保留本轮全部宿主通知。
+
+**作业精确关联。** `tool-jobs` 优先用显式 `source.jobId`；否则从 `data.content` 提取宿主固定格式 `background job <jobId>`，并与当前主会话、当前 SDK 代次的 `settledJobs` 交叉校验。未在 `settledJobs` 中的 ID 视为伪造，不绑定；只有提取不到且 `settledJobs` 恰好一条时才消费唯一候选。同一 turn 的多条终局 `tool-jobs` 若各自唯一对应一个运行中的账本 attempt，则逐个结算并产出 `sourceRefs: [ref1, ref2, ...]` 的 N:1 合批播报；任一目标缺失或歧义则不猜、只审计。
+
+**删除猜测。** `pickByOverlap`、`overlapScore`、`bigramsOf` 已删除。挂账本时，无显式 `targetId` 且无 `evidences` 的回调一律只记审计，不结算任何 attempt；legacy 路径有 `targetId` 才精确匹配，无 `targetId` 且只有一个挂起任务时才结算该唯一任务，多于一个时按独立外部公告（`dsh_background`）发出，不再按重合度或 FIFO 分配。
+
+**Per-Child Single-Flight。** `SubagentContinuationAdapter.continue()` 先查 `host.isChildBusy?.(childId)`，并在适配器内按 `childId` 维护在途集合；同一 child 已有续作在途或仍在运行，立即返回 `{ outcome: 'rejected', reason: 'child_busy' }`，在 `finally` 中释放锁。`BackgroundTaskRetrier.retry()` 在调用 `ledger.retry()` 前检查是否有其他任务的 `queued` / `running` attempt 绑定同一 `childId`，有则拒绝，不新建 attempt。`resumeForContinuation` 返回的 `leaseId` 必须是非空字符串，否则返回 `missing_lease` 且不调用 `askContinuation`。
+
+**租约硬约束。** `continuationLegacyParent` 与无租约兼容分支已删除；`DshSession.askContinuation(prompt, leaseId?)` 只接受存在、未消费且未被 `reset()` / `stop()` / SDK 换代清理的租约。缺失、未知或已消费时直接返回 `{ text: '', sessionId: openSessionId, resumed: false, toolReceipts: [] }`，绝不发出 `session/prompt`。
+
+### 2.4 原子账本压缩（Bounded WAL）
+
+`FileBackgroundTaskLedgerV2.compact(options?: CompactLedgerV2Options): CompactLedgerV2Result` 把 WAL 折叠成一条 `ledger.snapshot`。`CompactLedgerV2Options` 包含 `retainCompletedTasks`（默认 `0`）、`retainContinuableRefs`（默认 `16`）、`retainTerminalAnnouncements`（默认 `0`）与 `atMs`。
+
+**四条必留不变量（不可裁剪）：**
+
+1. 所有 `status === 'pending' || status === 'partially_delivered'` 的 Outbox 公告；
+2. 所有包含 `queued` / `running` / `unknown` attempt，或包含 `cancelRequested === true` / `deferredResult !== undefined` attempt 的任务；
+3. 所有被留存公告的 `sourceRefs` 引用的 `taskId` 对应任务；
+4. `retainContinuableRefs` 限额内最新的终结态 `continuable_subagent` 任务。
+
+**崩溃原子性。** 压缩先 `assertWritable()`，在账本同目录写 `${file}.compact.${process.pid}.${randomUUID()}.tmp` 并 `fsync`，再以 `renameSync` 原子替换原 WAL；全过程持有 `<file>.lock`。临时文件写入或 `renameSync` 任一步失败：原 WAL 逐字节不变、内存视图与 `ledgerSeq` 不变、异常原样抛出、账本不转 `readOnly`，并尽力删除临时文件。`LedgerV2Io` 的 `writeTempSync` / `renameSync` 钩子用于在不注入真实文件系统的情况下验证这些失败窗口。
+
+**单调序号与回放。** 快照行使用当前 `nextSeq`，成功后 `nextSeq += 1`，绝不把 `ledgerSeq` 倒退回 `1`。`replayLedger` 允许首行为 `ledger.snapshot` 且 `ledgerSeq >= 1`；非快照首行仍严格要求 `ledgerSeq === 1`，后续追加行继续严格 `ledgerSeq > lastSeq`。压缩后内存 `tasks`、`announcements` 与 `idempotencyIndex` 收敛为留存集合，后续事件从 `snapshotSeq + 1` 追加，关闭重开可无损重放。
+
+**自动压缩。** `open({ autoCompact })` 默认 `enabled: true`、`maxBytes: 1_048_576`（1 MiB）、`maxEvents: 2_000`；`0` 表示该维度不触发。回放并处理完尾部半行 / 未完成事务后，事件数或字节数超阈值即调用一次 `compact(...)`。自动压缩失败只记录日志，不阻断 `open()`：原 WAL 完整保留，内存保持回放态。
+
+### 2.5 后续演进：Slice 5–6 收口决策
+
+Slice 5–6 在不改变上述执行 / 投递分离、单一账本与宿主显式关联的前提下，补齐 Web 自发轮与离线直连的证据链，并把宿主原生终局事件提升为执行层的即时结算依据。
+
+**Slice 5（Web 自发轮与离线直连）：**
+
+- **F1 完整证据透传。** Web 自发轮把本轮全部宿主证据 `evidences[]`（含 `targetId` / `kind` / `sourceKind` / `noticeId` / `isProgress` / `status`）原样交给播报口与账本，不再只传主证据或单个 `targetId`；同轮多条 `tool-jobs` 才能按各自目标结算并产出 `N:1` 合批公告。
+- **F2 离线 `ledger` 直连与真实 `sourceRefs`。** `InProcessDshAgent` 在无播报连接时直接写 `ledger`，按信封 / 单目标 / 多目标三种严格匹配得到真实 `(taskId, attemptId)` 后入队 Outbox，绝不把任务结果降级成 `sourceRefs: []` 的系统公告；未命中或歧义只审计。
+- **F3 `agent-message` 恒为中继进度。** `agent-message` 无论 `activeSubagents` 是否为空都标 `isProgress: true`，只允许发独立进度通告，绝不结算 attempt；终局只由 `subagent-settled` / 原生 `subagent.finished` 提供。
+- **F4 `BackgroundTaskBus.adoptDispatched`。** 外部同步调用（如 `LiveOrchestrator.fallbackDsh`）返回 `asyncDispatched: true` 时，用 `adoptDispatched` 把已移交任务收编进账本与总线挂起集合（`queued → running → handed_off`，带真实 `binding`），不另造一条绕过账本的旁路。
+
+**Slice 6（原生 settled 即时落账与状态收口）：**
+
+- **F5 原生 settled 即时落执行终态（策略 A1）。** 主会话有效 `job/settled`（排除 `teardown` / `kill` / `killed`）与 `subagent.finished`（按 `parentSessionId` 归属，`aborted` / `cancelled` / `canceled` 忽略）到达时，立即以 `recordResult(..., { enqueue: false })` 落执行终态并保留真实 `failed`；只有恰好一条本进程代次、未重试且 `binding` 目标 / 类型全匹配的执行才结算。随后自发轮正文到达时消费「已预结算、等待播报正文」登记，按真实 `sourceRefs` 与 `noticeId` 入队 Outbox（Phase B）。登记有界；重复通知或已消费的旧终态一律只审计，绝不二次入队。
+- **F6 零候选回退。** 彻底删除无 `jobId` 时「`settledJobs` 恰好一条就认领」的 `tool-jobs` 唯一候选回退：正文提取不到 `background job <jobId>` 且没有显式 `source.jobId` 的通知不绑定任何任务；伪造 / 其他会话的 id 继续拒绝。
+- **统一执行状态。** `PersistentAttemptStateV2`、`BackgroundTaskState`、`LiveTaskState` 三套重复并集收敛为 `src/task-identity.ts` 的单一 `TaskExecutionState`（`queued | running | completed | failed | cancelled | unknown`）与 `isTerminalTaskState()`；三处仅保留既有导出名作别名，不再各自维护状态表。
+
+## 3. 兼容性、约束与不变量
+
+### 3.1 显式不兼容 schema=1 旧账本
+
+本决策**不做** schema 1 到 schema 2 的迁移，也不提供双读兼容。schema 1 的 `deliveryId`、`delivery.*` 事件与 `announce.jsonl` 无法表达独立的 `announceId` / `sourceRefs` / `coveredRefs`，强行迁移会把旧投递状态压进新执行模型。
+
+打开含 `schema: 1` 的账本立即抛 `LedgerSchemaMismatchError`。升级时需停写进程，备份或清理旧 `~/.voice-agent/background-tasks.jsonl` 及遗留 `announce.jsonl`，再以空账本启动。旧 `announce.jsonl` 不再读取，`MIAI_ANNOUNCE_MAX` 不再是有效旋钮。ADR-0005 仅作为历史背景保留；当前实现契约以本 ADR 与六份切片规格为准。
+
+### 3.2 必须保持的不变量
+
+- **单写者。** 同一账本同一时刻只有一个进程持锁；既有锁不自动接管，正常关闭按 `processEpoch` 释放。
+- **单文件。** 执行事实与投递义务同写 `background-tasks.jsonl`，不再存在 `announce.jsonl` 双写。
+- **执行 / 投递分离。** `PersistedAttemptV2` 不含投递字段；`announceId` 独立生成，不由 `taskId` / `attemptId` 派生。
+- **不丢播。** 重启只把遗留 `queued` / `running` 收敛为 `unknown`，不丢弃任何 `pending` / `partially_delivered` 公告；静默任务不产生公告。
+- **压缩安全。** 四条必留不变量优先于任何保留数量参数；压缩失败时原 WAL 逐字节不变。
+- **INV-A9。** `bargeIn` / 非取消用户输入不取消后台任务、不丢汇报，只推迟到安静窗；仅显式取消（`isCancelRequest → cancelAll`）才允许 `cancelled` / `clearGeneration + 1`。本决策不改变这条边界。
+
+上述边界在形式化验证与仿真中保持零违例；任何新增播报出口、回调归属分支或账本事件，都必须同时证明它不绕过 `AnnouncementOutbox`，也不破坏 `INV-A9`。
+
+### 3.3 关键验证门禁
+
+以下门禁全部通过（零失败、零违例）才视为合并完成：
+
+| 门禁 | 覆盖 |
+| --- | --- |
+| `npm run typecheck` | 主仓 TypeScript |
+| `npm --prefix packages/dsh-voice-web run typecheck` | Web 同步副本 |
+| `npm run test:all` | 根测试、bench 与 web 全量 |
+| `npm run verify:formal` | `INV-A9` 等形式化验证 |
+| `npm run sim` | 仿真 |
+| `npm run sim -- --explore --runs 500` | 500 轮探索仿真 |
+| `caslatch_gate` | 整仓终检门禁 |
+
+针对性用例至少覆盖：
+
+- `tests/announcement-outbox-v2.test.ts`：Outbox 状态迁移、合批覆盖与幂等。
+- `tests/background-task-ledger-v2.test.ts`：schema、事务、回放与 delta 回滚。
+- `tests/ledger-v2-bus-cascade.test.ts`：总线与 Cascade 的原子结算。
+- `tests/ledger-v2-outbox-wiring.test.ts`：全部播报出口回写 Outbox。
+- `tests/ledger-v2-host-correlation.test.ts`：`subagent.started` / `subagent.finished` 与 `tool-jobs` 关联。
+- `tests/ledger-v2-no-guessing-singleflight.test.ts`：删除猜测、single-flight 与租约。
+- `tests/ledger-v2-compaction.test.ts`：必留集合、原子替换与自动压缩。
+
+最终以 `npm run test:all` 与上述整仓门禁的全量结果为准；针对性用例只用于定位，不替代整仓终检。

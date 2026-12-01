@@ -1161,10 +1161,16 @@ test('subagent/catalog 与 job/registered 也把目标 id 带进 asyncTargetId',
   assert.equal(job.asyncTargetId, 'j-1');
 });
 
-test('agent-message 播报后同子代理的 subagent-settled 被静默抑制，只播一次并带 targetId', OPTS, async () => {
+test('agent-message 标为进度不抑制首次 subagent-settled，重复的二次 subagent-settled 才抑制', OPTS, async () => {
   const mock = new MockController();
   const watcher = new LiveFollow();
-  const announced: Array<{ speech: string; emotion: string | undefined; targetId: string | undefined }> = [];
+  const announced: Array<{
+    speech: string;
+    emotion: string | undefined;
+    targetId: string | undefined;
+    sourceKind: string | undefined;
+    isProgress: boolean | undefined;
+  }> = [];
   const logs: string[] = [];
   const agent = new InProcessDshAgent({
     controller: mock,
@@ -1173,7 +1179,13 @@ test('agent-message 播报后同子代理的 subagent-settled 被静默抑制，
     log: (line) => { logs.push(line); },
   });
   agent.setAnnouncer((speech, emotion, meta) => {
-    announced.push({ speech, emotion, targetId: meta?.targetId });
+    announced.push({
+      speech,
+      emotion,
+      targetId: meta?.targetId,
+      sourceKind: meta?.sourceKind,
+      isProgress: meta?.isProgress,
+    });
   });
 
   mock.enqueueScript((signal) => watcher.stream(signal));
@@ -1182,18 +1194,24 @@ test('agent-message 播报后同子代理的 subagent-settled 被静默抑制，
   watcher.push({ type: 'snapshot', cursor: 100, records: [], hasMore: false });
   await delay(10);
 
-  // 第一波：可续写子代理的 agent-message，正常播报。
+  // 第一波：agent-message 恒标 isProgress: true，不抑制后续真正的终局 subagent-settled。
   watcher.push(eventFrame(101, 'turn/start', { turn: 2 }));
   watcher.push(eventFrame(102, 'user/message', {
-    message: { content: [{ type: 'text', text: '卷一结论' }] },
+    message: { content: [{ type: 'text', text: '卷一进展' }] },
     source: { kind: 'agent-message', form: 'relay', senderSessionId: 'child-1' },
   }));
-  watcher.push(assistantFrame(103, '[开心]卷一结论'));
+  watcher.push(assistantFrame(103, '[开心]卷一进展'));
   watcher.push(eventFrame(104, 'turn/end', { turn: 2, reason: { kind: 'stop' } }));
   await until(() => announced.length === 1);
-  assert.deepEqual(announced[0], { speech: '卷一结论', emotion: 'happy', targetId: 'child-1' });
+  assert.deepEqual(announced[0], {
+    speech: '卷一进展',
+    emotion: 'happy',
+    targetId: 'child-1',
+    sourceKind: 'agent-message',
+    isProgress: true,
+  });
 
-  // 300 ms 后的 subagent-settled：同源同内容，不许再念一遍。
+  // 首次 subagent-settled：终局证据，必须正常透传，绝不得被前一条 agent-message 吞掉。
   watcher.push(eventFrame(105, 'turn/start', { turn: 3 }));
   watcher.push(eventFrame(106, 'user/message', {
     message: { content: [{ type: 'text', text: '卷一结论' }] },
@@ -1201,8 +1219,25 @@ test('agent-message 播报后同子代理的 subagent-settled 被静默抑制，
   }));
   watcher.push(assistantFrame(107, '[开心]卷一结论'));
   watcher.push(eventFrame(108, 'turn/end', { turn: 3, reason: { kind: 'stop' } }));
+  await until(() => announced.length === 2);
+  assert.deepEqual(announced[1], {
+    speech: '卷一结论',
+    emotion: 'happy',
+    targetId: 'child-1',
+    sourceKind: 'subagent-settled',
+    isProgress: false,
+  });
+
+  // 同一子代理在未再次 send_message 前又来一条重复 subagent-settled：静默去重。
+  watcher.push(eventFrame(109, 'turn/start', { turn: 4 }));
+  watcher.push(eventFrame(110, 'user/message', {
+    message: { content: [{ type: 'text', text: '卷一结论' }] },
+    source: { kind: 'subagent-settled', form: 'notice', senderSessionId: 'child-1' },
+  }));
+  watcher.push(assistantFrame(111, '[开心]卷一结论'));
+  watcher.push(eventFrame(112, 'turn/end', { turn: 4, reason: { kind: 'stop' } }));
   await delay(60);
-  assert.equal(announced.length, 1, '重复的结算通知不得二次播报');
+  assert.equal(announced.length, 2, '重复的结算通知不得二次播报');
   assert.equal(logs.some((line) => line.includes('跳过同子代理重复结算通知')), true);
 
   agent.dispose();

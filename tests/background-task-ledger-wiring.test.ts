@@ -1,14 +1,34 @@
+/**
+ * Live / Cascade 账本接线与恢复（Slice 2 永久回归）。
+ *
+ * 本文件锁定 v2 唯一真相：
+ * - 持久化只走 `FileBackgroundTaskLedgerV2`，默认单文件、严格 schema 2；
+ * - handoff 字段在 `PersistedAttemptV2.binding` 下，没有 `deliveryId`；
+ * - 播报是 Outbox 里独立的 `announceId` + `sourceRefs`；结果与
+ *   `announce.enqueued` 在 `recordResult` 同一批 WAL 里提交；
+ * - `BackgroundTaskBus` / `LiveOrchestrator` / `CascadeLedgerBridge` /
+ *   `assembleStreamingAgent` 只接受 `ledger`（及可选共享 `outbox`），
+ *   不再接受 `announceStore`；重连补播直接读 `outbox.listPending()`，
+ *   不再 `claim()` / `commit()` / `recoverPendingAnnouncements()`。
+ *
+ * 这里的核心业务回归：账本先于 observers、状态机取消/拒绝顺序、
+ * 跨进程恢复只收 unknown、pending 播报跨重启仍是同一 `announceId`。
+ */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { VoiceAgent } from '../src/agent.ts';
-import { AnnounceStore, type AnnounceEntry } from '../src/announce-store.ts';
+import {
+  InMemoryAnnouncementOutbox,
+  type AnnouncementOutbox,
+  type PersistedAnnouncement,
+} from '../src/announcement-outbox.ts';
 import { AnnounceScheduler } from '../src/app/announce-scheduler.ts';
 import type { AnnounceItem } from '../src/app/dialog.ts';
 import {
@@ -17,14 +37,19 @@ import {
   type BackgroundTaskLifecycleEvent,
   type BackgroundTaskRunner,
 } from '../src/background-task-bus.ts';
-import type {
-  BackgroundTaskLedger,
-  HandoffInput,
-  PersistedAttempt,
-  PersistedBackgroundTask,
-  PersistentTaskLedger,
-  TaskLedgerEvent,
-} from '../src/background-task-ledger.ts';
+import {
+  FileBackgroundTaskLedgerV2,
+  type BackgroundTaskLedgerV2,
+  type CreateTaskV2Input,
+  type LedgerV2Event,
+  type PersistedAttemptV2,
+  type PersistedBackgroundTaskV2,
+  type PersistedExecutionResult,
+  type PersistedHandoffBinding,
+  type RecordResultV2Options,
+  type RecordResultV2Outcome,
+  type RejectCancelV2Outcome,
+} from '../src/background-task-ledger-v2.ts';
 import { asCommitSeq, asTurnNo } from '../src/causal.ts';
 import { resolveDeviceLink } from '../src/devices/index.ts';
 import type { FastVoiceEngine } from '../src/engine-contract.ts';
@@ -51,24 +76,15 @@ import {
 import { assembleStreamingAgent, type AssembleStreamingAgentDeps } from '../src/runtime/pipeline-assembly.ts';
 import type { DshSession } from '../src/session.ts';
 import type { ContinuationInput, ContinuationResult } from '../src/subagent-continuation.ts';
+import type { AttemptRef } from '../src/task-identity.ts';
 import type { Connection, ConnectionHandlers } from '../src/transport.ts';
 import { VoiceConnection, type VoiceService, type VoiceSessionOptions } from '../src/voice-session.ts';
 
-interface AttemptIdentity {
-  readonly attemptId?: string;
-  readonly deliveryId?: string;
-}
-
-interface WithLedger {
-  readonly ledger: BackgroundTaskLedger;
-}
-
-type TaskKey = { readonly taskId: string; readonly attemptId: string };
-type RunnerRequest = Parameters<BackgroundTaskRunner['execute']>[0] & AttemptIdentity;
+type TaskKey = AttemptRef;
+type RunnerRequest = Parameters<BackgroundTaskRunner['execute']>[0];
 type RunnerResult = Awaited<ReturnType<BackgroundTaskRunner['execute']>>
   & Pick<AgentReplyView, 'asyncChildId' | 'asyncParentSessionId' | 'asyncKind'>;
-type Lifecycle = BackgroundTaskLifecycleEvent & AttemptIdentity;
-type DeliveryItem = AnnounceItem & AttemptIdentity;
+type DeliveryItem = AnnounceItem;
 
 const QUERY = '帮我查一下明天北京天气';
 const CHILD = 'fixture-child';
@@ -80,17 +96,27 @@ const CHILD_HANDOFF = {
   parentSessionId: PARENT,
   dshSessionId: PARENT,
   delegated: true,
-} satisfies HandoffInput;
+} satisfies PersistedHandoffBinding;
 const PRIMARY = { taskId: 'ledger-task', attemptId: 'ledger-first' };
 const SECOND = { taskId: PRIMARY.taskId, attemptId: 'ledger-second' };
 const EMPTY_REPLY = { text: '', speech: '' };
 
-function deliveryId(key: TaskKey): string {
+/** 只在测试里给人看的 `task:attempt` 标签；它不是账本字段。 */
+function label(key: TaskKey): string {
   return `${key.taskId}:${key.attemptId}`;
 }
 
-function identity(value: { readonly taskId?: string } & AttemptIdentity) {
-  return [value.taskId, value.attemptId, value.deliveryId];
+/** 1:N 播报测试里预先约定的 announceId；生产由 Outbox 随机生成。 */
+function announceIdOf(key: TaskKey): string {
+  return `fixture-announce:${key.taskId}:${key.attemptId}`;
+}
+
+function identity(value: {
+  readonly taskId?: string;
+  readonly attemptId?: string;
+  readonly announceId?: string;
+}) {
+  return [value.taskId, value.attemptId, value.announceId];
 }
 
 function envelope(key: TaskKey, body: string, childId = CHILD): string {
@@ -103,24 +129,19 @@ function tempDir(t: TestContext): string {
   return dir;
 }
 
-function openAnnounceStore(file: string): AnnounceStore {
-  const store = AnnounceStore.open({ file });
-  assert.ok(store, 'fixture announcement store should open');
-  return store;
-}
-
 async function ledgerRuntime() {
-  const module = await import('../src/background-task-ledger.ts');
-  assert.equal(typeof module.PersistentTaskLedger, 'function', 'PersistentTaskLedger 缺少运行时导出');
+  const module = await import('../src/background-task-ledger-v2.ts');
+  assert.equal(typeof module.FileBackgroundTaskLedgerV2, 'function', 'FileBackgroundTaskLedgerV2 缺少运行时导出');
+  assert.equal(typeof module.FileBackgroundTaskLedgerV2.open, 'function', 'FileBackgroundTaskLedgerV2.open 缺少运行时导出');
   return module;
 }
 
-function ledgerEvents(file: string): TaskLedgerEvent[] {
+function ledgerEvents(file: string): LedgerV2Event[] {
   return readFileSync(file, 'utf8').split(/\r?\n/u).filter(Boolean)
-    .map((line) => JSON.parse(line) as TaskLedgerEvent);
+    .map((line) => JSON.parse(line) as LedgerV2Event);
 }
 
-function current(ledger: BackgroundTaskLedger, key: TaskKey) {
+function current(ledger: BackgroundTaskLedgerV2, key: TaskKey): PersistedAttemptV2 {
   const task = ledger.get(key.taskId);
   assert.ok(task);
   const attempt = task.attempts.find((entry) => entry.attemptId === key.attemptId);
@@ -128,68 +149,186 @@ function current(ledger: BackgroundTaskLedger, key: TaskKey) {
   return attempt;
 }
 
-function ledgerPort(overrides: Partial<BackgroundTaskLedger>): BackgroundTaskLedger {
-  function unexpected(): never { throw new Error('unexpected ledger operation'); }
-  const tasks = new Map<string, PersistedBackgroundTask>();
-  function patch(taskId: string, attemptId: string, fields: Partial<PersistedAttempt>) {
+function announcementsFor(
+  ledger: BackgroundTaskLedgerV2,
+  key: TaskKey,
+): readonly PersistedAnnouncement[] {
+  return ledger.outbox.listAll().filter((announcement) =>
+    announcement.sourceRefs.some((ref) => ref.taskId === key.taskId && ref.attemptId === key.attemptId));
+}
+
+/**
+ * 内存 v2 账本端口：只实现总线/编排器用到的语义。
+ *
+ * 与真账本一致：create 落 queued；start 落 running；bindHandoff 写 binding；
+ * recordResult 在同一返回里给出 `announcement`（非静默任务）；rejectCancel
+ * 回收暂存结果并生成待播条目。测试通过 overrides 观察调用顺序。
+ */
+function ledgerPort(overrides: Partial<BackgroundTaskLedgerV2>): BackgroundTaskLedgerV2 {
+  function unused(..._args: unknown[]): never { throw new Error('unexpected ledger operation'); }
+  const tasks = new Map<string, PersistedBackgroundTaskV2>();
+  const outbox = new InMemoryAnnouncementOutbox();
+  function find(taskId: string, attemptId: string) {
+    const task = tasks.get(taskId);
+    const attempt = task?.attempts.find((entry) => entry.attemptId === attemptId);
+    if (task === undefined || attempt === undefined) throw new Error('fixture attempt missing');
+    return { task, attempt };
+  }
+  function patch(taskId: string, attemptId: string, fields: Partial<PersistedAttemptV2>): void {
     const task = tasks.get(taskId);
     if (task === undefined) return;
     tasks.set(taskId, {
       ...task,
-      attempts: task.attempts.map((attempt) => attempt.attemptId === attemptId ? { ...attempt, ...fields } : attempt),
+      updatedAtMs: task.updatedAtMs + 1,
+      attempts: task.attempts.map((attempt) =>
+        attempt.attemptId === attemptId ? { ...attempt, ...fields } : attempt),
     });
   }
+  function announce(
+    taskId: string,
+    attemptId: string,
+    result: PersistedExecutionResult,
+  ): PersistedAnnouncement | undefined {
+    const { task } = find(taskId, attemptId);
+    if (task.silent) return undefined;
+    return outbox.enqueue({
+      sourceRefs: [{ taskId, attemptId }],
+      payload: {
+        speech: result.speech ?? result.summary,
+        summary: result.summary,
+        ...(result.verbatim === undefined ? {} : { verbatim: result.verbatim }),
+        ...(result.emotion === undefined ? {} : { emotion: result.emotion }),
+        ...(result.query === undefined ? {} : { query: result.query }),
+        ...(result.needsConfirm === undefined ? {} : { needsConfirm: result.needsConfirm }),
+      },
+    });
+  }
+  function settle(
+    taskId: string,
+    attemptId: string,
+    result: PersistedExecutionResult,
+  ): PersistedAnnouncement | undefined {
+    const announcement = announce(taskId, attemptId, result);
+    patch(taskId, attemptId, {
+      state: result.status, cancelRequested: false, deferredResult: undefined, result,
+    });
+    return announcement;
+  }
+  function defaultCreate(_input: CreateTaskV2Input): AttemptRef {
+    const index = tasks.size + 1;
+    return { taskId: `fixture-task-${index}`, attemptId: `fixture-attempt-${index}` };
+  }
+
   return {
-    recordDelivery: unexpected, markRecoveredUnknown: unexpected, markUnknown: unexpected,
-    get: (taskId) => tasks.get(taskId),
-    list: () => [...tasks.values()],
-    listPendingDeliveries: () => [],
-    canContinue: () => false,
-    retry: unexpected, prune: unexpected,
-    rejectCancel: unexpected,
-    ...overrides,
+    file: 'fixture-ledger.jsonl',
+    processEpoch: 'fixture-process',
+    ledgerSeq: 0,
+    outbox,
     create(input) {
-      const key = (overrides.create ?? unexpected)(input);
+      const key = (overrides.create ?? defaultCreate)(input);
       tasks.set(key.taskId, {
-        ...input, taskId: key.taskId, activeAttemptId: key.attemptId,
+        taskId: key.taskId,
+        activeAttemptId: key.attemptId,
+        query: input.query,
+        source: input.source,
+        silent: input.silent,
+        createdAtMs: 0,
+        updatedAtMs: 0,
         attempts: [{ attemptId: key.attemptId, state: 'queued', processEpoch: 'fixture-process' }],
       });
       return key;
     },
     start(taskId, attemptId) {
-      (overrides.start ?? unexpected)(taskId, attemptId);
+      (overrides.start ?? ((_taskId: string, _attemptId: string) => {}))(taskId, attemptId);
       patch(taskId, attemptId, { state: 'running' });
     },
     bindHandoff(taskId, attemptId, handoff) {
-      (overrides.bindHandoff ?? unexpected)(taskId, attemptId, handoff);
-      patch(taskId, attemptId, { ...handoff, handoff: handoff.kind });
+      (overrides.bindHandoff ?? ((
+        _taskId: string,
+        _attemptId: string,
+        _handoff: PersistedHandoffBinding,
+      ) => {}))(taskId, attemptId, handoff);
+      patch(taskId, attemptId, { binding: handoff });
     },
-    recordResult(taskId, attemptId, result) {
-      const outcome = (overrides.recordResult ?? unexpected)(taskId, attemptId, result);
-      patch(taskId, attemptId, outcome.outcome === 'deferred'
-        ? { deferredResult: result }
-        : {
-            state: result.status, result,
-            delivery: {
-              attemptId, deliveryId: outcome.deliveryId, updatedSeq: 1,
-              state: tasks.get(taskId)?.silent === true ? 'silent' : 'pending',
-            },
-          });
-      return outcome;
+    recordResult(
+      taskId: string,
+      attemptId: string,
+      result: PersistedExecutionResult,
+      options?: RecordResultV2Options,
+    ): RecordResultV2Outcome {
+      const outcome = (overrides.recordResult ?? ((
+        _taskId: string,
+        _attemptId: string,
+        _result: PersistedExecutionResult,
+      ): RecordResultV2Outcome => ({ outcome: 'recorded' })))(taskId, attemptId, result);
+      if (outcome.outcome === 'deferred') {
+        patch(taskId, attemptId, { deferredResult: result });
+        return outcome;
+      }
+      patch(taskId, attemptId, {
+        state: result.status, cancelRequested: false, deferredResult: undefined, result,
+      });
+      if (options?.enqueue === false) return { outcome: 'recorded' };
+      const announcement = outcome.announcement ?? announce(taskId, attemptId, result);
+      return announcement === undefined ? { outcome: 'recorded' } : { outcome: 'recorded', announcement };
+    },
+    markUnknown(taskId, attemptId, reason, options) {
+      (overrides.markUnknown ?? ((_taskId: string, _attemptId: string, _reason: string) => {}))(
+        taskId,
+        attemptId,
+        reason,
+        options,
+      );
+      patch(taskId, attemptId, { state: 'unknown' });
     },
     requestCancel(taskId, attemptId, reason) {
-      const accepted = (overrides.requestCancel ?? unexpected)(taskId, attemptId, reason);
+      const accepted = (overrides.requestCancel ?? ((
+        id: string,
+        attemptIdValue: string,
+        _reason: string,
+      ) => {
+        const { attempt } = find(id, attemptIdValue);
+        return attempt.state === 'queued' || attempt.state === 'running' || attempt.state === 'unknown';
+      }))(taskId, attemptId, reason);
       if (accepted) patch(taskId, attemptId, { cancelRequested: true });
       return accepted;
     },
     confirmCancelled(taskId, attemptId) {
-      (overrides.confirmCancelled ?? unexpected)(taskId, attemptId);
+      (overrides.confirmCancelled ?? ((_taskId: string, _attemptId: string) => {}))(taskId, attemptId);
       patch(taskId, attemptId, { state: 'cancelled', cancelRequested: false });
     },
+    rejectCancel(taskId, attemptId): RejectCancelV2Outcome {
+      const { attempt } = find(taskId, attemptId);
+      if (attempt.cancelRequested !== true) throw new Error('fixture cancel was not requested');
+      const deferred = attempt.deferredResult;
+      if (deferred === undefined) {
+        patch(taskId, attemptId, { cancelRequested: false });
+        return { outcome: 'rejected' };
+      }
+      const announcement = announce(taskId, attemptId, deferred);
+      patch(taskId, attemptId, {
+        state: deferred.status, result: deferred, deferredResult: undefined, cancelRequested: false,
+      });
+      return {
+        outcome: 'rejected',
+        result: deferred,
+        ...(announcement === undefined ? {} : { announcement }),
+      };
+    },
+    get: (taskId) => tasks.get(taskId),
+    list: () => [...tasks.values()],
+    canContinue: () => false,
+    markRecoveredUnknown: overrides.markRecoveredUnknown
+      ?? ((_processEpoch?: string, _atMs?: number): never => unused()),
+    retry: overrides.retry
+      ?? ((_taskId: string, _reason: string, _atMs?: number): never => unused()),
+    prune: overrides.prune
+      ?? ((_taskId: string, _reason?: string, _atMs?: number): never => unused()),
+    close() {},
   };
 }
 
-function makeBus(t: TestContext, options: BackgroundTaskBusOptions & WithLedger): BackgroundTaskBus {
+function makeBus(t: TestContext, options: BackgroundTaskBusOptions): BackgroundTaskBus {
   const bus = new BackgroundTaskBus(options);
   t.after(async () => { bus.dispose(); await nextTurn(); });
   return bus;
@@ -255,8 +394,8 @@ async function dispatchLive(engine: FastVoiceEngine | undefined, no = 1): Promis
   await nextTurn();
 }
 
-function assembleLive(agent: AgentProvider, ledger: BackgroundTaskLedger, announceStore?: AnnounceStore) {
-  const options: AssembleStreamingAgentDeps & WithLedger = {
+function assembleLive(agent: AgentProvider, ledger: BackgroundTaskLedgerV2, outbox?: AnnouncementOutbox) {
+  const options: AssembleStreamingAgentDeps = {
     plan: {
       mode: 'live', explicit: true, useOmniPlayback: true, useOmniProbeOnly: false,
       useCascadeFastLane: false, cascadeKey: '', notes: [],
@@ -271,7 +410,7 @@ function assembleLive(agent: AgentProvider, ledger: BackgroundTaskLedger, announ
     speculate: false,
     refineAsr: null,
     log: () => {},
-    announceStore,
+    ...(outbox === undefined ? {} : { outbox }),
     ledger,
   };
   return assembleStreamingAgent(options);
@@ -287,7 +426,7 @@ test('bus writes create/start/result before their observers and keeps one execut
     start(taskId, attemptId) { trace.push(['start', taskId, attemptId]); },
     recordResult(taskId, attemptId, result) {
       trace.push(['result', taskId, attemptId, result.attemptId, result.status, result.summary]);
-      return { outcome: 'recorded', deliveryId: deliveryId(PRIMARY) };
+      return { outcome: 'recorded' };
     },
   });
   const bus = makeBus(t, {
@@ -298,9 +437,8 @@ test('bus writes create/start/result before their observers and keeps one execut
         return { text: '[开心]核对清楚了' };
       },
     },
-    onLifecycle(ev: Lifecycle) {
-      const ids = identity(ev);
-      trace.push([ev.type, ...(ev.type === 'completed' ? ids : ids.slice(0, 2))]);
+    onLifecycle(ev: BackgroundTaskLifecycleEvent) {
+      trace.push([ev.type, ev.taskId, ev.attemptId]);
       if (ev.type === 'completed' && ev.report !== undefined) {
         trace.push(['lifecycle-report', ...identity(ev.report), ev.report.emotion]);
       }
@@ -313,7 +451,8 @@ test('bus writes create/start/result before their observers and keeps one execut
   assert.equal(duplicate.deduplicated, true);
   await nextTurn();
   assert.equal(handle.state(), 'completed');
-  const doneId = deliveryId(PRIMARY);
+  const announcement = ledger.outbox.listAll()[0];
+  assert.ok(announcement, '非静默结果必须生成待播条目');
   assert.deepEqual(trace, [
     ['create', QUERY, 'early_rule', false],
     ['queued', PRIMARY.taskId, PRIMARY.attemptId],
@@ -321,13 +460,14 @@ test('bus writes create/start/result before their observers and keeps one execut
     ['running', PRIMARY.taskId, PRIMARY.attemptId],
     ['runner', PRIMARY.taskId, PRIMARY.attemptId, QUERY],
     ['result', PRIMARY.taskId, PRIMARY.attemptId, PRIMARY.attemptId, 'completed', '核对清楚了'],
-    ['completed', PRIMARY.taskId, PRIMARY.attemptId, doneId],
-    ['lifecycle-report', PRIMARY.taskId, PRIMARY.attemptId, doneId, 'happy'],
-    ['report', PRIMARY.taskId, PRIMARY.attemptId, doneId, '核对清楚了'],
+    ['completed', PRIMARY.taskId, PRIMARY.attemptId],
+    ['lifecycle-report', PRIMARY.taskId, PRIMARY.attemptId, announcement.announceId, 'happy'],
+    ['report', PRIMARY.taskId, PRIMARY.attemptId, announcement.announceId, '核对清楚了'],
   ]);
-  assert.deepEqual([handle, duplicate].map((h) => identity(h).slice(0, 2)), [
+  assert.deepEqual([handle, duplicate].map((value) => identity(value).slice(0, 2)), [
     [PRIMARY.taskId, PRIMARY.attemptId], [PRIMARY.taskId, PRIMARY.attemptId],
   ]);
+  assert.deepEqual(handle.accepted, true);
 });
 
 test('first Live dispatch gives the host an envelope and binds the handoff before routing the result', async (t) => {
@@ -335,13 +475,13 @@ test('first Live dispatch gives the host an envelope and binds the handoff befor
   let notes = '';
   const ledger = ledgerPort({
     create() { trace.push('create'); return PRIMARY; },
-    start(taskId, attemptId) { trace.push(`start:${taskId}:${attemptId}`); },
+    start(taskId, attemptId) { trace.push(`start:${label({ taskId, attemptId })}`); },
     bindHandoff(taskId, attemptId, handoff) {
-      trace.push(`bind:${taskId}:${attemptId}:${handoff.kind}:${handoff.asyncTargetId}:${handoff.childId}:${handoff.parentSessionId}:${handoff.delegated}`);
+      trace.push(`bind:${label({ taskId, attemptId })}:${handoff.kind}:${handoff.asyncTargetId}:${handoff.childId}:${handoff.parentSessionId}:${handoff.delegated}`);
     },
     recordResult(taskId, attemptId, result) {
-      trace.push(`result:${taskId}:${attemptId}:${result.canonicalUser}`);
-      return { outcome: 'recorded', deliveryId: deliveryId(PRIMARY) };
+      trace.push(`result:${label({ taskId, attemptId })}:${result.canonicalUser}`);
+      return { outcome: 'recorded' };
     },
   });
   const host = makeHost(async (_query, _image, note) => {
@@ -367,8 +507,8 @@ test('first Live dispatch gives the host an envelope and binds the handoff befor
     ...PRIMARY, childId: CHILD, targetId: CHILD,
   });
   assert.deepEqual(beforeCallback, [
-    'create', `start:${deliveryId(PRIMARY)}`, 'host',
-    `bind:${deliveryId(PRIMARY)}:continuable_subagent:${CHILD}:${CHILD}:${PARENT}:true`,
+    'create', `start:${label(PRIMARY)}`, 'host',
+    `bind:${label(PRIMARY)}:continuable_subagent:${CHILD}:${CHILD}:${PARENT}:true`,
   ]);
   assert.match(notes, /【TASK_RESULT】/u);
   assert.match(notes, /taskId\s*[=:：]\s*ledger-task/u);
@@ -376,9 +516,14 @@ test('first Live dispatch gives the host an envelope and binds the handoff befor
   assert.match(notes, /childId\s*[=:：]/u);
   assert.match(notes, /body\s*[=:：]/u);
   assert.equal(afterWrongChild, 0);
-  assert.deepEqual(trace.slice(-2), [`result:${deliveryId(PRIMARY)}:查北京明天天气`, 'report']);
+  assert.deepEqual(trace.slice(-2), [`result:${label(PRIMARY)}:查北京明天天气`, 'report']);
   assert.equal(reports.length, 1);
-  assert.deepEqual(identity(reports[0]!), [PRIMARY.taskId, PRIMARY.attemptId, deliveryId(PRIMARY)]);
+  const announcement = announcementsFor(ledger, PRIMARY)[0];
+  assert.ok(announcement);
+  assert.deepEqual(identity(reports[0]!), [
+    PRIMARY.taskId, PRIMARY.attemptId, announcement.announceId,
+  ]);
+  assert.deepEqual(reports[0]?.sourceRefs, [PRIMARY]);
   assert.equal(reports[0]?.summary, '明天晴');
   assert.equal(reports[0]?.emotion, 'happy');
 });
@@ -386,7 +531,7 @@ test('first Live dispatch gives the host an envelope and binds the handoff befor
 test('bus cancellation requests precede each confirmation even when the aggregate is false', async (t) => {
   const trace: string[] = [];
   const requestOrderAtAbort: string[][] = [];
-  const events: Lifecycle[] = [];
+  const events: BackgroundTaskLifecycleEvent[] = [];
   const ids = [PRIMARY, { taskId: 'ledger-silent', attemptId: 'silent-first' }];
   const reports: BackgroundTaskReport[] = [];
   const ledger = ledgerPort({
@@ -408,7 +553,7 @@ test('bus cancellation requests precede each confirmation even when the aggregat
       }),
     },
     onReport: (report) => { reports.push(report); },
-    onLifecycle: (event: Lifecycle) => { if (event.type === 'cancelled') events.push(event); },
+    onLifecycle: (event) => { if (event.type === 'cancelled') events.push(event); },
   });
   const visible = bus.dispatch({ query: QUERY, source: 'tool_call' });
   const silent = bus.dispatch({ query: '静默记录', source: 'memory_silent' });
@@ -432,14 +577,14 @@ test('bus cancellation requests precede each confirmation even when the aggregat
   ]);
   assert.deepEqual(confirmationsFromVisible, ['confirm:ledger-task:ledger-first']);
   assert.deepEqual(confirmationsFromBoth, ['confirm:ledger-task:ledger-first', 'confirm:ledger-silent:silent-first']);
-  assert.deepEqual(events.map((event) => identity(event).slice(0, 2)), [
+  assert.deepEqual(events.map((event) => [event.taskId, event.attemptId]), [
     ['ledger-task', 'ledger-first'], ['ledger-silent', 'silent-first'],
   ]);
   assert.deepEqual(reports, []);
 });
 
-test('legacy bus still upgrades, hands off and settles by target without attempt or delivery IDs', async (t) => {
-  const events: Lifecycle[] = [];
+test('legacy bus still upgrades, hands off and settles by target, using Outbox only for delivery identity', async (t) => {
+  const events: BackgroundTaskLifecycleEvent[] = [];
   const requests: RunnerRequest[] = [];
   const reports: BackgroundTaskReport[] = [];
   const bus = new BackgroundTaskBus({
@@ -464,17 +609,21 @@ test('legacy bus still upgrades, hands off and settles by target without attempt
   assert.equal(requests[0]?.query, QUERY);
   assert.equal(requests[0]?.note, '原注记');
   assert.equal(requests[0]?.attemptId, undefined);
-  assert.deepEqual([first, second].map(identity), [
-    [first.taskId, undefined, undefined], [first.taskId, undefined, undefined],
+  assert.deepEqual([first, second].map((value) => identity(value).slice(0, 2)), [
+    [first.taskId, undefined], [first.taskId, undefined],
   ]);
   bus.ingestExternalAnnouncement('[原意: 查天气]\n明天晴', 'happy', undefined, CHILD);
   assert.equal(first.state(), 'completed');
-  assert.deepEqual(events.map((event) => [event.type, ...identity(event)]),
-    ['queued', 'upgraded', 'running', 'completed'].map((type) => [type, first.taskId, undefined, undefined]));
+  assert.deepEqual(events.map((event) => [event.type, event.taskId, event.attemptId]),
+    ['queued', 'upgraded', 'running', 'completed'].map((type) => [type, first.taskId, undefined]));
   assert.equal(reports.length, 1);
-  assert.deepEqual(identity(reports[0]!), [first.taskId, undefined, undefined]);
-  assert.equal(reports[0]?.canonicalUser, '查天气');
-  assert.equal(reports[0]?.summary, '明天晴');
+  const report = reports[0];
+  assert.ok(report);
+  assert.deepEqual([report.taskId, report.attemptId], [first.taskId, undefined]);
+  assert.ok(report.announceId, '无账本时也必须由统一 Outbox 生成独立投递身份');
+  assert.deepEqual(report.sourceRefs, []);
+  assert.equal(report.canonicalUser, '查天气');
+  assert.equal(report.summary, '明天晴');
   assert.equal(bus.cancelAll(), false);
 });
 
@@ -502,7 +651,11 @@ function emitResult(host: ReturnType<typeof makeHost>, key: TaskKey, text: strin
   host.emit(text, 'happy', { ...key, childId: CHILD, targetId: CHILD, ...meta });
 }
 
-function createRunning(ledger: BackgroundTaskLedger, key: TaskKey, handoff?: HandoffInput): TaskKey {
+function createRunning(
+  ledger: BackgroundTaskLedgerV2,
+  key: TaskKey,
+  handoff?: PersistedHandoffBinding,
+): TaskKey {
   const created = ledger.create({ ...key, query: QUERY, source: 'tool_call', silent: false });
   ledger.start(created.taskId, created.attemptId);
   if (handoff !== undefined) ledger.bindHandoff(created.taskId, created.attemptId, handoff);
@@ -511,13 +664,13 @@ function createRunning(ledger: BackgroundTaskLedger, key: TaskKey, handoff?: Han
 
 async function reopenWithRecovery(
   t: TestContext,
-  seed: (ledger: PersistentTaskLedger) => void,
+  seed: (ledger: BackgroundTaskLedgerV2) => void,
 ) {
-  const { PersistentTaskLedger } = await ledgerRuntime();
+  const { FileBackgroundTaskLedgerV2 } = await ledgerRuntime();
   const file = join(tempDir(t), 'background-tasks.jsonl');
-  const first = PersistentTaskLedger.open({ file, processEpoch: 'old-process' });
+  const first = FileBackgroundTaskLedgerV2.open({ file, processEpoch: 'old-process' });
   try { seed(first); } finally { first.close(); }
-  const ledger = PersistentTaskLedger.open({ file, processEpoch: 'new-process' });
+  const ledger = FileBackgroundTaskLedgerV2.open({ file, processEpoch: 'new-process' });
   try {
     ledger.markRecoveredUnknown(ledger.processEpoch);
   } catch (error) {
@@ -531,22 +684,23 @@ test('recovered callbacks reject old attempt, wrong child, wrong or missing targ
   const missingHandoff = { taskId: 'unbound-task', attemptId: 'unbound-first' };
   const resumable = { taskId: 'resumable-task', attemptId: 'resumable-first' };
   const job = { taskId: 'job-task', attemptId: 'job-first' };
-  let retry: TaskKey | undefined;
+  let retry!: TaskKey;
   const { ledger, file } = await reopenWithRecovery(t, (old) => {
     createRunning(old, PRIMARY, CHILD_HANDOFF);
     old.markUnknown(PRIMARY.taskId, PRIMARY.attemptId, 'host disconnected');
-    retry = old.retry(PRIMARY.taskId, 'explicit user retry');
-    old.start(retry.taskId, retry.attemptId);
+    const created = old.retry(PRIMARY.taskId, 'explicit user retry');
+    old.start(created.taskId, created.attemptId);
+    retry = created;
     createRunning(old, missingHandoff);
     createRunning(old, resumable, { ...CHILD_HANDOFF, childId: 'resumable-child', asyncTargetId: 'resumable-child' });
     createRunning(old, job, { kind: 'job', asyncTargetId: 'job-target', delegated: true });
   });
+  assert.ok(retry);
   const host = makeHost();
   const snapshots: string[] = [];
   const reports: BackgroundTaskReport[] = [];
   let pipeline: ReturnType<typeof assembleLive> | undefined;
   try {
-    assert.ok(retry);
     assert.equal(current(ledger, retry).state, 'unknown');
     assert.equal(ledger.canContinue(resumable.taskId, resumable.attemptId), true);
     assert.equal(ledger.canContinue(missingHandoff.taskId, missingHandoff.attemptId), false);
@@ -577,15 +731,26 @@ test('recovered callbacks reject old attempt, wrong child, wrong or missing targ
     const appended = ledgerEvents(file).slice(baseline.length);
     assert.deepEqual(appended.map((event) => [event.type, event.taskId, event.attemptId]), [
       ['attempt.result', retry.taskId, retry.attemptId],
+      ['announce.enqueued', retry.taskId, retry.attemptId],
       ['attempt.result', job.taskId, job.attemptId],
+      ['announce.enqueued', job.taskId, job.attemptId],
     ]);
     assert.equal(current(ledger, PRIMARY).result, undefined);
     assert.equal(current(ledger, retry).result?.canonicalUser, '查北京明天天气');
-    assert.equal(current(ledger, retry).delivery?.state, 'pending');
-    assert.deepEqual(reports.map((report) => [...identity(report), report.summary]), [
-      [retry.taskId, retry.attemptId, deliveryId(retry), '明天晴'],
-      [job.taskId, job.attemptId, deliveryId(job), '作业完成'],
+    const retryAnnouncement = announcementsFor(ledger, retry)[0];
+    const jobAnnouncement = announcementsFor(ledger, job)[0];
+    assert.ok(retryAnnouncement);
+    assert.ok(jobAnnouncement);
+    assert.equal(retryAnnouncement.status, 'pending');
+    assert.equal(jobAnnouncement.status, 'pending');
+    assert.deepEqual(reports.map((report) => [report.taskId, report.attemptId, report.summary]), [
+      [retry.taskId, retry.attemptId, '明天晴'],
+      [job.taskId, job.attemptId, '作业完成'],
     ]);
+    assert.deepEqual(reports.map((report) => report.announceId), [
+      retryAnnouncement.announceId, jobAnnouncement.announceId,
+    ]);
+    assert.deepEqual(reports[0]?.sourceRefs, [retry]);
     assert.deepEqual(host.calls, [], '恢复及接收迟到结果不执行宿主轮次');
   } finally {
     pipeline?.dispose();
@@ -595,8 +760,6 @@ test('recovered callbacks reject old attempt, wrong child, wrong or missing targ
 });
 
 test('pending cancel survives recovery and only the first matching result is deferred', async (t) => {
-  const { PersistentTaskLedger, recoverPendingAnnouncements } = await ledgerRuntime();
-  assert.equal(typeof recoverPendingAnnouncements, 'function', 'recoverPendingAnnouncements 缺少运行时导出');
   const confirmed = { taskId: 'cancelled-task', attemptId: 'cancelled-first' };
   const { ledger, file } = await reopenWithRecovery(t, (old) => {
     createRunning(old, PRIMARY, CHILD_HANDOFF);
@@ -607,6 +770,7 @@ test('pending cancel survives recovery and only the first matching result is def
   const host = makeHost();
   const reports: BackgroundTaskReport[] = [];
   let pipeline: ReturnType<typeof assembleLive> | undefined;
+  let rejectedAnnounceId: string | undefined;
   try {
     pipeline = assembleLive(host.agent, ledger);
     pipeline.agent.setTaskReporter?.((report) => { reports.push(report); });
@@ -621,12 +785,18 @@ test('pending cancel survives recovery and only the first matching result is def
     ]);
     assert.equal(current(ledger, PRIMARY).state, 'unknown');
     assert.equal(current(ledger, PRIMARY).deferredResult?.summary, '明天晴');
-    assert.equal(current(ledger, PRIMARY).delivery, undefined);
+    assert.deepEqual(announcementsFor(ledger, PRIMARY), []);
     assert.deepEqual(reports, []);
     const rejected = ledger.rejectCancel(PRIMARY.taskId, PRIMARY.attemptId, 'explicit rejection');
-    assert.equal(rejected.deliveryId, deliveryId(PRIMARY));
+    assert.equal(rejected.outcome, 'rejected');
+    const rejectedAnnouncement = rejected.announcement;
+    assert.ok(rejectedAnnouncement);
+    rejectedAnnounceId = rejectedAnnouncement.announceId;
+    assert.deepEqual(rejectedAnnouncement.sourceRefs, [PRIMARY]);
+    assert.equal(rejectedAnnouncement.status, 'pending');
+    assert.equal(rejectedAnnouncement.payload.speech, '明天晴');
     assert.deepEqual(ledgerEvents(file).slice(baseline.length).map((event) => event.type), [
-      'attempt.result_deferred', 'attempt.cancel_rejected',
+      'attempt.result_deferred', 'attempt.cancel_rejected', 'announce.enqueued',
     ]);
     assert.equal(current(ledger, PRIMARY).state, 'completed');
 
@@ -638,44 +808,53 @@ test('pending cancel survives recovery and only the first matching result is def
     emitResult(host, confirmed, '确认取消后的迟到结果', otherTarget);
     assert.deepEqual(ledgerEvents(file), afterConfirm);
     assert.equal(current(ledger, confirmed).state, 'cancelled');
-    assert.equal(current(ledger, confirmed).delivery, undefined);
+    assert.deepEqual(announcementsFor(ledger, confirmed), []);
     assert.equal(reports.length, 0);
 
-    const store = openAnnounceStore(join(dirname(file), 'announcements.jsonl'));
-    recoverPendingAnnouncements(ledger, store);
-    recoverPendingAnnouncements(ledger, store);
-    assert.deepEqual(store.claim().map((entry) => [...identity(entry), entry.text]), [
-      [PRIMARY.taskId, PRIMARY.attemptId, deliveryId(PRIMARY), '明天晴'],
-    ]);
+    // v2：不再 claim/commit 到第二个文件；待播条目就是账本 Outbox 的那一条。
+    const pending = ledger.outbox.listPending();
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0]?.announceId, rejectedAnnounceId);
+    assert.equal(pending[0]?.payload.speech, '明天晴');
+    assert.deepEqual(pending[0]?.sourceRefs, [PRIMARY]);
+    assert.equal(ledger.outbox.listPending().length, 1, '重复列举不得复制条目');
   } finally {
     pipeline?.dispose();
     host.agent.setAnnouncer(null);
     ledger.close();
   }
+  assert.ok(rejectedAnnounceId);
   // Reopening verifies that the test exercised durable state and released the writer lock.
-  const reopened = PersistentTaskLedger.open({ file, processEpoch: 'inspect-process' });
+  const reopened = FileBackgroundTaskLedgerV2.open({ file, processEpoch: 'inspect-process' });
   try {
-    assert.equal(current(reopened, PRIMARY).delivery?.state, 'pending');
+    const pending = reopened.outbox.listPending();
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0]?.announceId, rejectedAnnounceId);
+    assert.equal(pending[0]?.status, 'pending');
+    assert.equal(current(reopened, PRIMARY).state, 'completed');
   } finally {
     reopened.close();
   }
 });
 
 function liveItem(key: TaskKey, speech: string): DeliveryItem {
-  return { ...key, deliveryId: deliveryId(key), speech, query: QUERY };
+  return { ...key, announceId: announceIdOf(key), sourceRefs: [key], speech, query: QUERY };
 }
 
 function liveReport(key: TaskKey, summary: string): BackgroundTaskReport {
-  return { ...key, deliveryId: deliveryId(key), source: 'tool_call', query: QUERY, summary };
+  return {
+    ...key, announceId: announceIdOf(key), sourceRefs: [key],
+    source: 'tool_call', query: QUERY, summary,
+  };
 }
 
 function lifecycle(key: TaskKey, status: 'queued' | 'running' | 'upgraded' | 'cancelled'):
-  Extract<LiveSessionEvent, { type: 'task.lifecycle' }> & AttemptIdentity {
+  Extract<LiveSessionEvent, { type: 'task.lifecycle' }> {
   return { type: 'task.lifecycle', ...key, status, source: 'tool_call', query: QUERY };
 }
 
 function settled(item: DeliveryItem, outcome: 'spoken' | 'dropped'):
-  Extract<LiveSessionEvent, { type: 'announce.settled' }> & AttemptIdentity {
+  Extract<LiveSessionEvent, { type: 'announce.settled' }> {
   return { type: 'announce.settled', ...item, outcome, summary: item.speech };
 }
 
@@ -688,7 +867,7 @@ test('Live retry resets the terminal projection and ignores old lifecycle, resul
     state = reduced.state;
     return reduced.effects;
   };
-  const task = (): LiveTaskRecord & AttemptIdentity => {
+  const task = (): LiveTaskRecord => {
     const entry = state.tasks[PRIMARY.taskId];
     assert.ok(entry);
     return entry;
@@ -717,8 +896,9 @@ test('Live retry resets the terminal projection and ignores old lifecycle, resul
   step(lifecycle(SECOND, 'running'));
   const completion = step({ type: 'task.completed', report: liveReport(SECOND, fresh.speech) });
   const duplicate = step({ type: 'task.completed', report: liveReport(SECOND, '重复结果') });
-  const wrongDelivery: DeliveryItem = { ...fresh, deliveryId: old.deliveryId };
-  step(settled(wrongDelivery, 'dropped'));
+  // 旧 attempt 的投递身份绝不能结算新 attempt 的投影。
+  const staleDelivery: DeliveryItem = { ...fresh, attemptId: old.attemptId };
+  step(settled(staleDelivery, 'dropped'));
   const beforeSpoken = task();
   step(settled(fresh, 'spoken'));
 
@@ -732,7 +912,7 @@ test('Live retry resets the terminal projection and ignores old lifecycle, resul
     ['queued', SECOND.attemptId, undefined, undefined, 'pending'],
   );
   assert.equal(retryQueued.executed, false);
-  assert.notEqual(retryQueued.deliveryId, old.deliveryId);
+  assert.notEqual(retryQueued.attemptId, oldTerminal.attemptId);
   assert.deepEqual(staleEffects.flat(), []);
   assert.deepEqual(afterStale, beforeStale);
   assert.equal(beforeSpoken.delivered, 'pending');
@@ -740,8 +920,7 @@ test('Live retry resets the terminal projection and ignores old lifecycle, resul
   assert.deepEqual(completion.flatMap((effect) =>
     effect.type === 'deliver_report' ? [identity(effect.report)] : []), [identity(fresh)]);
   assert.deepEqual(duplicate, []);
-  assert.deepEqual([task().attemptId, task().deliveryId, task().delivered],
-    [SECOND.attemptId, fresh.deliveryId, 'spoken']);
+  assert.deepEqual([task().attemptId, task().delivered], [SECOND.attemptId, 'spoken']);
 });
 
 test('old delivery plays first and cannot suppress a new delivery for the same task', async (t) => {
@@ -755,8 +934,14 @@ test('old delivery plays first and cannot suppress a new delivery for the same t
     enqueueSpeech: (prompt) => { prompts.push(prompt); return audioAnswer('已播'); },
   };
   orchestrator.attachAudioLane(lane);
-  const old = liveItem(PRIMARY, '旧版播报正文');
-  const fresh = liveItem(SECOND, '新版播报正文');
+  const oldAnnouncement = orchestrator.outbox.enqueue({
+    sourceRefs: [PRIMARY], payload: { speech: '旧版播报正文', query: QUERY },
+  });
+  const freshAnnouncement = orchestrator.outbox.enqueue({
+    sourceRefs: [SECOND], payload: { speech: '新版播报正文', query: QUERY },
+  });
+  const old: DeliveryItem = { ...liveItem(PRIMARY, '旧版播报正文'), announceId: oldAnnouncement.announceId };
+  const fresh: DeliveryItem = { ...liveItem(SECOND, '新版播报正文'), announceId: freshAnnouncement.announceId };
   const skipChecks: boolean[] = [];
   for (const item of [old, fresh, fresh]) {
     skipChecks.push(orchestrator.shouldSkipBackgroundReport(item));
@@ -772,6 +957,8 @@ test('old delivery plays first and cannot suppress a new delivery for the same t
   assert.equal(prompts.length, 2);
   assert.match(prompts[0] ?? '', /旧版播报正文/u);
   assert.match(prompts[1] ?? '', /新版播报正文/u);
+  assert.equal(orchestrator.outbox.get(oldAnnouncement.announceId)?.status, 'delivered');
+  assert.equal(orchestrator.outbox.get(freshAnnouncement.announceId)?.status, 'delivered');
 });
 
 test('announce failure retains pending and clear drops only the selected delivery identity', async (t) => {
@@ -779,8 +966,14 @@ test('announce failure retains pending and clear drops only the selected deliver
   const logs: string[] = [];
   const orchestrator = new LiveOrchestrator({ inner: host.agent, log: (line) => { logs.push(line); } });
   const clock = new VirtualClock();
-  const old = liveItem(PRIMARY, '旧播报失败');
-  const fresh = liveItem(SECOND, '新播报仍待播');
+  const oldAnnouncement = orchestrator.outbox.enqueue({
+    sourceRefs: [PRIMARY], payload: { speech: '旧播报失败', query: QUERY },
+  });
+  const freshAnnouncement = orchestrator.outbox.enqueue({
+    sourceRefs: [SECOND], payload: { speech: '新播报仍待播', query: QUERY },
+  });
+  const old: DeliveryItem = { ...liveItem(PRIMARY, '旧播报失败'), announceId: oldAnnouncement.announceId };
+  const fresh: DeliveryItem = { ...liveItem(SECOND, '新播报仍待播'), announceId: freshAnnouncement.announceId };
   const failures: Array<{ item: DeliveryItem; error: Error }> = [];
   const drops: DeliveryItem[] = [];
   const playError = new Error('fixture playback failure');
@@ -820,7 +1013,9 @@ test('announce failure retains pending and clear drops only the selected deliver
   assert.deepEqual(drops, [old]);
   assert.equal(orchestrator.shouldSkipBackgroundReport(old), true);
   assert.equal(orchestrator.shouldSkipBackgroundReport(fresh), false);
-  assert.ok(logs.some((line) => line.includes(deliveryId(PRIMARY)) && line.includes(playError.message)),
+  assert.equal(orchestrator.outbox.get(oldAnnouncement.announceId)?.status, 'dismissed');
+  assert.equal(orchestrator.outbox.get(freshAnnouncement.announceId)?.status, 'pending');
+  assert.ok(logs.some((line) => line.includes(oldAnnouncement.announceId) && line.includes(playError.message)),
     '失败日志应能区分同一 task 的两次 delivery，且失败仍然可重试');
 });
 
@@ -842,16 +1037,29 @@ test('production Live settlement records dropped on the same ledger and leaves f
     pipeline = assembleLive(host.agent, ledger);
     const retryId = ledger.get(PRIMARY.taskId)?.activeAttemptId;
     assert.ok(retryId);
-    const old = liveItem(PRIMARY, '第一次结论');
-    const fresh = liveItem({ taskId: PRIMARY.taskId, attemptId: retryId }, '第二次结论');
+    const retryRef = { taskId: PRIMARY.taskId, attemptId: retryId };
+    const oldAnnouncement = announcementsFor(ledger, PRIMARY)[0];
+    const freshAnnouncement = announcementsFor(ledger, retryRef)[0];
+    assert.ok(oldAnnouncement);
+    assert.ok(freshAnnouncement);
+    const old: DeliveryItem = {
+      ...liveItem(PRIMARY, '第一次结论'),
+      announceId: oldAnnouncement.announceId,
+      sourceRefs: oldAnnouncement.sourceRefs,
+    };
+    const fresh: DeliveryItem = {
+      ...liveItem(retryRef, '第二次结论'),
+      announceId: freshAnnouncement.announceId,
+      sourceRefs: freshAnnouncement.sourceRefs,
+    };
     const before = ledgerEvents(file);
     pipeline.onAnnounceFailed?.(old, new Error('fixture playback failure'));
     assert.deepEqual(ledgerEvents(file), before, '播放失败仍可重试');
     pipeline.onAnnounceDropped?.(old);
     assert.deepEqual(ledgerEvents(file).slice(before.length).map((event) =>
-      [event.type, event.taskId, event.attemptId]), [['delivery.dropped', PRIMARY.taskId, PRIMARY.attemptId]]);
-    assert.equal(current(ledger, PRIMARY).delivery?.state, 'dropped');
-    assert.equal(current(ledger, { taskId: PRIMARY.taskId, attemptId: retryId }).delivery?.state, 'pending');
+      [event.type, event.taskId, event.attemptId]), [['announce.attempted', PRIMARY.taskId, PRIMARY.attemptId]]);
+    assert.equal(ledger.outbox.get(oldAnnouncement.announceId)?.status, 'dismissed');
+    assert.equal(ledger.outbox.get(freshAnnouncement.announceId)?.status, 'pending');
     assert.equal(pipeline.shouldSkipAnnounce?.(old), true);
     assert.equal(pipeline.shouldSkipAnnounce?.(fresh), false);
   } finally {
@@ -881,33 +1089,87 @@ test('VoiceAgent strips the result envelope and FrontedAgent preserves its Annou
   }
 });
 
-test('assembled Live writes complete offline delivery identity after the result is recorded', async (t) => {
-  const file = join(tempDir(t), 'announce.jsonl');
-  const store = openAnnounceStore(file);
+test('assembled Live enqueues the offline delivery identity atomically with the recorded result', async (t) => {
+  const file = join(tempDir(t), 'background-tasks.jsonl');
+  const ledger = FileBackgroundTaskLedgerV2.open({ file, processEpoch: 'fixture-epoch' });
   const trace: string[] = [];
-  const queuedAtResult: number[] = [];
-  const ledger = ledgerPort({
-    create() { trace.push('create'); return PRIMARY; },
-    start() { trace.push('start'); },
-    recordResult(taskId, attemptId, result) {
-      trace.push(`result:${taskId}:${attemptId}:${result.verbatim}`);
-      queuedAtResult.push(store.claim().length);
-      return { outcome: 'recorded', deliveryId: deliveryId(PRIMARY) };
-    },
+  const create = ledger.create.bind(ledger);
+  const start = ledger.start.bind(ledger);
+  const recordResult = ledger.recordResult.bind(ledger);
+  t.mock.method(ledger, 'create', (input: CreateTaskV2Input) => {
+    trace.push('create');
+    return create(input);
   });
-  const host = makeHost(async () => ({ text: '[开心][VERBATIM]端口是 8080', speech: '端口是 8080', emotion: 'happy' }));
-  const pipeline = assembleLive(host.agent, ledger, store);
-  t.after(() => { pipeline.dispose(); host.agent.setAnnouncer(null); });
-  pipeline.agent.attachAudioLane?.(liveLane());
-  pipeline.agent.setAnnouncer?.(null);
-  pipeline.agent.setTaskReporter?.(null); // The connection's disconnect path.
-  await dispatchLive(pipeline.engine);
-  const reopened = openAnnounceStore(file);
-  assert.deepEqual(reopened.claim().map((entry) => [
-    ...identity(entry), entry.text, entry.verbatim, entry.emotion, entry.query,
-  ]), [[...identity(liveItem(PRIMARY, '')), '端口是 8080', true, 'happy', QUERY]]);
-  assert.deepEqual(trace, ['create', 'start', `result:${deliveryId(PRIMARY)}:端口是 8080`]);
-  assert.deepEqual(queuedAtResult, [0], '离线入队必须晚于账本结果');
+  t.mock.method(ledger, 'start', (taskId: string, attemptId: string) => {
+    trace.push('start');
+    start(taskId, attemptId);
+  });
+  t.mock.method(ledger, 'recordResult', (
+    taskId: string,
+    attemptId: string,
+    result: PersistedExecutionResult,
+    options?: RecordResultV2Options,
+  ) => {
+    trace.push(`result:${label({ taskId, attemptId })}:${result.verbatim ?? result.summary}`);
+    return recordResult(taskId, attemptId, result, options);
+  });
+  const host = makeHost(async () => ({
+    text: '[开心][VERBATIM]端口是 8080', speech: '端口是 8080', emotion: 'happy',
+  }));
+  const pipeline = assembleLive(host.agent, ledger);
+  let announcementId: string | undefined;
+  try {
+    pipeline.agent.attachAudioLane?.(liveLane());
+    pipeline.agent.setAnnouncer?.(null);
+    pipeline.agent.setTaskReporter?.(null); // The connection's disconnect path.
+    await dispatchLive(pipeline.engine);
+    const pending = ledger.outbox.listPending();
+    assert.equal(pending.length, 1);
+    const announcement = pending[0];
+    assert.ok(announcement);
+    announcementId = announcement.announceId;
+    const ref = announcement.sourceRefs[0];
+    assert.ok(ref);
+    assert.deepEqual(announcement.payload, {
+      speech: '端口是 8080',
+      summary: '端口是 8080',
+      verbatim: '端口是 8080',
+      emotion: 'happy',
+      query: QUERY,
+    });
+    assert.deepEqual(trace, ['create', 'start', `result:${label(ref)}:端口是 8080`]);
+    // v2：结果与 announce.enqueued 必须属于同一 tx，而不是先落结果、稍后再补播报。
+    const events = ledgerEvents(file);
+    const resultIndex = events.findIndex((event) => event.type === 'attempt.result');
+    const enqueuedIndex = events.findIndex((event) => event.type === 'announce.enqueued');
+    assert.ok(resultIndex >= 0, '必须写 attempt.result');
+    assert.equal(enqueuedIndex, resultIndex + 1, 'announce.enqueued 必须紧跟 attempt.result');
+    const resultEvent = events[resultIndex];
+    const enqueuedEvent = events[enqueuedIndex];
+    assert.ok(resultEvent?.tx);
+    assert.ok(enqueuedEvent?.tx);
+    assert.equal(resultEvent.tx.total, 2);
+    assert.equal(enqueuedEvent.tx.id, resultEvent.tx.id);
+    assert.equal(enqueuedEvent.tx.index, resultEvent.tx.index + 1);
+
+    // 跨重启仍能按同一个 announceId 补播。
+    pipeline.dispose();
+    ledger.close();
+    const reopened = FileBackgroundTaskLedgerV2.open({ file, processEpoch: 'inspect-process' });
+    try {
+      const replay = reopened.outbox.listPending();
+      assert.equal(replay.length, 1);
+      assert.equal(replay[0]?.announceId, announcement.announceId);
+      assert.equal(replay[0]?.status, 'pending');
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    pipeline.dispose();
+    host.agent.setAnnouncer(null);
+    ledger.close();
+  }
+  assert.ok(announcementId);
 });
 
 function connection(
@@ -954,18 +1216,32 @@ function connection(
   service.activeSlot.current = voice;
   t.after(close);
   voice.start();
-  return { close };
+  return { close, voice };
 }
 
 test('connection passes online AnnounceMeta and task reports through DialogRuntime to playback', async (t) => {
   const clock = new VirtualClock();
   const host = makeHost();
   const played: DeliveryItem[] = [];
+  const fallback: DeliveryItem[] = [];
+  const canned: string[] = [];
+  const baseTts = silentTts(24_000);
   const active = connection(t, clock, host.agent, {
+    // 非 verbatim 的在线播报走自定义 speakAnnounce；verbatim 汇报按设计走
+    // speakCanned（外部 TTS）并在完成后由 onFallbackAnnounceSpoken 回报。
+    pipelineMode: 'cascade',
+    tts: {
+      ...baseTts,
+      synthesize(text: string) {
+        canned.push(text);
+        return baseTts.synthesize(text);
+      },
+    },
     async speakAnnounce(item) { played.push(item); return 'spoken'; },
+    onFallbackAnnounceSpoken(item) { fallback.push(item); },
   });
   host.emit('在线直送播报', 'happy', {
-    ...PRIMARY, deliveryId: deliveryId(PRIMARY), childId: CHILD, targetId: CHILD,
+    ...PRIMARY, childId: CHILD, targetId: CHILD,
   });
   const sendReport = host.reporter;
   assert.ok(sendReport);
@@ -975,37 +1251,41 @@ test('connection passes online AnnounceMeta and task reports through DialogRunti
   assert.equal(clock.pending, 0);
   assert.equal(host.announcer, null);
   assert.equal(host.reporter, null);
-  assert.deepEqual(played.map((item) => [...identity(item), item.speech, item.emotion, item.needsConfirm]), [
-    [...identity(liveItem(PRIMARY, '')), '在线直送播报', 'happy', undefined],
-    [...identity(liveItem(SECOND, '')), '准确正文', 'happy', '继续吗？'],
+  assert.deepEqual(played.map((item) => [
+    item.taskId, item.attemptId, item.announceId, item.speech, item.emotion, item.needsConfirm,
+  ]), [
+    [PRIMARY.taskId, PRIMARY.attemptId, undefined, '在线直送播报', 'happy', undefined],
   ]);
+  assert.deepEqual(fallback.map((item) => [
+    item.taskId, item.attemptId, item.announceId, item.speech, item.emotion, item.needsConfirm,
+  ]), [
+    [SECOND.taskId, SECOND.attemptId, announceIdOf(SECOND), '准确正文', 'happy', '继续吗？'],
+  ]);
+  assert.deepEqual(canned, ['准确正文'], 'verbatim 汇报必须走逐字朗读通道');
 });
 
-test('connection claims and commits an offline entry then requeues the same delivery on disconnect', async (t) => {
+test('connection replays pending outbox entries and leaves them pending through disconnect', async (t) => {
   const clock = new VirtualClock();
   const host = makeHost();
-  const entry: AnnounceEntry = {
-    id: 'offline-entry', t: 0, text: '离线逐字播报', emotion: 'happy', verbatim: true,
-    query: QUERY, needsConfirm: '继续吗？', ...PRIMARY, deliveryId: deliveryId(PRIMARY),
-  };
-  const trace: unknown[] = [];
-  const played: DeliveryItem[] = [];
-  // Inject at the storage boundary so the connection's replay and requeue
-  // are observable even if the disk serializer still drops the new fields.
-  const store: Pick<AnnounceStore, 'claim' | 'commit' | 'push'> = {
-    claim() { trace.push('claim'); return [entry]; },
-    commit(ids) { trace.push(['commit', ...ids]); },
-    push(text, emotion, taskId, extra) {
-      trace.push(['push', ...identity({ taskId, ...extra }), text, emotion, extra?.verbatim,
-        extra?.query, extra?.needsConfirm]);
-      return 1;
+  const outbox = new InMemoryAnnouncementOutbox();
+  const announcement = outbox.enqueue({
+    sourceRefs: [PRIMARY],
+    payload: {
+      speech: '离线播报', emotion: 'happy', query: QUERY, needsConfirm: '继续吗？',
     },
-  };
+  });
+  const trace: string[] = [];
+  const listPending = outbox.listPending.bind(outbox);
+  t.mock.method(outbox, 'listPending', () => {
+    trace.push('listPending');
+    return listPending();
+  });
+  const played: DeliveryItem[] = [];
   let finish!: (outcome: 'defer') => void;
   const pending = new Promise<'defer'>((resolve) => { finish = resolve; });
   try {
     const active = connection(t, clock, host.agent, {
-      announceStore: store as AnnounceStore,
+      outbox,
       speakAnnounce(item) {
         played.push(item);
         return pending;
@@ -1018,12 +1298,18 @@ test('connection claims and commits an offline entry then requeues the same deli
     await pending;
     await nextTurn();
   }
-  assert.deepEqual(played.map((item) => [...identity(item), item.speech]), [[...identity(entry), entry.text]]);
-  assert.deepEqual(trace, [
-    'claim',
-    ['commit', entry.id],
-    ['push', ...identity(entry), entry.text, entry.emotion, true, QUERY, entry.needsConfirm],
+  assert.equal(played.length, 1);
+  const item = played[0];
+  assert.ok(item);
+  assert.deepEqual([item.announceId, item.taskId, item.attemptId, item.speech], [
+    announcement.announceId, PRIMARY.taskId, PRIMARY.attemptId, '离线播报',
   ]);
+  assert.deepEqual(item.sourceRefs, [PRIMARY]);
+  assert.equal(item.needsConfirm, '继续吗？');
+  // 没有 claim()/commit()/push()：连接只读 pending，断连后条目仍在原处。
+  assert.deepEqual(trace, ['listPending']);
+  assert.equal(outbox.get(announcement.announceId)?.status, 'pending');
+  assert.equal(outbox.listPending().length, 1);
   assert.equal(clock.pending, 0);
 });
 
@@ -1037,7 +1323,7 @@ test('assembled Live dispose detaches the host callback and absorbs an in-flight
     start() {},
     recordResult() {
       calls.push('recordResult');
-      return { outcome: 'recorded', deliveryId: deliveryId(PRIMARY) };
+      return { outcome: 'recorded' };
     },
     requestCancel() { calls.push('requestCancel'); return true; },
     confirmCancelled() { calls.push('confirmCancelled'); },
@@ -1107,8 +1393,8 @@ export async function runVoiceServer(options) {
   const observation = {
     lock: existsSync(process.env.TASK_LEDGER_PROBE_LOCK),
     hostCalls: globalThis.taskLedgerStartupHostCalls,
-    backlog: options.announceStore?.claim().map(({ text, taskId, attemptId, deliveryId }) =>
-      [text, taskId, attemptId, deliveryId]),
+    backlog: options.outbox?.listPending().map(({ announceId, sourceRefs, payload }) =>
+      [payload.speech, payload.verbatim, sourceRefs[0]?.taskId, sourceRefs[0]?.attemptId, announceId]),
     liveState: Object.values(state?.tasks ?? {}).map(({ taskId, attemptId, state }) => [taskId, attemptId, state]),
   };
   process.stdout.write(${JSON.stringify(STARTUP_MARKER)} + JSON.stringify(observation) + '\\n');
@@ -1149,7 +1435,6 @@ function startCli(dir: string, ledgerPath: string | undefined, mode: 'live' | 'c
       SystemRoot: process.env.SystemRoot,
       HOME: dir, USERPROFILE: dir, TMP: dir, TEMP: dir,
       VOICE_AGENT_SESSION: join(dir, 'session.json'),
-      MIAI_ANNOUNCE_FILE: join(dir, 'announce.jsonl'),
       ...(ledgerPath === undefined ? {} : { MIAI_TASK_LEDGER_FILE: ledgerPath }),
       TASK_LEDGER_PROBE_LOCK: `${expectedFile}.lock`,
       VOICE_PIPELINE: mode, VOICE_VAD: 'energy', TURN_JUDGE: '0',
@@ -1183,23 +1468,21 @@ test('main opens the default ledger and honors empty opt-out in Cascade', (t) =>
 });
 
 test('main recovers history and projects the active attempt before listening without spawning dsh', async (t) => {
-  const { PersistentTaskLedger } = await ledgerRuntime();
+  const { FileBackgroundTaskLedgerV2 } = await ledgerRuntime();
   const dir = tempDir(t);
   const file = join(dir, 'override-ledger.jsonl');
-  const announceFile = join(dir, 'announce.jsonl');
-  const ledger = PersistentTaskLedger.open({ file, processEpoch: 'previous-runtime' });
-  let retry: TaskKey;
+  const ledger = FileBackgroundTaskLedgerV2.open({ file, processEpoch: 'previous-runtime' });
+  let retry: TaskKey | undefined;
+  let announceId: string | undefined;
   try {
     createRunning(ledger, PRIMARY, CHILD_HANDOFF);
-    ledger.recordResult(PRIMARY.taskId, PRIMARY.attemptId, {
+    const recorded = ledger.recordResult(PRIMARY.taskId, PRIMARY.attemptId, {
       attemptId: PRIMARY.attemptId, status: 'completed', summary: '旧结论', verbatim: '旧结论全文',
     });
+    if (recorded.outcome !== 'recorded') assert.fail('fixture result must be recorded');
+    assert.ok(recorded.announcement);
+    announceId = recorded.announcement.announceId;
     retry = ledger.retry(PRIMARY.taskId, 'requested before shutdown');
-    const announcer = openAnnounceStore(announceFile);
-    const extra = { ...PRIMARY, deliveryId: deliveryId(PRIMARY), verbatim: true };
-    announcer.push('旧结论全文', 'happy', PRIMARY.taskId, extra);
-    announcer.commit(announcer.claim().map((entry) => entry.id));
-    assert.deepEqual(announcer.claim(), [], 'simulate commit followed by exit before playback');
     const conflict = startCli(dir, file);
     assert.notEqual(conflict.status, 0);
     assert.doesNotMatch(conflict.stdout, new RegExp(STARTUP_MARKER, 'u'));
@@ -1207,16 +1490,18 @@ test('main recovers history and projects the active attempt before listening wit
   } finally {
     ledger.close();
   }
+  assert.ok(retry);
+  assert.ok(announceId);
   const startup = observed(startCli(dir, file));
   assert.equal(startup.lock, true);
   assert.deepEqual(startup.hostCalls, []);
-  assert.deepEqual(startup.backlog, [['旧结论全文', PRIMARY.taskId, PRIMARY.attemptId, deliveryId(PRIMARY)]]);
+  assert.deepEqual(startup.backlog, [['旧结论', '旧结论全文', PRIMARY.taskId, PRIMARY.attemptId, announceId]]);
   assert.deepEqual(startup.liveState, [[retry.taskId, retry.attemptId, 'unknown']]);
   assert.equal(existsSync(`${file}.lock`), false);
-  const after = PersistentTaskLedger.open({ file, processEpoch: 'inspect-runtime' });
+  const after = FileBackgroundTaskLedgerV2.open({ file, processEpoch: 'inspect-runtime' });
   try {
     assert.equal(current(after, retry).state, 'unknown');
-    assert.equal(current(after, PRIMARY).delivery?.state, 'pending');
+    assert.equal(after.outbox.get(announceId)?.status, 'pending');
     const events = ledgerEvents(file);
     const recovered = events.findIndex((event) => event.type === 'attempt.recovered_unknown');
     assert.equal(recovered, events.length - 1, '恢复后不能再派发或续作');
@@ -1226,26 +1511,26 @@ test('main recovers history and projects the active attempt before listening wit
   }
 });
 
-// S3 → assembled Live writes complete offline delivery identity after the result is recorded
+// 覆盖矩阵（v2：Outbox announceId/sourceRefs 是唯一投递身份）
+// S3 → assembled Live 在同一批 WAL 中提交结果与待播条目
 //      main recovers history and projects the active attempt before listening without spawning dsh
 // S4 → bus cancellation requests precede each confirmation even when the aggregate is false
 //      pending cancel survives recovery and only the first matching result is deferred
-// S5 → assembled Live writes complete offline delivery identity after the result is recorded
-//      connection claims and commits an offline entry then requeues the same delivery on disconnect
+// S5 → assembled Live enqueues the offline delivery identity atomically with the recorded result
+//      connection replays pending outbox entries and leaves them pending through disconnect
 // S6 → first Live dispatch gives the host an envelope and binds the handoff before routing the result
 //      recovered callbacks reject old attempt, wrong child, wrong or missing target, and missing envelope
 //      VoiceAgent strips the result envelope and FrontedAgent preserves its AnnounceMeta
 // S9 → bus writes create/start/result before their observers and keeps one execution identity
 //      first Live dispatch gives the host an envelope and binds the handoff before routing the result
-//      legacy bus still upgrades, hands off and settles by target without attempt or delivery IDs
+//      legacy bus still upgrades, hands off and settles by target, using Outbox only for delivery identity
 // S10 → Live retry resets the terminal projection and ignores old lifecycle, result and delivery
 //       old delivery plays first and cannot suppress a new delivery for the same task
 //       announce failure retains pending and clear drops only the selected delivery identity
 //       production Live settlement records dropped on the same ledger and leaves failed playback pending
-// S11 → assembled Live writes complete offline delivery identity after the result is recorded
-//       production Live settlement records dropped on the same ledger and leaves failed playback pending
+// S11 → assembled Live enqueues the offline delivery identity atomically with the recorded result
 //       connection passes online AnnounceMeta and task reports through DialogRuntime to playback
-//       connection claims and commits an offline entry then requeues the same delivery on disconnect
+//       connection replays pending outbox entries and leaves them pending through disconnect
 //       main opens the default ledger and honors empty opt-out in Cascade
 //       main recovers history and projects the active attempt before listening without spawning dsh
 // S12 → recovered callbacks reject old attempt, wrong child, wrong or missing target, and missing envelope

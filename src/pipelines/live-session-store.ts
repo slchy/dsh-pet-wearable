@@ -17,9 +17,19 @@ import {
 } from '../causal.ts';
 import type { BackgroundTaskReport, BackgroundTaskSource } from '../providers.ts';
 import {
-  readTaskIdentity,
-  sameTaskIdentity,
+  readAttemptRef,
+  sameAttemptRef,
+  type AttemptRef,
+  type TaskExecutionState,
 } from '../task-identity.ts';
+
+/** 部分播报被打断后暴露给前台动态上下文的剩余内容注记（Schema v2 Outbox）。 */
+export interface PartialDeliveryNote {
+  readonly announceId: string;
+  readonly sourceRefs: readonly AttemptRef[];
+  readonly query?: string;
+  readonly remainingText: string;
+}
 
 /** 一条前台轮次。同一 `epoch` 里 `turnNo` 唯一；重连后再从 1 编号也不会撞上一代。 */
 export interface LiveTurnRecord {
@@ -45,15 +55,13 @@ export type LiveTaskDelivery = 'pending' | 'spoken' | 'interrupted' | 'silent' |
  * 任务执行态。终态是 `completed` / `failed` / `cancelled`，进去之后不能再回到
  * `queued` / `running`。取消之后迟到的完成也进不来。
  */
-export type LiveTaskState = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown';
+export type LiveTaskState = TaskExecutionState;
 
 /** 一条后台任务。`epoch` 是创建时的连接代际，重连后的投影不再认它。 */
 export interface LiveTaskRecord {
   readonly taskId: string;
   /** 当前投影尝试。旧 attempt 的事件不得改写它。 */
   readonly attemptId?: string;
-  /** `taskId + ':' + attemptId`；投递门控优先用它。 */
-  readonly deliveryId?: string;
   readonly turnNo?: number;
   readonly epoch: Epoch;
   readonly source: BackgroundTaskSource;
@@ -67,14 +75,15 @@ export interface LiveTaskRecord {
    * 启动时从持久账本播种的当前 attempt。
    *
    * 这类 `pending` 不是「上一代连接没播完」，而是进程重启前留下的 durable
-   * 投递；第一次 `lane.replaced` 不能把它收成 dropped，否则补播队列会因
-   * `shouldSkip` 被整条跳过。账本结算（announce.settled）仍会正常改写。
+   * 投递；第一次 `lane.replaced` 不能把它收成 dropped，否则补播会被
+   * `shouldSkip` 整条跳过。Outbox 结算（announce.settled）仍会正常改写。
    */
   readonly recovered?: boolean;
   readonly summary?: string;
   readonly verbatim?: string;
   readonly needsConfirm?: string;
   readonly emotion?: string;
+  readonly announceId?: string;
   readonly delivered: LiveTaskDelivery;
   readonly updatedSeq: number;
 }
@@ -86,20 +95,13 @@ export interface LiveSessionState {
   readonly turns: readonly LiveTurnRecord[];
   readonly tasks: Readonly<Record<string, LiveTaskRecord>>;
   readonly taskOrder: readonly string[];
+  readonly partialNotes?: readonly PartialDeliveryNote[];
   readonly lastSnapshot: string;
   readonly lastAnsweredLane: 'live' | 'dsh' | null;
 }
 
 export type LiveSessionEvent =
-  | {
-    readonly type: 'lane.replaced';
-    /**
-     * 账本里投递仍为 pending 的任务（S16.3 / R2-H13）。换车道不是丢弃：这些
-     * 投影保持 pending，交给新车道/补播队列。缺省 = 旧行为（非恢复的 pending
-     * 一律收成 dropped）。
-     */
-    readonly preserveTaskIds?: readonly string[];
-  }
+  | { readonly type: 'lane.replaced' }
   | {
     readonly type: 'turn.delegated';
     readonly turnNo: number;
@@ -107,7 +109,6 @@ export type LiveSessionEvent =
     readonly query: string;
     readonly taskId: string;
     readonly attemptId?: string;
-    readonly deliveryId?: string;
     readonly toolCallId?: string | null;
     readonly omniUserItemId?: string | null;
     readonly omniAssistantItemIds?: readonly string[];
@@ -120,7 +121,6 @@ export type LiveSessionEvent =
     readonly query: string;
     readonly taskId: string;
     readonly attemptId?: string;
-    readonly deliveryId?: string;
     readonly omniAssistantItemIds?: readonly string[];
   }
   | {
@@ -147,7 +147,6 @@ export type LiveSessionEvent =
     readonly taskId: string;
     readonly status: 'queued' | 'upgraded' | 'running' | 'cancelled' | 'unknown';
     readonly attemptId?: string;
-    readonly deliveryId?: string;
     readonly turnNo?: number;
     readonly source?: BackgroundTaskSource;
     readonly query?: string;
@@ -169,9 +168,10 @@ export type LiveSessionEvent =
   }
   | {
     readonly type: 'announce.settled';
+    readonly announceId?: string;
+    readonly sourceRefs?: readonly AttemptRef[];
     readonly taskId?: string;
     readonly attemptId?: string;
-    readonly deliveryId?: string;
     /**
      * `spoken` / `interrupted` 是播出的结局；`dropped` 是**从未开始**就被
      * `clearAnnounce()` 清掉（或旧代次作废）的结局。三者都写同一个投递账，
@@ -181,15 +181,18 @@ export type LiveSessionEvent =
     readonly query?: string;
     readonly summary?: string;
   }
+  | {
+    readonly type: 'outbox.partial_notes_synced';
+    readonly notes: readonly PartialDeliveryNote[];
+  }
   /**
    * 启动恢复：把账本当前 attempt 直接投影进 LiveStore。只读事实，不产生
-   * `deliver_report` / 快照之外的任何外部意图（补播由 AnnounceStore 负责）。
+   * `deliver_report` / 快照之外的任何外部意图（补播由 AnnouncementOutbox 负责）。
    */
   | {
     readonly type: 'task.seeded';
     readonly taskId: string;
     readonly attemptId?: string;
-    readonly deliveryId?: string;
     readonly turnNo?: number;
     readonly source: BackgroundTaskSource;
     readonly query: string;
@@ -217,6 +220,12 @@ export type LiveSessionEffect =
     readonly previousUserText?: string;
     readonly canonicalUser?: string;
     readonly turnNo?: number;
+  }
+  | {
+    readonly type: 'mark_source_covered';
+    readonly refs: readonly AttemptRef[];
+    readonly legacyCovered?: readonly { readonly taskId: string; readonly announceId?: string }[];
+    readonly reason: string;
   };
 
 interface Reduced {
@@ -255,6 +264,7 @@ export function initialLiveSessionState(): LiveSessionState {
     turns: [],
     tasks: {},
     taskOrder: [],
+    partialNotes: [],
     lastSnapshot: '',
     lastAnsweredLane: null,
   };
@@ -279,8 +289,9 @@ export function reduceLiveSession(state: LiveSessionState, event: LiveSessionEve
 /**
  * Omni 动态上下文那一槽。
  *
- * 只投影**当前代际**的非静默任务：全部仍在 `queued` / `running` 的，加上最近 4 条终态。
- * 另外附上最近 3 条「核实说法 ≠ ASR 原文」的轮次。两边都空就返回 `''`。
+ * 只投影**当前代际**的非静默任务：仍在 `queued` / `running` / `unknown` 的，
+ * 加上最近 4 条终态；另有 Outbox 的部分投递剩余内容注记。最后附上最近 3 条
+ * 「核实说法 ≠ ASR 原文」的轮次。都空就返回 `''`。
  *
  * 终态正文优先用 `verbatim`（完整核实稿），不是 160 字的 `summary`：用户追问
  * 「刚才那份报告第三点是什么」时，Omni 只能看见这里投影进来的东西。最新一条
@@ -391,7 +402,7 @@ function bigramsOf(compact: string): ReadonlySet<string> {
 function applyEvent(state: LiveSessionState, event: LiveSessionEvent): Reduced | null {
   switch (event.type) {
     case 'lane.replaced':
-      return applyLaneReplaced(state, event);
+      return applyLaneReplaced(state);
     case 'turn.delegated':
       return applyDelegated(state, event);
     case 'turn.early_guarded':
@@ -412,6 +423,8 @@ function applyEvent(state: LiveSessionState, event: LiveSessionEvent): Reduced |
       return applyAnnounceSettled(state, event);
     case 'task.seeded':
       return applySeeded(state, event);
+    case 'outbox.partial_notes_synced':
+      return applyPartialNotesSynced(state, event);
     default: {
       const neverEvent: never = event;
       return neverEvent;
@@ -421,24 +434,17 @@ function applyEvent(state: LiveSessionState, event: LiveSessionEvent): Reduced |
 
 /**
  * 连接换了。代际加一，旧 item id 就地忘掉（新连接上删不到，也不该删）。
- * 上一代还标着 `pending` 的未播标记收成 `dropped`，不把旧结论灌进新 Omni；
- * 启动恢复的 durable pending（`recovered`）例外，它们仍由账本/补播队列收口。
- * 在途任务不改成 cancelled：总线重连同样只推进代际，答应过的活还在跑。
+ * 在途任务不改成 cancelled，投递也绝不伪造 `dropped`：未播结论仍归 Outbox
+ * 的 `pending` 负责，下一车道或补播队列可以继续结算。
  */
 function applyLaneReplaced(
   state: LiveSessionState,
-  event: Extract<LiveSessionEvent, { type: 'lane.replaced' }>,
 ): Reduced {
   const seq = state.seq + 1;
   const epoch = nextEpoch(state.epoch);
   // 账本播种的任务属于新连接，不是上一代连接的残留；先把它们重基到新 epoch，
   // 否则快照的 `task.epoch !== state.epoch` 会把恢复出来的任务整条滤掉。
-  const rebased = rebaseRecoveredTasks(state.tasks, epoch);
-  const tasks = dropPendingDeliveries(
-    { ...state, tasks: rebased },
-    seq,
-    event.preserveTaskIds === undefined ? undefined : new Set(event.preserveTaskIds),
-  );
+  const tasks = rebaseRecoveredTasks(state.tasks, epoch);
   const turns = state.turns.length === 0 ? state.turns : state.turns.map(clearOmniIds);
   return {
     state: {
@@ -456,20 +462,32 @@ function applyDelegated(
   state: LiveSessionState,
   event: Extract<LiveSessionEvent, { type: 'turn.delegated' }>,
 ): Reduced | null {
-  // 畸形身份（含 deliveryId 与 attemptId 不一致）不建投影、不改投影。
-  if (readTaskIdentity(event) === null) return null;
-  const seq = state.seq + 1;
+  // 畸形身份不建投影、不改投影。
+  if (!hasValidEventIdentity(event)) return null;
   const existing = state.tasks[event.taskId];
-  const task = existing !== undefined && isTerminal(existing.state)
-    ? supplementTerminal(existing, event, seq)
-    : taskForDelegated(state, event, existing, seq);
+  // 过期 attempt：直接拒绝，绝不顺手改写 state.turns 也不回 accepted_running（R5 G4）。
+  if (existing !== undefined && !projectionMatches(existing, event)) return null;
+  // 同尝试已终态（如早规则先完成、迟到的同轮 tool_call）：不改写 state/turns，
+  // 仅补发工具回执闭合 Omni 的 function call 协议。
+  if (existing !== undefined && isTerminal(existing.state)) {
+    if (!isCallId(event.toolCallId)) return null;
+    return {
+      state,
+      effects: [{
+        type: 'send_tool_output',
+        callId: event.toolCallId,
+        output: acceptedToolOutput(event.taskId),
+      }],
+    };
+  }
+  const seq = state.seq + 1;
+  const task = taskForDelegated(state, event, existing, seq);
   if (task === null) return null;
   const tasks = sameTask(existing, task) ? state.tasks : putTask(state.tasks, task);
   const order = tasks === state.tasks ? state.taskOrder : withTaskId(state.taskOrder, task.taskId);
   const turn = mergeDelegatedTurn(state, event);
   const turns = placeTurn(state.turns, turn);
   const effects: LiveSessionEffect[] = [];
-  // 工具协议必须回执，否则这轮 function call 会一直挂着。终态只是不再改状态。
   if (isCallId(event.toolCallId)) {
     effects.push({
       type: 'send_tool_output',
@@ -489,10 +507,14 @@ function applyEarlyGuarded(
   state: LiveSessionState,
   event: Extract<LiveSessionEvent, { type: 'turn.early_guarded' }>,
 ): Reduced | null {
-  if (readTaskIdentity(event) === null) return null;
+  if (!hasValidEventIdentity(event)) return null;
+  const existing = state.tasks[event.taskId];
+  // 过期 attempt / 已终态任务：直接拒绝，既不建任务，也不改写 state.turns。
+  if (existing !== undefined && (!projectionMatches(existing, event) || isTerminal(existing.state))) {
+    return null;
+  }
   const index = findTurn(state.turns, state.epoch, event.turnNo);
   const current = index >= 0 ? state.turns[index] : undefined;
-  const existing = state.tasks[event.taskId];
   const itemIds = deleteIds(current, event.omniAssistantItemIds, existing);
   const seq = state.seq + 1;
   const task = taskForEarly(state, event, existing, itemIds.length > 0, seq);
@@ -527,11 +549,25 @@ function applyRecorded(
   const lastAnsweredLane = turn.assistantSpoken.trim() !== '' ? turn.lane : state.lastAnsweredLane;
   const seq = state.seq + 1;
   // 前台已经把结论讲出来时，后台任务不必再进空窗播报队列（否则就是双讲）。
-  // 这一步必须在「没变就早退」之前算：turn 本身可能和上次完全相同，
-  // 变的只有任务投递状态和随之刷新的单槽快照。
-  const tasks = markForegroundCoveredTasks(state, turn, seq);
+  // 有 AttemptRef 的任务只发 `mark_source_covered` 意图，由解释器先写 Outbox
+  // 再结算投影；reducer 自己绝不把 `pending` 改成 `spoken`。
+  const covered = markForegroundCoveredTasks(state, turn, seq);
+  const tasks = covered.tasks;
   const turnChanged = current === undefined || !sameTurn(current, turn);
-  if (!turnChanged && tasks === state.tasks && lastAnsweredLane === state.lastAnsweredLane) {
+  const effects: LiveSessionEffect[] = covered.refs.length === 0 && covered.legacyCovered.length === 0
+    ? []
+    : [{
+      type: 'mark_source_covered',
+      refs: covered.refs,
+      ...(covered.legacyCovered.length === 0 ? {} : { legacyCovered: covered.legacyCovered }),
+      reason: 'foreground_covered',
+    }];
+  if (
+    !turnChanged
+    && tasks === state.tasks
+    && lastAnsweredLane === state.lastAnsweredLane
+    && effects.length === 0
+  ) {
     return null;
   }
   return {
@@ -542,23 +578,35 @@ function applyRecorded(
       tasks,
       lastAnsweredLane,
     },
-    effects: [],
+    effects,
   };
+}
+
+interface ForegroundCoverage {
+  readonly tasks: Readonly<Record<string, LiveTaskRecord>>;
+  readonly refs: readonly AttemptRef[];
+  readonly legacyCovered: readonly { readonly taskId: string; readonly announceId?: string }[];
 }
 
 /**
  * 前台代播消重。只认当前代际、非静默、已跑完、还没播过的任务。
- * 返回同一份 `tasks` 表示没有变化（调用方据此保持早退语义）。
+ *
+ * 带 `attemptId` 的任务不能只在 reducer 里改 `delivered`：把它收成合法
+ * `AttemptRef` 交给 `mark_source_covered`，由 Outbox 的 1:1 / N:1 覆盖语义
+ * 决定是否真的结清。无 `attemptId` 的旧投影同时记录到 `legacyCovered`，
+ * 让解释器同步结清 Outbox 中对应的待播条目，避免重连或调度器重复播报。
  */
 function markForegroundCoveredTasks(
   state: LiveSessionState,
   turn: LiveTurnRecord,
   seq: number,
-): Readonly<Record<string, LiveTaskRecord>> {
+): ForegroundCoverage {
   if (turn.lane !== 'live' || turn.truncated || turn.assistantSpoken.trim() === '') {
-    return state.tasks;
+    return { tasks: state.tasks, refs: [], legacyCovered: [] };
   }
   let tasks: Record<string, LiveTaskRecord> | null = null;
+  const refs: AttemptRef[] = [];
+  const legacyCovered: Array<{ readonly taskId: string; readonly announceId?: string }> = [];
   for (const taskId of state.taskOrder) {
     const task = state.tasks[taskId];
     if (task === undefined || task.epoch !== state.epoch || isSilentTask(task)) continue;
@@ -568,13 +616,24 @@ function markForegroundCoveredTasks(
     // 根本覆盖不到，只比 summary 会把已经讲过的任务又排进播报队列（双讲）。
     const summary = task.summary?.trim() ?? '';
     const verbatim = task.verbatim?.trim() ?? '';
-    const covered = (summary !== '' && foregroundCoveredReport(turn.assistantSpoken, summary))
+    const isCovered = (summary !== '' && foregroundCoveredReport(turn.assistantSpoken, summary))
       || (verbatim !== '' && foregroundCoveredReport(turn.assistantSpoken, verbatim));
-    if (!covered) continue;
+    if (!isCovered) continue;
+    const ref = readAttemptRef(task);
+    if (ref !== null) {
+      refs.push(ref);
+      continue;
+    }
+    // 无 attemptId 的旧投影保持 reducer 内更新，并交由解释器结清对应 Outbox 条目。
+    if (task.attemptId !== undefined) continue;
     if (tasks === null) tasks = { ...state.tasks };
     tasks[taskId] = { ...task, delivered: 'spoken', updatedSeq: seq };
+    legacyCovered.push({
+      taskId,
+      ...(task.announceId === undefined ? {} : { announceId: task.announceId }),
+    });
   }
-  return tasks ?? state.tasks;
+  return { tasks: tasks ?? state.tasks, refs, legacyCovered };
 }
 
 /** 只改票据完全相同的最后一条。对不上就原样返回，连序号都不动。 */
@@ -595,41 +654,44 @@ function applyReconciled(
   };
 }
 
-function eventDeliveryId(event: {
-  readonly taskId?: string;
-  readonly attemptId?: string;
-  readonly deliveryId?: string;
-}): string | undefined {
-  const identity = readTaskIdentity(event);
-  return identity !== null && identity.kind === 'ledger' ? identity.deliveryId : undefined;
+/** taskId 必须非空；有 attemptId 时它也必须能组成合法 `AttemptRef`。 */
+function hasValidEventIdentity(event: {
+  readonly taskId?: unknown;
+  readonly attemptId?: unknown;
+}): boolean {
+  if (typeof event.taskId !== 'string' || event.taskId === '') return false;
+  if (event.attemptId === undefined) return true;
+  return readAttemptRef(event) !== null;
 }
 
 /**
  * 事件身份是否仍属于当前投影。
  *
- * S20.3：所有“事件能否改写某任务投影”的判定一律走同一份身份比较 ——
- * `sameTaskIdentity(readTaskIdentity(task), readTaskIdentity(event))`。
- * 缺失字段不是通配符：ledger 投影只能被三项齐全且相等的事件改写，legacy
- * 投影只能被无身份、同 taskId 的事件改写；畸形身份（`null`）不改写任何投影。
+ * 有 `attemptId` 时按 `AttemptRef` 严格匹配（taskId + attemptId 都必须相等）；
+ * 无 `attemptId` 的旧事件只按 taskId 匹配。缺失 attempt 不是通配符：
+ * 带 attempt 的投影只在事件也带同一个 attempt 时才被改写。
  */
 function projectionMatches(
   task: LiveTaskRecord,
-  event: { readonly taskId?: unknown; readonly attemptId?: unknown; readonly deliveryId?: unknown },
+  event: { readonly taskId?: unknown; readonly attemptId?: unknown },
 ): boolean {
-  const stored = readTaskIdentity(task);
-  return stored !== null && sameTaskIdentity(stored, readTaskIdentity(event));
+  if (event.taskId !== task.taskId) return false;
+  if (event.attemptId === undefined) return true;
+  const stored = readAttemptRef(task);
+  const incoming = readAttemptRef({
+    taskId: event.taskId,
+    attemptId: event.attemptId,
+  });
+  return stored !== null && incoming !== null && sameAttemptRef(stored, incoming);
 }
 
-/** 对外汇报补齐确定性推出的 deliveryId；legacy 报告保持原字段形状。 */
+/** 对外汇报补齐投影当前的 attempt；无 attempt 的旧任务保持原字段形状。 */
 function completeReportIdentity(
   report: BackgroundTaskReport,
-  identity: NonNullable<ReturnType<typeof readTaskIdentity>>,
+  ref: AttemptRef | null,
 ): BackgroundTaskReport {
-  if (identity.kind === 'legacy') return report;
-  if (report.attemptId === identity.attemptId && report.deliveryId === identity.deliveryId) {
-    return report;
-  }
-  return { ...report, attemptId: identity.attemptId, deliveryId: identity.deliveryId };
+  if (ref === null || report.attemptId === ref.attemptId) return report;
+  return { ...report, attemptId: ref.attemptId };
 }
 
 function retryResettable(state: LiveTaskState): boolean {
@@ -640,22 +702,17 @@ function applyLifecycle(
   state: LiveSessionState,
   event: Extract<LiveSessionEvent, { type: 'task.lifecycle' }>,
 ): Reduced | null {
-  const identity = readTaskIdentity(event);
-  if (identity === null) return null;
+  if (!hasValidEventIdentity(event)) return null;
   const existing = state.tasks[event.taskId];
   if (existing !== undefined) {
-    const projected = readTaskIdentity(existing);
-    const same = projected !== null && sameTaskIdentity(projected, identity);
+    const same = projectionMatches(existing, event);
     if (!same) {
       // 同一 taskId 的新 attempt 只有从旧终态重新 queued 才能重置投影。
-      // 两条投影都必须带完整 ledger 身份，且事件必须显式带 attemptId：
-      // 只有 deliveryId 的畸形/错位事件不能冒充新 attempt。
+      // 事件必须显式带新的合法 attemptId，旧 attempt 的迟到 queued 不能冒充。
       if (
         event.status === 'queued'
-        && identity.kind === 'ledger'
         && event.attemptId !== undefined
-        && projected !== null
-        && projected.kind === 'ledger'
+        && readAttemptRef(event) !== null
         && retryResettable(existing.state)
       ) {
         return applyQueuedReset(state, event);
@@ -681,7 +738,6 @@ function applyQueuedReset(
   const task = createTask({
     taskId: event.taskId,
     ...(event.attemptId === undefined ? {} : { attemptId: event.attemptId }),
-    ...(eventDeliveryId(event) === undefined ? {} : { deliveryId: eventDeliveryId(event) }),
     turnNo: event.turnNo ?? existing?.turnNo,
     epoch: state.epoch,
     source: event.source ?? existing?.source ?? 'tool_call',
@@ -714,7 +770,7 @@ function applyUnknown(
     const task = createTask({
       taskId: event.taskId,
       ...(event.attemptId === undefined ? {} : { attemptId: event.attemptId }),
-      ...(eventDeliveryId(event) === undefined ? {} : { deliveryId: eventDeliveryId(event) }),
+      
       turnNo: event.turnNo,
       epoch: state.epoch,
       source: event.source ?? 'tool_call',
@@ -750,14 +806,13 @@ function applySeeded(
   state: LiveSessionState,
   event: Extract<LiveSessionEvent, { type: 'task.seeded' }>,
 ): Reduced | null {
-  if (readTaskIdentity(event) === null) return null;
+  if (!hasValidEventIdentity(event)) return null;
   const existing = state.tasks[event.taskId];
   if (existing !== undefined && !projectionMatches(existing, event)) return null;
   const seq = state.seq + 1;
   const task = createTask({
     taskId: event.taskId,
     ...(event.attemptId === undefined ? {} : { attemptId: event.attemptId }),
-    ...(event.deliveryId === undefined ? {} : { deliveryId: event.deliveryId }),
     turnNo: event.turnNo,
     epoch: state.epoch,
     source: event.source,
@@ -785,14 +840,65 @@ function applySeeded(
   };
 }
 
+function applyPartialNotesSynced(
+  state: LiveSessionState,
+  event: Extract<LiveSessionEvent, { type: 'outbox.partial_notes_synced' }>,
+): Reduced | null {
+  const notes = [...event.notes];
+  if (samePartialNotes(state.partialNotes ?? [], notes)) return null;
+  return {
+    state: {
+      ...state,
+      seq: state.seq + 1,
+      partialNotes: notes,
+    },
+    effects: [],
+  };
+}
+
+function samePartialNotes(
+  left: readonly PartialDeliveryNote[],
+  right: readonly PartialDeliveryNote[],
+): boolean {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i];
+    const b = right[i];
+    if (a === undefined || b === undefined) return false;
+    if (
+      a.announceId !== b.announceId
+      || a.query !== b.query
+      || a.remainingText !== b.remainingText
+    ) {
+      return false;
+    }
+    if (a.sourceRefs.length !== b.sourceRefs.length) return false;
+    for (let j = 0; j < a.sourceRefs.length; j += 1) {
+      const leftRef = a.sourceRefs[j];
+      const rightRef = b.sourceRefs[j];
+      if (
+        leftRef === undefined
+        || rightRef === undefined
+        || !sameAttemptRef(leftRef, rightRef)
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 function withAttemptIdentity(
   task: LiveTaskRecord,
-  event: { readonly attemptId?: string; readonly deliveryId?: string; readonly taskId?: string },
+  event: { readonly attemptId?: string; readonly taskId?: string },
 ): LiveTaskRecord {
-  const identity = readTaskIdentity({ ...event, taskId: event.taskId ?? task.taskId });
-  if (identity === null || identity.kind === 'legacy') return task;
-  if (identity.attemptId === task.attemptId && identity.deliveryId === task.deliveryId) return task;
-  return { ...task, attemptId: identity.attemptId, deliveryId: identity.deliveryId };
+  if (event.attemptId === undefined) return task;
+  const ref = readAttemptRef({
+    taskId: event.taskId ?? task.taskId,
+    attemptId: event.attemptId,
+  });
+  if (ref === null || ref.attemptId === task.attemptId) return task;
+  return { ...task, attemptId: ref.attemptId };
 }
 
 function applyUpgraded(
@@ -821,7 +927,7 @@ function applyCancelAll(state: LiveSessionState): Reduced | null {
   for (const taskId of state.taskOrder) {
     const task = state.tasks[taskId];
     if (task === undefined || isSilentTask(task)) continue;
-    if (task.state !== 'queued' && task.state !== 'running') continue;
+    if (task.state !== 'queued' && task.state !== 'running' && task.state !== 'unknown') continue;
     if (tasks === null) tasks = { ...state.tasks };
     tasks[taskId] = {
       ...task,
@@ -839,8 +945,7 @@ function applyCompleted(
   state: LiveSessionState,
   event: Extract<LiveSessionEvent, { type: 'task.completed' }>,
 ): Reduced | null {
-  const identity = readTaskIdentity(event.report);
-  if (identity === null) return null;
+  if (!hasValidEventIdentity(event.report)) return null;
   const existing = state.tasks[event.report.taskId];
   // 旧 attempt 的结果不得回写新 attempt 的投影；终态也不可逆。
   if (existing !== undefined && !projectionMatches(existing, event.report)) return null;
@@ -859,7 +964,7 @@ function applyCompleted(
     epoch,
   });
   if (task === null) return null;
-  const report = completeReportIdentity(event.report, identity);
+  const report = completeReportIdentity(event.report, readAttemptRef(task));
   const tasks = putTask(state.tasks, task);
   const order = withTaskId(state.taskOrder, task.taskId);
   let turns = state.turns;
@@ -893,8 +998,7 @@ function applyFailed(
   state: LiveSessionState,
   event: Extract<LiveSessionEvent, { type: 'task.failed' }>,
 ): Reduced | null {
-  const identity = readTaskIdentity(event.report);
-  if (identity === null) return null;
+  if (!hasValidEventIdentity(event.report)) return null;
   const existing = state.tasks[event.report.taskId];
   if (existing !== undefined && !projectionMatches(existing, event.report)) return null;
   if (existing !== undefined && isTerminal(existing.state)) return null;
@@ -903,7 +1007,7 @@ function applyFailed(
   const turnNo = event.turnNo ?? existing?.turnNo;
   const task = taskForFailed(state, event, existing, seq, silent, turnNo);
   if (task === null) return null;
-  const report = completeReportIdentity(event.report, identity);
+  const report = completeReportIdentity(event.report, readAttemptRef(task));
   const tasks = putTask(state.tasks, task);
   const order = withTaskId(state.taskOrder, task.taskId);
   const located = turnNo === undefined ? undefined : locateTurn(state.turns, task.epoch, turnNo);
@@ -924,18 +1028,16 @@ function applyAnnounceSettled(
   state: LiveSessionState,
   event: Extract<LiveSessionEvent, { type: 'announce.settled' }>,
 ): Reduced | null {
-  const identity = readTaskIdentity(event);
-  if (identity === null) return null;
-  const existing = state.tasks[identity.taskId];
+  if (!hasValidEventIdentity(event) || event.taskId === undefined) return null;
+  const taskId = event.taskId;
+  const existing = state.tasks[taskId];
   if (existing === undefined) {
     const summary = trimmed(event.summary);
     if (event.outcome !== 'spoken' || summary === undefined) return null;
     const seq = state.seq + 1;
     const task = createTask({
-      taskId: identity.taskId,
-      ...(identity.kind === 'ledger'
-        ? { attemptId: identity.attemptId, deliveryId: identity.deliveryId }
-        : {}),
+      taskId,
+      ...(event.attemptId === undefined ? {} : { attemptId: event.attemptId }),
       epoch: state.epoch,
       source: 'dsh_background',
       query: event.query?.trim() || '后台任务',
@@ -956,13 +1058,11 @@ function applyAnnounceSettled(
       effects: [],
     };
   }
-  // 投递结算只认与当前投影完全相同的身份。ledger 投影只能被三项齐全且相等
-  // 的事件改写（只给 attemptId / deliveryId 的合法事件会推出缺项后比较）；
-  // legacy 投影只能被无身份、同 taskId 的事件改写。`dropped` 只对 pending 生效。
+  // 已经终结的投递（spoken / interrupted / dropped / silent）绝不覆盖；
+  // 迟到的 interrupted/dropped 不得把已说完的结论改回去。
+  if (existing.delivered !== 'pending') return null;
   if (!projectionMatches(existing, event)) return null;
   if (isSilentTask(existing)) return null;
-  if (event.outcome === 'dropped' && existing.delivered !== 'pending') return null;
-  if (existing.delivered === event.outcome) return null;
   const seq = state.seq + 1;
   const next: LiveTaskRecord = {
     ...existing,
@@ -989,7 +1089,7 @@ function applyCancelOne(
     const task = createTask({
       taskId: event.taskId,
       ...(event.attemptId === undefined ? {} : { attemptId: event.attemptId }),
-      ...(eventDeliveryId(event) === undefined ? {} : { deliveryId: eventDeliveryId(event) }),
+      
       turnNo: event.turnNo,
       epoch: state.epoch,
       source: event.source ?? 'tool_call',
@@ -1040,7 +1140,7 @@ function applyRunning(
     const task = createTask({
       taskId: event.taskId,
       ...(event.attemptId === undefined ? {} : { attemptId: event.attemptId }),
-      ...(eventDeliveryId(event) === undefined ? {} : { deliveryId: eventDeliveryId(event) }),
+      
       turnNo: event.turnNo,
       epoch: state.epoch,
       source: event.source ?? 'tool_call',
@@ -1086,7 +1186,7 @@ function applyQueued(
     const task = createTask({
       taskId: event.taskId,
       ...(event.attemptId === undefined ? {} : { attemptId: event.attemptId }),
-      ...(eventDeliveryId(event) === undefined ? {} : { deliveryId: eventDeliveryId(event) }),
+      
       turnNo: event.turnNo,
       epoch: state.epoch,
       source: event.source ?? 'tool_call',
@@ -1131,7 +1231,7 @@ function taskForDelegated(
     return createTask({
       taskId: event.taskId,
       ...(event.attemptId === undefined ? {} : { attemptId: event.attemptId }),
-      ...(eventDeliveryId(event) === undefined ? {} : { deliveryId: eventDeliveryId(event) }),
+      
       turnNo: event.turnNo,
       epoch: state.epoch,
       source: 'tool_call',
@@ -1143,26 +1243,6 @@ function taskForDelegated(
       updatedSeq: seq,
     });
   }
-  if (!projectionMatches(existing, event)) return existing;
-  const withIdentity = withAttemptIdentity(existing, event);
-  const toolCallId = supplementCallId(withIdentity.toolCallId, event.toolCallId);
-  const turnNo = withIdentity.turnNo ?? event.turnNo;
-  if (
-    withIdentity === existing
-    && toolCallId === existing.toolCallId
-    && turnNo === existing.turnNo
-  ) {
-    return existing;
-  }
-  return { ...withIdentity, toolCallId, turnNo, updatedSeq: seq };
-}
-
-/** 终态只补缺的票据字段，不把状态拉回去，也不改查询。 */
-function supplementTerminal(
-  existing: LiveTaskRecord,
-  event: Extract<LiveSessionEvent, { type: 'turn.delegated' }>,
-  seq: number,
-): LiveTaskRecord {
   if (!projectionMatches(existing, event)) return existing;
   const withIdentity = withAttemptIdentity(existing, event);
   const toolCallId = supplementCallId(withIdentity.toolCallId, event.toolCallId);
@@ -1189,7 +1269,7 @@ function taskForEarly(
     return createTask({
       taskId: event.taskId,
       ...(event.attemptId === undefined ? {} : { attemptId: event.attemptId }),
-      ...(eventDeliveryId(event) === undefined ? {} : { deliveryId: eventDeliveryId(event) }),
+      
       turnNo: event.turnNo,
       epoch: state.epoch,
       source: 'early_rule',
@@ -1234,12 +1314,9 @@ function taskForCompleted(
   },
 ): LiveTaskRecord | null {
   const attemptId = event.report.attemptId ?? existing?.attemptId;
-  const deliveryId = eventDeliveryId({ ...event.report, attemptId })
-    ?? existing?.deliveryId;
   return createTask({
     taskId: event.report.taskId,
     ...(attemptId === undefined ? {} : { attemptId }),
-    ...(deliveryId === undefined ? {} : { deliveryId }),
     turnNo: patch.turnNo,
     epoch: patch.epoch,
     source: existing?.source ?? event.report.source,
@@ -1254,6 +1331,7 @@ function taskForCompleted(
     verbatim: event.report.verbatim,
     needsConfirm: event.report.needsConfirm,
     emotion: event.report.emotion ?? existing?.emotion,
+    ...(event.report.announceId === undefined ? {} : { announceId: event.report.announceId }),
     delivered: patch.silent ? 'silent' : 'pending',
     updatedSeq: patch.seq,
   });
@@ -1282,12 +1360,9 @@ function taskForFailed(
   turnNo: number | undefined,
 ): LiveTaskRecord | null {
   const attemptId = event.report.attemptId ?? existing?.attemptId;
-  const deliveryId = eventDeliveryId({ ...event.report, attemptId })
-    ?? existing?.deliveryId;
   return createTask({
     taskId: event.report.taskId,
     ...(attemptId === undefined ? {} : { attemptId }),
-    ...(deliveryId === undefined ? {} : { deliveryId }),
     turnNo,
     epoch: existing?.epoch ?? state.epoch,
     source: existing?.source ?? event.report.source,
@@ -1302,6 +1377,7 @@ function taskForFailed(
     verbatim: event.report.verbatim,
     needsConfirm: event.report.needsConfirm,
     emotion: event.report.emotion ?? existing?.emotion,
+    ...(event.report.announceId === undefined ? {} : { announceId: event.report.announceId }),
     delivered: silent ? 'silent' : 'pending',
     updatedSeq: seq,
   });
@@ -1407,7 +1483,6 @@ function turnFromRecorded(
 interface TaskDraft {
   readonly taskId: string;
   readonly attemptId?: string;
-  readonly deliveryId?: string;
   readonly turnNo?: number;
   readonly epoch: Epoch;
   readonly source: BackgroundTaskSource;
@@ -1422,20 +1497,24 @@ interface TaskDraft {
   readonly verbatim?: string;
   readonly needsConfirm?: string;
   readonly emotion?: string;
+  readonly announceId?: string;
   readonly delivered: LiveTaskDelivery;
   readonly updatedSeq: number;
 }
 
 function createTask(draft: TaskDraft): LiveTaskRecord | null {
-  // 投影身份必须成对且自洽：只有 taskId → legacy；attemptId 必须是非空字符串，
-  // 给了 deliveryId 就必须等于 taskId:attemptId。畸形身份不建投影。
-  const identity = readTaskIdentity(draft);
-  if (identity === null) return null;
+  // 投影身份：taskId 必须非空；attemptId 出现时必须能组成合法 AttemptRef。
+  // 畸形身份不建投影，也不伪造投递身份。
+  if (typeof draft.taskId !== 'string' || draft.taskId === '') return null;
+  if (
+    draft.attemptId !== undefined
+    && readAttemptRef({ taskId: draft.taskId, attemptId: draft.attemptId }) === null
+  ) {
+    return null;
+  }
   return {
-    taskId: identity.taskId,
-    ...(identity.kind === 'ledger'
-      ? { attemptId: identity.attemptId, deliveryId: identity.deliveryId }
-      : {}),
+    taskId: draft.taskId,
+    ...(draft.attemptId === undefined ? {} : { attemptId: draft.attemptId }),
     ...(draft.turnNo !== undefined ? { turnNo: draft.turnNo } : {}),
     epoch: draft.epoch,
     source: draft.source,
@@ -1469,9 +1548,12 @@ function snapshotFacts(state: LiveSessionState): readonly SnapshotFact[] {
   for (const taskId of state.taskOrder) {
     const task = state.tasks[taskId];
     if (task === undefined || task.epoch !== state.epoch || isSilentTask(task)) continue;
-    if (task.state !== 'queued' && task.state !== 'running') continue;
+    if (task.state !== 'queued' && task.state !== 'running' && task.state !== 'unknown') continue;
     active.push({ text: taskLine(task) });
   }
+  const partialNotes: SnapshotFact[] = (state.partialNotes ?? []).map((note) => ({
+    text: partialNoteLine(note),
+  }));
   // 最近的终态排前面：预算不够时先保最新完成的那条，旧的先压缩。
   const terminals: SnapshotFact[] = recentTerminalTasks(state).map((task, index) => ({
     text: taskLine(task, index === 0 ? LATEST_TERMINAL_BODY_CHARS : OLDER_TERMINAL_BODY_CHARS),
@@ -1486,7 +1568,13 @@ function snapshotFacts(state: LiveSessionState): readonly SnapshotFact[] {
     corrections.push({ text: correctionLine(turn, canonical) });
   }
   corrections.reverse();
-  return [...active, ...terminals, ...corrections];
+  return [...active, ...partialNotes, ...terminals, ...corrections];
+}
+
+/** 部分投递注记必须让前台看见 `remainingText`，否则用户追问时只能重编。 */
+function partialNoteLine(note: PartialDeliveryNote): string {
+  const query = note.query?.trim();
+  return `- 部分播报 ${note.announceId} | 查询：${query === undefined ? '（未提供）' : oneLine(query)} | 剩余内容：${oneLine(note.remainingText)}`;
 }
 
 /** 投影进快照的终态任务：当前代际、非静默、最近 `MAX_TERMINALS` 条，最新在前。 */
@@ -1663,26 +1751,6 @@ function rebaseRecoveredTasks(
   return next ?? tasks;
 }
 
-function dropPendingDeliveries(
-  state: LiveSessionState,
-  seq: number,
-  preserve?: ReadonlySet<string>,
-): Readonly<Record<string, LiveTaskRecord>> {
-  let tasks: Record<string, LiveTaskRecord> | null = null;
-  for (const taskId of state.taskOrder) {
-    const task = state.tasks[taskId];
-    if (task === undefined || task.delivered !== 'pending') continue;
-    // 启动恢复的 durable pending 属于账本/AnnounceStore，不是这条旧连接的
-    // 未播残留；第一次挂车道不能把它清掉，否则补播会被 shouldSkip 吞掉。
-    if (task.recovered === true) continue;
-    // S16.3：账本仍为 pending 的投递也属于补播队列，换车道保持 pending。
-    if (preserve?.has(taskId) === true) continue;
-    if (tasks === null) tasks = { ...state.tasks };
-    tasks[taskId] = { ...task, delivered: 'dropped', updatedSeq: seq };
-  }
-  return tasks ?? state.tasks;
-}
-
 function clearOmniIds(turn: LiveTurnRecord): LiveTurnRecord {
   const userCleared = turn.omniUserItemId === null;
   if (userCleared && turn.omniAssistantItemIds.length === 0) return turn;
@@ -1731,7 +1799,8 @@ function acceptedToolOutput(taskId: string): string {
 }
 
 function insertSync(effects: readonly LiveSessionEffect[], sync: LiveSessionEffect): readonly LiveSessionEffect[] {
-  const index = effects.findIndex((effect) => effect.type === 'deliver_report');
+  const index = effects.findIndex((effect) =>
+    effect.type === 'deliver_report' || effect.type === 'mark_source_covered');
   if (index === -1) return [...effects, sync];
   return [...effects.slice(0, index), sync, ...effects.slice(index)];
 }
@@ -1913,7 +1982,6 @@ function sameTask(existing: LiveTaskRecord | undefined, next: LiveTaskRecord): b
   if (existing === undefined) return false;
   return existing.taskId === next.taskId
     && existing.attemptId === next.attemptId
-    && existing.deliveryId === next.deliveryId
     && existing.turnNo === next.turnNo
     && existing.epoch === next.epoch
     && existing.source === next.source

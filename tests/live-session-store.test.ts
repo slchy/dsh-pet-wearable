@@ -580,11 +580,11 @@ test('lane.replaced 推进 epoch 并隔离旧连接', () => {
   const taskB = taskOf(replaced.state, 'task-b');
   assert.equal(taskA.epoch, 0);
   assert.equal(taskA.state, 'queued');
-  assert.equal(taskA.delivered, 'dropped');
+  assert.equal(taskA.delivered, 'pending');
   assert.equal(taskB.epoch, 0);
   assert.equal(taskB.state, 'completed');
   assert.equal(taskB.executed, true);
-  assert.equal(taskB.delivered, 'dropped');
+  assert.equal(taskB.delivered, 'pending');
   assert.match(projectDshRecentDialog(replaced.state), /查天气/);
   assert.doesNotMatch(projectOmniSnapshot(replaced.state), /今天天气/);
 
@@ -601,7 +601,7 @@ test('lane.replaced 推进 epoch 并隔离旧连接', () => {
   assert.equal(taskOf(late.state, 'task-a').state, 'completed');
   assert.equal(taskOf(late.state, 'task-a').epoch, 0);
   assert.equal(taskOf(late.state, 'task-a').delivered, 'pending');
-  assert.equal(taskOf(late.state, 'task-b').delivered, 'dropped');
+  assert.equal(taskOf(late.state, 'task-b').delivered, 'pending');
   assert.deepEqual(late.effects.map((effect) => effect.type), ['deliver_report']);
   assert.equal(late.state.lastSnapshot, '');
   assert.deepEqual(listUnspokenReports(late.state), []);

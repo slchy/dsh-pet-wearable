@@ -5,7 +5,7 @@
 
 > **版本说明**：本文按当前工作区的 `package.json`、`.github/workflows/deploy.yml`、
 > `scripts/remote-deploy.sh`、`scripts/install-profile-patch.mjs`、`mcp/`、`src/session.ts`
-> 与 `src/announce-store.ts` 对齐。文中带日期的实测、调参与故障段落是**历史记录**，
+> 与 `src/background-task-ledger-v2.ts` / `src/announcement-outbox.ts` 对齐。文中带日期的实测、调参与故障段落是**历史记录**，
 > 只说明当时观察到什么；**不代表这些行为已经部署到线上**。当前线上是什么，以实际部署
 > 记录和 `systemctl cat` 为准。部署流程、参数与回滚见 [CD.md](./CD.md)。
 
@@ -70,7 +70,7 @@ profile 装上了。
 - 它**不改变 dsh 进程的 HOME**。dsh 子进程由 `src/session/sdk-process.ts` 用
   `process.env` 启动，继承 systemd 的环境；本仓没有把 `DEPLOY_DSH_HOME` 写进 dsh 的环境。
   `mcp/mcp-sessions.mjs` 的扫描根、`src/session.ts` 维护的 `~/.dsh/sessions`、会话指针
-  `~/.voice-agent/session.json` 和 `~/.voice-agent/announce.jsonl` 也都按进程的
+  `~/.voice-agent/session.json` 和 `~/.voice-agent/background-tasks.jsonl` 也都按进程的
   `homedir()` 定位，不读 `DEPLOY_DSH_HOME`。
 - 因此：**安装脚本写到的目录，必须就是服务用户的 dsh 实际读取的目录**。服务跑在哪个
   用户下，先看 `systemctl show <服务名> -p User`。若 unit 没写 `User=`，服务通常是
@@ -273,8 +273,7 @@ npm run pair -- new --device pixel-9 --host 203.0.113.10 --port 8766 --tls
 | `DSH_PATCH` | `--patch` 层的路径（通常是 `mcp/camera.yml`）。**不要写死 `releases/<id>`**：生产指向 `<部署路径>/current/mcp/camera.yml`，切版本后自然跟着 `current` 走 |
 | `MEMORY_FILE` | `mcp/mcp-memory.mjs` 的写入目标，缺省 `~/voice-workspace/MEMORY.md`；`--work-dir` 不是缺省值时必须同步设置，否则和 `agent-instructions` 读的 `MEMORY.md` 不是同一份 |
 | `VOICE_AGENT_SESSION` | 会话指针文件路径，缺省 `~/.voice-agent/session.json`。空串/纯空白按未设处理。同机第二实例（bench、探针）必须指到别处，见「会话指针与恢复」 |
-| `MIAI_ANNOUNCE_FILE` | 待补播队列，缺省 `~/.voice-agent/announce.jsonl`；空串 = 不持久化 |
-| `MIAI_ANNOUNCE_MAX` | 待补播上限条数，缺省 `DEFAULT_ANNOUNCE_MAX = 20` |
+| `MIAI_TASK_LEDGER_FILE` | 后台任务与播报 Outbox 统一账本（Schema v2），缺省 `~/.voice-agent/background-tasks.jsonl`；显式设为空串 `""` 关闭持久化并退回内存 `InMemoryAnnouncementOutbox`（见 [ADR-0006](adr/0006-ledger-v2-outbox-correlation-compaction.md)；旧 `MIAI_ANNOUNCE_FILE` / `MIAI_ANNOUNCE_MAX` / `announce.jsonl` 已退役） |
 | `VOICE_VAD` | 缺省 `auto`。`energy` / `0` / `off` / `false` 退回能量门，不加载 ONNX。其它值（含 `auto`）尝试 Silero v5。见下节 |
 | `VOICE_VAD_MODEL` | 非空则原样当模型路径（相对路径也可以，存在性由加载时再查）。空则按下面的顺序找 `models/silero_vad.onnx`；显式给了但文件缺失时**不会**自动下载 |
 | `--host` | 缺省 `127.0.0.1`；上公网由部署方显式给 `0.0.0.0`（**且必须配齐 `MIAI_TLS_*` 与 `MIAI_TOKENS`**） |
@@ -473,34 +472,18 @@ DASHSCOPE_API_KEY=<key> node scripts/probe-omni-inject-speak.mjs
 可选环境变量：`OMNI_MODEL`（默认 `qwen3.8-omni-flash-realtime`）、`OMNI_PROBE_PCM`
 （16 kHz / s16le / 单声道裸 PCM，用来代替第 1 轮的文本）。脚本不 import `.ts`，只用已安装的 `ws`。
 
-## 待补播
+## 后台任务账本与待补播（Schema v2）
 
-后台任务完成时如果没有连接，那句话会落到 `~/.voice-agent/announce.jsonl`
-（`MIAI_ANNOUNCE_FILE` 可改；**空串 = 不持久化**，回到「丢了就丢了」）。
-条数上限是 `MIAI_ANNOUNCE_MAX`（缺省 `DEFAULT_ANNOUNCE_MAX = 20`，超了丢最旧的）。
-路径按**进程的 `homedir()`** 算，不读 `DEPLOY_DSH_HOME`；服务用户与 SSH 用户不同时，
-要确认写的是服务用户的目录。
+后台任务执行态与离线待补播已合并进同一份 Schema v2 单文件账本（`FileBackgroundTaskLedgerV2` + `AnnouncementOutbox`，详见 [ADR-0006](adr/0006-ledger-v2-outbox-correlation-compaction.md)），默认路径 `~/.voice-agent/background-tasks.jsonl`（`MIAI_TASK_LEDGER_FILE` 可改；**显式设为空串 `""` = 关闭持久化**，退回内存 `InMemoryAnnouncementOutbox`）。路径按**进程的 `homedir()`** 算，不读 `DEPLOY_DSH_HOME`；服务用户与 SSH 用户不同时，要确认写的是服务用户的目录。旧 `announce.jsonl`、`MIAI_ANNOUNCE_FILE` 与 `MIAI_ANNOUNCE_MAX` 已退役。
 
-现行语义是 **claim → commit，不是读走**：
+现行语义是 **单文件追加 WAL + 统一 Outbox 唯一真相源**：
 
-- 连接建立时 `claim()` 读出全部条目（不删文件），逐条交给播报队列；
-- 入队成功的 id 才 `commit(ids)`；入队失败的条目留在盘上，下次重连再试；
-- 因此**至少一次只到交接为止**：进程在「入队成功、commit 未完成」之间崩溃，下次会重复
-  播一句。重复一句比丢一句好。
-- 反过来，`commit` 成功后、真正播出前崩溃，这一条会丢：`commit` 只是队列交接，不是
-  播放确认。
+- **严格版本与单写者锁**：只接受 `schema: 2`（遇到旧 v1 账本文件立即抛 `LedgerSchemaMismatchError`，不做静默迁移或跳行）；打开时通过同目录硬链接锁防止双进程并发写同一账本；
+- **执行与投递解耦**：宿主原生 `job/settled` / `subagent.finished` 到达时按策略 A1 立即落执行终态（`completed`/`failed`，`enqueue: false`），后续自发轮正文到达再按真实 `sourceRefs` 与宿主 `noticeId` 幂等键入队 Outbox；正常直结路径通过单次 `tx` 事务批写原子提交 `[attempt.result, announce.enqueued]`，崩溃尾部不完整事务会在重启打开时自动截断回滚；
+- **断连与重连补播**：断连 `dispose()` 不把未播条目判成 `dropped`，也不再回灌第二份文件——所有未确认播报的条目始终以 `pending` 留在 `ledger.outbox`（完整保真 `speech` / `verbatim` / `emotion` / `needsConfirm` / `query` / `sourceRefs`），下一次连接建立时从 `outbox.listPending()` 恢复，所有播报出口统一经 `outbox.recordAttempt` 回写（`spoken` / `interrupted` 分级早断重播或转 `partially_delivered` / `dismissed`）；
+- **崩溃安全压缩**：账本支持 `compact()` 原子压缩（先写临时快照再 `fsync` + 原子 `rename`），始终保留所有 `pending` Outbox 条目、所有非终态任务及被公告引用的任务。
 
-写入/读取失败都不会拿空队列覆盖旧文件：
-
-- `push` / `commit` 先写同目录临时文件再原子 `rename`；写失败时主文件逐字节不变，
-  `push` 返回 0（不要把 0 当「已存上」）；
-- 主文件存在但读不出来（权限、IO）时不是空队列：`push` 不写、`commit` 不动文件，
-  下次重连继续重试；
-- 同一 `taskId` 的后台汇报重复 `push` 只保留第一条；旧文件里没有 `id` 的行会按
-  「位置 + 内容」派生稳定 id，跨重启不变。
-
-排障先看权限：文件或目录对服务用户不可写时，会打
-`✗ 待补播写入失败` / `✗ 待补播读取失败`，队列会一直补播不出去。
+排障先看权限与锁文件：文件或目录对服务用户不可写、或同机另一进程仍持有 `.lock` 时，会在启动期打账本打开失败日志；清理残留锁前先确认没有第二个进程正在使用同一账本文件。
 
 ## 会话指针与恢复
 
@@ -575,7 +558,7 @@ HOME/DSH_HOME），`DEPLOY_DSH_HOME` 不参与。
 VOICE_AGENT_SESSION=<另一份指针路径> ...
 ```
 
-并把 `MIAI_ANNOUNCE_FILE` 也指到别处，否则待补播会互相串。
+并把 `MIAI_TASK_LEDGER_FILE` 也指到别处（或设为空串关闭持久化），否则双实例会因单写者锁冲突或后台账本互相串。
 
 ## 播放进度：估算 + 设备回执
 

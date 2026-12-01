@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 import type { AnnounceItem } from '../src/app/dialog.ts';
-import type { BackgroundTaskLedger, PersistedAttempt } from '../src/background-task-ledger.ts';
+import { InMemoryAnnouncementOutbox } from '../src/announcement-outbox.ts';
+import type { BackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
 import type { LiveSessionEvent, LiveSessionState } from '../src/pipelines/live-session-store.ts';
 import { silentTts, type AgentProvider } from '../src/providers.ts';
 import type { AssembledStreamingPipeline } from '../src/runtime/pipeline-assembly.ts';
@@ -13,13 +14,15 @@ import type { VoiceSessionOptions } from '../src/voice-session.ts';
 
 type ReduceLiveSession = typeof import('../src/pipelines/live-session-store.ts')['reduceLiveSession'];
 type MakeInitialLiveSessionState = typeof import('../src/pipelines/live-session-store.ts')['initialLiveSessionState'];
-type CloseableLedger = BackgroundTaskLedger & { close(): void };
-type VoiceAnnounceInput = Pick<AssembledStreamingPipeline,
+type CloseableLedger = BackgroundTaskLedgerV2;
+type VoiceAnnounceInput = Partial<Pick<AssembledStreamingPipeline,
   'speakAnnounce' | 'cancelAnnounce' | 'onFallbackAnnounceSpoken'
-  | 'shouldSkipAnnounce' | 'onAnnounceDropped' | 'onAnnounceFailed'>;
+  | 'shouldSkipAnnounce' | 'onAnnounceDropped' | 'onAnnounceFailed'
+  | 'outbox' | 'onAnnounceOutcome'>>;
 type VoiceAnnounceOptions = Partial<Pick<VoiceSessionOptions,
   'speakAnnounce' | 'cancelAnnounce' | 'onFallbackAnnounceSpoken'
-  | 'shouldSkipAnnounce' | 'onAnnounceDropped' | 'onAnnounceFailed'>>;
+  | 'shouldSkipAnnounce' | 'onAnnounceDropped' | 'onAnnounceFailed'
+  | 'outbox' | 'onAnnounceOutcome'>>;
 type VoiceAnnounceMapper = (
   streaming: VoiceAnnounceInput | null | undefined,
 ) => VoiceAnnounceOptions;
@@ -54,14 +57,12 @@ function queuedProjection(
     query: '检查当前投影身份',
     taskId: TASK_ID,
     attemptId: 'a2',
-    deliveryId: `${TASK_ID}:a2`,
     toolCallId: 'call-a2',
     omniAssistantItemIds: ['omni-a2'],
     nowMs: 2800,
   });
   assert.equal(projected.state.tasks[TASK_ID]?.state, 'queued');
   assert.equal(projected.state.tasks[TASK_ID]?.attemptId, 'a2');
-  assert.equal(projected.state.tasks[TASK_ID]?.deliveryId, `${TASK_ID}:a2`);
   return projected.state;
 }
 
@@ -112,11 +113,13 @@ test('S28.4.1 voiceServerAnnounceOptions omits absent keys and keeps independent
   );
 
   const callbacks: Pick<VoiceSessionOptions,
-    'onFallbackAnnounceSpoken' | 'shouldSkipAnnounce' | 'onAnnounceDropped' | 'onAnnounceFailed'> = {
+    'onFallbackAnnounceSpoken' | 'shouldSkipAnnounce' | 'onAnnounceDropped' | 'onAnnounceFailed'
+    | 'onAnnounceOutcome'> = {
     onFallbackAnnounceSpoken: () => {},
     shouldSkipAnnounce: () => false,
     onAnnounceDropped: () => {},
     onAnnounceFailed: () => {},
+    onAnnounceOutcome: () => {},
   };
   for (const key of Object.keys(callbacks) as Array<keyof typeof callbacks>) {
     const callback = callbacks[key];
@@ -127,6 +130,12 @@ test('S28.4.1 voiceServerAnnounceOptions omits absent keys and keeps independent
     assert.strictEqual(options[key], callback, `${key} must preserve the original callback reference`);
   }
 
+  // Slice 2：Outbox 与 settle 出口一样属于独立能力，不能挂在 speakAnnounce 条件下。
+  const outbox = new InMemoryAnnouncementOutbox();
+  const outboxOptions = voiceServerAnnounceOptions({ outbox });
+  assert.deepEqual(Object.keys(outboxOptions), ['outbox']);
+  assert.strictEqual(outboxOptions.outbox, outbox, 'outbox must preserve the shared reference');
+
   const omittedUndefined = voiceServerAnnounceOptions({
     speakAnnounce: undefined,
     cancelAnnounce,
@@ -134,11 +143,13 @@ test('S28.4.1 voiceServerAnnounceOptions omits absent keys and keeps independent
     shouldSkipAnnounce: undefined,
     onAnnounceDropped: undefined,
     onAnnounceFailed: undefined,
+    outbox: undefined,
+    onAnnounceOutcome: undefined,
   });
   assert.deepEqual(Object.keys(omittedUndefined), []);
 });
 
-test('S28.4.2 Cascade announce options settle ledger deliveries spoken and interrupted', async () => {
+test('S28.4.2 Cascade announce options settle ledger deliveries spoken and early-interrupted', async () => {
   const module = await loadPipelineAssembly();
   const runtime = module as unknown as {
     readonly voiceServerAnnounceOptions?: unknown;
@@ -150,28 +161,29 @@ test('S28.4.2 Cascade announce options settle ledger deliveries spoken and inter
   assert.equal(typeof runtime?.assembleStreamingAgent, 'function', 'assembleStreamingAgent runtime export');
   const voiceServerAnnounceOptions = runtime.voiceServerAnnounceOptions as VoiceAnnounceMapper;
 
-  const ledgerModule = await import('../src/background-task-ledger.ts').catch((cause: unknown) => {
-    throw new Error('background-task-ledger.ts must load before delivery settlement can be tested', { cause });
+  const ledgerModule = await import('../src/background-task-ledger-v2.ts').catch((cause: unknown) => {
+    throw new Error('background-task-ledger-v2.ts must load before announcement settlement can be tested', { cause });
   });
-  assert.equal(typeof ledgerModule.PersistentTaskLedger, 'function', 'PersistentTaskLedger runtime export');
-  assert.equal(typeof ledgerModule.PersistentTaskLedger?.open, 'function', 'PersistentTaskLedger.open runtime export');
+  assert.equal(typeof ledgerModule.FileBackgroundTaskLedgerV2, 'function', 'FileBackgroundTaskLedgerV2 runtime export');
+  assert.equal(typeof ledgerModule.FileBackgroundTaskLedgerV2?.open, 'function', 'FileBackgroundTaskLedgerV2.open runtime export');
 
   const directory = mkdtempSync(join(tmpdir(), 'live-identity-wiring-r4-'));
   let ledger: CloseableLedger | undefined;
   let pipeline: AssembledStreamingPipeline | undefined;
   try {
-    ledger = ledgerModule.PersistentTaskLedger.open({
+    const openedLedger = ledgerModule.FileBackgroundTaskLedgerV2.open({
       file: join(directory, 'tasks.jsonl'),
       processEpoch: 'live-identity-wiring-r4',
       log: () => {},
     });
+    ledger = openedLedger;
     const env = { VOICE_PIPELINE: 'cascade', FAST_LANE: '0' };
     const plan = runtime.assemblePipelinePlan(env, { sttName: 'qwen-realtime', strict: true });
     const dshAgent: AgentProvider = {
       name: 'fixture-dsh',
       async reply(text) { return { text, speech: text }; },
     };
-    pipeline = runtime.assembleStreamingAgent({
+    const assembled = runtime.assembleStreamingAgent({
       plan,
       env,
       dshAgent,
@@ -181,53 +193,93 @@ test('S28.4.2 Cascade announce options settle ledger deliveries spoken and inter
       taskStatus: () => '',
       audit: () => {},
       speculate: false,
-      ledger: ledger as BackgroundTaskLedger,
+      ledger: openedLedger,
       log: () => {},
     });
+    pipeline = assembled;
 
-    assert.equal(pipeline.mode, 'cascade');
-    assert.equal(pipeline.speakAnnounce, undefined, 'Cascade has no custom speakAnnounce callback');
-    assert.equal(typeof pipeline.onFallbackAnnounceSpoken, 'function');
+    assert.equal(assembled.mode, 'cascade');
+    assert.equal(assembled.speakAnnounce, undefined, 'Cascade has no custom speakAnnounce callback');
+    assert.equal(typeof assembled.onFallbackAnnounceSpoken, 'function');
+    assert.strictEqual(assembled.outbox, openedLedger.outbox, 'assembly must reuse the ledger Outbox');
 
-    const options = voiceServerAnnounceOptions(pipeline);
+    const options = voiceServerAnnounceOptions(assembled);
     assert.equal(options.speakAnnounce, undefined);
     assert.equal(options.cancelAnnounce, undefined);
-    assert.strictEqual(options.onFallbackAnnounceSpoken, pipeline.onFallbackAnnounceSpoken);
+    assert.strictEqual(options.onFallbackAnnounceSpoken, assembled.onFallbackAnnounceSpoken);
+    assert.strictEqual(options.outbox, openedLedger.outbox);
+    assert.equal(typeof options.onAnnounceOutcome, 'function');
     assert.deepEqual(Object.keys(options).sort(), [
-      'onAnnounceDropped', 'onAnnounceFailed', 'onFallbackAnnounceSpoken', 'shouldSkipAnnounce',
+      'onAnnounceDropped', 'onAnnounceFailed', 'onAnnounceOutcome',
+      'onFallbackAnnounceSpoken', 'outbox', 'shouldSkipAnnounce',
     ]);
 
     const outcomes = [
-      { taskId: 'spoken-task', attemptId: 'a-spoken', interrupted: false, expected: 'spoken' as const },
-      { taskId: 'interrupted-task', attemptId: 'a-interrupted', interrupted: true, expected: 'interrupted' as const },
+      {
+        taskId: 'spoken-task',
+        attemptId: 'a-spoken',
+        interrupted: false,
+        expectedStatus: 'delivered' as const,
+        expectedKind: 'spoken' as const,
+      },
+      {
+        taskId: 'interrupted-task',
+        attemptId: 'a-interrupted',
+        interrupted: true,
+        expectedStatus: 'pending' as const,
+        expectedKind: 'interrupted' as const,
+      },
     ];
     for (const outcome of outcomes) {
-      ledger.create({
+      openedLedger.create({
         taskId: outcome.taskId,
         attemptId: outcome.attemptId,
         query: '测试 Cascade 播报结算出口',
         source: 'dsh_background',
         silent: false,
       });
-      ledger.start(outcome.taskId, outcome.attemptId);
-      const deliveryId = `${outcome.taskId}:${outcome.attemptId}`;
-      assert.deepEqual(ledger.recordResult(outcome.taskId, outcome.attemptId, {
+      openedLedger.start(outcome.taskId, outcome.attemptId);
+      const recorded = openedLedger.recordResult(outcome.taskId, outcome.attemptId, {
         attemptId: outcome.attemptId,
         status: 'completed',
         summary: outcome.taskId,
-      }), { outcome: 'recorded', deliveryId });
+      });
+      if (recorded.outcome !== 'recorded' || recorded.announcement === undefined) {
+        assert.fail('recordResult must atomically enqueue an announcement');
+      }
+      const announcement = recorded.announcement;
+      assert.equal(announcement.status, 'pending');
+      assert.deepEqual(announcement.sourceRefs, [{
+        taskId: outcome.taskId,
+        attemptId: outcome.attemptId,
+      }]);
 
       const item: AnnounceItem = {
         speech: outcome.taskId,
         taskId: outcome.taskId,
         attemptId: outcome.attemptId,
-        deliveryId,
+        announceId: announcement.announceId,
+        sourceRefs: announcement.sourceRefs,
       };
       assert.equal(typeof options.onFallbackAnnounceSpoken, 'function');
       options.onFallbackAnnounceSpoken?.(item, outcome.interrupted);
-      const persistedAttempt: PersistedAttempt | undefined = ledger.get(outcome.taskId)?.attempts
-        .find((candidate) => candidate.attemptId === outcome.attemptId);
-      assert.equal(persistedAttempt?.delivery?.state, outcome.expected);
+
+      const persisted = openedLedger.outbox.get(announcement.announceId);
+      assert.equal(persisted?.status, outcome.expectedStatus);
+      assert.equal(persisted?.attempts.length, 1, '同一出口只追加一次投递尝试');
+      const settledKind = persisted?.attempts[0]?.outcome.kind;
+      assert.equal(settledKind, outcome.expectedKind);
+      if (outcome.interrupted) {
+        assert.equal(
+          persisted?.earlyInterruptCount,
+          1,
+          '早段打断保持 pending，等待下个安静窗自动重播',
+        );
+        const settledOutcome = persisted?.attempts[0]?.outcome;
+        if (settledOutcome?.kind === 'interrupted') {
+          assert.equal(settledOutcome.progress, 'early');
+        }
+      }
     }
   } finally {
     pipeline?.dispose();
@@ -245,6 +297,6 @@ test('S28.4.3 main passes announce options from streaming to runVoiceServer', ()
 });
 
 // 覆盖矩阵
-// S28.4.1 → mapper 的空值、可选键耦合、独立回调引用与键缺省
-// S28.4.2 → Cascade assembly 的 fallback 回调经 mapper 后结算 spoken/interrupted
+// S28.4.1 → mapper 的空值、可选键耦合、独立回调引用与键缺省（含 outbox / onAnnounceOutcome）
+// S28.4.2 → Cascade assembly 的 fallback 回调经 mapper 后写 Outbox：spoken→delivered，早段打断→pending 待补播
 // S28.4.3 → main 将 mapper 结果传入 runVoiceServer，回调不依赖 speakAnnounce

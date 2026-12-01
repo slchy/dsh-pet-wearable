@@ -340,13 +340,22 @@ function settleJob(sdk: FakeSdk, sessionId: string, jobId: string, owner: string
   });
 }
 
-function spontaneousNotice(sdk: FakeSdk, sessionId: string, turn: number, text: string): void {
+function spontaneousNotice(
+  sdk: FakeSdk,
+  sessionId: string,
+  turn: number,
+  text: string,
+  jobId?: string,
+): void {
+  const noticeBody = jobId === undefined
+    ? `后台作业完成 ${turn}`
+    : `background job ${jobId} finished (${turn})`;
   sdk.start(sessionId, turn);
   sdk.event(sessionId, 'user/message', {
     id: `notice-${turn}`,
     role: 'user',
-    content: [{ type: 'text', text: `后台作业完成 ${turn}` }],
-    source: { kind: 'tool-jobs', form: 'notice', summary: `后台作业完成 ${turn}` },
+    content: [{ type: 'text', text: noticeBody }],
+    source: { kind: 'tool-jobs', form: 'notice', summary: noticeBody },
   });
   sdk.event(sessionId, 'assistant/message', {
     turn,
@@ -418,15 +427,15 @@ test('S22 A/B 续作租约独立且换主会话后旧 lease 不发送 prompt', {
   assert.equal(promptTexts(h.records).includes('A continuation after switch'), false);
 });
 
-test('S22 零租约保持旧行为且未知 lease 不发送 prompt', { timeout: 10_000 }, async (t) => {
+test('S22 缺失租约被拒绝且未知 lease 不发送 prompt', { timeout: 10_000 }, async (t) => {
   const h = await makeHarness(t);
   const host = hostFor(h.session);
   h.plans.set('seed', { turn: 1, text: 'seed' });
-  h.plans.set('legacy continuation', {
+  h.plans.set('no-lease continuation', {
     turn: 2,
     emit(sdk, sessionId) {
-      sendMessageCall(sdk, sessionId, 2, CHILD, 'legacy-send');
-      toolResult(sdk, sessionId, 2, 'legacy-send');
+      sendMessageCall(sdk, sessionId, 2, CHILD, 'no-lease-send');
+      toolResult(sdk, sessionId, 2, 'no-lease-send');
     },
   });
   h.plans.set('unknown continuation', {
@@ -445,9 +454,10 @@ test('S22 零租约保持旧行为且未知 lease 不发送 prompt', { timeout: 
   });
 
   await ask(h.session, 'seed');
-  const legacy = await settled(
-    () => host.askContinuation('legacy continuation'),
-    'zero-lease continuation should preserve the existing path',
+  // S9.3：没有 leaseId 一律拒绝，绝不再走无租约的旧兼容路径。
+  const noLease = await settled(
+    () => host.askContinuation('no-lease continuation'),
+    'missing lease should return a rejected result',
   );
   const resume = await settled(() => host.resumeForContinuation(PARENT), 'resume should complete');
   const unknown = await settled(
@@ -461,8 +471,10 @@ test('S22 零租约保持旧行为且未知 lease 不发送 prompt', { timeout: 
     'reset lease should return a non-throwing result',
   );
 
-  assert.equal(legacy.resumed, true, 'zero leases retain the existing continuation behavior');
-  assert.equal(legacy.toolReceipts.some((item) => item.resultObserved && item.accepted !== false), true);
+  assert.equal(noLease.resumed, false, 'missing lease must not resume a continuation');
+  assert.equal(noLease.text, '', 'missing lease must return empty text');
+  assert.deepEqual(noLease.toolReceipts, [], 'missing lease must return no tool receipts');
+  assert.equal(promptTexts(h.records).includes('no-lease continuation'), false);
   assert.equal(typeof resume.leaseId, 'string', 'new resume must create a lease for later guarded calls');
   assert.equal(unknown.resumed, false, 'unknown lease must not be accepted');
   assert.equal(unknown.text, '', 'unknown lease must return empty text');
@@ -495,7 +507,7 @@ test('S22 两条租约未给 leaseId 时归属不明并拒绝发送', { timeout:
   assert.equal(typeof first.leaseId, 'string');
   assert.equal(typeof second.leaseId, 'string');
   assert.notEqual(first.leaseId, second.leaseId, 'each successful resume needs a distinct lease');
-  assert.equal(result.resumed, false, 'legacy call with multiple leases must be rejected');
+  assert.equal(result.resumed, false, 'no-lease call with multiple leases must be rejected');
   assert.equal(result.text, '');
   assert.deepEqual(result.toolReceipts, []);
   assert.equal(promptTexts(h.records).includes('ambiguous continuation'), false);
@@ -787,20 +799,28 @@ test('S27.1 W1 owner 反例唯一候选与同 owner reset 后旧候选都不绑�
     observed.push({ text, targetId: evidence?.targetId });
   };
 
-  // 只有这一条 foreign owner 候选，忽略 owner 的实现会恰好绑定它。
+  // 只有这一条 foreign owner 候选，忽略 owner 的实现会在正文点名时绑定它。
   settleJob(sdk, PARENT, 'foreign-only', 'different-owner');
-  spontaneousNotice(sdk, PARENT, 10, 'foreign owner notice');
+  spontaneousNotice(sdk, PARENT, 10, 'foreign owner notice', 'foreign-only');
 
   // reset 后重新打开同一 owner 的会话，旧候选不能穿过 reset。
   settleJob(sdk, PARENT, 'before-reset', PARENT);
   h.session.reset();
   writeFileSync(h.sessionFile, JSON.stringify({ id: PARENT }));
   await ask(h.session, 'reopen same owner');
-  spontaneousNotice(latestSdk(h), PARENT, 11, 'after reset notice');
+  const reopenedSdk = latestSdk(h);
+  spontaneousNotice(reopenedSdk, PARENT, 11, 'after reset notice', 'before-reset');
+
+  // 即使只有唯一候选，无 jobId 通知也不回退消费，后续点名通知仍能正常绑定。
+  settleJob(reopenedSdk, PARENT, 'named-only', PARENT);
+  spontaneousNotice(reopenedSdk, PARENT, 12, 'missing id notice');
+  spontaneousNotice(reopenedSdk, PARENT, 13, 'named after missing', 'named-only');
 
   assert.deepEqual(observed, [
     { text: 'foreign owner notice', targetId: undefined },
     { text: 'after reset notice', targetId: undefined },
+    { text: 'missing id notice', targetId: undefined },
+    { text: 'named after missing', targetId: 'named-only' },
   ]);
 });
 
@@ -848,8 +868,8 @@ test('S27.2 W2 排队期间换主会话后 continuation 仍不得发送', { time
 
 // 覆盖矩阵
 // S22 / R3-H3 → A/B 租约独立、普通 ask 换会话后的 lease 拒绝：S22 A/B 续作租约独立且换主会话后旧 lease 不发送 prompt
-// S22 / R3-H3 → 零租约兼容、未知 lease 拒绝：S22 零租约保持旧行为且未知 lease 不发送 prompt
-// S22 / R3-H3 → reset 清除续作租约：S22 零租约保持旧行为且未知 lease 不发送 prompt
+// S22 / R3-H3 → 无租约拒绝、未知 lease 拒绝：S22 缺失租约被拒绝且未知 lease 不发送 prompt
+// S22 / R3-H3 → reset 清除续作租约：S22 缺失租约被拒绝且未知 lease 不发送 prompt
 // S22 / R3-H3 → 多租约无 leaseId 拒绝：S22 两条租约未给 leaseId 时归属不明并拒绝发送
 // S22 / R3-H3 → stop 清空续作租约：S22 stop 清除租约且旧 lease 不再发送
 // S22 / R3-H3 → SDK generation change 清空续作租约：S22 SDK generation change 清除租约且旧 lease 不再发送

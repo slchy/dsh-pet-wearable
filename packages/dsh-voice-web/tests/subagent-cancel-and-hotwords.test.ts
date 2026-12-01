@@ -22,7 +22,10 @@ import {
   type HostSessionSummary,
   type HostSubagentController,
 } from '../src/in-process-agent.ts';
-import type { AnnounceStore } from '../src/voice/announce-store.ts';
+import {
+  InMemoryAnnouncementOutbox,
+  type AnnouncementOutbox,
+} from '../src/voice/announcement-outbox.ts';
 import { loadRefineHotwords } from '../src/voice/runtime/asr-context.ts';
 
 const WORK = 'C:/voice-work';
@@ -280,17 +283,8 @@ function pushSettledTurn(
   watcher.push(eventFrame(seq + 3, 'turn/end', { turn: seq, reason: { kind: 'stop' } }));
 }
 
-class FakeAnnounceStore {
-  readonly pushed: Array<{ readonly text: string; readonly emotion: string | undefined }> = [];
-
-  push(text: string, emotion?: string): number {
-    this.pushed.push({ text, emotion });
-    return this.pushed.length;
-  }
-}
-
 interface WatchedOptions {
-  readonly announceStore?: AnnounceStore | null;
+  readonly outbox?: AnnouncementOutbox | null;
   readonly subagentController?: HostSubagentController | null;
   readonly log?: (line: string) => void;
 }
@@ -564,11 +558,11 @@ test('S2 未注入 subagentController 时保留旧回退，异步拒绝也要进
 // ------------------------------------------------------------------ S3
 
 test('S3 取消后的 subagent-settled 不写离线播报，另一子代理照常入队', OPTS, async () => {
-  const store = new FakeAnnounceStore();
+  const outbox = new InMemoryAnnouncementOutbox();
   const interrupts: string[] = [];
   const detached: unknown[] = [];
   const { agent, mock, watcher } = await startWatched({
-    announceStore: store as unknown as AnnounceStore,
+    outbox,
     subagentController: {
       interrupt(childId) {
         interrupts.push(childId);
@@ -585,14 +579,19 @@ test('S3 取消后的 subagent-settled 不写离线播报，另一子代理照�
 
   pushSettledTurn(watcher, 201, 'child-1', '[开心]第一个查完了');
   await delay(100);
-  assert.deepEqual(store.pushed, []);
+  assert.deepEqual(outbox.listPending(), []);
   assert.deepEqual(detached, []);
 
   // 对照：没被用户取消的子代理仍要正常进离线待补播。
   await replyWithAsyncChild(mock, agent, 20, 'child-2', '查汇率');
   pushSettledTurn(watcher, 301, 'child-2', '[开心]第二个查完了');
-  await until(() => store.pushed.length === 1);
-  assert.deepEqual(store.pushed, [{ text: '第二个查完了', emotion: 'happy' }]);
+  await until(() => outbox.listPending().length === 1);
+  const queued = outbox.listPending()[0];
+  assert.ok(queued);
+  assert.deepEqual(
+    { text: queued.payload.speech, emotion: queued.payload.emotion },
+    { text: '第二个查完了', emotion: 'happy' },
+  );
   assert.deepEqual(detached, []);
   agent.dispose();
 });

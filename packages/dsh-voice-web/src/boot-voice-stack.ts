@@ -29,7 +29,11 @@ import {
 import type { HostMountHandle } from './host-mount.ts'
 import { InProcessDshAgent } from './in-process-agent.ts'
 import { applyVoiceProfile } from './voice-config-apply.ts'
-import { AnnounceStore, DEFAULT_ANNOUNCE_MAX } from './voice/announce-store.ts'
+import {
+  InMemoryAnnouncementOutbox,
+  type AnnouncementOutbox,
+} from './voice/announcement-outbox.ts'
+import { FileBackgroundTaskLedgerV2 } from './voice/background-task-ledger-v2.ts'
 import { DEFAULT_KEEPALIVE_MS, installHttpAgent } from './voice/http-agent.ts'
 import {
   KEEPALIVE_PROMPT,
@@ -136,6 +140,7 @@ export async function bootVoiceStack(
   let inProcessAgent: InProcessDshAgent | null = null
   let turnJudge: Awaited<ReturnType<typeof loadSharedTurnJudge>> = null
   let streaming: AssembledStreamingPipeline | null = null
+  let taskLedger: FileBackgroundTaskLedgerV2 | null = null
   let stopKeepalive: () => void = () => {}
   let released = false
   let sharedVad: Awaited<ReturnType<typeof loadSharedVad>> = null
@@ -152,6 +157,7 @@ export async function bootVoiceStack(
       () => sharedVad?.dispose?.(),
       () => { turnJudge?.stop() },
       () => { streaming?.dispose() },
+      () => { taskLedger?.close(); taskLedger = null },
       () => { stopKeepalive() },
       () => { inProcessAgent?.dispose() },
       () => { dshSession?.stop() },
@@ -230,12 +236,17 @@ export async function bootVoiceStack(
     const stt = await buildStt(effectiveStt, { ...sttCreds(), corpusText, language }, effectiveEnv)
     const tts = await buildTts(effectiveTts, audit, selection.ttsEnv)
     report(`可替换件 STT=${stt.name}  TTS=${tts.name}（${tts.sampleRate} Hz）`)
-    // 与 CLI 同一个队列：任务结果离线时先存着，重连后补播
-    const announceStore = AnnounceStore.open({
-      file: process.env['MIAI_ANNOUNCE_FILE'] ?? join(homedir(), '.voice-agent', 'announce.jsonl'),
-      maxItems: envNumber('MIAI_ANNOUNCE_MAX', DEFAULT_ANNOUNCE_MAX),
-      log: report,
-    })
+    // 统一单文件账本（Schema v2）：空串显式关闭，退回纯内存 Outbox。
+    const ledgerFile = process.env['MIAI_TASK_LEDGER_FILE']
+    if (ledgerFile !== '') {
+      const opened = FileBackgroundTaskLedgerV2.open({
+        file: ledgerFile ?? join(homedir(), '.voice-agent', 'background-tasks.jsonl'),
+        log: report,
+      })
+      taskLedger = opened
+      opened.markRecoveredUnknown(opened.processEpoch)
+    }
+    const outbox: AnnouncementOutbox = taskLedger?.outbox ?? new InMemoryAnnouncementOutbox()
 
     const sessionController = readSessionController(ctx)
     const useInProcess = config.agent === 'dsh' && sessionController !== null
@@ -253,7 +264,9 @@ export async function bootVoiceStack(
         workDir,
         sessionId: effectiveSessionId,
         log: report,
-        announceStore,
+        outbox,
+        // 与总线共用同一份持久化账本：离线自发终局回调必须直结账本并带真实 sourceRefs。
+        ...(taskLedger === null ? {} : { ledger: taskLedger }),
         // 用户说「别查了」时能真的停掉 `run_in_background` 的作业与运行中的子代理。
         // 同时传延迟取值：宿主服务可能在语音栈启动之后才注册（`ctx.inject` 时序），
         // 取消瞬间再读一次才不会拿到启动时的 null。
@@ -281,7 +294,7 @@ export async function bootVoiceStack(
           model: process.env['MIAI_DSH_MODEL'] ?? 'deepseek-flash',
           log: report,
         },
-        announceStore,
+        outbox,
       )
       dshSession = bundle.dsh
       state.dshSession = dshSession
@@ -354,7 +367,8 @@ export async function bootVoiceStack(
         taskStatus,
         audit,
         speculate,
-        announceStore,
+        ...(taskLedger === null ? {} : { ledger: taskLedger }),
+        outbox,
         log: report,
         memorySummary: () => memoryFile.summary(),
         asrCorpusText: corpusText,
@@ -467,6 +481,9 @@ export async function bootVoiceStack(
         ...(streaming?.onAnnounceDropped === undefined
           ? {}
           : { onAnnounceDropped: streaming.onAnnounceDropped }),
+        ...(streaming?.onAnnounceOutcome === undefined
+          ? {}
+          : { onAnnounceOutcome: streaming.onAnnounceOutcome }),
         ...(streaming?.onAnnounceFailed === undefined
           ? {}
           : { onAnnounceFailed: streaming.onAnnounceFailed }),
@@ -495,7 +512,7 @@ export async function bootVoiceStack(
         photoTimeoutMs: runtime.photoTimeoutMs,
         confirmTimeoutMs: runtime.confirmTimeoutMs,
         imageQuestion: runtime.imageQuestion,
-        announceStore,
+        outbox: streaming?.outbox ?? outbox,
         // 里层明文：桥用 `net.connect` 连进来，套上 TLS 连不上
         authenticate,
         idleTimeoutMs: runtime.idleTimeoutMs,

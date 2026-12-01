@@ -61,6 +61,8 @@ import {
   type AnnounceEvidence,
   type AskResult,
   type DshTurnPhase,
+  type HostSettledEvent,
+  type HostSettledStatus,
   type ImageAttachment,
   type JsonRpcNotice,
   type SessionFrame,
@@ -73,6 +75,8 @@ export type {
   AnnounceEvidence,
   AskResult,
   DshTurnPhase,
+  HostSettledEvent,
+  HostSettledStatus,
   ImageAttachment,
   SessionOptions,
 } from './session/types.ts';
@@ -147,8 +151,8 @@ interface PendingAsk {
  * 续作结果必须是 unknown，不能 accepted（R2 S14.4）。
  */
 interface ContinuationGuard {
-  /** 成功 resume 锁定的 parent；直接调用 `askContinuation` 且没 resume 过时缺席。 */
-  readonly expectedParentSessionId?: string;
+  /** 成功 resume 锁定的 parent；没有有效租约时根本走不到这里（S9.3）。 */
+  readonly expectedParentSessionId: string;
   attributionConflict: boolean;
 }
 
@@ -247,15 +251,6 @@ export class DshSession {
    */
   private readonly continuationLeases = new Map<string, string>();
   /**
-   * 旧调用（`askContinuation(prompt)` 不带 leaseId）的兼容期望。
-   *
-   * S22 之前这里只有一个 parent 槽；`reset()` **刻意不清它**，好让「恢复后换了
-   * 主会话」的续作能被识别并拒绝（已锁测试 S14.5 卡这一条）。新租约以 Map 为准，
-   * 这个槽只在「没给 leaseId 且 Map 为空」时作为旧语义的回退，且同样是一次性消费。
-   */
-  private continuationLegacyParent: string | null = null;
-
-  /**
    * 既有测试用类型转换读这些槽（`tests/detached-answer.test.ts`）。
    * 状态只住在 {@link TurnRouter}，这里不另存一份。
    */
@@ -276,10 +271,17 @@ export class DshSession {
    * dsh 的后台作业结算后会自己开一轮说结果（没有 `session/prompt`），这条回调
    * 就是接住它的唯一入口 —— 不接就是静默丢弃。
    *
-   * 第二个参数是**宿主事件**里的目标证据（`user/message.source`），不是 child
-   * 结果信封自报的字段；没有证据时缺席，调用方不得自己补。
+   * 第二个参数是**宿主事件**里的主证据（`user/message.source`），不是 child
+   * 结果信封自报的字段；第三个参数是同一自发轮的全部宿主通知证据（多个 job、
+   * 进度→终局），调用方不得用信封字段补，也不得只留最后一条。
    */
-  onAnnounce: ((text: string, evidence?: AnnounceEvidence) => void) | null = null;
+  onAnnounce: ((
+    text: string,
+    evidence?: AnnounceEvidence,
+    evidences?: readonly AnnounceEvidence[],
+  ) => void) | null = null;
+  /** 宿主原生终局事件（`job/settled` / `subagent.finished`）的即时回调（S16.1）。 */
+  onNativeSettled: ((event: HostSettledEvent) => void) | null = null;
   /**
    * 放手那一轮的答案回来了 —— **无论用户是不是已经问了新问题**都要回注记忆。
    *
@@ -353,11 +355,14 @@ export class DshSession {
       log: (line) => { this.log(line); },
       host: {
         requestStop: () => { this.stop(); },
-        clearTurns: () => { this.router.clearTurnState(); },
+        clearTurns: () => {
+          // 换代是新的归属上下文：旧代的续作租约与活跃 child 一起作废。
+          this.continuationLeases.clear();
+          this.router.clearTurnState();
+        },
         onGenerationClosed: () => {
           this.openSessionId = null;
           this.continuationLeases.clear();
-          this.continuationLegacyParent = null;
           this.router.clearTurnState();
           this.router.wakeIdle();
         },
@@ -372,6 +377,11 @@ export class DshSession {
     mkdirSync(dirname(this.sessionFile), { recursive: true });
     // spawn 的 cwd 必须存在，否则 ENOENT，且报错信息指向不明确
     mkdirSync(this.workDir, { recursive: true });
+  }
+
+  /** 当前主会话已知目标子代理仍在运行（尚未 `subagent.finished`）。 */
+  isChildBusy(childId: string): boolean {
+    return this.router.isChildActive(childId);
   }
 
   /** 当前记录的会话 id，没有就是 null。 */
@@ -419,7 +429,7 @@ export class DshSession {
       return { text: '', sessionId: this.openSessionId, resumed: false, toolReceipts: [] };
     }
     const guard: ContinuationGuard = {
-      ...(lease.kind === 'none' ? {} : { expectedParentSessionId: lease.parent }),
+      expectedParentSessionId: lease.parent,
       attributionConflict: false,
     };
     const result = await this.enqueueAsk(prompt, undefined, undefined, true, guard);
@@ -499,7 +509,6 @@ export class DshSession {
   } {
     const leaseId = randomUUID();
     this.continuationLeases.set(leaseId, expectedParent);
-    this.continuationLegacyParent = expectedParent;
     while (this.continuationLeases.size > CONTINUATION_LEASE_LIMIT) {
       const oldest = this.continuationLeases.keys().next().value;
       if (oldest === undefined) break;
@@ -519,41 +528,20 @@ export class DshSession {
   }
 
   /**
-   * 取走一条续作租约。
+   * 取走一条续作租约（S9.3 / R5 G2）。
    *
-   * - 显式 `leaseId`：命中就取走并删除；未知/已用/已淘汰返回 `unknown`；
-   * - 兼容旧调用（不给 leaseId）：恰有 1 条就取走；多于 1 条归属不明，返回
-   *   `unknown` 且不取走任何一条；0 条时若还有成功 resume 留下、尚未消费的期望，
-   *   按旧语义取走它（`reset()` 刻意不清），否则返回 `none`（旧的无守卫路径）。
+   * 续作**必须**带一条有效、未消费的 `leaseId`：缺失、空白、未知、已用或已淘汰
+   * 一律返回 `unknown`。没有无租约兼容路径 —— `reset()` / `stop()` / 换代清空后，
+   * 旧调用方拿不到任何 parent，也就绝不会误发 `session/prompt`。
    */
   private takeContinuationLease(leaseId: string | undefined):
-    | { readonly kind: 'none' }
     | { readonly kind: 'unknown' }
     | { readonly kind: 'lease'; readonly parent: string } {
-    if (leaseId !== undefined) {
-      const expected = this.continuationLeases.get(leaseId);
-      if (expected === undefined) return { kind: 'unknown' };
-      this.continuationLeases.delete(leaseId);
-      this.continuationLegacyParent = null;
-      return { kind: 'lease', parent: expected };
-    }
-    if (this.continuationLeases.size === 1) {
-      const entry = this.continuationLeases.entries().next().value;
-      if (entry === undefined) return { kind: 'none' };
-      const [id, expected] = entry;
-      this.continuationLeases.delete(id);
-      this.continuationLegacyParent = null;
-      return { kind: 'lease', parent: expected };
-    }
-    if (this.continuationLeases.size > 1) return { kind: 'unknown' };
-    // 0 条：旧调用语义。成功 resume 后没被取走的期望仍在这里（`reset()` 不清），
-    // 恰好让「恢复后被换了主会话」的续作在发送前被核对掉。
-    const legacy = this.continuationLegacyParent;
-    if (legacy !== null) {
-      this.continuationLegacyParent = null;
-      return { kind: 'lease', parent: legacy };
-    }
-    return { kind: 'none' };
+    if (typeof leaseId !== 'string' || leaseId.trim() === '') return { kind: 'unknown' };
+    const expected = this.continuationLeases.get(leaseId);
+    if (expected === undefined) return { kind: 'unknown' };
+    this.continuationLeases.delete(leaseId);
+    return { kind: 'lease', parent: expected };
   }
 
   private async enqueueAsk(
@@ -816,7 +804,6 @@ export class DshSession {
   /** 关掉常驻进程（有的话）。headless 模式无副作用。先清轮次，再按代次停传输。 */
   stop(): void {
     this.continuationLeases.clear();
-    this.continuationLegacyParent = null;
     this.router.clearTurnState();
     if (this.sdk.stop()) this.openSessionId = null;
   }
@@ -830,7 +817,6 @@ export class DshSession {
     // 进程都要回收了，宽限等待者不能再被这一代的任何迟到 idle 唤醒。
     this.sdkIdleWaiter = null;
     this.continuationLeases.clear();
-    this.continuationLegacyParent = null;
     this.router.clearTurnState();
     if (this.sdk.stop({ force: true })) this.openSessionId = null;
   }
@@ -1229,6 +1215,17 @@ export class DshSession {
   private handleLine(note: JsonRpcNotice): void {
     const frame = classifySessionFrame(note);
     if (frame === null) return;
+    if (frame.kind === 'subagent_started' || frame.kind === 'subagent_finished') {
+      // 生命周期帧不参与任务板/轮次文本；只维护「这个 child 还在不在跑」。
+      // 外国 parent 与旧 SDK 代次由轮次机自己挡掉；有效终局立即交给原生结算回调。
+      const settled = this.router.observeSubagentLifecycle(
+        frame,
+        this.openSessionId,
+        this.sdk.generation,
+      );
+      if (settled !== null) this.onNativeSettled?.(settled);
+      return;
+    }
     this.stepTasks(frame);
     if (!isMainSession(frame.sessionId, this.openSessionId)) return;
     this.stepRollback(frame);
@@ -1270,12 +1267,21 @@ export class DshSession {
       }
       return null;
     }
+    if (frame.kind !== 'event') return null;
     this.router.observeToolReceipt(frame.type, frame.data);
+    // 宿主原生终局（`job/settled`）立即交给执行层；同一事件仍是之后 `tool-jobs`
+    // 完成通知的候选（S16.1）。
+    const settled = this.router.observeHostFact(
+      frame.event,
+      frame.sessionId,
+      this.openSessionId,
+      this.sdk.generation,
+    );
+    if (settled !== null) this.onNativeSettled?.(settled);
     // 宿主侧目标证据：`job/registered` / `subagent/catalog` 绑 handoff，
     // `user/message.source` 绑自发播报轮。都只认事件外壳，不认 child 信封。
     // 真实宿主的这几类事件不带 `data.turn`，由轮次机按「当前 SDK 代次 +
     // turn/start 之后、turn/end 之前」的到达窗口归属。
-    this.router.observeHostFact(frame.event, frame.sessionId, this.openSessionId, this.sdk.generation);
     this.router.observeAnnouncementSource(
       frame.event,
       frame.sessionId,
@@ -1335,8 +1341,8 @@ export class DshSession {
         }
         continue;
       }
-      if (effect.evidence === undefined) this.onAnnounce?.(effect.text);
-      else this.onAnnounce?.(effect.text, effect.evidence);
+      // 主证据与同轮全部证据一起交出去：后一条宿主通知不能覆盖前一条。
+      this.onAnnounce?.(effect.text, effect.evidence, effect.evidences);
     }
   }
 

@@ -1751,7 +1751,7 @@ test('只剩 asyncPending 时 cancelAll 仍取消任务并回传 cancelRunning',
   assert.equal(cancelled.reason, 'user_cancel');
 });
 
-test('多个 asyncPending 按查询重合度对号结算，完全不重合时 FIFO', async () => {
+test('无目标回调绝不按查询重合度或 FIFO 结算，显式 targetId 才精确归属', async () => {
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
   const bus = new BackgroundTaskBus({
@@ -1774,24 +1774,43 @@ test('多个 asyncPending 按查询重合度对号结算，完全不重合时 FI
   assert.equal(c.state(), 'running');
   assert.equal(bus.activeCount(), 3);
 
-  // 股价先回来：只能结算 b，不能误伤最早的 a
+  // S8.1：三条都没有宿主目标。带 query 的回调也不得按文本重合度认领 b，
+  // 而是作为独立 dsh_background 公告发出，所有挂起任务保持 running。
   bus.ingestExternalAnnouncement('涨了三个点', undefined, '英伟达股价');
-  assert.equal(b.state(), 'completed');
-  assert.equal(a.state(), 'running');
-  assert.equal(c.state(), 'running');
-  assert.equal(must(reports[0], 'b report').taskId, b.taskId);
-  assert.equal(must(reports[0], 'b report').query, '查一下英伟达股价');
+  assert.deepEqual([a.state(), b.state(), c.state()], ['running', 'running', 'running']);
+  assert.equal(bus.activeCount(), 3, '不得按重合度结算任何一条');
+  assert.equal(must(reports[0], 'first external report').source, 'dsh_background');
+  assert.equal(must(reports[0], 'first external report').query, '英伟达股价');
+  assert.equal(must(reports[0], 'first external report').summary, '涨了三个点');
 
-  // 完全不带 query 的回调没有重合 → FIFO 取最早还在等的 a
+  // 完全不带 query 的回调同样不得按 FIFO 认领最早的 a。
   bus.ingestExternalAnnouncement('晴，二十度');
-  assert.equal(a.state(), 'completed');
-  assert.equal(c.state(), 'running');
-  assert.equal(must(reports[1], 'a report').taskId, a.taskId);
+  assert.deepEqual([a.state(), b.state(), c.state()], ['running', 'running', 'running']);
+  assert.equal(bus.activeCount(), 3, '不得按 FIFO 结算任何一条');
+  assert.deepEqual(reports.map((report) => report.source), ['dsh_background', 'dsh_background']);
+  assert.equal(must(reports[1], 'second external report').summary, '晴，二十度');
+  assert.equal(must(reports[1], 'second external report').query, '');
 
-  bus.ingestExternalAnnouncement('下好单了', undefined, '咖啡');
-  assert.equal(c.state(), 'completed');
-  assert.equal(must(reports[2], 'c report').taskId, c.taskId);
-  assert.deepEqual(reports.map((report) => report.taskId), [b.taskId, a.taskId, c.taskId]);
+  // 有显式 targetId 的任务走精确目标匹配，绝不碰其他挂起任务。
+  const exact = bus.dispatch({ query: '查子代理 A', source: 'tool_call', turnNo: 4 });
+  await flush();
+  must(held.pending[3], 'exact slot').resolve({
+    text: '',
+    asyncDispatched: true,
+    asyncTargetId: 'child-1',
+  });
+  await flush();
+  assert.equal(exact.state(), 'running');
+  assert.equal(bus.activeCount(), 4);
+
+  bus.ingestExternalAnnouncement('A 跑完了', undefined, '查子代理 A', 'child-1');
+  assert.equal(exact.state(), 'completed');
+  assert.deepEqual([a.state(), b.state(), c.state()], ['running', 'running', 'running']);
+  assert.equal(bus.activeCount(), 3);
+  assert.equal(must(reports[2], 'exact report').taskId, exact.taskId);
+  assert.equal(must(reports[2], 'exact report').source, 'tool_call');
+  assert.equal(must(reports[2], 'exact report').query, '查子代理 A');
+  assert.deepEqual(reports.map((report) => report.source), ['dsh_background', 'dsh_background', 'tool_call']);
 });
 
 test('同一 asyncTargetId 的多条任务一次回调全部结算，只播报合并后的一条', async () => {

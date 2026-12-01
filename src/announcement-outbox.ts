@@ -1,0 +1,617 @@
+/**
+ * 独立后台播报投递域（Announcement Outbox，Schema v2）。
+ *
+ * 执行（Task / Attempt）与投递（Announcement）彻底解耦：
+ * - 每条待播项拥有独立随机 `announceId` 与多对多 `sourceRefs: readonly AttemptRef[]`；
+ * - 支持 1:1 单任务播报、N:1 合批播报、1:N 同结果多次补播与 0 源系统播报；
+ * - 插话打断按已播进度分级：未出声/早段打断保持 `pending` 补播，播完大半转 `partially_delivered` 进前台注记。
+ */
+import { randomUUID } from 'node:crypto';
+
+import {
+  normalizeAttemptRefs,
+  readAttemptRef,
+  sameAttemptRef,
+} from './task-identity.ts';
+import type { AttemptRef } from './task-identity.ts';
+
+export const DEFAULT_MAX_EARLY_RETRIES = 2;
+
+export type AnnouncementStatus =
+  | 'pending'
+  | 'delivered'
+  | 'partially_delivered'
+  | 'dismissed';
+
+export type DeliveryInterruptProgress = 'none' | 'early' | 'substantial';
+
+export type DeliveryAttemptOutcome =
+  | { readonly kind: 'spoken'; readonly spokenText?: string }
+  | {
+    readonly kind: 'interrupted';
+    readonly progress: DeliveryInterruptProgress;
+    readonly spokenText?: string;
+    readonly remainingText?: string;
+  }
+  | { readonly kind: 'covered_foreground'; readonly reason?: string }
+  | { readonly kind: 'dismissed'; readonly reason?: string };
+
+export interface DeliveryAttemptRecord {
+  readonly attemptSeq: number;
+  readonly atMs: number;
+  readonly outcome: DeliveryAttemptOutcome;
+}
+
+export interface AnnouncementPayload {
+  readonly speech: string;
+  readonly summary?: string;
+  readonly verbatim?: string;
+  readonly emotion?: string;
+  readonly query?: string;
+  readonly needsConfirm?: string;
+  readonly verbatimRequired?: boolean;
+}
+
+export interface PersistedAnnouncement {
+  readonly announceId: string;
+  readonly sourceRefs: readonly AttemptRef[];
+  readonly coveredRefs: readonly AttemptRef[];
+  readonly payload: AnnouncementPayload;
+  readonly status: AnnouncementStatus;
+  readonly createdAtMs: number;
+  readonly updatedAtMs: number;
+  readonly maxEarlyRetries: number;
+  readonly earlyInterruptCount: number;
+  readonly remainingText?: string;
+  readonly attempts: readonly DeliveryAttemptRecord[];
+  readonly idempotencyKey?: string;
+}
+
+export interface EnqueueAnnouncementInput {
+  readonly sourceRefs?: readonly AttemptRef[];
+  readonly payload: AnnouncementPayload;
+  readonly maxEarlyRetries?: number;
+  readonly idempotencyKey?: string;
+  readonly atMs?: number;
+}
+
+export interface DismissPendingFilter {
+  readonly announceIds?: readonly string[];
+  readonly taskId?: string;
+}
+
+export interface InterruptProgressInput {
+  readonly audioConfirmed: boolean;
+  readonly spokenChars?: number;
+  readonly totalChars?: number;
+  readonly spokenMs?: number;
+  readonly totalMs?: number;
+}
+
+export interface DeliveryAttemptTransition {
+  readonly changed: boolean;
+  readonly announcement: PersistedAnnouncement;
+}
+
+export class OutboxTransitionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'OutboxTransitionError';
+  }
+}
+
+export interface AnnouncementOutbox {
+  enqueue(input: EnqueueAnnouncementInput): PersistedAnnouncement;
+  recordAttempt(announceId: string, outcome: DeliveryAttemptOutcome, atMs?: number): PersistedAnnouncement;
+  markSourceCovered(ref: AttemptRef, reason?: string, atMs?: number): readonly PersistedAnnouncement[];
+  dismissPending(
+    reason: string,
+    filter?: DismissPendingFilter,
+    atMs?: number,
+  ): readonly PersistedAnnouncement[];
+  get(announceId: string): PersistedAnnouncement | undefined;
+  listPending(): readonly PersistedAnnouncement[];
+  listPartialNotes(): readonly PersistedAnnouncement[];
+  listAll(): readonly PersistedAnnouncement[];
+}
+
+function isNonBlankString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '';
+}
+
+function requireNonBlankString(value: unknown, field: string): string {
+  if (!isNonBlankString(value)) {
+    throw new TypeError(`${field} must be a non-empty, non-blank string`);
+  }
+  return value;
+}
+
+function requireNonEmptyString(value: unknown, field: string): string {
+  if (typeof value !== 'string' || value === '') {
+    throw new TypeError(`${field} must be a non-empty string`);
+  }
+  return value;
+}
+
+function firstNonBlankString(...values: ReadonlyArray<string | undefined>): string | undefined {
+  for (const value of values) {
+    if (isNonBlankString(value)) return value;
+  }
+  return undefined;
+}
+
+function normalizePayload(payload: AnnouncementPayload): AnnouncementPayload {
+  if (!payload || typeof payload !== 'object') {
+    throw new TypeError('announcement payload must be an object');
+  }
+  const speech = requireNonBlankString(payload.speech, 'announcement payload speech');
+  return {
+    speech,
+    ...(payload.summary !== undefined ? { summary: payload.summary } : {}),
+    ...(payload.verbatim !== undefined ? { verbatim: payload.verbatim } : {}),
+    ...(payload.emotion !== undefined ? { emotion: payload.emotion } : {}),
+    ...(payload.query !== undefined ? { query: payload.query } : {}),
+    ...(payload.needsConfirm !== undefined ? { needsConfirm: payload.needsConfirm } : {}),
+    ...(payload.verbatimRequired !== undefined
+      ? { verbatimRequired: payload.verbatimRequired }
+      : {}),
+  };
+}
+
+function resolveMaxEarlyRetries(value: number | undefined): number {
+  if (value === undefined) return DEFAULT_MAX_EARLY_RETRIES;
+  if (!Number.isInteger(value) || value < 0) {
+    throw new TypeError('maxEarlyRetries must be a non-negative integer');
+  }
+  return value;
+}
+
+function withRemainingText(
+  announcement: PersistedAnnouncement,
+  remainingText: string | undefined,
+): PersistedAnnouncement {
+  const { remainingText: _previous, ...rest } = announcement;
+  return remainingText === undefined ? rest : { ...rest, remainingText };
+}
+
+function remainingTextFor(
+  payload: AnnouncementPayload,
+  outcomeRemainingText: string | undefined,
+): string {
+  return firstNonBlankString(
+    outcomeRemainingText,
+    payload.verbatim,
+    payload.summary,
+    payload.speech,
+  ) ?? payload.speech;
+}
+
+function coveredForegroundOutcome(reason: string | undefined): DeliveryAttemptOutcome {
+  return reason === undefined
+    ? { kind: 'covered_foreground' }
+    : { kind: 'covered_foreground', reason };
+}
+
+function dismissedOutcome(reason: string | undefined): DeliveryAttemptOutcome {
+  return reason === undefined ? { kind: 'dismissed' } : { kind: 'dismissed', reason };
+}
+
+export function classifyInterruptProgress(input: InterruptProgressInput): DeliveryInterruptProgress {
+  if (!input.audioConfirmed) return 'none';
+
+  if (
+    input.totalChars !== undefined
+    && input.totalChars > 0
+    && input.spokenChars !== undefined
+  ) {
+    return input.spokenChars / input.totalChars >= 0.5 ? 'substantial' : 'early';
+  }
+
+  if (input.totalMs !== undefined && input.totalMs > 0 && input.spokenMs !== undefined) {
+    return input.spokenMs / input.totalMs >= 0.5 ? 'substantial' : 'early';
+  }
+
+  return 'early';
+}
+
+function optionalString(value: unknown, field: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') {
+    throw new TypeError(`${field} must be a string`);
+  }
+  return value;
+}
+
+function requireFiniteNumber(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new TypeError(`${field} must be a finite number`);
+  }
+  return value;
+}
+
+function cloneDeliveryOutcome(outcome: DeliveryAttemptOutcome): DeliveryAttemptOutcome {
+  if (!outcome || typeof outcome !== 'object' || Array.isArray(outcome)) {
+    throw new TypeError('delivery outcome must be an object');
+  }
+  const raw = outcome as unknown as Record<string, unknown>;
+  switch (raw['kind']) {
+    case 'spoken': {
+      const spokenText = optionalString(raw['spokenText'], 'outcome.spokenText');
+      return spokenText === undefined ? { kind: 'spoken' } : { kind: 'spoken', spokenText };
+    }
+    case 'interrupted': {
+      const progress = raw['progress'];
+      if (progress !== 'none' && progress !== 'early' && progress !== 'substantial') {
+        throw new TypeError(`invalid interrupt progress: ${String(progress)}`);
+      }
+      const spokenText = optionalString(raw['spokenText'], 'outcome.spokenText');
+      const remainingText = optionalString(raw['remainingText'], 'outcome.remainingText');
+      return {
+        kind: 'interrupted',
+        progress,
+        ...(spokenText === undefined ? {} : { spokenText }),
+        ...(remainingText === undefined ? {} : { remainingText }),
+      };
+    }
+    case 'covered_foreground': {
+      const reason = optionalString(raw['reason'], 'outcome.reason');
+      return reason === undefined
+        ? { kind: 'covered_foreground' }
+        : { kind: 'covered_foreground', reason };
+    }
+    case 'dismissed': {
+      const reason = optionalString(raw['reason'], 'outcome.reason');
+      return reason === undefined ? { kind: 'dismissed' } : { kind: 'dismissed', reason };
+    }
+    default:
+      throw new TypeError(`invalid delivery outcome kind: ${String(raw['kind'])}`);
+  }
+}
+
+function cloneAnnouncement(announcement: PersistedAnnouncement): PersistedAnnouncement {
+  return {
+    announceId: announcement.announceId,
+    sourceRefs: announcement.sourceRefs.map((ref) => ({ taskId: ref.taskId, attemptId: ref.attemptId })),
+    coveredRefs: announcement.coveredRefs.map((ref) => ({ taskId: ref.taskId, attemptId: ref.attemptId })),
+    payload: { ...announcement.payload },
+    status: announcement.status,
+    createdAtMs: announcement.createdAtMs,
+    updatedAtMs: announcement.updatedAtMs,
+    maxEarlyRetries: announcement.maxEarlyRetries,
+    earlyInterruptCount: announcement.earlyInterruptCount,
+    ...(announcement.remainingText === undefined ? {} : { remainingText: announcement.remainingText }),
+    attempts: announcement.attempts.map((record) => ({
+      attemptSeq: record.attemptSeq,
+      atMs: record.atMs,
+      outcome: cloneDeliveryOutcome(record.outcome),
+    })),
+    ...(announcement.idempotencyKey === undefined
+      ? {}
+      : { idempotencyKey: announcement.idempotencyKey }),
+  };
+}
+
+export function createAnnouncement(input: EnqueueAnnouncementInput): PersistedAnnouncement {
+  const announceId = randomUUID();
+  const payload = normalizePayload(input.payload);
+  const sourceRefs = input.sourceRefs === undefined
+    ? []
+    : normalizeAttemptRefs(input.sourceRefs);
+  const maxEarlyRetries = resolveMaxEarlyRetries(input.maxEarlyRetries);
+  const idempotencyKey = input.idempotencyKey === undefined
+    ? undefined
+    : requireNonEmptyString(input.idempotencyKey, 'idempotencyKey');
+  const createdAtMs = input.atMs === undefined
+    ? Date.now()
+    : requireFiniteNumber(input.atMs, 'atMs');
+
+  const created: PersistedAnnouncement = {
+    announceId,
+    sourceRefs,
+    coveredRefs: [],
+    payload,
+    status: 'pending',
+    createdAtMs,
+    updatedAtMs: createdAtMs,
+    maxEarlyRetries,
+    earlyInterruptCount: 0,
+    attempts: [],
+  };
+  return idempotencyKey === undefined ? created : { ...created, idempotencyKey };
+}
+
+export function applyDeliveryAttempt(
+  current: PersistedAnnouncement,
+  outcome: DeliveryAttemptOutcome,
+  atMs: number,
+): DeliveryAttemptTransition {
+  const safeOutcome = cloneDeliveryOutcome(outcome);
+  const safeAtMs = requireFiniteNumber(atMs, 'atMs');
+
+  if (current.status === 'delivered') {
+    if (safeOutcome.kind === 'spoken' || safeOutcome.kind === 'covered_foreground') {
+      return { changed: false, announcement: cloneAnnouncement(current) };
+    }
+    throw new OutboxTransitionError(
+      `cannot apply ${safeOutcome.kind} to delivered announcement ${current.announceId}`,
+    );
+  }
+
+  if (current.status === 'dismissed') {
+    if (safeOutcome.kind === 'dismissed') {
+      return { changed: false, announcement: cloneAnnouncement(current) };
+    }
+    throw new OutboxTransitionError(
+      `cannot apply ${safeOutcome.kind} to dismissed announcement ${current.announceId}`,
+    );
+  }
+
+  if (current.status === 'partially_delivered') {
+    if (safeOutcome.kind === 'interrupted' && safeOutcome.progress === 'substantial') {
+      return { changed: false, announcement: cloneAnnouncement(current) };
+    }
+    throw new OutboxTransitionError(
+      `cannot apply ${safeOutcome.kind} to partially delivered announcement ${current.announceId}`,
+    );
+  }
+
+  const base = cloneAnnouncement(current);
+  const attempt: DeliveryAttemptRecord = {
+    attemptSeq: base.attempts.length + 1,
+    atMs: safeAtMs,
+    outcome: safeOutcome,
+  };
+  const attempts = [...base.attempts, attempt];
+
+  if (safeOutcome.kind === 'spoken' || safeOutcome.kind === 'covered_foreground') {
+    return {
+      changed: true,
+      announcement: withRemainingText(
+        {
+          ...base,
+          status: 'delivered',
+          updatedAtMs: safeAtMs,
+          attempts,
+        },
+        undefined,
+      ),
+    };
+  }
+
+  if (safeOutcome.kind === 'dismissed') {
+    return {
+      changed: true,
+      announcement: withRemainingText(
+        {
+          ...base,
+          status: 'dismissed',
+          updatedAtMs: safeAtMs,
+          attempts,
+        },
+        undefined,
+      ),
+    };
+  }
+
+  if (safeOutcome.progress === 'substantial') {
+    return {
+      changed: true,
+      announcement: {
+        ...base,
+        status: 'partially_delivered',
+        updatedAtMs: safeAtMs,
+        remainingText: remainingTextFor(base.payload, safeOutcome.remainingText),
+        attempts,
+      },
+    };
+  }
+
+  const earlyInterruptCount = base.earlyInterruptCount + 1;
+  if (earlyInterruptCount <= base.maxEarlyRetries) {
+    return {
+      changed: true,
+      announcement: withRemainingText(
+        {
+          ...base,
+          status: 'pending',
+          updatedAtMs: safeAtMs,
+          earlyInterruptCount,
+          attempts,
+        },
+        undefined,
+      ),
+    };
+  }
+
+  return {
+    changed: true,
+    announcement: {
+      ...base,
+      status: 'partially_delivered',
+      updatedAtMs: safeAtMs,
+      earlyInterruptCount,
+      remainingText: remainingTextFor(base.payload, safeOutcome.remainingText),
+      attempts,
+    },
+  };
+}
+
+export function applySourceCovered(
+  current: PersistedAnnouncement,
+  ref: AttemptRef,
+  reason: string | undefined,
+  atMs: number,
+): DeliveryAttemptTransition {
+  const covered = readAttemptRef(ref);
+  if (covered === null) {
+    throw new TypeError('source ref must contain non-empty taskId and attemptId');
+  }
+  const safeAtMs = requireFiniteNumber(atMs, 'atMs');
+
+  if (current.status !== 'pending') {
+    return { changed: false, announcement: cloneAnnouncement(current) };
+  }
+  if (!current.sourceRefs.some((source) => sameAttemptRef(source, covered))) {
+    return { changed: false, announcement: cloneAnnouncement(current) };
+  }
+  if (current.coveredRefs.some((already) => sameAttemptRef(already, covered))) {
+    return { changed: false, announcement: cloneAnnouncement(current) };
+  }
+
+  const base = cloneAnnouncement(current);
+  const coveredRefs = normalizeAttemptRefs([...base.coveredRefs, covered]);
+  const allSourcesCovered = base.sourceRefs.every((source) =>
+    coveredRefs.some((already) => sameAttemptRef(already, source))
+  );
+
+  if (!allSourcesCovered) {
+    return {
+      changed: true,
+      announcement: {
+        ...base,
+        coveredRefs,
+        updatedAtMs: safeAtMs,
+      },
+    };
+  }
+
+  return applyDeliveryAttempt(
+    { ...base, coveredRefs },
+    coveredForegroundOutcome(reason),
+    safeAtMs,
+  );
+}
+
+export class InMemoryAnnouncementOutbox implements AnnouncementOutbox {
+  private readonly announcements = new Map<string, PersistedAnnouncement>();
+  private readonly announceIdByIdempotencyKey = new Map<string, string>();
+
+  enqueue(input: EnqueueAnnouncementInput): PersistedAnnouncement {
+    const idempotencyKey = input.idempotencyKey;
+    if (idempotencyKey !== undefined) {
+      const existingId = this.announceIdByIdempotencyKey.get(idempotencyKey);
+      if (existingId !== undefined) {
+        const existing = this.announcements.get(existingId);
+        if (existing !== undefined) return cloneAnnouncement(existing);
+        this.announceIdByIdempotencyKey.delete(idempotencyKey);
+      }
+    }
+
+    const announcement = createAnnouncement(input);
+    if (this.announcements.has(announcement.announceId)) {
+      throw new OutboxTransitionError(
+        `announcement ${announcement.announceId} already exists`,
+      );
+    }
+
+    this.announcements.set(announcement.announceId, announcement);
+    if (announcement.idempotencyKey !== undefined) {
+      this.announceIdByIdempotencyKey.set(
+        announcement.idempotencyKey,
+        announcement.announceId,
+      );
+    }
+    return cloneAnnouncement(announcement);
+  }
+
+  recordAttempt(
+    announceId: string,
+    outcome: DeliveryAttemptOutcome,
+    atMs?: number,
+  ): PersistedAnnouncement {
+    const current = this.announcements.get(announceId);
+    if (current === undefined) {
+      throw new OutboxTransitionError(`announcement ${announceId} does not exist`);
+    }
+    const transition = applyDeliveryAttempt(current, outcome, atMs ?? Date.now());
+    if (transition.changed) {
+      this.announcements.set(announceId, transition.announcement);
+    }
+    return cloneAnnouncement(transition.announcement);
+  }
+
+  markSourceCovered(
+    ref: AttemptRef,
+    reason?: string,
+    atMs?: number,
+  ): readonly PersistedAnnouncement[] {
+    const covered = readAttemptRef(ref);
+    if (covered === null) {
+      throw new TypeError('source ref must contain non-empty taskId and attemptId');
+    }
+
+    const at = atMs ?? Date.now();
+    const changed: PersistedAnnouncement[] = [];
+    for (const current of this.announcements.values()) {
+      const transition = applySourceCovered(current, covered, reason, at);
+      if (!transition.changed) continue;
+      this.announcements.set(current.announceId, transition.announcement);
+      changed.push(cloneAnnouncement(transition.announcement));
+    }
+    return changed;
+  }
+
+  dismissPending(
+    reason: string,
+    filter?: DismissPendingFilter,
+    atMs?: number,
+  ): readonly PersistedAnnouncement[] {
+    const at = atMs ?? Date.now();
+    const announceIds = filter?.announceIds;
+    const announceIdFilter = announceIds === undefined ? undefined : new Set(announceIds);
+    const taskIdFilter = filter?.taskId;
+
+    const changed: PersistedAnnouncement[] = [];
+    for (const current of this.announcements.values()) {
+      if (current.status !== 'pending') continue;
+
+      if (announceIdFilter !== undefined) {
+        if (!announceIdFilter.has(current.announceId)) continue;
+      } else if (taskIdFilter !== undefined) {
+        if (!current.sourceRefs.some((source) => source.taskId === taskIdFilter)) continue;
+      }
+
+      const transition = applyDeliveryAttempt(
+        current,
+        dismissedOutcome(reason),
+        at,
+      );
+      if (!transition.changed) continue;
+      this.announcements.set(current.announceId, transition.announcement);
+      changed.push(cloneAnnouncement(transition.announcement));
+    }
+    return changed;
+  }
+
+  get(announceId: string): PersistedAnnouncement | undefined {
+    const found = this.announcements.get(announceId);
+    return found === undefined ? undefined : cloneAnnouncement(found);
+  }
+
+  listPending(): readonly PersistedAnnouncement[] {
+    const pending: PersistedAnnouncement[] = [];
+    for (const announcement of this.announcements.values()) {
+      if (announcement.status === 'pending') {
+        pending.push(cloneAnnouncement(announcement));
+      }
+    }
+    return pending;
+  }
+
+  listPartialNotes(): readonly PersistedAnnouncement[] {
+    const notes: PersistedAnnouncement[] = [];
+    for (const announcement of this.announcements.values()) {
+      if (
+        announcement.status === 'partially_delivered'
+        && isNonBlankString(announcement.remainingText)
+      ) {
+        notes.push(cloneAnnouncement(announcement));
+      }
+    }
+    return notes;
+  }
+
+  listAll(): readonly PersistedAnnouncement[] {
+    return [...this.announcements.values()].map(cloneAnnouncement);
+  }
+}

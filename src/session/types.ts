@@ -6,11 +6,33 @@
 import type { TokenUsage } from './usage.ts';
 import type { SessionToolReceipt } from '../subagent-continuation.ts';
 
+/** 自发播报通知的宿主来源类别。 */
+export type AnnounceSourceKind = 'tool-jobs' | 'agent-message' | 'subagent-settled';
+
+/** 宿主原生结算事件携带的执行终态。 */
+export type HostSettledStatus = 'completed' | 'failed';
+
+/** 宿主原生终局事件（`job/settled` 或 `subagent.finished`），用于即时落执行账。 */
+export interface HostSettledEvent {
+  readonly targetId: string;
+  readonly kind: 'job' | 'continuable_subagent';
+  readonly status: HostSettledStatus;
+  readonly detail?: string;
+}
+
 /** 宿主侧观察到的异步目标身份（不是 child 自报的信封字段）。 */
 export interface HostAsyncTarget {
   readonly targetId: string;
   /** 证据来自哪类宿主事件；只用于诊断，匹配只认 targetId。 */
   readonly kind?: 'job' | 'continuable_subagent';
+  /** 触发该证据的宿主 `user/message.source.kind`。 */
+  readonly sourceKind?: AnnounceSourceKind;
+  /** 宿主 `user/message.data.id`（UUID），用于宿主级幂等键。 */
+  readonly noticeId?: string;
+  /** 活跃子代理尚未 `subagent.finished` 前发出的中间进度消息（不得结算 attempt）。 */
+  readonly isProgress?: boolean;
+  /** 宿主原生结算事件给出的成败态（`completed` / `failed`）。 */
+  readonly status?: HostSettledStatus;
 }
 
 /** 自发播报轮带的宿主证据：这条结果对应哪个 child / job。 */
@@ -172,7 +194,12 @@ export type TurnEffect =
     readonly answer: string;
     readonly spoken: boolean;
   }
-  | { readonly type: 'announce'; readonly text: string; readonly evidence?: AnnounceEvidence };
+  | {
+    readonly type: 'announce';
+    readonly text: string;
+    readonly evidence?: AnnounceEvidence;
+    readonly evidences?: readonly AnnounceEvidence[];
+  };
 
 /** `cancelTurn` 的决定。RPC 与宽限定时由门面执行。 */
 export type CancelDecision =
@@ -208,15 +235,85 @@ export interface SessionStatusFrame {
   readonly status: string;
 }
 
-export type SessionFrame = SessionEventFrame | SessionStatusFrame;
+export interface SessionSubagentStartedFrame {
+  readonly kind: 'subagent_started';
+  readonly parentSessionId: string;
+  readonly childSessionId: string;
+}
+
+export interface SessionSubagentFinishedFrame {
+  readonly kind: 'subagent_finished';
+  readonly parentSessionId: string;
+  readonly childSessionId: string;
+  readonly agentId?: string;
+  readonly status?: string;
+  readonly stopReason?: string;
+  readonly lastAssistantMessage?: string;
+}
+
+export type SessionFrame =
+  | SessionEventFrame
+  | SessionStatusFrame
+  | SessionSubagentStartedFrame
+  | SessionSubagentFinishedFrame;
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
   return value as Record<string, unknown>;
 }
 
-/** 只认出主会话的两类通知。别的方法、坏帧都丢掉。 */
+/** 非空白字符串；缺失、类型不对或 trim 后为空都返回 undefined。 */
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+}
+
+/**
+ * `subagent.finished.lastAssistantMessage` 可能是字符串，也可能是真实的
+ * `[{ type: 'text', text: '…' }]` 文本块数组；后者拼合后只在非空时带回。
+ */
+function assistantMessageText(value: unknown): string | undefined {
+  if (typeof value === 'string') return nonEmptyString(value);
+  if (!Array.isArray(value)) return undefined;
+  const parts: string[] = [];
+  for (const block of value) {
+    if (block === null || typeof block !== 'object') continue;
+    const item = block as Record<string, unknown>;
+    if (item['type'] !== 'text') continue;
+    const text = item['text'];
+    if (typeof text === 'string') parts.push(text);
+  }
+  if (parts.length === 0) return undefined;
+  return nonEmptyString(parts.join(''));
+}
+
+/** 只认出主会话的几类通知。别的方法、坏帧都丢掉。 */
 export function classifySessionFrame(note: JsonRpcNotice): SessionFrame | null {
+  if (note.method === 'subagent.started') {
+    const parentSessionId = nonEmptyString(note.params['parentSessionId']);
+    const childSessionId = nonEmptyString(note.params['childSessionId']);
+    if (parentSessionId === undefined || childSessionId === undefined) return null;
+    return { kind: 'subagent_started', parentSessionId, childSessionId };
+  }
+  if (note.method === 'subagent.finished') {
+    const parentSessionId = nonEmptyString(note.params['parentSessionId']);
+    const childSessionId = nonEmptyString(note.params['childSessionId']);
+    if (parentSessionId === undefined || childSessionId === undefined) return null;
+    const agentId = nonEmptyString(note.params['agentId']);
+    const status = nonEmptyString(note.params['status']);
+    const stopReason = nonEmptyString(note.params['stopReason']);
+    const lastAssistantMessage = assistantMessageText(note.params['lastAssistantMessage']);
+    return {
+      kind: 'subagent_finished',
+      parentSessionId,
+      childSessionId,
+      ...(agentId === undefined ? {} : { agentId }),
+      ...(status === undefined ? {} : { status }),
+      ...(stopReason === undefined ? {} : { stopReason }),
+      ...(lastAssistantMessage === undefined ? {} : { lastAssistantMessage }),
+    };
+  }
   if (note.method === 'session.event') {
     const raw = note.params['event'];
     if (raw === null || typeof raw !== 'object') return null;

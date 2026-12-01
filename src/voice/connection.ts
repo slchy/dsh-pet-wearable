@@ -219,8 +219,6 @@ export class VoiceConnection {
   private evicted = false;
   /** 收尾只跑一次：`evict()` 与迟到的 `onClose()` 谁先到都一样。 */
   private cleanedUp = false;
-  /** 未出声播报只回灌离线队列一次（`evict()` 与 `onClose()` 共用）。 */
-  private drainedAnnounces = false;
 
   constructor(
     conn: Connection,
@@ -409,6 +407,24 @@ export class VoiceConnection {
       ...(options.onAnnounceSettled === undefined
         ? {}
         : { onAnnounceSettled: options.onAnnounceSettled }),
+      // 统一 Outbox 结算：宿主有出口就先走宿主；没有时由连接层兜底直接回写，
+      // 保证重连补播与 0 源系统播报不会漏写。
+      onAnnounceOutcome: (item, outcome) => {
+        options.onAnnounceOutcome?.(item, outcome);
+        if (
+          options.onAnnounceOutcome === undefined
+          && item.announceId !== undefined
+          && options.outbox !== undefined
+        ) {
+          try {
+            options.outbox.recordAttempt(item.announceId, outcome);
+          } catch (error) {
+            console.error(
+              `  播报    Outbox 结算未生效（${item.announceId}）：${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+        }
+      },
       ...(options.onAnnounceFailed === undefined
         ? {}
         : { onAnnounceFailed: options.onAnnounceFailed }),
@@ -756,7 +772,7 @@ export class VoiceConnection {
     }
 
     // 后台任务完成后的播报落在这条连接上。meta 必须原样带到条目里：
-    // task/attempt/delivery 是 Live 结算与离线补播的身份，不能在连接层丢掉。
+    // announceId / sourceRefs 是 Live 结算与重连补播的身份，不能在连接层丢掉。
     this.options.agent.setAnnouncer?.((speech, emotion, meta) => {
       this.onAnnounce(speech, emotion, meta);
     });
@@ -765,41 +781,37 @@ export class VoiceConnection {
       this.onTaskReport(report);
     });
 
-    // 上次离线期间攒下的汇报：连上就补播（旧的先播）。
-    // 先 claim 拿租约，入队成功后按 id commit；读到一半退出、入队抛错都不会丢。
-    const store = this.options.announceStore;
-    const backlog = store?.claim() ?? [];
+    // 上次离线期间攒下的播报：`outbox` 是唯一状态源，连上就把 pending 逐条投影
+    // 进调度队列。这里没有 claim/commit：条目在真正结算前一直保持 pending，
+    // 断连时天然留在 outbox，下次重连继续补播。
+    const backlog = this.options.outbox?.listPending() ?? [];
     if (backlog.length > 0) {
       this.archive?.event(EVENTS.announceReplay, { count: backlog.length });
       console.log(`  补播    离线期间攒了 ${backlog.length} 条后台汇报`);
-      const committed: string[] = [];
-      for (const item of backlog) {
+      for (const ann of backlog) {
+        const firstRef = ann.sourceRefs[0];
         try {
           this.dialog.enqueueAnnounce({
-            // identity 必须一起回队：否则断线时再回灌会退化成 taskId 幂等，
-            // 同一逻辑任务的下一次尝试就无法单独补播。
-            ...(item.taskId === undefined ? {} : { taskId: item.taskId }),
-            ...(item.attemptId === undefined ? {} : { attemptId: item.attemptId }),
-            ...(item.deliveryId === undefined ? {} : { deliveryId: item.deliveryId }),
-            speech: item.text,
-            ...(item.emotion === undefined ? {} : { emotion: item.emotion }),
-            // 逐字 / 确认追问 / 原问题都是补播语义的一部分：漏一个，
-            // 离线攒下的精确播报就会被对话态 Omni 自由转述。
-            ...(item.verbatim === true ? { verbatim: true } : {}),
-            ...(item.needsConfirm === undefined ? {} : { needsConfirm: item.needsConfirm }),
-            ...(item.query === undefined ? {} : { query: item.query }),
+            announceId: ann.announceId,
+            sourceRefs: ann.sourceRefs,
+            speech: ann.payload.speech,
+            ...(ann.payload.emotion === undefined ? {} : { emotion: ann.payload.emotion }),
+            ...(ann.payload.query === undefined ? {} : { query: ann.payload.query }),
+            // 逐字语义的两种来源都要保留：显式 verbatimRequired 或正文 verbatim。
+            ...(ann.payload.verbatimRequired === true || ann.payload.verbatim !== undefined
+              ? { verbatim: true }
+              : {}),
+            ...(ann.payload.needsConfirm === undefined
+              ? {}
+              : { needsConfirm: ann.payload.needsConfirm }),
+            ...(firstRef === undefined
+              ? {}
+              : { taskId: firstRef.taskId, attemptId: firstRef.attemptId }),
           });
-          committed.push(item.id);
         } catch (error) {
-          console.error(`  ✗ 补播入队失败（下次重连再试）：${(error as Error).message}`);
-        }
-      }
-      if (committed.length > 0) {
-        try {
-          store?.commit(committed);
-        } catch (error) {
-          // commit 失败时条目仍在盘上；下次连上会再交接一次（至少一次）。
-          console.error(`  ✗ 补播交接标记失败（下次可能重播）：${(error as Error).message}`);
+          console.error(
+            `  ✗ 补播入队失败（保持 pending，下次重连再试）：${(error as Error).message}`,
+          );
         }
       }
     }
@@ -893,19 +905,46 @@ export class VoiceConnection {
    * 这里只记档并把话交进去。
    */
   private onAnnounce(speech: string, emotion?: string, meta?: AnnounceMeta): void {
+    const taskId = meta?.taskId;
+    const attemptId = meta?.attemptId;
+    const sourceRefs = meta?.sourceRefs
+      ?? (taskId !== undefined && attemptId !== undefined
+        ? [{ taskId, attemptId }]
+        : undefined);
+    let announceId = meta?.announceId;
+    // S5.3：没有 `announceId` 的独立播报先入 Outbox，拿到独立投递身份再入调度。
+    // 这样系统 / 无任务播报同样享受统一去重、断连保留与结算。
+    if (announceId === undefined && this.options.outbox !== undefined) {
+      try {
+        const created = this.options.outbox.enqueue({
+          ...(sourceRefs === undefined ? {} : { sourceRefs }),
+          payload: {
+            speech,
+            ...(emotion === undefined ? {} : { emotion }),
+          },
+        });
+        announceId = created.announceId;
+      } catch (error) {
+        console.error(
+          `  播报    ✗ 独立播报入 Outbox 失败：${error instanceof Error ? error.message : String(error)}`,
+        );
+        return;
+      }
+    }
     this.archive?.event(EVENTS.announce, {
       len: speech.length,
       emotion,
+      ...(announceId === undefined ? {} : { announceId }),
       ...(meta?.taskId === undefined ? {} : { taskId: meta.taskId }),
       ...(meta?.attemptId === undefined ? {} : { attemptId: meta.attemptId }),
-      ...(meta?.deliveryId === undefined ? {} : { deliveryId: meta.deliveryId }),
     });
     this.dialog.enqueueAnnounce({
       speech,
       ...(emotion === undefined ? {} : { emotion }),
+      ...(announceId === undefined ? {} : { announceId }),
+      ...(sourceRefs === undefined ? {} : { sourceRefs }),
       ...(meta?.taskId === undefined ? {} : { taskId: meta.taskId }),
       ...(meta?.attemptId === undefined ? {} : { attemptId: meta.attemptId }),
-      ...(meta?.deliveryId === undefined ? {} : { deliveryId: meta.deliveryId }),
     });
   }
 
@@ -920,6 +959,7 @@ export class VoiceConnection {
       emotion: report.emotion,
       source: report.source,
       verbatim: report.verbatim !== undefined,
+      ...(report.announceId === undefined ? {} : { announceId: report.announceId }),
     });
     const canonical = report.canonicalUser?.trim() ?? '';
     if (canonical !== '') {
@@ -934,7 +974,8 @@ export class VoiceConnection {
       emotion: report.emotion,
       taskId: report.taskId,
       ...(report.attemptId === undefined ? {} : { attemptId: report.attemptId }),
-      ...(report.deliveryId === undefined ? {} : { deliveryId: report.deliveryId }),
+      ...(report.announceId === undefined ? {} : { announceId: report.announceId }),
+      ...(report.sourceRefs === undefined ? {} : { sourceRefs: report.sourceRefs }),
       query: report.query,
       verbatim: report.verbatim !== undefined,
       needsConfirm: report.needsConfirm,
@@ -948,8 +989,9 @@ export class VoiceConnection {
    * 后调本方法的（见 `tests/voice-session-reconnect.test.ts`）。`isActiveOwner()` 一旦
    * 为 false，`DialogRuntime.dispose()` 就不会摘新连接的回执钩子。
    *
-   * 收尾必须同步：`handshake` 会在本方法返回后立刻构造/启动新连接，未出声播报
-   * 也必须在 `connB.start()` 的 `announceStore.claim()` 之前回灌完毕。
+   * 收尾必须同步：`handshake` 会在本方法返回后立刻构造/启动新连接。
+   * 未出声播报不再回灌离线文件 —— 它们仍在 `outbox` 为 `pending`，新连接
+   * `start()` 会直接补播。
    *
    * **不许在这里动共享槽**（`attachAudioLane` / `setAnnouncer` / `setTaskReporter` /
    * `setAudit` / `activeSlot`）：它们此刻已经归新连接。
@@ -964,8 +1006,6 @@ export class VoiceConnection {
     this.app?.close();
     this.mic.beginClose();
     this.mic.absorb();
-    // 必须同步回灌：紧接着的 `connB.start()` 会 `announceStore.claim()`。
-    this.drainAnnouncesToStore();
     // 控制口是服务级的：只带令牌摘自己的 handlers，不碰新连接的。
     if (this.toolHandlers !== null) {
       this.service.control.setHandlers(null, this.toolHandlers);
@@ -1012,33 +1052,6 @@ export class VoiceConnection {
     }
   }
 
-  /**
-   * 把本连接尚未出声的播报同步回灌离线队列（幂等，只跑一次）。
-   *
-   * `push` 保留 emotion / taskId / verbatim / needsConfirm / query，补播时
-   * 语气、任务关联与逐字语义都不丢。必须在 `dialog.dispose()` 之前调用。
-   */
-  private drainAnnouncesToStore(): void {
-    if (this.drainedAnnounces) {
-      return;
-    }
-    this.drainedAnnounces = true;
-    for (const item of this.dialog.drainUnsentAnnounces()) {
-      const extra = {
-        ...(item.attemptId === undefined ? {} : { attemptId: item.attemptId }),
-        ...(item.deliveryId === undefined ? {} : { deliveryId: item.deliveryId }),
-        ...(item.verbatim === true ? { verbatim: true } : {}),
-        ...(item.needsConfirm === undefined ? {} : { needsConfirm: item.needsConfirm }),
-        ...(item.query === undefined ? {} : { query: item.query }),
-      };
-      try {
-        this.options.announceStore?.push(item.speech, item.emotion, item.taskId, extra);
-      } catch (error) {
-        console.error(`  播报    ✗ 离线队列回灌失败: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
-  }
-
   private onClose(): void {
     // 收尾只跑一次：被 `evict()` 收过的连接，迟到的 `onClose()` 必须是零操作；
     // 正常连接的重复 `onClose()` 也只能清一次共享槽。
@@ -1076,9 +1089,7 @@ export class VoiceConnection {
     this.utteranceAudio.clear();
     this.asr.clearPendingCandidates();
     this.app?.close();
-    // 断连时把尚未出声的播报回灌离线队列（下一条连接戴着后再补播）。
-    // 必须在 `app.dispose()` / `dialog.dispose()` 之前取：之后队列已作废。
-    this.drainAnnouncesToStore();
+    // 断连不搬运队列：未出声条目仍以 pending 留在 outbox，下一条连接 start() 补播。
     this.app?.dispose();
     this.omni?.stop();
     this.stt.close();

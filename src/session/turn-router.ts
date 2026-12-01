@@ -15,7 +15,8 @@
  * 5. 不带 `turn` 的宿主事实 / 播报来源只在当前 SDK 代次的 turn/start→turn/end
  *    窗口内归属；窗口外（含上一轮 turn/end 到本轮 turn/start 之间）一律丢弃。
  *    例外：`job/settled` 不参与本轮 AskResult，只作为之后 `tool-jobs` 完成通知的
- *    候选（同一 SDK 代次 + owner），可在空闲期到达。
+ *    候选（同一 SDK 代次 + owner），并把这次有效结算作为宿主原生终局事件返回，
+ *    可在空闲期到达。
  * 6. 前台轮自己的 `turn/end` 到达后进入 `ended`：之后到达的 tool 回执与宿主事实
  *    不再进入这一轮的 AskResult（R3-H4/S21.9）。
  *
@@ -24,7 +25,17 @@
 import type { TurnTicket } from '../dialog-fsm.ts';
 import { SpontaneousTurn } from '../spontaneous.ts';
 import type { SessionToolReceipt } from '../subagent-continuation.ts';
-import { DshError, type AnnounceEvidence, type CancelDecision, type DshTurnPhase, type TurnEffect } from './types.ts';
+import {
+  DshError,
+  type AnnounceEvidence,
+  type CancelDecision,
+  type DshTurnPhase,
+  type HostSettledEvent,
+  type HostSettledStatus,
+  type SessionSubagentFinishedFrame,
+  type SessionSubagentStartedFrame,
+  type TurnEffect,
+} from './types.ts';
 import {
   foregroundAccepts,
   initialTurnState,
@@ -73,6 +84,10 @@ interface SettledJobCandidate {
   readonly owner: string;
   /** 到达时的 SDK 代次；`null` = 调用方没给（单测直连轮次机）。 */
   readonly generation: number | null;
+  /** 宿主原生结算给出的执行终态，透传进完成通知的 `AnnounceEvidence.status`。 */
+  readonly status: HostSettledStatus;
+  /** 结算附带的失败原因 / 最后消息；没有就不写。 */
+  readonly detail?: string;
 }
 
 /**
@@ -93,6 +108,16 @@ function stringField(
 ): string | undefined {
   const value = data?.[key];
   return typeof value === 'string' && value !== '' ? value : undefined;
+}
+
+/**
+ * `job/settled.status` 的执行终态归一（S16.1）。
+ *
+ * 宿主对失败的写法不止一种（`failed` / `error` / `timed_out`）；其余有效结算
+ * （含缺失或未知字符串）都按 `completed` 处理。取消/杀进程已在调用方过滤。
+ */
+function normalizeJobSettledStatus(raw: string | undefined): HostSettledStatus {
+  return raw === 'failed' || raw === 'error' || raw === 'timed_out' ? 'failed' : 'completed';
 }
 
 function booleanField(
@@ -156,6 +181,30 @@ function argumentString(
  */
 function sendMessageTargetId(data: Record<string, unknown> | undefined): string | undefined {
   return argumentString(toolArguments(data), ['agent_id']);
+}
+
+/**
+ * 真实 `tool-jobs` 完成通知的正文固定写成 `background job <jobId> …`。
+ * 只从 `content` 的文本块里取候选 id；是否真的结算过由 `settledJobs` 交叉核验。
+ */
+const BACKGROUND_JOB_NOTICE = /\bbackground job\s+([^\s()\[\],;]+)/giu;
+
+function backgroundJobIds(data: Record<string, unknown> | undefined): string[] {
+  const content = data?.['content'];
+  if (!Array.isArray(content)) return [];
+  const ids = new Set<string>();
+  for (const block of content) {
+    if (block === null || typeof block !== 'object') continue;
+    const item = block as Record<string, unknown>;
+    if (item['type'] !== 'text') continue;
+    const text = item['text'];
+    if (typeof text !== 'string') continue;
+    for (const match of text.matchAll(BACKGROUND_JOB_NOTICE)) {
+      const jobId = match[1]?.trim();
+      if (jobId !== undefined && jobId !== '') ids.add(jobId);
+    }
+  }
+  return [...ids];
 }
 
 /** 前台“当前这一轮”的轮号：armed 或 ended 且已绑轮，其余 null。 */
@@ -224,16 +273,76 @@ export class TurnRouter {
    */
   private catalogChildren = new Set<string>();
   private registeredJobs = new Set<string>();
-  /** 当前自发轮的结果来源；`turn/start` 清空，`user/message` 写入宿主证据。 */
-  private announceEvidence: AnnounceEvidence | undefined;
+  /** 当前主会话仍存活的可续作子代理（`subagent.started` 加、`subagent.finished` 移）。 */
+  private activeSubagents = new Set<string>();
+  /**
+   * 当前自发轮的**全部**宿主通知证据；`turn/start` / `beginAsk` / 结算后清空。
+   * 同一轮可以有多个 job 通知，不能后一条覆盖前一条。
+   */
+  private announceEvidences: AnnounceEvidence[] = [];
   /**
    * 同一 SDK 代次、本主会话收到且尚未被消费的 `job/settled` 候选。
    *
-   * 真实 `tool-jobs` 完成通知的 `source` 不带 `jobId`；通知到达时只有恰好一个
-   * 候选才绑定并消费（零个/多个不猜）。`job/settled` 通常在空闲期到达，不要求
-   * 落在轮次窗口内；换代、`reset`/`stop`（都走 `clearTurnState`）清空。
+   * 真实 `tool-jobs` 完成通知按 `source.jobId` 或正文 `background job <jobId>`
+   * 绑定候选；**没有 ID 的通知不再回退消费唯一候选**（S17 已彻底删除 F6）。
+   * `job/settled` 通常在空闲期到达，不要求落在轮次窗口内；换代、
+   * `reset`/`stop`（都走 `clearTurnState`）清空。
    */
   private settledJobs: SettledJobCandidate[] = [];
+
+  /** 观察宿主 `subagent.started` / `subagent.finished` 生命周期事件（Slice 3 S7.1 / Slice 6 S16.1）。 */
+  observeSubagentLifecycle(
+    frame: SessionSubagentStartedFrame | SessionSubagentFinishedFrame,
+    openSessionId: string | null,
+    generation?: number,
+  ): HostSettledEvent | null {
+    // 子会话自己的生命周期、旧 SDK 代次迟到的事件都不能污染本主会话的活跃集合。
+    if (!isMainSession(frame.parentSessionId, openSessionId)) return null;
+    if (!this.windowGenerationMatches(generation)) return null;
+    const childSessionId = frame.childSessionId.trim();
+    if (childSessionId === '') return null;
+    if (frame.kind === 'subagent_finished') {
+      this.activeSubagents.delete(childSessionId);
+      // 取消/中止不是执行终局：不写 completed，也不假装 failed。
+      const status = (frame.status ?? '').toLowerCase();
+      const stopReason = (frame.stopReason ?? '').toLowerCase();
+      if (
+        status === 'aborted' || status === 'cancelled' || status === 'canceled'
+        || stopReason === 'aborted' || stopReason === 'cancelled' || stopReason === 'canceled'
+      ) {
+        return null;
+      }
+      const settled: HostSettledStatus = status === 'failed' || status === 'error'
+        || stopReason === 'error' || stopReason === 'failed'
+        ? 'failed'
+        : 'completed';
+      return {
+        targetId: childSessionId,
+        kind: 'continuable_subagent',
+        status: settled,
+        ...(frame.lastAssistantMessage
+          ? { detail: frame.lastAssistantMessage }
+          : {}),
+      };
+    }
+    this.activeSubagents.add(childSessionId);
+    // 前台轮到达窗口内观察到的 started 也算本轮宿主派发证据：与
+    // `subagent/catalog` 落在同一个 Set 里自动去重，不判冲突。
+    const foreground = this.state.foreground;
+    if (
+      foreground.kind === 'armed'
+      && foreground.turn !== null
+      && this.windowCovers(foreground.turn, generation)
+    ) {
+      this.catalogChildren.add(childSessionId);
+    }
+    return null;
+  }
+
+  /** 目标子代理在当前主会话与当前 SDK 代次下是否仍在运行。 */
+  isChildActive(childSessionId: string): boolean {
+    return this.activeSubagents.has(childSessionId);
+  }
 
   /** 测试与门面读槽。热路径用下面的窄读取，不经过这份快照。 */
   view(): TurnView {
@@ -438,9 +547,9 @@ export class TurnRouter {
    *    之前到达的事件（{@link windowCovers}）。窗口在 `turn/end` 关闭，所以上一轮
    *    结束到本轮开始之间到达的宿主事实不会落进本轮。
    *
-   * `job/settled` 不参与本轮 AskResult，只作为之后 `tool-jobs` 完成通知（不带
-   * jobId）的候选；它通常在空闲期到达，因此不受前台轮窗口限制，但仍要求本 SDK
-   * 代次、`owner` 是当前主会话（{@link recordSettledJob}）。
+   * `job/settled` 不参与本轮 AskResult，只作为之后 `tool-jobs` 完成通知的候选，
+   * 并作为宿主原生终局事件返回；它通常在空闲期到达，因此不受前台轮窗口限制，
+   * 但仍要求本 SDK 代次、`owner` 是当前主会话（{@link recordSettledJob}）。
    *
    * 多候选/跨类别由 {@link readAsyncDispatch} 判为归属不明，绝不用信封字段补位。
    * 旧 SDK 代次的帧更早一步在 `SdkProcess` 的每代 stdout 守卫处被丢弃；代次变化时
@@ -451,39 +560,38 @@ export class TurnRouter {
     eventSessionId: unknown,
     openSessionId: string | null,
     generation?: number,
-  ): void {
-    if (!isMainSession(eventSessionId, openSessionId)) return;
+  ): HostSettledEvent | null {
+    if (!isMainSession(eventSessionId, openSessionId)) return null;
     const type = typeof event['type'] === 'string' ? event['type'] : '';
     const data = event['data'] as Record<string, unknown> | undefined;
     // 结算候选不属于任何一轮，空闲期也必须收；owner / 代次在记录时校验。
     if (type === 'job/settled') {
-      this.recordSettledJob(data, openSessionId, generation);
-      return;
+      return this.recordSettledJob(data, openSessionId, generation);
     }
-    if (type !== 'job/registered' && type !== 'subagent/catalog') return;
+    if (type !== 'job/registered' && type !== 'subagent/catalog') return null;
 
     // 开着的是别的 SDK 代次的窗口：旧代事件即使漏到这一层也不能收货。
-    if (!this.windowGenerationMatches(generation)) return;
+    if (!this.windowGenerationMatches(generation)) return null;
 
     if (type === 'job/registered') {
       const toolCall = recordField(data, 'toolCall');
       const callId = stringField(toolCall, 'callId') ?? stringField(data, 'callId');
       if (callId !== undefined) {
         const turn = roundTurn(this.state.foreground);
-        if (turn === null) return;
+        if (turn === null) return null;
         const eventTurnNo = eventTurn(data);
-        if (eventTurnNo !== null && eventTurnNo !== turn) return;
-        if (!this.observedCallIds().has(callId)) return;
+        if (eventTurnNo !== null && eventTurnNo !== turn) return null;
+        if (!this.observedCallIds().has(callId)) return null;
         this.recordHostFact(type, data);
-        return;
+        return null;
       }
     }
 
     const turn = eventTurn(data);
     if (turn !== null) {
-      if (!foregroundAccepts(this.state, turn)) return;
+      if (!foregroundAccepts(this.state, turn)) return null;
       this.recordHostFact(type, data);
-      return;
+      return null;
     }
     // 不带轮号：只认开着的本轮窗口。窗口轮号与前台轮号必须是同一轮 —— 否则那是
     // 被顶掉的旧自发轮（吞尾）的窗口，不能算进本轮。
@@ -495,6 +603,7 @@ export class TurnRouter {
     ) {
       this.recordHostFact(type, data);
     }
+    return null;
   }
 
   /** 窗口内直接观察到的宿主事实。 */
@@ -521,31 +630,53 @@ export class TurnRouter {
   }
 
   /**
-   * 记一条 `job/settled` 候选。
+   * 记一条 `job/settled` 候选，并把这次有效结算作为宿主原生终局事件返回（S16.1）。
    *
    * 只收本主会话（`owner === openSessionId`）的结算：child 会话自己的 job 也会
    * 发同样的事件，不能拿来给主会话的完成通知当目标。`cause==='teardown'` 与
    * 模型 `job_kill`（`cause==='kill'`）的结算不会触发 `tool-jobs` 完成通知，
    * 不能留下候选。`job/settled` 不带 `turn`，所以不受轮次窗口限制。
+   *
+   * 状态按 {@link normalizeJobSettledStatus} 归一（失败态保真）；`detail` 取
+   * `detail` / `error` / `message` 里第一个非空字符串，供执行层落账与播报。
    */
   private recordSettledJob(
     data: Record<string, unknown> | undefined,
     openSessionId: string | null,
     generation: number | undefined,
-  ): void {
+  ): HostSettledEvent | null {
     const jobId = stringField(data, 'jobId');
-    if (jobId === undefined) return;
+    if (jobId === undefined) return null;
     const owner = stringField(data, 'owner');
-    if (openSessionId === null || owner === undefined || owner !== openSessionId) return;
+    if (openSessionId === null || owner === undefined || owner !== openSessionId) return null;
     const cause = stringField(data, 'cause');
+    const rawStatus = stringField(data, 'status');
     // teardown / 模型 job_kill 的结算不会触发完成通知；status=killed 同样不是候选。
-    if (cause === 'teardown' || cause === 'kill' || stringField(data, 'status') === 'killed') return;
+    if (cause === 'teardown' || cause === 'kill' || rawStatus === 'killed') return null;
+    const status = normalizeJobSettledStatus(rawStatus);
+    const rawDetail = stringField(data, 'detail')
+      ?? stringField(data, 'error')
+      ?? stringField(data, 'message');
+    const trimmedDetail = rawDetail?.trim();
+    const detail = trimmedDetail === undefined || trimmedDetail === '' ? undefined : trimmedDetail;
     // 换代后的旧候选不再算数；同一 job 的重复结算只保留一份。
     this.settledJobs = this.settledJobs.filter((candidate) => (
       candidate.jobId !== jobId
       && (candidate.generation === null || generation === undefined || candidate.generation === generation)
     ));
-    this.settledJobs.push({ jobId, owner, generation: generation ?? null });
+    this.settledJobs.push({
+      jobId,
+      owner,
+      generation: generation ?? null,
+      status,
+      ...(detail === undefined ? {} : { detail }),
+    });
+    return {
+      targetId: jobId,
+      kind: 'job',
+      status,
+      ...(detail === undefined ? {} : { detail }),
+    };
   }
 
   /** 当前 SDK 代次、当前主会话下尚未消费的结算候选。 */
@@ -598,11 +729,23 @@ export class TurnRouter {
    * 自发播报轮的来源。只认主会话 `user/message.source`：
    * `agent-message` / `subagent-settled` 带 `senderSessionId`，
    * `tool-jobs` 可能带 `jobId`（旧宿主外壳），真实 dsh-tool-jobs 的完成通知
-   * 则只有 `{kind, form:'notice', summary}`，不带 jobId。
+   * 则只有 `{kind, form:'notice', summary}`，jobId 在正文 `background job <id>` 里。
    *
-   * `tool-jobs` 没有 jobId 时，目标取同一 SDK 代次、本主会话此前收到且尚未消费的
-   * `job/settled.jobId`：恰好一个才绑定并消费，零个/多个不猜。`source.jobId`
-   * 存在时优先，但与唯一候选不一致时视为归属不明，不绑定。
+   * 同一条自发轮可能收到多条宿主通知（例如两个 job 同轮结算，或先来
+   * `agent-message` 进度、后来 `subagent-settled` 终局）。它们全部进
+   * {@link announceEvidences}，由 `consumeMainStatus` 选主证据并整批交出：
+   *
+   * - `agent-message`：恒为中继进度（`isProgress: true`）。它只是 child 发给主
+   *   会话的消息，绝不代表 child 执行结束；即使没观察过 `subagent.started`
+   *   （可续作 child 的第二次 attempt 宿主不会再发）也一样。同 child 已有终局
+   *   `subagent-settled` 时不降级。
+   * - `subagent-settled`：终局（`isProgress: false`）。同 child 的旧条目（含进度）
+   *   原地升级替换。
+   * - `tool-jobs`：显式 `source.jobId` 优先；否则从正文提取
+   *   `background job <jobId>`，只接受本主会话 + 本 SDK 代次 `settledJobs` 里
+   *   确实存在的 id（正文伪造的 id 一律拒绝），并把候选的 `status` 透传进证据。
+   *   **没有显式 ID、正文也提取不到 ID 时直接忽略**：S17 已彻底删除
+   *   「无 ID 时消费唯一候选」的回退。
    *
    * 真实宿主的 `user/message` data 是 `UserMessage{id,content,source}`，**不带 turn**。
    * 归属：
@@ -624,7 +767,7 @@ export class TurnRouter {
     if (!isMainSession(eventSessionId, openSessionId)) return;
     const type = typeof event['type'] === 'string' ? event['type'] : '';
     if (type === 'turn/start') {
-      this.announceEvidence = undefined;
+      this.announceEvidences = [];
       return;
     }
     if (type !== 'user/message') return;
@@ -638,29 +781,82 @@ export class TurnRouter {
     }
     const source = recordField(data, 'source');
     const kind = stringField(source, 'kind');
+    // 宿主 `user/message.data.id` 是通知级幂等键；空白 id 当没有。
+    const noticeId = stringField(data, 'id')?.trim();
+    const notice = noticeId === undefined || noticeId === '' ? {} : { noticeId };
     if (kind === 'agent-message' || kind === 'subagent-settled') {
       const targetId = stringField(source, 'senderSessionId')?.trim();
-      if (targetId !== undefined && targetId !== '') {
-        this.announceEvidence = { targetId, kind: 'continuable_subagent' };
+      if (targetId === undefined || targetId === '') return;
+      const evidence: AnnounceEvidence = {
+        targetId,
+        kind: 'continuable_subagent',
+        sourceKind: kind,
+        ...notice,
+        // S12.1：`agent-message` 只是 child → 主会话的中继/进度消息，绝非执行终局。
+        // 不能按 `activeSubagents` 判断：可续作 child 的第二次 attempt 宿主不会再发
+        // `subagent.started`，此时 `activeSubagents` 不含目标，进度会被误判成终局。
+        isProgress: kind === 'agent-message',
+      };
+      if (kind === 'agent-message') {
+        // 同轮先到的 `subagent-settled` 已是终局：后到的进度不能把它降级。
+        const settled = this.announceEvidences.some((item) => (
+          item.targetId === targetId
+          && item.isProgress === false
+          && item.sourceKind === 'subagent-settled'
+        ));
+        if (settled) return;
+      }
+      // 同 child 只留一条：进度被终局原地替换（S2-run1 同轮合并）。
+      const index = this.announceEvidences.findIndex((item) => item.targetId === targetId);
+      if (index >= 0) this.announceEvidences[index] = evidence;
+      else this.announceEvidences.push(evidence);
+      return;
+    }
+    if (kind !== 'tool-jobs') return;
+
+    const candidates = this.settledJobCandidates(generation, openSessionId);
+    const explicitJobId = stringField(source, 'jobId')?.trim();
+    if (explicitJobId !== undefined && explicitJobId !== '') {
+      // 显式 jobId 优先（兼容旧宿主）；与唯一候选不一致时归属不明，不绑。
+      if (candidates.length === 1 && candidates[0]?.jobId !== explicitJobId) return;
+      const matched = candidates.find((candidate) => candidate.jobId === explicitJobId);
+      this.announceEvidences.push({
+        targetId: explicitJobId,
+        kind: 'job',
+        sourceKind: 'tool-jobs',
+        ...notice,
+        isProgress: false,
+        ...(matched !== undefined && matched.status
+          ? { status: matched.status }
+          : {}),
+      });
+      this.consumeSettledJob(explicitJobId, generation, openSessionId);
+      return;
+    }
+
+    const extracted = backgroundJobIds(data);
+    if (extracted.length > 0) {
+      // 只认已观察到的结算候选：正文里伪造的 id 不能凭自己变成目标。
+      const byJobId = new Map(candidates.map((candidate) => [candidate.jobId, candidate]));
+      for (const jobId of extracted) {
+        const candidate = byJobId.get(jobId);
+        if (candidate === undefined) continue;
+        this.announceEvidences.push({
+          targetId: jobId,
+          kind: 'job',
+          sourceKind: 'tool-jobs',
+          ...notice,
+          isProgress: false,
+          status: candidate.status,
+        });
+        this.consumeSettledJob(jobId, generation, openSessionId);
       }
       return;
     }
-    if (kind === 'tool-jobs') {
-      const explicitJobId = stringField(source, 'jobId')?.trim();
-      const candidates = this.settledJobCandidates(generation, openSessionId);
-      if (explicitJobId !== undefined && explicitJobId !== '') {
-        // 显式 jobId 优先（兼容旧宿主）；与唯一候选不一致时归属不明，不绑。
-        if (candidates.length === 1 && candidates[0]?.jobId !== explicitJobId) return;
-        this.announceEvidence = { targetId: explicitJobId, kind: 'job' };
-        this.consumeSettledJob(explicitJobId, generation, openSessionId);
-        return;
-      }
-      if (candidates.length !== 1) return;
-      const targetId = candidates[0]?.jobId;
-      if (targetId === undefined) return;
-      this.announceEvidence = { targetId, kind: 'job' };
-      this.consumeSettledJob(targetId, generation, openSessionId);
-    }
+
+    // S17：既没有显式 `source.jobId`，正文也提取不到 `background job <jobId>` ——
+    // 这条完成通知没有可核验的目标。**不再回退消费唯一候选**（F6 已彻底删除）：
+    // 不推入任何 evidence、不消费 `settledJobs`，等宿主给出带 ID 的通知。
   }
 
   /**
@@ -723,7 +919,7 @@ export class TurnRouter {
     // 新 ask 是新的归属上下文：本轮 turn/start 还没来，上一轮残留的窗口不能
     // 收纳这中间到达的宿主事实/播报来源（迟到事件在上一轮 turn/end 已关窗）。
     this.apply({ type: 'begin_ask' });
-    this.announceEvidence = undefined;
+    this.announceEvidences = [];
   }
 
   /**
@@ -804,9 +1000,10 @@ export class TurnRouter {
     this.receiptResults = [];
     this.catalogChildren.clear();
     this.registeredJobs.clear();
+    this.activeSubagents.clear();
     // 换代 / reset / stop：旧会话的结算候选不能给新会话的通知当目标。
     this.settledJobs = [];
-    this.announceEvidence = undefined;
+    this.announceEvidences = [];
     this.spontaneous.suppress(false);
     this.spontaneous.reset();
   }
@@ -920,7 +1117,7 @@ export class TurnRouter {
   /** `turn/start`：开到达窗口，并把轮号安到前台、放手租约或吞尾上，三处不会抢同一个号。 */
   noteTurnStart(turn: number | null, generation?: number): void {
     // 新一轮的来源还没到（`user/message` 随后写）；上一轮的证据不能留到这一轮。
-    this.announceEvidence = undefined;
+    this.announceEvidences = [];
     // 不带 `turn` 的宿主事实/播报来源只能落在这个窗口里（真实宿主的事件不带 turn）。
     this.apply({ type: 'turn_start', turn, generation: generation ?? null });
   }
@@ -1048,11 +1245,20 @@ export class TurnRouter {
     if (verdict === 'settle') {
       const text = this.assistantText.trim();
       this.assistantText = '';
-      const evidence = this.announceEvidence;
-      this.announceEvidence = undefined;
+      // 整批取走并清空：同一轮的多条宿主通知都要交给播报出口，不能后覆盖前。
+      const evidences = this.announceEvidences;
+      this.announceEvidences = [];
+      // 主证据优先选终局（非进度）；全是进度时退到最后一个，保证不丢归属。
+      const evidence = evidences.find((item) => item.isProgress !== true)
+        ?? evidences[evidences.length - 1];
       return text === ''
         ? []
-        : [{ type: 'announce', text, ...(evidence === undefined ? {} : { evidence }) }];
+        : [{
+            type: 'announce',
+            text,
+            ...(evidence === undefined ? {} : { evidence }),
+            ...(evidences.length === 0 ? {} : { evidences }),
+          }];
     }
     if (status === 'idle' && this.onIdle !== null) {
       const fire = this.onIdle;
