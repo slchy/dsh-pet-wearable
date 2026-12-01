@@ -73,7 +73,7 @@ export async function loadSharedTurnJudge(
   }
 
   const judge = new TurnJudge({ modelPath, log: report });
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   try {
     // 低幅正弦而不是全零：全零在 log-mel 里是 −∞ dB，不该拿它当「正常输入」试模型
     const warmup = Buffer.alloc(WHISPER_SAMPLE_RATE * 2);
@@ -82,7 +82,7 @@ export async function loadSharedTurnJudge(
     }
     const p = await judge.predict(warmup);
     if (p >= 0) {
-      const elapsedMs = Date.now() - startedAt;
+      const elapsedMs = Math.round(performance.now() - startedAt);
       report(
         `声学判停  Smart Turn v3.2 进程内 ONNX 已就绪（${elapsedMs} ms，`
         + `p=${p.toFixed(3)}，${modelPath}）`,

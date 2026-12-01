@@ -92,6 +92,11 @@ export interface DownlinkSink {
   clearAudioQueue?(): void;
 }
 
+export interface ConnectionClockOptions {
+  readonly now?: () => number;
+  readonly idleCheckIntervalMs?: number;
+}
+
 /** 一条已建立的连接。业务层只碰这个接口，不碰 socket。 */
 export class Connection {
   readonly remote: string;
@@ -118,11 +123,12 @@ export class Connection {
   private authed: boolean;
   /** 已经处理过一次 `Hello`（重复的忽略） */
   private helloSeen = false;
-  private lastRxAt = Date.now();
+  private readonly now: () => number;
+  private lastRxAt: number;
   private idleTimer: NodeJS.Timeout | null = null;
   /** 绝对鉴权截止时间；只从连接建立起算，不被任何上行字节刷新。 */
   private authTimer: NodeJS.Timeout | null = null;
-  /** 绝对鉴权截止墙钟时刻（毫秒）；事件循环延迟或同步鉴权跨过它时也必须拒绝 Hello。 */
+  /** 绝对鉴权截止单调时钟时刻（毫秒）；事件循环延迟或同步鉴权跨过它时也必须拒绝 Hello。 */
   private readonly authDeadlineAt: number | null;
   /** `end()` 已调用但 'close' 还没来 —— 这期间必须停止收发。 */
   private closing = false;
@@ -143,15 +149,24 @@ export class Connection {
     onAuthenticated?: () => boolean | void,
     maxAudioBacklogBytes?: number,
     authDeadlineAt?: number,
+    clock?: ConnectionClockOptions,
   ) {
     this.socket = socket;
     this.log = log;
+    this.now = clock?.now ?? (() => performance.now());
     this.authenticate = authenticate;
     this.idleTimeoutMs = idleTimeoutMs;
-    this.authTimeoutMs = authenticate === undefined ? undefined : authTimeoutMs;
+    const normalizedAuthTimeoutMs = authenticate === undefined || authTimeoutMs === undefined
+      ? undefined
+      : (Number.isFinite(authTimeoutMs) && authTimeoutMs >= 0 ? authTimeoutMs : 10_000);
+    this.authTimeoutMs = normalizedAuthTimeoutMs;
+    this.lastRxAt = this.now();
+    const validAuthDeadlineAt = authDeadlineAt !== undefined && Number.isFinite(authDeadlineAt)
+      ? authDeadlineAt
+      : undefined;
     this.authDeadlineAt = this.authTimeoutMs === undefined
       ? null
-      : (authDeadlineAt ?? (Date.now() + this.authTimeoutMs));
+      : (validAuthDeadlineAt ?? (this.now() + this.authTimeoutMs));
     this.onAuthenticated = onAuthenticated;
     this.maxAudioBacklogBytes =
       maxAudioBacklogBytes !== undefined && Number.isFinite(maxAudioBacklogBytes)
@@ -178,9 +193,18 @@ export class Connection {
     socket.on('error', (error: Error) => { log(`socket 错误: ${error.message}`); });
     socket.on('close', () => { this.finish('socket closed'); });
 
-    this.idleTimer = setInterval(() => { this.checkIdle(); }, 5_000);
+    const rawIdleCheckIntervalMs = clock?.idleCheckIntervalMs;
+    const idleCheckIntervalMs = rawIdleCheckIntervalMs !== undefined
+      && Number.isFinite(rawIdleCheckIntervalMs)
+      && rawIdleCheckIntervalMs > 0
+      ? Math.max(1, Math.floor(rawIdleCheckIntervalMs))
+      : 5_000;
+    this.idleTimer = setInterval(() => { this.checkIdle(); }, idleCheckIntervalMs);
     if (this.authTimeoutMs !== undefined) {
-      const timer = setTimeout(() => { this.onAuthTimeout(); }, this.authTimeoutMs);
+      const remainingAuthMs = this.authDeadlineAt === null
+        ? this.authTimeoutMs
+        : Math.max(0, Math.min(this.authTimeoutMs, Math.ceil(this.authDeadlineAt - this.now())));
+      const timer = setTimeout(() => { this.onAuthTimeout(); }, remainingAuthMs);
       this.authTimer = timer;
       // 鉴权计时只是安全兜底，不该单独把进程挂住。
       timer.unref();
@@ -332,7 +356,7 @@ export class Connection {
   // ------------------------------------------------------------------ 内部
 
   private onData(chunk: Buffer): void {
-    this.lastRxAt = Date.now();
+    this.lastRxAt = this.now();
     // 必须逐帧同步处理：`Hello` 的鉴权回调会在解同一个 chunk 的途中放宽帧长上限，
     // 后续大帧要按新上限继续解，不能先攒成数组再统一回调。
     this.decoder.feed(chunk, (f) => this.handle(f.type, f.payload));
@@ -389,7 +413,7 @@ export class Connection {
     if (this.authed) {
       return;
     }
-    if (this.authDeadlineAt !== null && Date.now() >= this.authDeadlineAt) {
+    if (this.authDeadlineAt !== null && this.now() >= this.authDeadlineAt) {
       this.onAuthTimeout();
       return;
     }
@@ -399,7 +423,7 @@ export class Connection {
       return;
     }
     // 同步鉴权回调执行后再次复核绝对截止时间，防止事件循环卡顿或慢鉴权跨过截止线后抢占单连接名额。
-    if (this.authDeadlineAt !== null && Date.now() >= this.authDeadlineAt) {
+    if (this.authDeadlineAt !== null && this.now() >= this.authDeadlineAt) {
       this.onAuthTimeout();
       return;
     }
@@ -440,7 +464,7 @@ export class Connection {
     if (this.closed || this.closing) {
       return;
     }
-    const quietMs = Date.now() - this.lastRxAt;
+    const quietMs = this.now() - this.lastRxAt;
     if (quietMs > this.idleTimeoutMs) {
       this.log(`  连接    ${Math.round(quietMs / 1000)} s 无数据，主动断开`);
       this.end();
@@ -546,6 +570,10 @@ export interface TransportOptions {
   readonly authTimeoutMs?: number;
   /** 单连接下行音频积压上限（字节，默认 {@link DEFAULT_MAX_AUDIO_BACKLOG_BYTES}）。 */
   readonly maxAudioBacklogBytes?: number;
+  /** 可选单调时钟（缺省 `() => performance.now()`）。 */
+  readonly now?: () => number;
+  /** 空闲巡检间隔（毫秒，缺省 `5_000`）。 */
+  readonly idleCheckIntervalMs?: number;
   /**
    * 单设备模式（默认 true）：只接一条连接，连接结束就关监听、返回退出码。
    *
@@ -575,7 +603,13 @@ export async function runTransport(options: TransportOptions): Promise<number> {
   const idleTimeoutMs = options.idleTimeoutMs ?? 45_000;
   const single = options.singleConnection !== false;
   const needsAuth = options.authenticate !== undefined;
-  const authTimeoutMs = needsAuth ? (options.authTimeoutMs ?? 10_000) : undefined;
+  const rawAuthTimeoutMs = options.authTimeoutMs;
+  const authTimeoutMs = needsAuth
+    ? (rawAuthTimeoutMs !== undefined && Number.isFinite(rawAuthTimeoutMs) && rawAuthTimeoutMs >= 0
+      ? rawAuthTimeoutMs
+      : 10_000)
+    : undefined;
+  const now = options.now ?? (() => performance.now());
 
   // 闸在 bind 之前：非本机地址缺 token 或 TLS 就**不监听**，而不是绑上去再打一行提示。
   const safety = checkBindSafety({
@@ -710,6 +744,12 @@ export async function runTransport(options: TransportOptions): Promise<number> {
           : undefined,
         options.maxAudioBacklogBytes,
         authDeadlineAt,
+        {
+          now,
+          ...(options.idleCheckIntervalMs === undefined
+            ? {}
+            : { idleCheckIntervalMs: options.idleCheckIntervalMs }),
+        },
       );
       if (single && needsAuth) {
         pendingAuthConns.add(conn);
@@ -761,7 +801,7 @@ export async function runTransport(options: TransportOptions): Promise<number> {
               return;
             }
             const authDeadlineAt = entry.acceptedAt + authTimeoutMs;
-            const remainingMs = authDeadlineAt - Date.now();
+            const remainingMs = authDeadlineAt - now();
             if (remainingMs <= 0) {
               tlsSocket.destroy();
               entry.raw.destroy();
@@ -790,7 +830,7 @@ export async function runTransport(options: TransportOptions): Promise<number> {
         }
         trackSocket(rawSocket);
 
-        const acceptedAt = Date.now();
+        const acceptedAt = now();
         const tupleKey = socketTupleKey(rawSocket);
         const entry = { raw: rawSocket, acceptedAt };
         if (tupleKey !== null) {

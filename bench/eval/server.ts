@@ -19,7 +19,7 @@ import { FileBackgroundTaskLedgerV2 } from '../../src/background-task-ledger-v2.
 import { cosyVoiceTts, DEFAULT_COSYVOICE_EMOTION_MODE } from '../../src/cosyvoice.ts';
 import { EVENTS } from '../../src/events.ts';
 import { DEFAULT_KEEPALIVE_MS, installHttpAgent } from '../../src/http-agent.ts';
-import { newActivityState } from '../../src/keepalive.ts';
+import { newActivityState, systemClock } from '../../src/keepalive.ts';
 import {
   formatCurrentDateContext,
   loadStaticAsrCorpus,
@@ -319,7 +319,7 @@ async function main(): Promise<void> {
     dshAgent = createRecordingStubDsh({ cases: allCases, callsFile: dshCallsFile, log });
   }
 
-  const activity = newActivityState(Date.now());
+  const activity = newActivityState(systemClock.now());
   const streaming = assembleStreamingAgent({
     plan,
     env,

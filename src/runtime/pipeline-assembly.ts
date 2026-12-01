@@ -12,7 +12,7 @@ import {
 import type { AnnounceItem } from '../app/dialog.ts';
 import type { BackgroundTaskLedgerV2 } from '../background-task-ledger-v2.ts';
 import type { EngineEvent, FastVoiceEngine } from '../engine-contract.ts';
-import { trackActivity, type ActivityState } from '../keepalive.ts';
+import { systemClock, trackActivity, type ActivityState } from '../keepalive.ts';
 import {
   resolveVoicePipelineFromEnv,
   type PipelinePlan,
@@ -102,7 +102,7 @@ function watchEngineActivity(
       gen = engine.respond(turn, signal);
     } catch (error) {
       state.inflight -= 1;
-      state.last = Date.now();
+      state.last = systemClock.now();
       throw error;
     }
     return (async function* () {
@@ -110,7 +110,7 @@ function watchEngineActivity(
         yield* gen;
       } finally {
         state.inflight -= 1;
-        state.last = Date.now();
+        state.last = systemClock.now();
       }
     })();
   };

@@ -393,12 +393,12 @@ export function omniTts(options: OmniTtsOptions): TtsProvider {
           },
         });
       }
-      const deadline = Date.now() + (options.connectTimeoutMs ?? 15_000);
+      const deadline = performance.now() + (options.connectTimeoutMs ?? 15_000);
       while (!ready) {
         if (stale()) {
           throw new Error('连接已被取代');
         }
-        if (Date.now() > deadline) {
+        if (performance.now() > deadline) {
           // 先作废这一代再关：迟到的 session.updated 不能把下一条连接标成就绪。
           close();
           throw new Error('握手超时');
@@ -465,7 +465,7 @@ export function omniTts(options: OmniTtsOptions): TtsProvider {
       sent = true;
       const connGen = wsGen;
 
-      const deadline = Date.now() + (options.responseTimeoutMs ?? 30_000);
+      const deadline = performance.now() + (options.responseTimeoutMs ?? 30_000);
       for (;;) {
         // 连接被替换（或槽位被强制清场）之后旧协程必须停手：新槽主已经
         // 在这条连接上等事件了，旧协程再读队列会把别人的音频当成自己的。
@@ -476,7 +476,7 @@ export function omniTts(options: OmniTtsOptions): TtsProvider {
           releaseIdle(myIdle);
           return;
         }
-        if (Date.now() > deadline) {
+        if (performance.now() > deadline) {
           log('[omni-tts] 合成超时，弃连接');
           close();
           return;
@@ -540,7 +540,7 @@ export function omniTts(options: OmniTtsOptions): TtsProvider {
         } else {
           abandoned = true;
           send({ type: 'response.cancel' });
-          const until = Date.now() + ABANDON_TIMEOUT_MS;
+          const until = performance.now() + ABANDON_TIMEOUT_MS;
           // 条件里要带槽主票和 `responseGen === mine`：放行之后下一条会立刻
           // 占回槽位并发出自己的请求 —— 只看 `inflight` 会把它当成自己还没收尾，
           // 等满超时再弃掉**新**连接。
@@ -548,7 +548,7 @@ export function omniTts(options: OmniTtsOptions): TtsProvider {
             inflight
             && idleOwner === myIdle
             && responseGen === mine
-            && Date.now() < until
+            && performance.now() < until
           ) {
             await new Promise<void>((resolve) => { setTimeout(resolve, 50); });
           }

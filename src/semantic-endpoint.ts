@@ -101,7 +101,7 @@ export function semanticEndpoint(options: SemanticEndpointOptions): SemanticEndp
         return 'end';
       }
       const controller = new AbortController();
-      const startedAt = Date.now();
+      const startedAt = performance.now();
       // `abort()` 只是**请求**取消：真 fetch 会 reject，但自定义/代理实现可能一声
       // 不响地挂住。判停绝不能挂住开轮，所以再叠一个硬 race，两个定时器一起清。
       let abortTimer: ReturnType<typeof setTimeout> | null = null;
@@ -150,7 +150,7 @@ export function semanticEndpoint(options: SemanticEndpointOptions): SemanticEndp
             : null;
         log(
           `  判停    ${JSON.stringify(trimmed.slice(0, 24))} 语义=${verdict ?? '拿不准'}`
-          + `（${Date.now() - startedAt} ms）`,
+          + `（${Math.round(performance.now() - startedAt)} ms）`,
         );
         return verdict;
       } catch (error) {

@@ -41,7 +41,7 @@ export interface KeepaliveClock {
 
 /** 真实时钟。测试里换成手动推进的假时钟，别在测试里等真时间。 */
 export const systemClock: KeepaliveClock = {
-  now: () => Date.now(),
+  now: () => performance.now(),
   setTimeout: (handler, ms) => setTimeout(handler, ms),
   clearTimeout: (handle) => { clearTimeout(handle as ReturnType<typeof setTimeout>); },
 };
@@ -54,7 +54,7 @@ export interface ActivityState {
   inflight: number;
 }
 
-export function newActivityState(now: number): ActivityState {
+export function newActivityState(now: number = systemClock.now()): ActivityState {
   return { last: now, inflight: 0 };
 }
 
@@ -85,7 +85,7 @@ export function newActivityState(now: number): ActivityState {
 export function trackActivity(
   agent: AgentProvider,
   state: ActivityState,
-  now: () => number = Date.now,
+  now: () => number = () => systemClock.now(),
 ): AgentProvider {
   const trackedReply = async (
     userText: string,

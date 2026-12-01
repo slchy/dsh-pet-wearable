@@ -46,7 +46,7 @@ export class HeadlessRunner {
       ...(sessionId !== null ? ['--session-id', sessionId] : []),
       '-',
     ];
-    const started = Date.now();
+    const started = performance.now();
     const outcome = await this.exec(args, text);
     const parsed = parseEvents(outcome.stdout);
 
@@ -65,7 +65,7 @@ export class HeadlessRunner {
       text: answer,
       sessionId: parsed.sessionId,
       usage: parsed.usage,
-      durationMs: Date.now() - started,
+      durationMs: Math.round(performance.now() - started),
       resumed: sessionId !== null,
     };
   }

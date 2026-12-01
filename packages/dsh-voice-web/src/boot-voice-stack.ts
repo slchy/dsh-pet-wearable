@@ -330,7 +330,7 @@ export async function bootVoiceStack(
         report(`          ${note}`)
       }
 
-      const activity = newActivityState(Date.now())
+      const activity = newActivityState(systemClock.now())
       const liveAgent = inProcessAgent
       let speculate = false
       let taskStatus: () => string
@@ -389,7 +389,7 @@ export async function bootVoiceStack(
         stopKeepalive = startKeepalive({
           clock: systemClock,
           intervalMs: keepaliveMinutes * 60_000,
-          idleFor: () => Date.now() - activity.last,
+          idleFor: () => systemClock.now() - activity.last,
           isBusy: () => activity.inflight > 0,
           ping: async () => {
             activity.inflight += 1
@@ -397,7 +397,7 @@ export async function bootVoiceStack(
               await agentForKeepalive.reply(KEEPALIVE_PROMPT)
             } finally {
               activity.inflight -= 1
-              activity.last = Date.now()
+              activity.last = systemClock.now()
             }
           },
           log: report,

@@ -553,7 +553,7 @@ export class DshSession {
   ): Promise<AskResult> {
     const entry: PendingAsk = {
       ticket,
-      startedAt: Date.now(),
+      startedAt: performance.now(),
       state: 'queued',
       cancelled: false,
       resolveCancelled: null,
@@ -659,7 +659,7 @@ export class DshSession {
       text: '',
       sessionId: this.openSessionId ?? this.readSession(),
       usage: null,
-      durationMs: entry === undefined ? 0 : Date.now() - entry.startedAt,
+      durationMs: entry === undefined ? 0 : Math.round(performance.now() - entry.startedAt),
       resumed: false,
     };
   }
@@ -837,7 +837,7 @@ export class DshSession {
     // 只能在这里收住：不往下走到 `session/prompt`。
     if (this.askCancelled(entry)) return this.cancelledAskResult(entry);
 
-    const started = Date.now();
+    const started = performance.now();
     const stored = this.readSession();
     const guard = continuation ? entry?.continuationGuard : undefined;
     // R2 S14.5：resume 成功后锁定的 parent 必须仍是当前主会话。普通 ask 若在这
@@ -851,7 +851,7 @@ export class DshSession {
           text: '',
           sessionId: actual,
           usage: null,
-          durationMs: Date.now() - started,
+          durationMs: Math.round(performance.now() - started),
           resumed: false,
           toolReceipts: [],
         };
@@ -1029,7 +1029,7 @@ export class DshSession {
       text: answer,
       sessionId,
       usage: this.router.readUsage(),
-      durationMs: Date.now() - started,
+      durationMs: Math.round(performance.now() - started),
       resumed,
       toolReceipts,
       ...(firstTokenMs === null ? {} : { firstTokenMs }),
@@ -1155,7 +1155,7 @@ export class DshSession {
       return sessionId;
     }
     try {
-      const startedAt = Date.now();
+      const startedAt = performance.now();
       const result = await this.sdk.rpc(
         'session/fork',
         { sessionId, atSeq: cut },
@@ -1182,7 +1182,7 @@ export class DshSession {
       this.rollbackRetry = null;
       this.rollbackOutcome = 'ok';
       this.superseded.retire(sessionId, child);
-      this.log(`  回溯    已撤回上一轮（切点 seq=${cut}，${Date.now() - startedAt} ms）→ ${child}`);
+      this.log(`  回溯    已撤回上一轮（切点 seq=${cut}，${Math.round(performance.now() - startedAt)} ms）→ ${child}`);
       return child;
     } catch (error) {
       const message = (error as Error).message;
@@ -1319,7 +1319,7 @@ export class DshSession {
       const text = parts.join('');
       if (!this.router.acceptAssistantText(data, text)) return;
       // 没挂流式桥时退一步记「首条 assistant 消息到达」。
-      this.router.noteFirstToken(Date.now());
+      this.router.noteFirstToken(performance.now());
     }
     const rawUsage = data?.['usage'];
     if (rawUsage !== null && typeof rawUsage === 'object') {
@@ -1349,7 +1349,7 @@ export class DshSession {
   private acceptLive(msg: LiveMessage): void {
     const outcome = this.live.ingest(msg, this.currentSessionId, this.onLiveSink !== null);
     if (outcome.sinkText !== null) this.onLiveSink?.(outcome.sinkText);
-    if (outcome.markFirstToken) this.router.noteFirstToken(Date.now());
+    if (outcome.markFirstToken) this.router.noteFirstToken(performance.now());
     for (const event of outcome.events) this.onLive?.(event);
   }
 

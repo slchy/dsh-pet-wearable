@@ -38,10 +38,10 @@ let samples: number[] = [];
 /** 懒启动：第一次取快照时才开始采样，模块被 import 但还没有轮次时不空转 */
 function ensure(): void {
   if (timer !== null) return;
-  lastTick = Date.now();
+  lastTick = performance.now();
   samples = [];
   timer = setInterval(() => {
-    const now = Date.now();
+    const now = performance.now();
     const lag = now - lastTick - RESOLUTION_MS;
     lastTick = now;
     if (lag <= 0) return;
@@ -78,6 +78,6 @@ export function loopLagSnapshot(): {
   const max = sorted.length === 0 ? -1 : sorted[sorted.length - 1]!;
   const p99 = percentile(sorted, 0.99);
   samples = [];
-  lastTick = Date.now();
+  lastTick = performance.now();
   return { loop_max_ms: max, loop_p99_ms: sorted.length === 0 ? -1 : p99 };
 }

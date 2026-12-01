@@ -67,7 +67,7 @@ export async function loadSharedVad(
     return null;
   }
 
-  const started = Date.now();
+  const started = performance.now();
   let model: SharedSpeechVad | null = null;
   try {
     const { SileroVadModel, WINDOW } = await import('../vad.ts');
@@ -75,7 +75,7 @@ export async function loadSharedVad(
     const warmup = model.createStream();
     await warmup.process(new Float32Array(WINDOW));
     warmup.reset();
-    const elapsedMs = Date.now() - started;
+    const elapsedMs = Math.round(performance.now() - started);
     report(`VAD      Silero v5 神经 VAD 已就绪（${elapsedMs} ms，${modelPath}）`);
     return model;
   } catch (err) {

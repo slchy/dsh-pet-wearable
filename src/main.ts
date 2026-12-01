@@ -472,7 +472,7 @@ async function main(): Promise<void> {
     const fastOff = process.env['FAST_LANE'] === '0';
     const memoryPath = process.env['MEMORY_FILE'] ?? join(workDir, 'MEMORY.md');
     const memoryFile = new MemoryFile(memoryPath); const memoryHints = memoryFile.hotwordHints(); corpusText = loadStaticAsrCorpus(memoryHints, process.env); language = resolveAsrLanguage(process.env);
-    const activity = newActivityState(Date.now());
+    const activity = newActivityState(systemClock.now());
     const keepaliveMinutes = envNumber('KEEPALIVE_MINUTES', 180);
     /**
      * 委派默认**关**（跟随线上）。`FAST_LANE_DELEGATE=1` 才打开。
@@ -608,10 +608,10 @@ async function main(): Promise<void> {
     stopKeepalive = startKeepalive({
       clock: systemClock,
       intervalMs: keepaliveMinutes * 60_000,
-      idleFor: () => Date.now() - activity.last,
+      idleFor: () => systemClock.now() - activity.last,
       isBusy: () => activity.inflight > 0,
       ping: async () => {
-        const started = Date.now();
+        const started = systemClock.now();
         // **直连 dsh 那一层**（见上面 `dshAgent`）：不经过快车道或直播编排，
         // 否则短句会被认领，dsh 根本没被叫到，前缀照样凉。
         // 活动账自己记：`inflight` 让「有人在飞」对下一次真对话、下一个保活周期
@@ -621,9 +621,9 @@ async function main(): Promise<void> {
           await dshAgent.reply(KEEPALIVE_PROMPT);
         } finally {
           activity.inflight -= 1;
-          activity.last = Date.now();
+          activity.last = systemClock.now();
         }
-        console.log(`  [keepalive] 完成 ${Date.now() - started} ms`);
+        console.log(`  [keepalive] 完成 ${Math.round(systemClock.now() - started)} ms`);
       },
       log: (line) => { console.log(line); },
     });
@@ -680,12 +680,12 @@ async function main(): Promise<void> {
         : ext === 'gif' ? 'image/gif'
           : 'image/jpeg';
     console.log(`图片    ${askImage}  ${buf.length} B  ${mime}`);
-    const t0 = Date.now();
+    const t0 = systemClock.now();
     const r = await agent.reply(DEFAULT_IMAGE_QUESTION, {
       mimeType: mime,
       data: buf.toString('base64'),
     });
-    console.log(`dsh     ${((Date.now() - t0) / 1000).toFixed(2)} s`);
+    console.log(`dsh     ${((systemClock.now() - t0) / 1000).toFixed(2)} s`);
     console.log(`回答    ${JSON.stringify(r.text)}`);
     dshSession?.stop();
     process.exit(0);
