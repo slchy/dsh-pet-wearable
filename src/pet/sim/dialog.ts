@@ -16,7 +16,7 @@
  */
 import type { DeviceCall, DeviceCapabilities, DeviceEvent } from '../../devices/primitives.ts';
 import type { DownlinkSink } from '../../transport.ts';
-import { DialogRuntime } from '../../app/dialog.ts';
+import { DialogRuntime, type AnnounceItem, type DialogOptions } from '../../app/dialog.ts';
 import type { AgentProvider, AgentReplyView, TtsProvider } from '../../providers.ts';
 import { SessionCore } from '../../session-core.ts';
 import type { ImageAttachment } from '../../session.ts';
@@ -45,7 +45,12 @@ export interface DialogSimOptions {
    * 数字 = 这么多毫秒后出首帧。默认 300。
    */
   readonly micOpenAfterMs?: number | null;
-  /** 长思考回执（不给自己不加，既有场景的时间线保持不变） */
+  /** 出队前判断这条播报是否已经不需要再说（透传 `DialogRuntime`）。 */
+  readonly shouldSkipAnnounce?: DialogOptions['shouldSkipAnnounce'];
+  /** 播报结局的统一结算口（透传 `DialogRuntime`）。 */
+  readonly onAnnounceOutcome?: DialogOptions['onAnnounceOutcome'];
+  /** 条目尚未开始就被 `clearAnnounce()` 清掉时的结算口。 */
+  readonly onAnnounceDropped?: DialogOptions['onAnnounceDropped'];
 }
 
 /** 只发不播的下行：记录字节数与时刻。 */
@@ -132,6 +137,15 @@ export class DialogSim {
       photoTimeoutMs: options.photoTimeoutMs ?? 4_000,
       confirmTimeoutMs: options.photoTimeoutMs ?? 4_000,
       playbackTailMs: 0,
+      ...(options.shouldSkipAnnounce === undefined
+        ? {}
+        : { shouldSkipAnnounce: options.shouldSkipAnnounce }),
+      ...(options.onAnnounceOutcome === undefined
+        ? {}
+        : { onAnnounceOutcome: options.onAnnounceOutcome }),
+      ...(options.onAnnounceDropped === undefined
+        ? {}
+        : { onAnnounceDropped: options.onAnnounceDropped }),
       env: {
         call: (call) => {
           this.calls.push(call);
@@ -224,6 +238,16 @@ export class DialogSim {
   /** 后台汇报（走 `DialogRuntime` 的播报队列）。 */
   announce(text: string): void {
     this.runtime.enqueueAnnounce(text);
+  }
+
+  /** 后台汇报的完整条目：带上 Outbox 投递身份，供结算钩子对账。 */
+  announceItem(item: AnnounceItem): void {
+    this.runtime.enqueueAnnounce(item);
+  }
+
+  /** 清空播报队列并停掉正在播的那条（敲击关播报）。 */
+  clearAnnounce(): void {
+    this.runtime.clearAnnounce();
   }
 
   /** 等首帧上行，最多 `timeoutMs`；`null` = 永远不开。 */

@@ -4,9 +4,24 @@
  * 对应 ADR-0002 §10.7。**零网络、零密钥、零 ffmpeg、不用真等音频播完。**
  */
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { BackgroundTaskBus, type BackgroundTaskLifecycleEvent } from '../../background-task-bus.ts';
+import { FileBackgroundTaskLedgerV2 } from '../../background-task-ledger-v2.ts';
+import { asCommitSeq, asTurnNo } from '../../causal.ts';
 import { XIAOMI_GLASSES_CAPABILITIES } from '../../devices/xiaomi.ts';
+import type { LiveAudioLane } from '../../engines/live-voice-engine.ts';
+import { checkLedgerWalHealth } from '../../ledger-health.ts';
+import { LiveOrchestrator } from '../../pipelines/live-orchestrator.ts';
+import type {
+  AgentAnnouncer,
+  AgentProvider,
+  AgentReplyView,
+  AnnounceMeta,
+} from '../../providers.ts';
+import type { HostSettledEvent } from '../../session/types.ts';
 import { isCancelRequest } from '../../turn-router.ts';
 import { DialogSim, type DialogSimOptions } from '../sim/dialog.ts';
 
@@ -289,7 +304,492 @@ export const DIALOG_SCENARIOS: readonly DialogScenario[] = [
       }
     },
   },
+  {
+    name: '对话+账本：播报排队期间重启后可冷恢复补播并过 WAL 体检',
+    async run() {
+      const { directory, walFile } = createTempLedgerDir();
+      let ledger: FileBackgroundTaskLedgerV2 | null = null;
+      let reopened: FileBackgroundTaskLedgerV2 | null = null;
+      let sim1: DialogSim | null = null;
+      let sim2: DialogSim | null = null;
+      try {
+        const firstLedger = FileBackgroundTaskLedgerV2.open({
+          file: walFile,
+          processEpoch: 'epoch-sim-restart-1',
+        });
+        ledger = firstLedger;
+        const firstSim = new DialogSim({
+          caps: CAPS,
+          reply: {
+            text: '这件事我分成三点来说，第一点是先看清楚需求，第二点是确认边界条件。',
+          },
+          onAnnounceOutcome: (item, outcome) => item.announceId === undefined
+            ? undefined
+            : firstLedger.outbox.recordAttempt(item.announceId, outcome),
+        });
+        sim1 = firstSim;
+
+        // 前台正在播长回答：此时播报只能排队，不能抢话。
+        await firstSim.utterance('讲个长一点的故事');
+        await firstSim.until(500);
+        assert.equal(firstSim.core.phase, 'speaking', '前台应当正在播长回答');
+
+        const query = '查一下明天的天气';
+        const speech = '明天下午有阵雨，出门记得带伞。';
+        const task = firstLedger.create({ query, source: 'tool_call', silent: false });
+        firstLedger.start(task.taskId, task.attemptId);
+        const recorded = firstLedger.recordResult(task.taskId, task.attemptId, {
+          attemptId: task.attemptId,
+          status: 'completed',
+          summary: speech,
+          speech,
+          query,
+        });
+        assert.equal(recorded.outcome, 'recorded', '任务结果应当落账');
+
+        const pending = firstLedger.outbox.listPending();
+        assert.equal(pending.length, 1, '任务结果应当自动入队 1 条待播公告');
+        const announcement = pending[0];
+        assert.ok(announcement !== undefined);
+
+        firstSim.announceItem({
+          speech: announcement.payload.speech,
+          announceId: announcement.announceId,
+          sourceRefs: announcement.sourceRefs,
+          taskId: task.taskId,
+          attemptId: task.attemptId,
+          query: announcement.payload.query ?? query,
+          ...(announcement.payload.emotion === undefined
+            ? {}
+            : { emotion: announcement.payload.emotion }),
+        });
+        await firstSim.flush();
+        assert.equal(
+          firstSim.calls.some((call) => call.op === 'listen.start'),
+          false,
+          `前台还没说完，公告不得提前开麦：${JSON.stringify(firstSim.calls)}`,
+        );
+
+        // 播报开口前模拟进程重启：先收掉 sim，再收掉账本。
+        await closeDialogSim(firstSim);
+        sim1 = null;
+        closeLedger(firstLedger);
+        ledger = null;
+
+        const secondLedger = FileBackgroundTaskLedgerV2.open({
+          file: walFile,
+          processEpoch: 'epoch-sim-restart-2',
+        });
+        reopened = secondLedger;
+        const recovered = secondLedger.outbox.listPending();
+        assert.equal(recovered.length, 1, '重启后待播公告必须还在 WAL 里');
+
+        const secondSim = new DialogSim({
+          caps: CAPS,
+          onAnnounceOutcome: (item, outcome) => item.announceId === undefined
+            ? undefined
+            : secondLedger.outbox.recordAttempt(item.announceId, outcome),
+        });
+        sim2 = secondSim;
+        for (const item of recovered) {
+          const ref = item.sourceRefs[0];
+          secondSim.announceItem({
+            speech: item.payload.speech,
+            announceId: item.announceId,
+            sourceRefs: item.sourceRefs,
+            ...(ref === undefined ? {} : { taskId: ref.taskId, attemptId: ref.attemptId }),
+            ...(item.payload.query === undefined ? {} : { query: item.payload.query }),
+            ...(item.payload.emotion === undefined ? {} : { emotion: item.payload.emotion }),
+          });
+        }
+        await secondSim.until(20_000);
+
+        assert.ok(secondSim.audioBytes > 0, '重启补播必须真的出声');
+        assert.equal(secondLedger.outbox.listPending().length, 0, '补播完成后 Outbox 必须清零');
+        assert.equal(
+          secondLedger.outbox.get(announcement.announceId)?.status,
+          'delivered',
+          '补播公告应当结算为 delivered',
+        );
+
+        await closeDialogSim(secondSim);
+        sim2 = null;
+        closeLedger(secondLedger);
+        reopened = null;
+
+        const report = checkLedgerWalHealth(walFile);
+        assert.equal(report.ok, true, `WAL 体检应当通过：${JSON.stringify(report.findings)}`);
+        assert.equal(report.summary.coldReplayEquivalent, true, '两次冷回放必须等价');
+      } finally {
+        await closeDialogSim(sim2);
+        await closeDialogSim(sim1);
+        closeLedger(reopened);
+        closeLedger(ledger);
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+  },
+  {
+    name: '对话+账本：clearAnnounce 清空在播条目永不复活并过 WAL 体检',
+    async run() {
+      const { directory, walFile } = createTempLedgerDir();
+      let ledger: FileBackgroundTaskLedgerV2 | null = null;
+      let reopened: FileBackgroundTaskLedgerV2 | null = null;
+      let sim1: DialogSim | null = null;
+      let sim2: DialogSim | null = null;
+      try {
+        const firstLedger = FileBackgroundTaskLedgerV2.open({
+          file: walFile,
+          processEpoch: 'epoch-sim-clear-1',
+        });
+        ledger = firstLedger;
+        const firstSim = new DialogSim({
+          caps: CAPS,
+          onAnnounceOutcome: (item, outcome) => item.announceId === undefined
+            ? undefined
+            : firstLedger.outbox.recordAttempt(item.announceId, outcome),
+          onAnnounceDropped: (item) => {
+            if (item.announceId === undefined) return;
+            firstLedger.outbox.recordAttempt(
+              item.announceId,
+              { kind: 'dismissed', reason: 'dropped' },
+            );
+          },
+        });
+        sim1 = firstSim;
+
+        const query = '查一下后天的天气';
+        const speech = '后台查到的结论是后天下午有阵雨，出门记得带伞。';
+        const task = firstLedger.create({ query, source: 'tool_call', silent: false });
+        firstLedger.start(task.taskId, task.attemptId);
+        const recorded = firstLedger.recordResult(task.taskId, task.attemptId, {
+          attemptId: task.attemptId,
+          status: 'completed',
+          summary: speech,
+          speech,
+          query,
+        });
+        assert.equal(recorded.outcome, 'recorded', '任务结果应当落账');
+
+        const pending = firstLedger.outbox.listPending();
+        assert.equal(pending.length, 1, '任务结果应当自动入队 1 条待播公告');
+        const announcement = pending[0];
+        assert.ok(announcement !== undefined);
+
+        firstSim.announceItem({
+          speech: announcement.payload.speech,
+          announceId: announcement.announceId,
+          sourceRefs: announcement.sourceRefs,
+          taskId: task.taskId,
+          attemptId: task.attemptId,
+          query: announcement.payload.query ?? query,
+          ...(announcement.payload.emotion === undefined
+            ? {}
+            : { emotion: announcement.payload.emotion }),
+        });
+
+        // 长播报已经进入播报期（开麦 300 ms、整段约 4 s）。
+        await firstSim.until(600);
+        assert.ok(firstSim.audioBytes > 0, '清空前这条长播报应当已经开始出声');
+        assert.equal(
+          firstLedger.outbox.get(announcement.announceId)?.status,
+          'pending',
+          '清空前公告仍应是待播状态',
+        );
+
+        firstSim.clearAnnounce();
+        await firstSim.until(5_000);
+
+        assert.equal(firstLedger.outbox.listPending().length, 0, '清空后不该还有待播条目');
+        assert.equal(
+          firstLedger.outbox.get(announcement.announceId)?.status,
+          'dismissed',
+          '被 clear 的在播条目必须结算为 dismissed',
+        );
+
+        await closeDialogSim(firstSim);
+        sim1 = null;
+        closeLedger(firstLedger);
+        ledger = null;
+
+        const secondLedger = FileBackgroundTaskLedgerV2.open({
+          file: walFile,
+          processEpoch: 'epoch-sim-clear-2',
+        });
+        reopened = secondLedger;
+        const recoveredPending = secondLedger.outbox.listPending();
+        assert.equal(
+          recoveredPending.length,
+          0,
+          '重启后已清空的公告绝不能复活',
+        );
+        const secondSim = new DialogSim({
+          caps: CAPS,
+          onAnnounceOutcome: (item, outcome) => item.announceId === undefined
+            ? undefined
+            : secondLedger.outbox.recordAttempt(item.announceId, outcome),
+          onAnnounceDropped: (item) => {
+            if (item.announceId === undefined) return;
+            secondLedger.outbox.recordAttempt(
+              item.announceId,
+              { kind: 'dismissed', reason: 'dropped' },
+            );
+          },
+        });
+        sim2 = secondSim;
+        for (const item of recoveredPending) {
+          secondSim.announceItem({
+            speech: item.payload.speech,
+            announceId: item.announceId,
+            sourceRefs: item.sourceRefs,
+            ...(item.payload.query === undefined ? {} : { query: item.payload.query }),
+            ...(item.payload.emotion === undefined ? {} : { emotion: item.payload.emotion }),
+          });
+        }
+        await secondSim.until(10_000);
+        assert.equal(secondSim.audioBytes, 0, '重启后已清空的公告必须零播报出声');
+        await closeDialogSim(secondSim);
+        sim2 = null;
+        closeLedger(secondLedger);
+        reopened = null;
+
+        const report = checkLedgerWalHealth(walFile);
+        assert.equal(report.ok, true, `WAL 体检应当通过：${JSON.stringify(report.findings)}`);
+        assert.equal(report.summary.coldReplayEquivalent, true, '两次冷回放必须等价');
+      } finally {
+        await closeDialogSim(sim2);
+        await closeDialogSim(sim1);
+        closeLedger(reopened);
+        closeLedger(ledger);
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+  },
+  {
+    name: '对话+账本：原生 settled 先到、自发轮正文后到只播一次且不停在 silent',
+    async run() {
+      const { directory, walFile } = createTempLedgerDir();
+      let ledger: FileBackgroundTaskLedgerV2 | null = null;
+      let orchestrator: LiveOrchestrator | null = null;
+      let sim2: DialogSim | null = null;
+      try {
+        const currentLedger = FileBackgroundTaskLedgerV2.open({
+          file: walFile,
+          processEpoch: 'epoch-sim-native-1',
+        });
+        ledger = currentLedger;
+
+        const host: {
+          settledHandler: ((event: HostSettledEvent) => void) | null;
+          announceHandler: AgentAnnouncer | null;
+        } = { settledHandler: null, announceHandler: null };
+        const inner: AgentProvider = {
+          name: 'sim-live-inner',
+          async reply(): Promise<AgentReplyView> {
+            return {
+              text: '[ASYNC]',
+              speech: '',
+              asyncDispatched: true,
+              asyncKind: 'job',
+              asyncTargetId: 'sim-job-1',
+            };
+          },
+          setNativeSettledHandler: (cb) => {
+            host.settledHandler = cb;
+          },
+          setAnnouncer: (cb) => {
+            host.announceHandler = cb;
+          },
+        };
+        const live = new LiveOrchestrator({
+          inner,
+          ledger: currentLedger,
+          log: () => {},
+        });
+        orchestrator = live;
+
+        const snapshots: string[] = [];
+        const lane: LiveAudioLane = {
+          willServe: () => false,
+          claim: () => null,
+          discard: () => {},
+          updateDynamicContext: (snapshot) => {
+            snapshots.push(snapshot);
+          },
+        };
+        live.attachAudioLane(lane);
+
+        const sim = new DialogSim({
+          caps: CAPS,
+          shouldSkipAnnounce: (item) => live.shouldSkipBackgroundReport(item),
+          onAnnounceOutcome: (item, outcome) => {
+            const kind = outcome.kind === 'spoken'
+              ? 'spoken'
+              : outcome.kind === 'interrupted'
+                ? 'interrupted'
+                : 'dropped';
+            live.settleAnnounceOutcome(
+              {
+                announceId: item.announceId,
+                sourceRefs: item.sourceRefs,
+                taskId: item.taskId,
+                attemptId: item.attemptId,
+                speech: item.speech,
+              },
+              kind,
+            );
+          },
+        });
+        sim2 = sim;
+        live.setTaskReporter((report) => {
+          sim.announceItem({
+            speech: report.summary,
+            query: report.query,
+            taskId: report.taskId,
+            attemptId: report.attemptId,
+            announceId: report.announceId,
+            sourceRefs: report.sourceRefs,
+            ...(report.emotion === undefined ? {} : { emotion: report.emotion }),
+          });
+        });
+
+        // 派发一个异步 job：宿主 reply() 直接把任务移交后台。
+        for await (const _event of live.toEngine().respond({
+          text: '查一下后台构建的进度怎么样了',
+          no: asTurnNo(1),
+          baseCommitSeq: asCommitSeq(0),
+          startedAtMs: 0,
+          hasImage: false,
+        }, new AbortController().signal)) {
+          // 只需把这一轮跑完：异步任务会在 respond 返回前落账并挂上 handoff。
+        }
+        assert.equal(currentLedger.list().length, 1, '应当有 1 条异步后台任务落账');
+
+        // Phase A：原生 settled 先到，只有执行终态，没有正文。
+        const settled = host.settledHandler;
+        assert.ok(settled !== null, 'LiveOrchestrator 应当挂上原生 settled 回调');
+        settled({
+          targetId: 'sim-job-1',
+          kind: 'job',
+          status: 'completed',
+          detail: 'done',
+        });
+
+        assert.equal(currentLedger.outbox.listPending().length, 0, '原生预结算不得提前入队公告');
+        assert.equal(sim.audioBytes, 0, '原生预结算不得提前出声');
+        assert.ok(
+          snapshots.some((snapshot) => snapshot.includes('等待回传正文')),
+          `Live 快照应当显示等待回传正文，实际：${JSON.stringify(snapshots)}`,
+        );
+
+        // Phase B：自发轮正文后到，经同一条 Outbox / 播报口说一次。
+        const announce = host.announceHandler;
+        assert.ok(announce !== null, 'LiveOrchestrator 应当挂上 announcer');
+        const notice: AnnounceMeta = {
+          targetId: 'sim-job-1',
+          noticeId: 'sim-notice-1',
+          status: 'completed',
+          evidences: [{
+            targetId: 'sim-job-1',
+            kind: 'job',
+            sourceKind: 'tool-jobs',
+            noticeId: 'sim-notice-1',
+            isProgress: false,
+            status: 'completed',
+          }],
+        };
+        announce('原生预结算后的正文结论已经查到了', 'calm', notice);
+
+        const announcements = currentLedger.outbox.listAll();
+        assert.equal(announcements.length, 1, '自发轮正文应当只入队 1 条公告');
+        const announcement = announcements[0];
+        assert.ok(announcement !== undefined);
+
+        await sim.until(20_000);
+
+        assert.ok(sim.audioBytes > 0, '正文到达后必须真的出声');
+        assert.equal(currentLedger.outbox.listPending().length, 0, '播完 Outbox 应当清零');
+        assert.equal(
+          currentLedger.outbox.get(announcement.announceId)?.status,
+          'delivered',
+          '公告应当结算为 delivered',
+        );
+        const lastSnapshot = snapshots.at(-1);
+        assert.ok(lastSnapshot !== undefined);
+        assert.ok(
+          lastSnapshot.includes('已口头告知哥'),
+          `最终快照应当显示已口头告知，实际：${lastSnapshot}`,
+        );
+        assert.ok(
+          lastSnapshot.includes('原生预结算后的正文结论'),
+          `最终快照应当带上正文结论，实际：${lastSnapshot}`,
+        );
+
+        // 同一条自发轮正文重复到达：不得二次入队，更不能二次出声。
+        const audioBytesBeforeDuplicate = sim.audioBytes;
+        announce('原生预结算后的正文结论已经查到了', 'calm', notice);
+        await sim.until(25_000);
+        assert.equal(currentLedger.outbox.listAll().length, 1, '重复正文不得二次入队');
+        assert.equal(sim.audioBytes, audioBytesBeforeDuplicate, '重复正文到达后音频字节数不得增加');
+
+        await closeDialogSim(sim);
+        sim2 = null;
+        disposeOrchestrator(live);
+        orchestrator = null;
+        closeLedger(currentLedger);
+        ledger = null;
+
+        const report = checkLedgerWalHealth(walFile);
+        assert.equal(report.ok, true, `WAL 体检应当通过：${JSON.stringify(report.findings)}`);
+        assert.equal(report.summary.coldReplayEquivalent, true, '两次冷回放必须等价');
+      } finally {
+        await closeDialogSim(sim2);
+        disposeOrchestrator(orchestrator);
+        closeLedger(ledger);
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+  },
 ];
+
+/** 建一个只属于当前场景的临时账本目录；绝不触碰生产账本。 */
+function createTempLedgerDir(): { directory: string; walFile: string } {
+  const directory = mkdtempSync(join(tmpdir(), 'sim-ledger-'));
+  return { directory, walFile: join(directory, 'ledger.jsonl') };
+}
+
+/** 关闭并释放一条模拟对话；清理阶段不抛错掩盖场景本身的失败。 */
+async function closeDialogSim(sim: DialogSim | null): Promise<void> {
+  if (sim === null) return;
+  try {
+    await sim.close();
+  } catch {
+    // 场景失败时 close 也可能失败；清理不能掩盖第一条异常。
+  }
+  try {
+    sim.dispose();
+  } catch {
+    // dispose 幂等，失败同样不再抛出。
+  }
+}
+
+function closeLedger(ledger: FileBackgroundTaskLedgerV2 | null): void {
+  if (ledger === null) return;
+  try {
+    ledger.close();
+  } catch {
+    // 清理失败不掩盖场景本身的失败。
+  }
+}
+
+function disposeOrchestrator(orchestrator: LiveOrchestrator | null): void {
+  if (orchestrator === null) return;
+  try {
+    orchestrator.dispose();
+  } catch {
+    // 清理失败不掩盖场景本身的失败。
+  }
+}
 
 /** 找一个比兜底超时更晚的时刻。 */
 function sooner(sim: DialogSim): number {
