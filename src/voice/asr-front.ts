@@ -7,6 +7,7 @@
 import { voicingVerdict } from '../barge-voicing.ts';
 import type { CommitSeq } from '../causal.ts';
 import { EVENTS } from '../events.ts';
+import { defaultLogSink } from '../logger.ts';
 import type { CoreEffect, CoreEvent } from '../session-core.ts';
 import {
   AsrCommitTracker,
@@ -36,6 +37,7 @@ export interface AsrFrontPorts {
   decodeSettled(commitSeq: CommitSeq): void;
   /** 可选：读取底层 STT 按 `commitSeq` 冻结的权威记录（覆盖 `hangup` 与异步补发 commit）。 */
   commitRecord?(commitSeq: CommitSeq): AsrCommitRecord | null;
+  readonly log?: (line: string) => void;
 }
 
 /**
@@ -46,6 +48,8 @@ export interface AsrFrontPorts {
  */
 export class AsrFront {
   private readonly ports: AsrFrontPorts;
+  /** 人类可读运维日志出口；缺省走进程级 `defaultLogSink`。 */
+  private readonly log: (line: string) => void;
   /**
    * 车道封段序号（omni 的 `seal`）。
    *
@@ -73,6 +77,7 @@ export class AsrFront {
 
   constructor(ports: AsrFrontPorts) {
     this.ports = ports;
+    this.log = ports.log ?? defaultLogSink;
   }
 
   get sealSeq(): number {
@@ -124,7 +129,7 @@ export class AsrFront {
   }
 
   onPartial(text: string, commitSeq?: CommitSeq): void {
-    console.log(`  … ${text}`);
+    this.log(`  … ${text}`);
     this.ports.archive(EVENTS.asrPartial, {
       text,
       ...(commitSeq === undefined ? {} : { commit_seq: commitSeq }),
@@ -135,7 +140,7 @@ export class AsrFront {
     // **这一段定稿之后还有没有新的声音** —— 见 `barge-voicing.ts`。
     const gated = this.gatedByVoicing();
     if (this.ports.isSpeaking() && gated) {
-      console.log(`  … ${text}（这段已出过定稿、之后没有新声音 → 重复解码，不算插话）`);
+      this.log(`  … ${text}（这段已出过定稿、之后没有新声音 → 重复解码，不算插话）`);
       return;
     }
     // **开轮前录的那一段**由内核挡（`SessionCore` → `kernel.ts::isPreTurnCommit`，
@@ -150,7 +155,7 @@ export class AsrFront {
     // 被内核丢掉时**什么都不许碰**：不进装配器（否则记成「用户还在说」）、
     // 不收宠物话筒、也不打断旁白 —— 它压根不是这一轮的话。
     if (effects.some((effect) => effect.type === 'drop' && effect.why === 'pre-turn')) {
-      console.log(`  … ${text}（开轮前录的那段还在解 → 不算插话）`);
+      this.log(`  … ${text}（开轮前录的那段还在解 → 不算插话）`);
       return;
     }
     // 只按精确的号记账。该号已被 `noteCommit` 冻结时，tracker 会自动把这一版
@@ -171,7 +176,7 @@ export class AsrFront {
     // 代次变了 = 内核真的判了插话（`audio.stop` 由 `KernelPorts.stopDeviceAudio` 执行，
     // 这里不再另找那个效果 —— 两处各判一遍迟早漂）。
     if (this.ports.generation() !== genBefore) {
-      console.log('  打断    听到识别结果 → 停止播放，已排队的轮次作废');
+      this.log('  打断    听到识别结果 → 停止播放，已排队的轮次作废');
     }
   }
 
@@ -185,7 +190,7 @@ export class AsrFront {
     const verdict = voicingVerdict(this.ports.lastVoicedAtMs(), this.lastSentenceAtMs);
     if (verdict === 'clock-mismatch' && !this.clockMismatchLogged) {
       this.clockMismatchLogged = true;
-      console.error(
+      this.log(
         '  ✗ 插话闸   两把时钟不同源'
         + `（有声 ${this.ports.lastVoicedAtMs()} / 定稿 ${this.lastSentenceAtMs}）`
         + ' → 闸失效，检查 UtteranceAssembler 的 now',
@@ -195,7 +200,7 @@ export class AsrFront {
   }
 
   onSentence(text: string, index: number, commitSeq?: CommitSeq): void {
-    console.log(`  句 ${index}  ${JSON.stringify(text)}`);
+    this.log(`  句 ${index}  ${JSON.stringify(text)}`);
     // `commit_seq` 是这条定稿的出生证：档案里 `asr.sentence` 与 `asr.commit` 的配对
     // 一直靠「窗口里只有一条 commit」这个假设，一句封了两次段时 ①b 只能记 null。
     // 带上它，`latency-report.ts` 能精确配对（老档案没有这个字段，退回原判据）。
@@ -209,7 +214,7 @@ export class AsrFront {
     }
     // 上面那句已经出过结论、之后一直没人说话 → 这一条是同一截缓冲的重复解码。
     if (this.gatedByVoicing()) {
-      console.log(`  句 ${index}  ↳ 定稿之后没有新声音 → 重复解码，丢弃`);
+      this.log(`  句 ${index}  ↳ 定稿之后没有新声音 → 重复解码，丢弃`);
       return;
     }
     // **开轮前录的那一段**的判据只在内核里有一份。这里连开轮都不开 ——
@@ -221,7 +226,7 @@ export class AsrFront {
       ...(commitSeq === undefined ? {} : { commitSeq }),
     });
     if (effects.some((effect) => effect.type === 'drop' && effect.why === 'pre-turn')) {
-      console.log(`  句 ${index}  ↳ 开轮前录的那段定稿 → 不当插话，也不开轮`);
+      this.log(`  句 ${index}  ↳ 开轮前录的那段定稿 → 不当插话，也不开轮`);
       this.ports.archive(EVENTS.asrSentence, { text, index, ...stamp, dropped: 'pre-turn' });
       return;
     }
@@ -259,7 +264,7 @@ export class AsrFront {
     // 打断有两处入口（中间结果 / 定稿），日志必须都打 —— 否则统计打断率会漏掉
     // 「短促插话只出定稿」那一半，真机上就是 4 次里少记 1 次。
     if (this.ports.generation() !== genBefore) {
-      console.log('  打断    听到定稿 → 停止播放，已排队的轮次作废');
+      this.log('  打断    听到定稿 → 停止播放，已排队的轮次作废');
     }
   }
 }

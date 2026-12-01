@@ -3,6 +3,7 @@
  *
  * 监听、鉴权、心跳、TLS 全在 `transport.ts`；这里只决定「一条连接里谁来干活」。
  */
+import { defaultLogSink } from '../logger.ts';
 import { startToolControl } from '../tool-control.ts';
 import { runTransport } from '../transport.ts';
 import { VoiceConnection } from './connection.ts';
@@ -31,7 +32,7 @@ export async function runVoiceServer(options: VoiceSessionOptions): Promise<numb
       authenticate: options.authenticate,
       idleTimeoutMs: options.idleTimeoutMs,
       singleConnection: options.serve !== true,
-      log: (line) => { console.log(line); },
+      log: options.log ?? defaultLogSink,
       ...(options.onListening === undefined ? {} : { onListening: options.onListening }),
       onConnection: (conn) => {
         handshake(

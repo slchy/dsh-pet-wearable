@@ -29,6 +29,7 @@ import {
 import type { DialogState, TurnTicket } from '../dialog-fsm.ts';
 import { EVENTS } from '../events.ts';
 import { UpstreamFrameType } from '../frame.ts';
+import { defaultLogSink } from '../logger.ts';
 import { OmniShadow, type OmniShadowOptions } from '../omni-shadow.ts';
 import { DEFAULT_PET_PARAMS } from '../pet/brain/registry.ts';
 import { summarizePetEvent } from '../pet/brain/session.ts';
@@ -135,6 +136,8 @@ export class VoiceConnection {
    * 生产是 `SystemClock`，模拟器换成 `VirtualClock`。**不要在这里再直接 `Date.now()`**。
    */
   private readonly clock: Clock;
+  /** 人类可读运维日志出口；缺省走进程级 `defaultLogSink`。 */
+  private readonly log: (line: string) => void;
   /**
    * 装配器与插话闸**共用**的时刻源。
    *
@@ -231,8 +234,8 @@ export class VoiceConnection {
     this.options = options;
     this.service = service;
     this.clock = options.clock ?? new SystemClock();
+    this.log = options.log ?? defaultLogSink;
 
-    const log = (line: string): void => { console.log(line); };
     // 版本与能力在握手时定好；往下全是能力
     this.link = link;
     this.caps = link.capabilities;
@@ -287,6 +290,7 @@ export class VoiceConnection {
       devicePlayed: () => { this.runner.devicePlayed(); },
       requestPhoto: (request) => this.photos.request(request),
       forget: (id) => { this.v1?.forget(id); },
+      log: this.log,
     });
     this.mic = mic;
     this.device = device;
@@ -384,7 +388,7 @@ export class VoiceConnection {
           this.emitPetPhase(petPhaseOf(state));
         },
       },
-      log,
+      log: this.log,
       ...(options.engine === undefined ? {} : { engine: options.engine }),
       ...(options.speakAnnounce === undefined
         ? {}
@@ -417,7 +421,7 @@ export class VoiceConnection {
           try {
             return options.onAnnounceOutcome(item, outcome) ?? undefined;
           } catch (error) {
-            console.error(
+            this.log(
               `  播报    Outbox 结算未生效（${item.announceId ?? item.taskId ?? 'unknown'}）：${error instanceof Error ? error.message : String(error)}`,
             );
             return undefined;
@@ -428,7 +432,7 @@ export class VoiceConnection {
           try {
             return options.outbox.recordAttempt(item.announceId, outcome);
           } catch (error) {
-            console.error(
+            this.log(
               `  播报    Outbox 结算未生效（${item.announceId}）：${error instanceof Error ? error.message : String(error)}`,
             );
           }
@@ -457,7 +461,7 @@ export class VoiceConnection {
         tag: conn.remote,
         maxBytesPerSegment: options.archiveMaxMb * 1024 * 1024,
         keepSessions: options.archiveKeep,
-        log,
+        log: this.log,
       },
       {
         remote: conn.remote,
@@ -483,7 +487,7 @@ export class VoiceConnection {
       this.archive?.event(EVENTS.omniShadow, data);
     };
     const laneLog = (line: string): void => {
-      console.log(line);
+      this.log(line);
     };
     if (options.realtimeLane !== undefined) {
       this.omni = options.realtimeLane.create({ emit: laneEmit, log: laneLog });
@@ -527,6 +531,7 @@ export class VoiceConnection {
         this.core.runtime.dispatch({ type: 'decodeSettled', commitSeq });
       },
       commitRecord: (commitSeq) => this.stt?.commitRecord?.(commitSeq) ?? null,
+      log: this.log,
     });
 
     // 5. 判停器归属 + 装配器。`awaitDecode` 同样延后读 `this.stt`。
@@ -535,9 +540,9 @@ export class VoiceConnection {
       options,
       () => new TurnJudge({
         modelPath: turnJudgeOptions!.modelPath ?? resolveTurnJudgeModelPath(process.env) ?? '',
-        log: (line) => { console.log(`  ${line}`); },
+        log: (line) => { this.log(`  ${line}`); },
       }),
-      (line) => { console.log(line); },
+      (line) => { this.log(line); },
     );
     this.turnJudge = detector.client;
     this.ownsTurnJudge = detector.owned;
@@ -545,7 +550,7 @@ export class VoiceConnection {
       options,
       turnJudge: detector.client,
       now: this.assemblerNow,
-      log,
+      log: this.log,
       onJudge: (fact) => { this.archive?.event(EVENTS.judge, { ...fact }); },
       // 语义判停真的等了一趟才落这一条（纯 Live 不开语义端点时零开销）
       onSemanticWait: (fact) => { this.archive?.event(EVENTS.semanticGate, { ...fact }); },
@@ -596,8 +601,8 @@ export class VoiceConnection {
       },
       onUtterance: (text) => {
         this.app?.userFinal(text);
-        console.log('\n--- 本轮 ---');
-        console.log(`  文本    ${JSON.stringify(text)}`);
+        this.log('\n--- 本轮 ---');
+        this.log(`  文本    ${JSON.stringify(text)}`);
         if (text.trim() !== '') {
           safeEmitUi(this.options.onUiEvent, { type: 'asr', text, final: true });
         }
@@ -650,8 +655,8 @@ export class VoiceConnection {
       now: this.assemblerNow,
       // 与 SilenceTriggers 的两帧去抖对齐：单帧尖峰不把 silenceMs 打回 0。
       voiceDebounceFrames: 2,
-      log,
-      onError: (line) => { console.error(`[ffmpeg] ${line}`); },
+      log: this.log,
+      onError: (line) => { this.log(`[ffmpeg] ${line}`); },
       onRawPcm: (raw) => { this.archive?.pcmRaw(raw); },
       // 判停用的音频**不在这里收**：下面 `onFrame` 里的 `assembler.addFrame(frame)`
       // 是唯一入口。两处都收等于每帧进 `recentChunks` 两次，而且这条老路会按
@@ -758,8 +763,8 @@ export class VoiceConnection {
    * @param _resumed 保留第二参数以兼容调用方；连接就绪自动开麦已拆除，不再读它
    */
   start(first?: { type: number; payload: Buffer }, _resumed = false): void {
-    console.log(`已连接 ${this.conn.remote}\n`);
-    console.log(
+    this.log(`已连接 ${this.conn.remote}\n`);
+    this.log(
       `  设备    ${this.link.label}（v${this.link.proto}）：${describeCapabilities(this.caps)}`,
     );
     this.archive?.event(EVENTS.deviceLink, { proto: this.link.proto, label: this.link.label });
@@ -797,7 +802,7 @@ export class VoiceConnection {
     const backlog = this.options.outbox?.listPending() ?? [];
     if (backlog.length > 0) {
       this.archive?.event(EVENTS.announceReplay, { count: backlog.length });
-      console.log(`  补播    离线期间攒了 ${backlog.length} 条后台汇报`);
+      this.log(`  补播    离线期间攒了 ${backlog.length} 条后台汇报`);
       for (const ann of backlog) {
         const firstRef = ann.sourceRefs[0];
         try {
@@ -819,7 +824,7 @@ export class VoiceConnection {
               : { taskId: firstRef.taskId, attemptId: firstRef.attemptId }),
           });
         } catch (error) {
-          console.error(
+          this.log(
             `  ✗ 补播入队失败（保持 pending，下次重连再试）：${(error as Error).message}`,
           );
         }
@@ -850,7 +855,7 @@ export class VoiceConnection {
         this.dialog.dispatch({ type: 'utterance', text });
       },
       control: (text) => { this.conn.sendControl(text); },
-      log: (line) => { console.log(line); },
+      log: (line) => { this.log(line); },
     };
     this.toolHandlers = handlers;
     // 控制口是**服务级**的：这里只热切换 handlers，不重新 bind 端口 ——
@@ -894,7 +899,7 @@ export class VoiceConnection {
       case UpstreamFrameType.CaptureImage: {
         const parsed = this.link.proto === 2 ? parseV2CaptureImage(payload) : null;
         if (parsed === null) {
-          console.error(`  ✗ CaptureImage 帧格式不对或不在 v2 连接上（${payload.length} B），已丢弃`);
+          this.log(`  ✗ CaptureImage 帧格式不对或不在 v2 连接上（${payload.length} B），已丢弃`);
           return;
         }
         this.photos.deliver(parsed.id, parsed.jpeg);
@@ -904,7 +909,7 @@ export class VoiceConnection {
         this.onWake(payload);
         return;
       default:
-        console.error(`  ✗ 未知帧类型 ${type}（${payload.length} B），已丢弃`);
+        this.log(`  ✗ 未知帧类型 ${type}（${payload.length} B），已丢弃`);
     }
   }
 
@@ -935,7 +940,7 @@ export class VoiceConnection {
         });
         announceId = created.announceId;
       } catch (error) {
-        console.error(
+        this.log(
           `  播报    ✗ 独立播报入 Outbox 失败：${error instanceof Error ? error.message : String(error)}`,
         );
         return;
@@ -1038,7 +1043,7 @@ export class VoiceConnection {
     this.archive?.close();
     // 先置位再半关：若 conn.end() 同步触发 onClose()，必须立刻命中早退、绝不二次清理。
     this.cleanedUp = true;
-    console.log(`  连接    被新连接接管，断开旧连接 ${this.conn.remote}`);
+    this.log(`  连接    被新连接接管，断开旧连接 ${this.conn.remote}`);
     this.conn.end();
   }
 
@@ -1103,7 +1108,7 @@ export class VoiceConnection {
     this.app?.dispose();
     this.omni?.stop();
     this.stt.close();
-    console.log(`\n连接结束，${this.core.turn} 轮`);
+    this.log(`\n连接结束，${this.core.turn} 轮`);
     this.dialog.dispatch({ type: 'closed' });
     // 收件箱里还有等待者的话，定时器会拖住进程（不必再下发 hq_cancel：连接都断了）
     // 这里的 `dispose()` 已经是个 no-op（`app.dispose()` 里调过一次），回执钩子那一步
@@ -1149,16 +1154,16 @@ export class VoiceConnection {
     // 空闲挂断是预期行为（网关对「没听到有效语音」的连接 10 s 就踢），
     // 不是故障，不要用 ✗ 污染日志。
     if (error.message.includes('IDLE_TIMEOUT')) {
-      console.log('  [asr] 空闲挂断（无有效语音，正常）');
+      this.log('  [asr] 空闲挂断（无有效语音，正常）');
       return;
     }
-    console.error(`  ✗ ASR: ${error.message}`);
+    this.log(`  ✗ ASR: ${error.message}`);
   }
 
   private onWake(payload: Buffer): void {
     const [transactionId = '', requestId = ''] = payload.toString('utf8').split('\n');
     this.archive?.event(EVENTS.wake, { transactionId, requestId: requestId.slice(0, 8) });
-    console.log(
+    this.log(
       `  唤醒    transactionId=${transactionId}  requestId=${requestId.slice(0, 8)}…`,
     );
   }
@@ -1192,7 +1197,7 @@ export class VoiceConnection {
                   : null);
               })
               .catch((error: Error) => {
-                console.error(`  ✗ 宠物拍照失败: ${error.message}`);
+                this.log(`  ✗ 宠物拍照失败: ${error.message}`);
                 this.app?.image(call.id, null);
               })
               // 这一趟结束了（成功也算）：v1 垫片里它是"在途 glance"，
@@ -1277,7 +1282,7 @@ export class VoiceConnection {
               await this.runner.speakCanned(text, emotion ?? undefined);
             }
           } catch (error) {
-            console.error(`  ✗ 宠物朗读失败: ${(error as Error).message}`);
+            this.log(`  ✗ 宠物朗读失败: ${(error as Error).message}`);
             return 'cut';
           } finally {
             signal.removeEventListener('abort', onAbort);
@@ -1310,7 +1315,7 @@ export class VoiceConnection {
       // **带上连接标签**：一副眼镜一条宠物，日志里必须能分辨是谁在说话。
       // 不加的话两条连接的心跳会互相穿插成 `[闲置]` / `[compose #1]` 来回跳，
       // 看着像状态机错乱，其实是两个独立实例。
-      log: (line) => { console.log(`  [${this.link.label}] ${line}`); },
+      log: (line) => { this.log(`  [${this.link.label}] ${line}`); },
     });
   }
 }

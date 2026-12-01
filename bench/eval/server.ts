@@ -20,6 +20,7 @@ import { cosyVoiceTts, DEFAULT_COSYVOICE_EMOTION_MODE } from '../../src/cosyvoic
 import { EVENTS } from '../../src/events.ts';
 import { DEFAULT_KEEPALIVE_MS, installHttpAgent } from '../../src/http-agent.ts';
 import { newActivityState, systemClock } from '../../src/keepalive.ts';
+import { createLogger } from '../../src/logger.ts';
 import {
   formatCurrentDateContext,
   loadStaticAsrCorpus,
@@ -268,7 +269,8 @@ async function main(): Promise<void> {
   installHttpAgent(DEFAULT_KEEPALIVE_MS);
 
   const auditSlot = createAuditSlot();
-  const log = (line: string): void => { console.log(line); };
+  const appLogger = createLogger({ env });
+  const log = appLogger.sink;
 
   const plan = assemblePipelinePlan(env, { sttName: sttSpec, strict: true });
   log(`[eval-server] pipeline=${plan.mode} stt=${sttSpec} tts=${ttsSpec} backend=${realDsh ? 'real-dsh' : 'stub'} port=${port}`);
@@ -446,6 +448,7 @@ async function main(): Promise<void> {
     agent: streaming.agent,
     stt,
     tts,
+    log,
     pipelineMode: plan.mode,
     ...(streaming.engine === undefined ? {} : { engine: streaming.engine }),
     ...(wrappedSpeakAnnounce === undefined

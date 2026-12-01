@@ -123,6 +123,17 @@ export class CascadeVoiceEngine implements FastVoiceEngine {
     return (this.ports.clock ?? Date.now)();
   }
 
+  /** 失败只记一行，日志出口自己抛错也不能把这一轮带下水 */
+  private logError(stage: string, error: unknown): void {
+    try {
+      this.ports.log?.(
+        `  引擎    ✗ ${stage}失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+    } catch {
+      // ignore
+    }
+  }
+
   async *respond(turn: TurnInput, signal: AbortSignal): AsyncGenerator<EngineEvent> {
     if (signal.aborted) {
       return;
@@ -169,8 +180,9 @@ export class CascadeVoiceEngine implements FastVoiceEngine {
           }
           textIn.push(delta);
         }, signal);
-      } catch {
+      } catch (error) {
         // 引擎没有错误事件：这一轮按「零文本」收尾，内核照常结算
+        if (!signal.aborted) this.logError('模型请求', error);
       } finally {
         textIn.close();
       }
@@ -268,8 +280,9 @@ export class CascadeVoiceEngine implements FastVoiceEngine {
           }
           pushAudio(pcm);
         }
-      } catch {
+      } catch (error) {
         // 合成失败不能让内核永远等：收尾时按已有文本交出 done
+        if (!signal.aborted) this.logError('语音合成', error);
       }
     })();
 

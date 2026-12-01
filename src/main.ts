@@ -34,6 +34,7 @@ import {
   type ActivityState,
 } from './keepalive.ts';
 import type { Pipeline, ReplyMode } from './legacy-pipeline.ts';
+import { createLogger } from './logger.ts';
 import { MemoryFile } from './memory-file.ts';
 import { DEFAULT_PET_PARAMS } from './pet/brain/registry.ts';
 import { DEFAULT_PET_TIMING } from './pet/pet-timing.ts';
@@ -211,24 +212,6 @@ const DEFAULT_PET_TICK_MS = 3_000;
 const DEFAULT_PET_MIC_OPEN_TIMEOUT_MS = 1_500;
 
 /**
- * `MIAI_LOG_TS=1`：给每一行日志加一个进程启动以来的毫秒时间戳。
- *
- * 只在排查时开 —— 平时日志的格式有人 grep，加前缀会连累所有既有脚本。
- * 有了它能一次把「本轮开始 → 首字 → 送批 → 首包 → 下行首块」对齐到毫秒，
- * 否则只能拿几个孤立的分段数互相猜（③ 里就有 300–400 ms 一直是这么猜没的）。
- */
-function installLogClock(): void {
-  if (process.env['MIAI_LOG_TS'] !== '1') {
-    return;
-  }
-  const origin = performance.now();
-  const raw = console.log.bind(console);
-  console.log = (...args: unknown[]) => {
-    raw(`+${(performance.now() - origin).toFixed(0).padStart(6, '0')}ms`, ...args);
-  };
-}
-
-/**
  * 审计出口的**当前持有者**：哪条连接在写档案。
  *
  * 承载两类事件：`agent.*`（快车道问了什么/答了什么）和 `tts.task`（建立/首包两段）。
@@ -252,13 +235,14 @@ function readLegacyOptIn(name: string): boolean {
 }
 
 async function main(): Promise<void> {
-  installLogClock();
   loadDotEnv();
+  const appLogger = createLogger({ env: process.env });
+  const log = appLogger.sink;
   // 必须在这里（`loadDotEnv` 之后、任何 fetch 之前）：`fetch` 默认 4 秒就关连接，
   // 而真机两轮间隔 4–16 秒 —— 等于每轮重做一次 TCP+TLS，实测多花 130–190 ms。
   // 见 `http-agent.ts` 的实测账。
   installHttpAgent(DEFAULT_KEEPALIVE_MS);
-  console.log(`HTTP     连接保活 ${DEFAULT_KEEPALIVE_MS} ms（默认 4 秒会让每轮重新握手）\n`);
+  log(`HTTP     连接保活 ${DEFAULT_KEEPALIVE_MS} ms（默认 4 秒会让每轮重新握手）\n`);
   const argv = process.argv.slice(2);
 
   const opt = (flag: string, def: string): string => {
@@ -350,11 +334,11 @@ async function main(): Promise<void> {
       fail((error as Error).message);
     }
     pipelinePlan = resolvedPlan;
-    console.log(
+    log(
       `管道      ${pipelinePlan.mode === 'live' ? 'Pure Live（Omni 单前台 + dsh 纯异步后台）' : 'Pure Cascade（ASR + 级联快车道/dsh + TTS）'}${pipelinePlan.explicit ? ' [VOICE_PIPELINE]' : ' [兼容推断]'}`,
     );
     for (const note of pipelinePlan.notes) {
-      console.log(`          ${note}`);
+      log(`          ${note}`);
     }
   }
 
@@ -401,7 +385,7 @@ async function main(): Promise<void> {
     try {
       const opened = FileBackgroundTaskLedgerV2.open({
         file: ledgerFile ?? join(homedir(), '.voice-agent', 'background-tasks.jsonl'),
-        log: (line) => { console.log(line); },
+        log,
       });
       taskLedger = opened;
       opened.markRecoveredUnknown(opened.processEpoch);
@@ -433,17 +417,17 @@ async function main(): Promise<void> {
       useSdk: argv.includes('--dsh-sdk'),
       provider: opt('--provider', 'deepseek-official'),
       model: opt('--model', 'deepseek-flash'),
-      log: (line) => { console.log(line); },
+      log,
     }, outbox));
   } catch (error) {
-    console.error(`agent 装配失败: ${(error as Error).message}`);
+    appLogger.error(`agent 装配失败: ${(error as Error).message}`);
     process.exit(2);
   }
   if (dshSession) {
-    console.log(`agent     dsh  workDir=${workDir}  dsh=${process.env['DSH_BIN'] ?? 'dsh'}  mode=${argv.includes('--dsh-sdk') ? 'sdk' : 'headless'}`);
-    console.log(`会话      ${dshSession.currentSessionId ?? '（新会话）'}`);
+    log(`agent     dsh  workDir=${workDir}  dsh=${process.env['DSH_BIN'] ?? 'dsh'}  mode=${argv.includes('--dsh-sdk') ? 'sdk' : 'headless'}`);
+    log(`会话      ${dshSession.currentSessionId ?? '（新会话）'}`);
   } else if (agent) {
-    console.log(`agent     ${agent.name}`);
+    log(`agent     ${agent.name}`);
   }
 
   /**
@@ -496,14 +480,14 @@ async function main(): Promise<void> {
       const wantSpeculate = process.env['FAST_LANE_SPECULATE'] !== '0';
       if (!wantSpeculate) return false;
       const canCancel = await session.probeCancelSupport(20_000);
-      console.log(canCancel
+      log(canCancel
         ? '快车道    投机=开（宿主支持 session/cancel，命中时可作废在途那一轮）'
         : '快车道    投机=关 → 退回串行（宿主没有 session/cancel，作废不了在途那一轮）');
       return canCancel;
     };
 
     const logFastLaneOn = (): void => {
-      console.log(
+      log(
         `快车道    开（${delegateEnabled ? '短句闲聊直答，其余交给 dsh' : '纯聊天模型，不委派'}；FAST_LANE=0 关闭）  `
         + `model=${fastModel}`
         // 这几个都是「改了没生效」的高发项（.env 没重启 / 名字打错），打出来一眼能对
@@ -516,7 +500,7 @@ async function main(): Promise<void> {
       );
       // 记忆条数打出来：mock 记忆混进生产最常见的原因就是探针脚本写进了真文件
       // （探针一律用 `MEMORY_FILE=/tmp/...`，见 docs/OPS-RECORD.md §9.3）
-      console.log(`记忆      ${memoryPath}（${memoryFile.entries().length} 条，快车道只读）`);
+      log(`记忆      ${memoryPath}（${memoryFile.entries().length} 条，快车道只读）`);
     };
 
     // 赋值必须写在这个函数体里。写进闭包的话，控制流分析会一直把
@@ -532,7 +516,7 @@ async function main(): Promise<void> {
       speculate, memorySummary: () => memoryFile.summary(), asrCorpusText: corpusText, asrLanguage: language,
     });
     if (pipelinePlan !== null && pipelinePlan.mode === 'live') {
-      console.log('快车道    关（纯 live：不加载文本级联快车道）');
+      log('快车道    关（纯 live：不加载文本级联快车道）');
       pendingStreaming = streamingDeps(pipelinePlan, false);
     } else if (pipelinePlan !== null && pipelinePlan.mode === 'cascade') {
       let speculate = false;
@@ -540,7 +524,7 @@ async function main(): Promise<void> {
         speculate = await resolveSpeculate();
         logFastLaneOn();
       } else {
-        console.log(`快车道    ${fastOff ? '关（FAST_LANE=0）' : '关（没有 FAST_LANE_API_KEY / DEEPSEEK_API_KEY）'}`);
+        log(`快车道    ${fastOff ? '关（FAST_LANE=0）' : '关（没有 FAST_LANE_API_KEY / DEEPSEEK_API_KEY）'}`);
       }
       pendingStreaming = streamingDeps(pipelinePlan, speculate);
     } else {
@@ -548,7 +532,7 @@ async function main(): Promise<void> {
       const speculate = await resolveSpeculate();
       const fronted = shouldCreateFrontedAgent({ fastOff, fastKey, omniEnabled: omniWillEnable });
       if (!fronted.create) {
-        console.log(`快车道    ${fastOff ? '关（FAST_LANE=0）' : '关（没有 FAST_LANE_API_KEY / DEEPSEEK_API_KEY）'}`);
+        log(`快车道    ${fastOff ? '关（FAST_LANE=0）' : '关（没有 FAST_LANE_API_KEY / DEEPSEEK_API_KEY）'}`);
       } else {
         agent = new FrontedAgent({
           inner: dshAgent,
@@ -583,14 +567,14 @@ async function main(): Promise<void> {
           taskStatus: () => session.taskStatus(),
           // 长期记忆：只读同一个 MEMORY.md（写权限在 dsh 的 remember 工具手里）
           memory: (text: string) => memoryFile.relevant(text),
-          log: (line) => { console.log(line); },
+          log,
           // 全量审计：每次请求的 messages、模型的原文、以及被作废的那几趟
           audit: (name, data) => { auditSlot.emit(name, data); },
         });
         if (fronted.why === 'omni-only') {
           // 这一行必须说清「为什么还有 FrontedAgent，但 qwen-flash 不会响」：
           // 否则日志上看到的是「快车道 关」，而装配自检里又冒出个 FrontedAgent。
-          console.log(
+          log(
             '快车道    仅启用 omni 音频车道（级联文本模型已关：'
             + `${fastOff ? 'FAST_LANE=0' : '没有 FAST_LANE_API_KEY / DEEPSEEK_API_KEY'}）`
             + '；闲聊/长句走 omni 或 dsh',
@@ -602,7 +586,7 @@ async function main(): Promise<void> {
       // 包在最外层：真对话走 `reply()` 记账。保活不走这里，它直连 `dshAgent`。
       agent = trackActivity(agent, activity);
     }
-    console.log(keepaliveMinutes > 0
+    log(keepaliveMinutes > 0
       ? `保活      空闲 ${keepaliveMinutes} 分钟发一次前缀保活（KEEPALIVE_MINUTES=0 关闭）\n`
       : '保活      关（KEEPALIVE_MINUTES=0）\n');
     stopKeepalive = startKeepalive({
@@ -623,9 +607,9 @@ async function main(): Promise<void> {
           activity.inflight -= 1;
           activity.last = systemClock.now();
         }
-        console.log(`  [keepalive] 完成 ${Math.round(systemClock.now() - started)} ms`);
+        log(`  [keepalive] 完成 ${Math.round(systemClock.now() - started)} ms`);
       },
-      log: (line) => { console.log(line); },
+      log,
     });
     process.on('exit', () => {
       stopKeepalive();
@@ -662,7 +646,7 @@ async function main(): Promise<void> {
     const imagePipeline = pendingStreaming;
     if (imagePipeline !== null && imagePipeline.plan.mode === 'cascade') {
       try {
-        const assembled = assemblePending(silentTts(24_000), () => {});
+        const assembled = assemblePending(silentTts(24_000), log);
         agent = assembled.agent;
         disposeStreaming = assembled.dispose;
       } catch (error) {
@@ -679,14 +663,14 @@ async function main(): Promise<void> {
       : ext === 'webp' ? 'image/webp'
         : ext === 'gif' ? 'image/gif'
           : 'image/jpeg';
-    console.log(`图片    ${askImage}  ${buf.length} B  ${mime}`);
+    log(`图片    ${askImage}  ${buf.length} B  ${mime}`);
     const t0 = systemClock.now();
     const r = await agent.reply(DEFAULT_IMAGE_QUESTION, {
       mimeType: mime,
       data: buf.toString('base64'),
     });
-    console.log(`dsh     ${((systemClock.now() - t0) / 1000).toFixed(2)} s`);
-    console.log(`回答    ${JSON.stringify(r.text)}`);
+    log(`dsh     ${((systemClock.now() - t0) / 1000).toFixed(2)} s`);
+    log(`回答    ${JSON.stringify(r.text)}`);
     dshSession?.stop();
     process.exit(0);
   }
@@ -727,7 +711,7 @@ async function main(): Promise<void> {
      * 而配置要在这一步决定 `turnJudge` 是否存在（模型缺失 / `TURN_JUDGE=0` 时退回
      * 固定合并窗口）。
      */
-    const turnJudgeClient = await loadSharedTurnJudge(process.env, (line) => { console.log(line); });
+    const turnJudgeClient = await loadSharedTurnJudge(process.env, log);
     const turnJudgeEnabled = turnJudgeClient !== null;
     if (turnJudgeClient !== null) {
       process.on('exit', () => { turnJudgeClient.stop(); });
@@ -793,13 +777,13 @@ async function main(): Promise<void> {
           : stt.supportsManualEndpoint
             ? `插件手动端点  ${endpointBanner}`
             : '(外部/内置实现，无需凭据)';
-    console.log(`STT      ${resolvedStt}  ${sttBanner}\n`);
+    log(`STT      ${resolvedStt}  ${sttBanner}\n`);
 
     const tts = await buildTts(
       ttsSpec === '' ? 'mimo' : ttsSpec,
       (name, data) => { auditSlot.emit(name, data); },
     );
-    console.log(`可替换件 STT=${stt.name}  TTS=${tts.name}（${tts.sampleRate} Hz）\n`);
+    log(`可替换件 STT=${stt.name}  TTS=${tts.name}（${tts.sampleRate} Hz）\n`);
 
     /**
      * omni 怎么接。
@@ -816,7 +800,7 @@ async function main(): Promise<void> {
     if (pendingStreaming !== null) {
       let assembled: AssembledStreamingPipeline;
       try {
-        assembled = assemblePending(tts, (line) => { console.log(line); });
+        assembled = assemblePending(tts, log);
       } catch (error) {
         fail((error as Error).message);
       }
@@ -833,7 +817,7 @@ async function main(): Promise<void> {
         : !manualSttCapable
           ? `STT=${resolvedStt}（需要支持手动封段的 STT，如 qwen-realtime / openai-realtime）`
           : 'OMNI_ANSWER 不是 off（只读探针要求 off，cascade 不接管发声）';
-      console.log(`影子    OMNI_SHADOW=1 但没启用只读探针：${why}\n`);
+      log(`影子    OMNI_SHADOW=1 但没启用只读探针：${why}\n`);
     } else if (streaming === null) {
       const liveUrl = envString('LIVE_URL') ?? envString('OMNI_URL');
       const liveDialect = resolveRealtimeDialect(envString('LIVE_DIALECT') ?? envString('OMNI_DIALECT'), liveUrl);
@@ -861,7 +845,7 @@ async function main(): Promise<void> {
         }
         : undefined;
       if (omniWanted && omniShadow === undefined) {
-        console.log(
+        log(
           '影子    OMNI_SHADOW=1 但没启用：'
           + (omniKey === ''
             ? 'LIVE_API_KEY / OMNI_API_KEY / DASHSCOPE_API_KEY 为空'
@@ -869,7 +853,7 @@ async function main(): Promise<void> {
           + '\n',
         );
       } else if (omniShadow !== undefined) {
-        console.log(
+        log(
           `影子    live 旁路开（${liveDialect} / ${omniShadow.model ?? liveDefaults.model}，`
           + (omniShadow.serve === 'off' ? '只量不发声' : `**会出声** serve=${omniShadow.serve}`)
           + '）\n',
@@ -894,28 +878,28 @@ async function main(): Promise<void> {
           ? {}
           : { baseUrl: process.env['FAST_LANE_BASE_URL'] }),
         timeoutMs: voice.semanticTimeoutMs,
-        log: (line) => { console.log(line); },
+        log,
       })
       : null;
     if (semantic !== null) {
-      console.log('语义判停  开（END 标签，与静候窗重叠，超时按「说完了」）  SEMANTIC_END_TAG=0 关闭');
+      log('语义判停  开（END 标签，与静候窗重叠，超时按「说完了」）  SEMANTIC_END_TAG=0 关闭');
     }
 
     // 增益先算好并打出来：调音时最想知道「现在到底是几倍、门限在哪」。
     // 上行倍数和门限的默认值在 `voice-config.ts`，这里只打生效值。
     const ttsGain = envNumber('MIAI_TTS_GAIN', envNumber('TTS_GAIN', 1));
-    console.log(
+    log(
       `增益    上行 ${voice.micGain}×（能量门 ${voice.peakDbfs} dBFS，按放大后算）  下行 ${ttsGain}×\n`,
     );
 
     // 横幅只能先打 v1 的默认能力：真正走哪个版本要等连接时的 `Hello` 自报
     const device = resolveV1Device(deviceSpec);
-    console.log(`设备     ${device.label}（v1 默认，v2 设备在 Hello 里自报能力）：${describeCapabilities(device.capabilities)}\n`);
+    log(`设备     ${device.label}（v1 默认，v2 设备在 Hello 里自报能力）：${describeCapabilities(device.capabilities)}\n`);
 
     // 宠物环开没开必须说出来。不说的话，「它一直不说话」分不清是
     // 「判断了但决定不说」还是「这一层根本没装」（见 archive/HANDOFF.md 的教训）
     const proactiveOn = process.env['PET_PROACTIVE'] === '1';
-    console.log(
+    log(
       proactiveOn
         ? '宠物环   开（主动开口）：心跳每 '
           + `${DEFAULT_PET_TICK_MS} ms，离场 ${DEFAULT_PET_TIMING.greetAfterAwayMs} ms 后重戴会打招呼\n`
@@ -925,7 +909,7 @@ async function main(): Promise<void> {
     // 装配自检：交给服务器的是哪个类、有没有车道方法。
     // 这一行存在的理由：`trackActivity()` 会把 agent 包成一个普通对象，
     // 它漏转发可选能力时**不报错**，只表现为「omni 一次都不接管」。
-    console.log(
+    log(
       `  装配    agent=${agent?.constructor?.name ?? '?'}`
       + ` attach=${typeof agent?.attachAudioLane} will=${typeof agent?.willServeAudio}`,
     );
@@ -937,11 +921,11 @@ async function main(): Promise<void> {
     let authenticate: ((hello: { deviceId?: string; token?: string }) => boolean) | undefined;
     try {
       tls = loadTls();
-      authenticate = loadAuthenticator((line) => { console.log(line); });
+      authenticate = loadAuthenticator(log);
     } catch (error) {
       fail((error as Error).message);
     }
-    const sharedVad = await loadSharedVad(process.env, (line) => { console.log(line); });
+    const sharedVad = await loadSharedVad(process.env, log);
     let code = 1;
     try {
       code = await runVoiceServer({
@@ -953,6 +937,7 @@ async function main(): Promise<void> {
       agent,
       stt,
       tts,
+      log,
       ...(plan === null ? {} : { pipelineMode: plan.mode }),
       ...(engine === undefined ? {} : { engine }),
       // 播报出口（含 Cascade 的 fallback 结算、清空 dropped、失败可观测）

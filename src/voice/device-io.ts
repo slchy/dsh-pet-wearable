@@ -7,6 +7,7 @@
  */
 import type { AppDeviceEvent } from '../app/session.ts';
 import { EVENTS } from '../events.ts';
+import { defaultLogSink } from '../logger.ts';
 import {
   captureMode,
   encodeV2Call,
@@ -57,11 +58,14 @@ export interface DeviceReadingPorts {
   devicePlayed(): void;
   requestPhoto(request: CaptureRequest): Promise<PhotoOutcome>;
   forget(id: string): void;
+  readonly log?: (line: string) => void;
 }
 
 /** 电量、佩戴、呼叫下发和工具口拍照序号。 */
 export class DeviceReading {
   private readonly ports: DeviceReadingPorts;
+  /** 人类可读运维日志出口；缺省走进程级 `defaultLogSink`。 */
+  private readonly log: (line: string) => void;
   private powerPercent: number | null = null;
   private charging: boolean | null = null;
   private wearingState: boolean | null = null;
@@ -70,6 +74,7 @@ export class DeviceReading {
 
   constructor(ports: DeviceReadingPorts) {
     this.ports = ports;
+    this.log = ports.log ?? defaultLogSink;
   }
 
   get wearing(): boolean | null {
@@ -88,12 +93,12 @@ export class DeviceReading {
     // 否则等首帧的人会一直耗到 micOpenTimeoutMs。
     if (call.op === 'listen.start' && this.ports.mic.listenStartBlocked()) {
       this.ports.archive(EVENTS.ctlSkip, { op: call.op, why: 'closing' });
-      console.log('  控制    ✗ 连接正在关闭，拒绝 listen.start');
+      this.log('  控制    ✗ 连接正在关闭，拒绝 listen.start');
       return false;
     }
     if (!supportsCall(this.ports.caps, call)) {
       this.ports.archive(EVENTS.ctlSkip, { op: call.op, why: 'unsupported' });
-      console.log(`  控制    ✗ 设备未声明 ${call.op}，已跳过`);
+      this.log(`  控制    ✗ 设备未声明 ${call.op}，已跳过`);
       return false;
     }
     if (this.ports.v1 === null) {
@@ -104,7 +109,7 @@ export class DeviceReading {
       const text = this.ports.v1.encode(call);
       if (text === null) {
         this.ports.archive(EVENTS.ctlSkip, { op: call.op, why: 'v1-cannot-express' });
-        console.log(`  控制    ✗ v1 无法表达 ${call.op}，已跳过`);
+        this.log(`  控制    ✗ v1 无法表达 ${call.op}，已跳过`);
         return false;
       }
       this.sendControl(text);
@@ -145,14 +150,14 @@ export class DeviceReading {
   onStatus(payload: Buffer): void {
     const v1 = this.ports.v1;
     if (v1 === null) {
-      console.log('  ✗ v2 连接收到 v1 状态帧，已忽略（v2 用 Event 帧）');
+      this.log('  ✗ v2 连接收到 v1 状态帧，已忽略（v2 用 Event 帧）');
       return;
     }
     let json: Record<string, unknown>;
     try {
       json = JSON.parse(payload.toString('utf8')) as Record<string, unknown>;
     } catch {
-      console.error(`  ✗ 状态帧不是合法 JSON：${payload.toString('utf8').slice(0, 120)}`);
+      this.log(`  ✗ 状态帧不是合法 JSON：${payload.toString('utf8').slice(0, 120)}`);
       return;
     }
     const name = typeof json['ev'] === 'string' ? json['ev'] : '';
@@ -161,7 +166,7 @@ export class DeviceReading {
     // v1 的状态帧没有请求 id：垫片按它记着的在途请求补上
     const result = v1.status(json);
     if (!result.known) {
-      console.log(`  ✗ 未知状态事件 ${JSON.stringify(name)}，已忽略`);
+      this.log(`  ✗ 未知状态事件 ${JSON.stringify(name)}，已忽略`);
       return;
     }
     if (result.event !== null) {
@@ -172,20 +177,20 @@ export class DeviceReading {
   /** v2 的 `Event` 帧：JSON `DeviceEvent`。 */
   onV2Event(payload: Buffer): void {
     if (this.ports.link.proto !== 2) {
-      console.log('  ✗ v1 连接收到 v2 Event 帧，已忽略');
+      this.log('  ✗ v1 连接收到 v2 Event 帧，已忽略');
       return;
     }
     let raw: unknown;
     try {
       raw = JSON.parse(payload.toString('utf8'));
     } catch {
-      console.error(`  ✗ Event 帧不是合法 JSON：${payload.toString('utf8').slice(0, 120)}`);
+      this.log(`  ✗ Event 帧不是合法 JSON：${payload.toString('utf8').slice(0, 120)}`);
       return;
     }
     this.ports.archive(EVENTS.eventRecv, { raw: JSON.stringify(raw).slice(0, 200) });
     const event = parseV2Event(raw);
     if (event === null) {
-      console.log(`  ✗ 不认识的设备事件 ${JSON.stringify(raw).slice(0, 120)}，已忽略`);
+      this.log(`  ✗ 不认识的设备事件 ${JSON.stringify(raw).slice(0, 120)}，已忽略`);
       return;
     }
     this.onDeviceEvent(event);

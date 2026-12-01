@@ -41,6 +41,7 @@ import {
   startKeepalive,
   systemClock,
 } from './voice/keepalive.ts'
+import { createLogger, type AppLogger } from './voice/logger.ts'
 import { MemoryFile } from './voice/memory-file.ts'
 import type { AgentProvider } from './voice/providers.ts'
 import { loadStaticAsrCorpus, resolveAsrLanguage } from './voice/runtime/asr-context.ts'
@@ -145,6 +146,11 @@ export async function bootVoiceStack(
   let released = false
   let sharedVad: Awaited<ReturnType<typeof loadSharedVad>> = null
 
+  let appLogger: AppLogger | null = null
+  const warnCleanup = (detail: string): void => {
+    (appLogger ?? createLogger({ env: process.env })).warn('voice-web', `收尾失败（${detail}）`)
+  }
+
   const releaseVoice = async (): Promise<void> => {
     if (released) return
     released = true
@@ -167,23 +173,23 @@ export async function bootVoiceStack(
         await step()
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error)
-        console.warn(`voice-web: 收尾失败（${detail}）`)
+        warnCleanup(detail)
       }
     }
   }
 
   try {
+    // `process.cwd()/.env` 优先，再补读 `~/.dsh/.env`（不覆盖已有变量）。
+    // 必须在 `createLogger` 与 `buildStt` / `buildTts` **之前**，使 `.env` 中的日志级别/时间戳生效。
+    const loaded = loadDotEnv()
+    const homeLoaded = loadDshHomeDotEnv()
+    appLogger = createLogger({ env: process.env })
     // 运维看的是这一路：与 CLI 一致打到 stdout。`logger` 的输出在 dsh 里看不到，
     // 而「管道是哪条」「快车道开没开」「判停接没接上」必须能一眼确认。
-    const report = (line: string): void => { console.log(line) }
-
-    // `process.cwd()/.env` 优先，再补读 `~/.dsh/.env`（不覆盖已有变量）。
-    // 必须在 `buildStt` / `buildTts` **之前** —— 那两个函数直接读 process.env。
-    const loaded = loadDotEnv()
+    const report = appLogger.sink
     if (loaded > 0) {
       report(`凭据    ${process.cwd()}\\.env（${loaded} 项）`)
     }
-    const homeLoaded = loadDshHomeDotEnv()
     if (homeLoaded > 0) {
       report(`凭据    ${join(dshHomeDir(), '.env')}（${homeLoaded} 项）`)
     }
@@ -466,6 +472,7 @@ export async function bootVoiceStack(
         agent,
         stt,
         tts,
+        log: report,
         ...(plan === null ? {} : { pipelineMode: plan.mode }),
         ...(streaming?.engine === undefined ? {} : { engine: streaming.engine }),
         ...(streaming?.speakAnnounce === undefined
@@ -551,7 +558,7 @@ export async function bootVoiceStack(
       await releaseVoice()
     } catch (cleanupError) {
       const detail = cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
-      console.warn(`voice-web: 收尾失败（${detail}）`)
+      warnCleanup(detail)
     }
     throw new Error(`voice-web: ${(error as Error).message}`)
   }

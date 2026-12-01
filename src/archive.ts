@@ -77,6 +77,8 @@ export class SessionArchive {
   private closed = false;
   /** 累计事件条数，用于 stats */
   private eventCount = 0;
+  /** 本段是否已经报过写入错误：坏盘时只报一条，不随每块音频刷屏 */
+  private writeErrorLogged = false;
 
   /** 打不开就返回 null（存档失败绝不能影响通话） */
   static open(options: ArchiveOptions, meta: ArchiveMeta): SessionArchive | null {
@@ -135,8 +137,9 @@ export class SessionArchive {
       writeSync(seg.events, line);
       seg.sizes.events += line.length;
       this.eventCount += 1;
-    } catch {
+    } catch (error) {
       // 写不进去就算了，档案不该影响通话
+      this.noteWriteError('events', error);
     }
   }
 
@@ -166,6 +169,20 @@ export class SessionArchive {
 
   // ------------------------------------------------------------------ 内部
 
+  /** 每段只报一条：写失败通常意味着整段都写不进去，重复输出只会淹没日志 */
+  private noteWriteError(kind: string, error: unknown): void {
+    if (this.writeErrorLogged) {
+      return;
+    }
+    this.writeErrorLogged = true;
+    try {
+      const detail = error instanceof Error ? error.message : String(error);
+      this.options.log(`  档案    ✗ ${kind} 写入失败（${detail}），本段后续写入错误不再重复刷屏`);
+    } catch {
+      // 格式化或日志出口异常不能影响通话
+    }
+  }
+
   private write(kind: 'sbc' | 'pcm' | 'down', chunk: Buffer): void {
     let seg = this.segment;
     if (!seg || this.closed || chunk.length === 0) {
@@ -173,7 +190,12 @@ export class SessionArchive {
     }
     if (seg.sizes[kind] + chunk.length > this.options.maxBytesPerSegment) {
       this.segmentNo += 1;
-      this.rotate();
+      try {
+        this.rotate();
+      } catch (error) {
+        this.noteWriteError(kind, error);
+        return;
+      }
       seg = this.segment;
       if (!seg) {
         return;
@@ -182,13 +204,15 @@ export class SessionArchive {
     try {
       writeSync(seg[kind], chunk);
       seg.sizes[kind] += chunk.length;
-    } catch {
+    } catch (error) {
       // 同上：档案失败不影响通话
+      this.noteWriteError(kind, error);
     }
   }
 
   /** 新开一段目录 */
   private rotate(): void {
+    this.writeErrorLogged = false;
     const suffix = this.segmentNo === 1 ? '' : `--${this.segmentNo}`;
     const dir = join(this.options.rootDir, `${this.baseName}${suffix}`);
     mkdirSync(dir, { recursive: true });

@@ -204,8 +204,14 @@ export class CascadeAgent implements AgentProvider {
     this.auditSink = (name, data) => {
       try {
         options.audit?.(name, data);
-      } catch {
-        // 审计失败不能把这一轮带下水
+      } catch (error) {
+        // 审计失败不能把这一轮带下水；格式化与日志出口抛错也一样
+        try {
+          const detail = error instanceof Error ? error.message : String(error);
+          this.log(`  审计    ✗ 回调异常（${name}）：${detail}`);
+        } catch {
+          // 格式化或日志出口异常同样不能把这一轮带下水
+        }
       }
     };
     this.llm = new FastLlmClient({

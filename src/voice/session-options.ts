@@ -297,6 +297,8 @@ export interface VoiceSessionOptions {
   readonly onAnnounceOutcome?: AnnounceSchedulerOptions['onAnnounceOutcome'];
   /** 可选时钟注入（缺省为 SystemClock；测试与模拟器可注入 VirtualClock） */
   readonly clock?: Clock;
+  /** 可选人类可读运维日志出口（缺省走 `defaultLogSink`） */
+  readonly log?: (line: string) => void;
 
   /**
    * 宠物环：主动开口（打招呼 / 搭话 /「看你所看」）。**不给就不主动开口**。
