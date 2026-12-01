@@ -27,7 +27,9 @@ import type {
 import {
   AwaitingSpeechRegistry,
   buildBatchIdempotencyKey,
+  enqueueWithConflictScope,
   isAwaitingAttemptLive,
+  recordResultWithConflictScope,
   resolveEvidenceStatus,
   settleNativeCandidateToLedger,
 } from '../ledger-spontaneous-bridge.ts';
@@ -653,7 +655,7 @@ export class CascadeLedgerBridge {
       }
       let announcement: PersistedAnnouncement;
       try {
-        announcement = this.ledger.outbox.enqueue({
+        announcement = enqueueWithConflictScope(this.ledger.outbox, {
           sourceRefs: [identity],
           payload: {
             speech: summary,
@@ -678,7 +680,8 @@ export class CascadeLedgerBridge {
     const status = resolveEvidenceStatus(callbackMeta, callbackTarget);
     let recorded: RecordResultV2Outcome;
     try {
-      recorded = this.ledger.recordResult(
+      recorded = recordResultWithConflictScope(
+        this.ledger,
         taskId,
         attemptId,
         {
@@ -849,7 +852,7 @@ export class CascadeLedgerBridge {
     const combinedQuery = queries.join('；');
     let announcement: PersistedAnnouncement;
     try {
-      announcement = this.ledger.outbox.enqueue({
+      announcement = enqueueWithConflictScope(this.ledger.outbox, {
         sourceRefs,
         payload: {
           speech: summary,

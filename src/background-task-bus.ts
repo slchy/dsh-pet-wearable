@@ -36,8 +36,10 @@ import { asEmotion, DEFAULT_EMOTION, parseEmotion } from './emotion.ts';
 import {
   AwaitingSpeechRegistry,
   buildBatchIdempotencyKey,
+  enqueueWithConflictScope,
   isAwaitingAttemptLive,
   isUniqueChildTargetInLedger,
+  recordResultWithConflictScope,
   resolveEvidenceStatus,
   settleNativeCandidateToLedger,
 } from './ledger-spontaneous-bridge.ts';
@@ -1349,9 +1351,13 @@ export class BackgroundTaskBus {
     const noticeId = meta?.noticeId?.trim();
     let recorded: RecordResultV2Outcome;
     try {
-      recorded = noticeId !== undefined && noticeId !== ''
-        ? ledger.recordResult(taskId, attemptId, result, { idempotencyKey: noticeId })
-        : ledger.recordResult(taskId, attemptId, result);
+      recorded = recordResultWithConflictScope(
+        ledger,
+        taskId,
+        attemptId,
+        result,
+        noticeId === undefined || noticeId === '' ? undefined : { idempotencyKey: noticeId },
+      );
     } catch (err) {
       this.writeLog(`  后台    账本回调结算被拒 ${taskId}:${attemptId}：${errorText(err)}`);
       return;
@@ -1505,11 +1511,13 @@ export class BackgroundTaskBus {
     const noticeId = typeof meta?.noticeId === 'string' ? meta.noticeId.trim() : '';
     let recorded: RecordResultV2Outcome;
     try {
-      recorded = noticeId === ''
-        ? ledger.recordResult(target.taskId, targetAttemptId, result)
-        : ledger.recordResult(target.taskId, targetAttemptId, result, {
-          idempotencyKey: noticeId,
-        });
+      recorded = recordResultWithConflictScope(
+        ledger,
+        target.taskId,
+        targetAttemptId,
+        result,
+        noticeId === '' ? undefined : { idempotencyKey: noticeId },
+      );
     } catch (err) {
       this.writeLog(
         `  后台    无信封回调账本结算被拒 ${target.taskId}:${targetAttemptId}：${errorText(err)}`,
@@ -1737,7 +1745,7 @@ export class BackgroundTaskBus {
     const enqueueKey = partialBatch ? undefined : terminal.batchKey;
     let announcement: PersistedAnnouncement | undefined;
     try {
-      announcement = ledger.outbox.enqueue({
+      announcement = enqueueWithConflictScope(ledger.outbox, {
         sourceRefs: settled.map((match) => ({
           taskId: match.taskId,
           attemptId: match.attemptId,
@@ -1915,7 +1923,7 @@ export class BackgroundTaskBus {
     const noticeId = typeof meta?.noticeId === 'string' ? meta.noticeId.trim() : '';
     let announcement: PersistedAnnouncement;
     try {
-      announcement = ledger.outbox.enqueue({
+      announcement = enqueueWithConflictScope(ledger.outbox, {
         sourceRefs: [{ taskId: entry.taskId, attemptId: entry.attemptId }],
         payload,
         ...(noticeId === '' ? {} : { idempotencyKey: noticeId }),

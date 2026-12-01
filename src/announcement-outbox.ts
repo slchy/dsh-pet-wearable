@@ -9,6 +9,7 @@
 import { randomUUID } from 'node:crypto';
 
 import {
+  attemptRefKey,
   normalizeAttemptRefs,
   readAttemptRef,
   sameAttemptRef,
@@ -98,6 +99,37 @@ export class OutboxTransitionError extends Error {
     super(message);
     this.name = 'OutboxTransitionError';
   }
+}
+
+export class AnnouncementIdempotencyConflictError extends OutboxTransitionError {
+  readonly idempotencyKey: string;
+  readonly existingAnnounceId: string;
+
+  constructor(idempotencyKey: string, existingAnnounceId: string) {
+    super(
+      `idempotencyKey ${idempotencyKey} already belongs to announcement ${existingAnnounceId} with different sourceRefs`,
+    );
+    this.name = 'AnnouncementIdempotencyConflictError';
+    this.idempotencyKey = idempotencyKey;
+    this.existingAnnounceId = existingAnnounceId;
+  }
+}
+
+/**
+ * 比较两组 `sourceRefs` 是否表示同一执行尝试集合：按 `(taskId, attemptId)`
+ * 无序去重后比较大小与包含关系。两空集合相等，重复项不影响结果。
+ */
+export function sameSourceRefSet(
+  left: readonly AttemptRef[],
+  right: readonly AttemptRef[],
+): boolean {
+  const leftKeys = new Set(left.map(attemptRefKey));
+  const rightKeys = new Set(right.map(attemptRefKey));
+  if (leftKeys.size !== rightKeys.size) return false;
+  for (const key of leftKeys) {
+    if (!rightKeys.has(key)) return false;
+  }
+  return true;
 }
 
 export interface AnnouncementOutbox {
@@ -492,7 +524,16 @@ export class InMemoryAnnouncementOutbox implements AnnouncementOutbox {
       const existingId = this.announceIdByIdempotencyKey.get(idempotencyKey);
       if (existingId !== undefined) {
         const existing = this.announcements.get(existingId);
-        if (existing !== undefined) return cloneAnnouncement(existing);
+        if (existing !== undefined) {
+          const normalizedRefs = normalizeAttemptRefs(input.sourceRefs ?? []);
+          if (sameSourceRefSet(existing.sourceRefs, normalizedRefs)) {
+            return cloneAnnouncement(existing);
+          }
+          throw new AnnouncementIdempotencyConflictError(
+            idempotencyKey,
+            existing.announceId,
+          );
+        }
         this.announceIdByIdempotencyKey.delete(idempotencyKey);
       }
     }

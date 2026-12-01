@@ -32,10 +32,13 @@ import { hostname } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
 import {
+  AnnouncementIdempotencyConflictError,
   applyDeliveryAttempt,
   applySourceCovered,
   createAnnouncement,
+  sameSourceRefSet,
 } from './announcement-outbox.ts';
+export { AnnouncementIdempotencyConflictError };
 import type {
   AnnouncementOutbox,
   AnnouncementPayload,
@@ -45,6 +48,7 @@ import type {
 import type { BackgroundTaskSource } from './providers.ts';
 import {
   attemptRefKey,
+  normalizeAttemptRefs,
   readAttemptRef,
   sameAttemptRef,
   TASK_EXECUTION_STATES,
@@ -2175,16 +2179,67 @@ export class FileBackgroundTaskLedgerV2 implements BackgroundTaskLedgerV2 {
   ): RecordResultV2Outcome {
     this.assertWritable();
     const { task, attempt } = this.requireActive(taskId, attemptId);
+    const value = copyExecutionResult(result);
+    if (value.attemptId !== attempt.attemptId) {
+      fail('recordResult result.attemptId does not match the attempt');
+    }
+
+    // TB-E3.1：幂等命中必须先于终态 / 取消检查解析，同源重放才能零 WAL 幂等返回。
+    const idempotencyKey = !task.silent && options?.enqueue !== false
+      && options?.idempotencyKey !== undefined
+      ? requireNonEmptyString(options.idempotencyKey, 'recordResult.idempotencyKey')
+      : undefined;
+    const existingId = idempotencyKey === undefined
+      ? undefined
+      : this.idempotencyIndex.get(idempotencyKey);
+    const existing = existingId === undefined ? undefined : this.announcements.get(existingId);
+    const existingCoversSource = existing !== undefined
+      && existing.sourceRefs.some((ref) =>
+        sameAttemptRef(ref, { taskId: task.taskId, attemptId: attempt.attemptId })
+      );
+
+    if (idempotencyKey !== undefined && existing !== undefined && !existingCoversSource) {
+      throw new AnnouncementIdempotencyConflictError(idempotencyKey, existing.announceId);
+    }
+
+    if (existing !== undefined && existingCoversSource) {
+      if (attempt.result !== undefined) {
+        if (attempt.result.status === value.status) {
+          return { outcome: 'recorded', announcement: copyAnnouncement(existing) };
+        }
+        fail('recordResult cannot change settled status');
+      }
+      if (attempt.state !== 'running' && attempt.state !== 'unknown') {
+        fail('recordResult requires a running or unknown attempt');
+      }
+      if (attempt.cancelRequested !== true) {
+        if (attempt.deferredResult !== undefined) {
+          fail('recordResult cannot replace a deferred result');
+        }
+        if (attempt.state === 'unknown' && !hasContinuableTarget(attempt)) {
+          fail('recordResult from unknown requires a persisted handoff target');
+        }
+        const atMs = options?.atMs === undefined
+          ? this.clock()
+          : requireFiniteNumber(options.atMs, 'recordResult.atMs');
+        this.appendBatch([
+          this.makeEvent(
+            'attempt.result',
+            { result: value, atMs },
+            { taskId: task.taskId, attemptId },
+          ),
+        ]);
+        return { outcome: 'recorded', announcement: copyAnnouncement(existing) };
+      }
+      // cancelRequested === true 时沿用下方原有 deferred 分支语义。
+    }
+
     if (attempt.state !== 'running' && attempt.state !== 'unknown') {
       fail('recordResult requires a running or unknown attempt');
     }
     if (attempt.result !== undefined) fail('recordResult is already settled');
     if (attempt.state === 'unknown' && !hasContinuableTarget(attempt)) {
       fail('recordResult from unknown requires a persisted handoff target');
-    }
-    const value = copyExecutionResult(result);
-    if (value.attemptId !== attempt.attemptId) {
-      fail('recordResult result.attemptId does not match the attempt');
     }
     const atMs = options?.atMs === undefined
       ? this.clock()
@@ -2224,15 +2279,6 @@ export class FileBackgroundTaskLedgerV2 implements BackgroundTaskLedgerV2 {
       return { outcome: 'recorded' };
     }
 
-    const idempotencyKey = options?.idempotencyKey === undefined
-      ? undefined
-      : requireNonEmptyString(options.idempotencyKey, 'recordResult.idempotencyKey');
-    if (idempotencyKey !== undefined) {
-      const existingId = this.idempotencyIndex.get(idempotencyKey);
-      if (existingId !== undefined && this.announcements.has(existingId)) {
-        fail(`recordResult idempotencyKey ${idempotencyKey} already exists`);
-      }
-    }
     const announcement = copyAnnouncement(createAnnouncement({
       sourceRefs: [{ taskId: task.taskId, attemptId: attempt.attemptId }],
       payload: buildAnnouncementPayload(value, options?.payloadOverride),
@@ -2517,7 +2563,16 @@ export class FileBackgroundTaskLedgerV2 implements BackgroundTaskLedgerV2 {
       const existingId = this.idempotencyIndex.get(idempotencyKey);
       if (existingId !== undefined) {
         const existing = this.announcements.get(existingId);
-        if (existing !== undefined) return copyAnnouncement(existing);
+        if (existing !== undefined) {
+          const normalizedRefs = normalizeAttemptRefs(input.sourceRefs ?? []);
+          if (sameSourceRefSet(existing.sourceRefs, normalizedRefs)) {
+            return copyAnnouncement(existing);
+          }
+          throw new AnnouncementIdempotencyConflictError(
+            idempotencyKey,
+            existing.announceId,
+          );
+        }
         this.idempotencyIndex.delete(idempotencyKey);
       }
     }

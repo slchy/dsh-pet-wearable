@@ -4,13 +4,19 @@
  * 本模块只做账本归属判定与 Outbox 衔接：没有 I/O、没有时钟、没有随机，也不碰
  * 进程级 API，浏览器 tsconfig 可以原样编译。
  */
-import type { PersistedAnnouncement } from './announcement-outbox.ts';
+import {
+  AnnouncementIdempotencyConflictError,
+  type AnnouncementOutbox,
+  type EnqueueAnnouncementInput,
+  type PersistedAnnouncement,
+} from './announcement-outbox.ts';
 import type {
   BackgroundTaskLedgerV2,
   PersistedAttemptV2,
   PersistedBackgroundTaskV2,
   PersistedExecutionResult,
   PersistentAttemptStateV2,
+  RecordResultV2Options,
   RecordResultV2Outcome,
 } from './background-task-ledger-v2.ts';
 import type { AnnounceMeta } from './providers.ts';
@@ -461,6 +467,65 @@ export function buildBatchIdempotencyKey(
   return ids.sort().join('|');
 }
 
+export function scopedIdempotencyKey(
+  baseKey: string,
+  refs: readonly AttemptRef[],
+): string {
+  const keys = [...new Set(refs.map((ref) => attemptRefKey(ref)))].sort();
+  if (keys.length === 0) return baseKey;
+  return `${baseKey}#${keys.join('|')}`;
+}
+
+export function recordResultWithConflictScope(
+  ledger: BackgroundTaskLedgerV2,
+  taskId: string,
+  attemptId: string,
+  result: PersistedExecutionResult,
+  options?: RecordResultV2Options,
+): RecordResultV2Outcome {
+  try {
+    return ledger.recordResult(taskId, attemptId, result, options);
+  } catch (error) {
+    if (
+      error instanceof AnnouncementIdempotencyConflictError
+      && options?.idempotencyKey !== undefined
+      && options.idempotencyKey.trim() !== ''
+    ) {
+      const scoped = scopedIdempotencyKey(options.idempotencyKey, [{ taskId, attemptId }]);
+      if (scoped !== options.idempotencyKey) {
+        return ledger.recordResult(taskId, attemptId, result, {
+          ...options,
+          idempotencyKey: scoped,
+        });
+      }
+    }
+    throw error;
+  }
+}
+
+export function enqueueWithConflictScope(
+  outbox: AnnouncementOutbox,
+  input: EnqueueAnnouncementInput,
+): PersistedAnnouncement {
+  try {
+    return outbox.enqueue(input);
+  } catch (error) {
+    if (
+      error instanceof AnnouncementIdempotencyConflictError
+      && input.idempotencyKey !== undefined
+      && input.idempotencyKey.trim() !== ''
+      && input.sourceRefs !== undefined
+      && input.sourceRefs.length > 0
+    ) {
+      const scoped = scopedIdempotencyKey(input.idempotencyKey, input.sourceRefs);
+      if (scoped !== input.idempotencyKey) {
+        return outbox.enqueue({ ...input, idempotencyKey: scoped });
+      }
+    }
+    throw error;
+  }
+}
+
 /**
  * 自发终局结算的唯一协调器（CLI `InProcessDshAgent` 与 Web 版共用）。
  *
@@ -621,7 +686,8 @@ export class LedgerSpontaneousSettlement {
         const status = resolveEvidenceStatus(meta, target);
         const noticeId = this.noticeIdFor(summary, metaNoticeId, target, true);
         try {
-          const outcome = ledger.recordResult(
+          const outcome = recordResultWithConflictScope(
+            ledger,
             task.taskId,
             task.activeAttemptId,
             resultFor(task.activeAttemptId, task.query, status),
@@ -766,7 +832,7 @@ export class LedgerSpontaneousSettlement {
       }
       const batchKey = buildBatchIdempotencyKey(recordedNoticeIds, allRecordedHaveNoticeId);
       try {
-        ledger.outbox.enqueue({
+        enqueueWithConflictScope(ledger.outbox, {
           sourceRefs,
           payload: {
             speech,
@@ -841,7 +907,7 @@ export class LedgerSpontaneousSettlement {
         true,
       );
       try {
-        const enqueued = ledger.outbox.enqueue({
+        const enqueued = enqueueWithConflictScope(ledger.outbox, {
           sourceRefs: [{ taskId, attemptId }],
           payload: {
             speech,
@@ -902,7 +968,7 @@ export class LedgerSpontaneousSettlement {
     }
     const batchKey = buildBatchIdempotencyKey(noticeIds, allHaveNotice);
     try {
-      const enqueued = ledger.outbox.enqueue({
+      const enqueued = enqueueWithConflictScope(ledger.outbox, {
         sourceRefs,
         payload: {
           speech,
@@ -977,7 +1043,7 @@ export class LedgerSpontaneousSettlement {
           this.log(`  自发    离线信封原生预结算静默任务 ${taskId}:${attemptId} 不播报`);
           return;
         }
-        ledger.outbox.enqueue({
+        enqueueWithConflictScope(ledger.outbox, {
           sourceRefs: [{ taskId, attemptId }],
           payload: {
             speech,
@@ -996,7 +1062,7 @@ export class LedgerSpontaneousSettlement {
         return;
       }
       const status = resolveEvidenceStatus(meta, bindingTarget);
-      const outcome = ledger.recordResult(taskId, attemptId, {
+      const outcome = recordResultWithConflictScope(ledger, taskId, attemptId, {
         attemptId,
         status,
         summary: speech,
@@ -1034,7 +1100,7 @@ export class LedgerSpontaneousSettlement {
       return;
     }
     try {
-      ledger.outbox.enqueue({
+      enqueueWithConflictScope(ledger.outbox, {
         sourceRefs: [{ taskId: task.taskId, attemptId: task.activeAttemptId }],
         payload: {
           speech,
