@@ -17,7 +17,8 @@
  *   主文件存在但读不出来（非 ENOENT）时，`push` 直接返回 0、`commit` 不动文件。
  * - **至少一次**：`commit` 成功但播报中途崩溃会重复播一次 —— 对语音提示来说可以接受
  *   （重复一句比丢一句好）。
- * - **有上限**：只保留最近 `maxItems` 条，防止长时间离线堆成山。
+ * - **有上限**：legacy 条目只保留最近 `maxItems` 条，防止长时间离线堆成山；
+ *   带 `deliveryId` 的 durable 条目由账本结算，不受上限淘汰。
  * - **同步写**：连接断开时进程可能马上退出，异步写会丢。
  */
 import {
@@ -53,6 +54,8 @@ export interface AnnounceExtra {
   readonly verbatim?: boolean;
   readonly needsConfirm?: string;
   readonly query?: string;
+  readonly attemptId?: string;
+  readonly deliveryId?: string;
 }
 
 /** 一条待补播。`id` 供交接成功后精确 `commit`，跨重启稳定。 */
@@ -64,6 +67,8 @@ export interface AnnounceEntry {
   readonly emotion?: string;
   /** 后台任务标识；同一 taskId 重放不会变成两条 */
   readonly taskId?: string;
+  readonly attemptId?: string;
+  readonly deliveryId?: string;
   /** 是否必须逐字朗读（非 Live 路径绕过 speakAnnounce、Live 路径打标） */
   readonly verbatim?: boolean;
   /** 播报完成后需追问用户确认的话术 */
@@ -150,8 +155,10 @@ export class AnnounceStore {
   /**
    * 存一条；返回当前积压条数。
    *
-   * 同一 `taskId` 重放是幂等的：后台任务回报可能因重连/重试再来一次，但用户只需要
-   * 听一遍。没有 `taskId` 的播报仍按次追加（同一句话可能确实要播两次）。
+   * 带 `deliveryId` 的条目按 `deliveryId` 幂等，且不受 `maxItems` 淘汰；同一逻辑
+   * 任务的两次 attempt 因此可以各自补播。旧调用方没有 `deliveryId` 时继续按
+   * `taskId` 幂等，只有它们参与上限淘汰。没有 `taskId`/`deliveryId` 的播报仍按次
+   * 追加（同一句话可能确实要播两次）。
    *
    * 写失败时这次入队作废（磁盘上的旧队列不动），返回 0。
    * 读失败时同样返回 0 且不写盘：读不出来不等于队列为空，不能拿「只有新条目的
@@ -164,8 +171,16 @@ export class AnnounceStore {
       return 0;
     }
     const task = optionalText(taskId);
-    // 同一个后台任务的重复回执只保留第一条；返回积压条数，不虚增。
-    if (task !== undefined && next.some((entry) => entry.taskId === task)) {
+    const attempt = optionalText(extra?.attemptId);
+    const delivery = optionalText(extra?.deliveryId);
+    // 账本托管的 durable 投递以 deliveryId 为身份：同一逻辑任务的不同 attempt
+    // 各有自己的条目，重放同一个 deliveryId 则只保留第一条。
+    // 旧调用方没有 deliveryId，继续按 taskId 幂等（返回积压条数，不虚增）。
+    if (delivery !== undefined) {
+      if (next.some((entry) => entry.deliveryId === delivery)) {
+        return next.length;
+      }
+    } else if (task !== undefined && next.some((entry) => entry.taskId === task)) {
       return next.length;
     }
     const taken = new Set(next.map((entry) => entry.id));
@@ -185,13 +200,24 @@ export class AnnounceStore {
       text,
       ...(mood === undefined ? {} : { emotion: mood }),
       ...(task === undefined ? {} : { taskId: task }),
+      ...(attempt === undefined ? {} : { attemptId: attempt }),
+      ...(delivery === undefined ? {} : { deliveryId: delivery }),
       ...(verbatim ? { verbatim: true } : {}),
       ...(needsConfirm === undefined ? {} : { needsConfirm }),
       ...(query === undefined ? {} : { query }),
     };
     next.push(entry);
-    while (next.length > this.maxItems) {
-      next.shift();
+    // 上限只约束 legacy 条目。durable 条目是账本尚未结算的投递，淘汰它们
+    // 等于悄悄丢播；队列增长由账本的 announce.settled 收敛，不靠这里裁剪。
+    let legacy = next.reduce((count, row) => count + (row.deliveryId === undefined ? 1 : 0), 0);
+    let index = 0;
+    while (legacy > this.maxItems && index < next.length) {
+      if (next[index]?.deliveryId !== undefined) {
+        index += 1;
+        continue;
+      }
+      next.splice(index, 1);
+      legacy -= 1;
     }
     if (!this.replace(next)) {
       // `next` 只是这次读出来的副本，随函数返回丢掉，等于撤回这次入队。
@@ -311,6 +337,8 @@ export class AnnounceStore {
             readonly speech?: unknown;
             readonly emotion?: unknown;
             readonly taskId?: unknown;
+            readonly attemptId?: unknown;
+            readonly deliveryId?: unknown;
             readonly verbatim?: unknown;
             readonly needsConfirm?: unknown;
             readonly query?: unknown;
@@ -323,6 +351,8 @@ export class AnnounceStore {
           }
           const emotion = optionalText(raw.emotion);
           const taskId = optionalText(raw.taskId);
+          const attemptId = optionalText(raw.attemptId);
+          const deliveryId = optionalText(raw.deliveryId);
           // 旧行没有这些键（或带着假值）：读出来统一是「没有」，不凭空造字段。
           const verbatim = raw.verbatim === true;
           const needsConfirm = optionalText(raw.needsConfirm);
@@ -332,6 +362,8 @@ export class AnnounceStore {
             text,
             ...(emotion === undefined ? {} : { emotion }),
             ...(taskId === undefined ? {} : { taskId }),
+            ...(attemptId === undefined ? {} : { attemptId }),
+            ...(deliveryId === undefined ? {} : { deliveryId }),
             ...(verbatim ? { verbatim: true } : {}),
             ...(needsConfirm === undefined ? {} : { needsConfirm }),
             ...(query === undefined ? {} : { query }),

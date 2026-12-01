@@ -7,7 +7,16 @@
  * 出话热路径是 {@link CascadeAgent.toEngine}：`reply()` 的文本增量直接送
  * `tts.synthesizeStream`，流式失败再退回整段 `synthesize`。
  */
+import { randomUUID } from 'node:crypto';
+
 import { cleanForSpeech } from '../agent.ts';
+import type { AnnounceStore } from '../announce-store.ts';
+import {
+  BackgroundTaskRetrier,
+  parseCanonicalUserTag,
+  type BackgroundRetryDispatchInput,
+} from '../background-task-bus.ts';
+import type { BackgroundTaskLedger, HandoffInput } from '../background-task-ledger.ts';
 import {
   asTurnGen,
   asTurnNo,
@@ -36,11 +45,18 @@ import type {
   AgentImage,
   AgentProvider,
   AgentReplyView,
+  AnnounceMeta,
+  BackgroundRetryOutcome,
   DelegateReason,
   TtsProvider,
   TurnContext,
 } from '../providers.ts';
 import { SentencePump } from '../sentence-pump.ts';
+import {
+  deliveryIdOf,
+  readTaskIdentity,
+  type LedgerTaskIdentity,
+} from '../task-identity.ts';
 import { TokenQueue } from '../token-queue.ts';
 import {
   isCancelRequest,
@@ -114,6 +130,8 @@ export interface CascadeAgentOptions {
   readonly windowChars?: number;
   readonly specMinChars?: number;
   readonly audit?: (name: string, data: Record<string, unknown>) => void;
+  /** ADR-0005：带账本时把每轮信封、异步 handoff 与回调路由接进快车道。 */
+  readonly ledgerBridge?: CascadeLedgerBridge;
 }
 
 export interface CascadeEngineOptions {
@@ -148,6 +166,8 @@ export class CascadeAgent implements AgentProvider {
   private readonly now: () => number;
   private readonly log: (line: string) => void;
   private readonly auditSink: (name: string, data: Record<string, unknown>) => void;
+  /** ADR-0005 账本桥；没有账本时为 null，行为与旧协议完全一致。 */
+  private readonly ledgerBridge: CascadeLedgerBridge | null;
   private sentPending: string[] = [];
   private readonly pending: string[] = [];
   private readonly history: Array<{ who: 'user' | 'you' | 'dsh'; text: string }> = [];
@@ -170,6 +190,7 @@ export class CascadeAgent implements AgentProvider {
 
   constructor(options: CascadeAgentOptions) {
     this.inner = options.inner;
+    this.ledgerBridge = options.ledgerBridge ?? null;
     this.apiKey = options.apiKey ?? '';
     this.maxChars = options.maxChars ?? 14;
     this.keepTurns = options.keepTurns ?? 4;
@@ -231,6 +252,14 @@ export class CascadeAgent implements AgentProvider {
     return this.inner.sessionId;
   }
 
+  /** 显式重试入口；没有账本桥时为 `undefined`（旧协议不变）。 */
+  get retryBackgroundTask():
+  ((taskId: string, reason?: string) => Promise<BackgroundRetryOutcome>) | undefined {
+    const bridge = this.ledgerBridge;
+    if (bridge === null) return undefined;
+    return (taskId: string, reason?: string) => bridge.retry(taskId, reason);
+  }
+
   /** 已结束的轮次（只读）。结算与路由都读同一本 {@link ConversationLedger} */
   get ledgerTurns(): readonly LedgerTurn[] {
     return this.ledger.recent(this.ledger.size);
@@ -255,6 +284,12 @@ export class CascadeAgent implements AgentProvider {
   }
 
   setAnnouncer(cb: AgentAnnouncer | null): void {
+    // 带账本时回调先经桥做严格归属校验；桥在构造时已占住 inner 的播报口，
+    // 这里只切换“校验通过之后往哪儿说”。
+    if (this.ledgerBridge !== null) {
+      this.ledgerBridge.setAnnouncer(cb);
+      return;
+    }
     this.inner.setAnnouncer?.(cb);
   }
 
@@ -795,9 +830,29 @@ export class CascadeAgent implements AgentProvider {
       );
     }
     if (blocks.length === 0) {
+      return this.startInnerWithLedger(userText, image, note, ticket);
+    }
+    return this.startInnerWithLedger(userText, image, blocks.join('\n\n'), ticket);
+  }
+
+  /**
+   * 交 dsh 之前先按本轮预生成 task/attempt 身份，并把多行信封要求并入注记
+   * （S17.1）。没有账本时原样转发注记与参数，返回值与旧协议逐字一致。
+   */
+  private startInnerWithLedger(
+    userText: string,
+    image: AgentImage | undefined,
+    note: string | undefined,
+    ticket: TurnTicket,
+  ): Promise<AgentReplyView> {
+    const bridge = this.ledgerBridge;
+    if (bridge === null) {
       return this.inner.reply(userText, image, note, { ticket });
     }
-    return this.inner.reply(userText, image, blocks.join('\n\n'), { ticket });
+    const key = bridge.beginTurn();
+    const promise = this.inner.reply(userText, image, bridge.noteFor(key, note), { ticket });
+    bridge.settleAsync(key, promise, userText);
+    return promise;
   }
 
   private systemPrompt(userText: string): string {
@@ -842,6 +897,660 @@ export class CascadeAgent implements AgentProvider {
     out.push({ role: 'user', content: userText });
     return out;
   }
+}
+
+/** 本轮交给 dsh 之前预生成的账本身份。 */
+export interface CascadeLedgerTurnKey {
+  readonly taskId: string;
+  readonly attemptId: string;
+}
+
+export interface CascadeLedgerBridgeOptions {
+  readonly ledger: BackgroundTaskLedger;
+  /** 真正的 dsh provider。桥只在它上面装回调，不改变快车道路由。 */
+  readonly inner: AgentProvider;
+  readonly announceStore?: AnnounceStore | null;
+  readonly log?: (line: string) => void;
+}
+
+interface DeliveryIdentity {
+  readonly taskId?: string;
+  readonly attemptId?: string;
+  readonly deliveryId?: string;
+}
+
+interface DeliveryItem extends DeliveryIdentity {
+  readonly speech: string;
+  readonly query?: string;
+}
+
+/** S25：已发出、尚未落账结论时先到的第一份回调。 */
+interface StagedCallback {
+  readonly speech: string;
+  readonly emotion: string | undefined;
+  readonly meta: AnnounceMeta | undefined;
+}
+
+interface AwaitingEntry {
+  readonly identity: LedgerTaskIdentity;
+  staged: StagedCallback | null;
+}
+
+/** S25：`awaitingEntry` 最多记住多少个已发出身份。 */
+const AWAITING_ENTRY_CAPACITY = 64;
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Cascade 的账本桥（S17）。
+ *
+ * 与 Live 的 `BackgroundTaskBus` 同语义，但级联没有总线：这里只做四件事：
+ * 1. 每轮交给 dsh 前预生成 task/attempt 身份并拼信封要求；
+ * 2. dsh 回复为带宿主证据的异步移交时 `create → start → bindHandoff`；
+ * 3. 严格校验 child 回调身份，**先** `recordResult`，成功后才播报或离线入队；
+ * 4. 提供播报结算口与显式重试入口。
+ *
+ * 无账本时装配层不会创建这个对象，级联行为与旧协议完全一致。
+ */
+export class CascadeLedgerBridge {
+  private readonly ledger: BackgroundTaskLedger;
+  private readonly inner: AgentProvider;
+  private readonly store: AnnounceStore | null;
+  private readonly log: (line: string) => void;
+  private readonly retrier: BackgroundTaskRetrier;
+  private announcer: AgentAnnouncer | null = null;
+  private disposed = false;
+  /**
+   * S25：本轮已经交给 dsh、但 `create/start/bindHandoff` 还没落盘的身份。
+   * child 的回调可能比 `reply()` 的 Promise 先到；命中这里且账本里还没有
+   * handoff 时，先暂存第一份，落账成功后按正常路径重放一次。
+   */
+  private readonly awaitingEntry = new Map<string, AwaitingEntry>();
+
+  constructor(options: CascadeLedgerBridgeOptions) {
+    this.ledger = options.ledger;
+    this.inner = options.inner;
+    this.store = options.announceStore ?? null;
+    this.log = options.log ?? (() => {});
+    // 宿主回调先进入严格归属校验；`setAnnouncer` 只切“通过之后往哪儿说”。
+    this.inner.setAnnouncer?.((speech, emotion, meta) => {
+      this.onAnnouncement(speech, emotion, meta);
+    });
+    this.retrier = new BackgroundTaskRetrier({
+      ledger: this.ledger,
+      inner: this.inner,
+      log: this.log,
+      isDisposed: () => this.disposed,
+      dispatch: (input) => this.dispatchRetry(input),
+    });
+  }
+
+  /** 显式重试（S18）。恢复/超时/断线等自动路径不得调用。 */
+  retry(taskId: string, reason?: string): Promise<BackgroundRetryOutcome> {
+    return this.retrier.retry(taskId, reason);
+  }
+
+  setAnnouncer(cb: AgentAnnouncer | null): void {
+    this.announcer = this.disposed ? null : cb;
+  }
+
+  beginTurn(): CascadeLedgerTurnKey {
+    const taskId = `task-${randomUUID()}`;
+    const attemptId = `attempt-${randomUUID()}`;
+    // S25.1：key 一发出就登记，这样早到的回调有地方落，而不是被当成未知任务丢掉。
+    if (!this.disposed) {
+      this.trackAwaiting({
+        kind: 'ledger',
+        taskId,
+        attemptId,
+        deliveryId: deliveryIdOf(taskId, attemptId),
+      });
+    }
+    return { taskId, attemptId };
+  }
+
+  /**
+   * 把与 Live 首次派发同口径的多行信封并入注记。信封只用于路由，
+   * 不能进入播报正文；没有既有注记时只返回要求块。
+   */
+  noteFor(turn: CascadeLedgerTurnKey, note: string | undefined): string {
+    const instruction = [
+      '完成后必须向主会话回报，并原样保留下面这个多行信封（字段名与顺序不要变，身份不要留空）：',
+      '【TASK_RESULT】',
+      `taskId=${turn.taskId}`,
+      `attemptId=${turn.attemptId}`,
+      'childId=<本次 child 的 id>',
+      'body=<完整结果，可跨多行>',
+      '信封只用于路由，不是给用户念的正文。',
+    ].join('\n');
+    return note === undefined || note.trim() === '' ? instruction : `${note}\n\n${instruction}`;
+  }
+
+  /**
+   * dsh 回复返回后（成功或失败）按宿主证据决定是否落账。同步回复不写账；
+   * 失败也不写账 —— 只有“确实异步移交且带目标”才 create/start/bind。
+   */
+  settleAsync(
+    turn: CascadeLedgerTurnKey,
+    reply: Promise<AgentReplyView>,
+    query: string,
+  ): void {
+    void reply.then(
+      (value) => {
+        if (!this.disposed) this.persistAsyncHandoff(turn, value, query);
+      },
+      () => {
+        // dsh 本轮失败不是异步移交：不写账；若已有早到回调，随记录一起丢弃。
+        this.dropAwaiting(this.identityOfTurn(turn), 'dsh 本轮失败');
+      },
+    );
+  }
+
+  shouldSkipAnnounce(item: DeliveryIdentity): boolean {
+    if (this.disposed) return true;
+    const taskId = item.taskId;
+    if (taskId === undefined || taskId === '') return false;
+    const deliveryId = item.deliveryId
+      ?? (item.attemptId === undefined ? undefined : `${taskId}:${item.attemptId}`);
+    if (deliveryId === undefined || deliveryId === '') return false;
+    let task: ReturnType<BackgroundTaskLedger['get']> = undefined;
+    try {
+      task = this.ledger.get(taskId);
+    } catch {
+      return false;
+    }
+    if (task === undefined) return false;
+    const matched = task.attempts.find((attempt) => attempt.delivery?.deliveryId === deliveryId);
+    if (matched?.delivery !== undefined) return matched.delivery.state !== 'pending';
+    if (item.attemptId === undefined) return false;
+    const attempt = task.attempts.find((entry) => entry.attemptId === item.attemptId);
+    return attempt?.delivery !== undefined && attempt.delivery.state !== 'pending';
+  }
+
+  onFallbackAnnounceSpoken(item: DeliveryItem, interrupted: boolean): void {
+    this.settleDelivery(item, interrupted ? 'interrupted' : 'spoken');
+  }
+
+  onAnnounceDropped(item: DeliveryItem): void {
+    this.settleDelivery(item, 'dropped');
+  }
+
+  onAnnounceFailed(item: DeliveryItem, error: unknown): void {
+    const key = item.deliveryId ?? item.taskId;
+    this.log(`  后台    播报失败 ${key ?? ''}：${describeError(error)}（保持待播）`);
+  }
+
+  /**
+   * S15.3 / S17.5：dispose 不是取消。只断开回调与播报出口，不写结果、
+   * 不调用宿主取消；在途 attempt 保持原状态，迟到回调只审计。
+   */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.announcer = null;
+    this.inner.setAnnouncer?.(null);
+    // S25.3：释放时删除所有等待记录；已暂存的回调整体丢弃并只记身份。
+    for (const entry of this.awaitingEntry.values()) {
+      if (entry.staged !== null) {
+        this.log(`  后台    释放时丢弃暂存回调 ${entry.identity.taskId}:${entry.identity.attemptId}`);
+      }
+    }
+    this.awaitingEntry.clear();
+  }
+
+  private persistAsyncHandoff(
+    turn: CascadeLedgerTurnKey,
+    reply: AgentReplyView,
+    query: string,
+  ): void {
+    const identity = this.identityOfTurn(turn);
+    const handoff = this.asyncEvidence(reply);
+    if (handoff === null) {
+      // 回复不是异步移交：等待记录与可能已暂存的早到回调一起丢弃。
+      this.dropAwaiting(identity, '回复不是异步移交');
+      return;
+    }
+    try {
+      this.ledger.create({
+        taskId: turn.taskId,
+        attemptId: turn.attemptId,
+        query,
+        source: 'early_rule',
+        silent: false,
+      });
+    } catch (error) {
+      this.log(`  后台    异步移交落账失败 ${turn.taskId}:${turn.attemptId}：${describeError(error)}`);
+      this.dropAwaiting(identity, 'create 失败');
+      return;
+    }
+    try {
+      this.ledger.start(turn.taskId, turn.attemptId);
+    } catch (error) {
+      this.log(`  后台    异步移交 start 失败 ${turn.taskId}:${turn.attemptId}：${describeError(error)}`);
+      this.markUnknownQuiet(turn, 'async_start_failed');
+      this.dropAwaiting(identity, 'start 失败');
+      return;
+    }
+    try {
+      this.ledger.bindHandoff(turn.taskId, turn.attemptId, handoff);
+    } catch (error) {
+      this.log(`  后台    异步移交 handoff 落盘失败 ${turn.taskId}:${turn.attemptId}：${describeError(error)}`);
+      this.markUnknownQuiet(turn, 'async_handoff_failed');
+      this.dropAwaiting(identity, 'bindHandoff 失败');
+      return;
+    }
+    // handoff 已完整落盘：删除等待记录，并把暂存的第一份回调按正常路径重放。
+    this.releaseAwaiting(identity, 'handoff 已落盘');
+  }
+
+  /** 本轮预生成身份的完整三项形式（deliveryId 由 task/attempt 确定性推出）。 */
+  private identityOfTurn(turn: CascadeLedgerTurnKey): LedgerTaskIdentity {
+    return {
+      kind: 'ledger',
+      taskId: turn.taskId,
+      attemptId: turn.attemptId,
+      deliveryId: deliveryIdOf(turn.taskId, turn.attemptId),
+    };
+  }
+
+  /** S25.1：登记已发出身份；容量 64，超出淘汰最早一条并只记身份。 */
+  private trackAwaiting(identity: LedgerTaskIdentity): void {
+    if (this.awaitingEntry.has(identity.deliveryId)) return;
+    while (this.awaitingEntry.size >= AWAITING_ENTRY_CAPACITY) {
+      const oldestKey = this.awaitingEntry.keys().next().value;
+      if (oldestKey === undefined) break;
+      const evicted = this.awaitingEntry.get(oldestKey);
+      this.awaitingEntry.delete(oldestKey);
+      if (evicted === undefined) continue;
+      this.log(
+        `  后台    等待 handoff 回调容量淘汰 ${evicted.identity.taskId}:${evicted.identity.attemptId}，仅审计`,
+      );
+      if (evicted.staged !== null) {
+        this.log(
+          `  后台    丢弃暂存回调 ${evicted.identity.taskId}:${evicted.identity.attemptId}（容量淘汰）`,
+        );
+      }
+    }
+    this.awaitingEntry.set(identity.deliveryId, { identity, staged: null });
+  }
+
+  /** 第一份早到回调进入暂存；同身份后续重复只审计。 */
+  private stageAwaiting(
+    entry: AwaitingEntry,
+    speech: string,
+    emotion: string | undefined,
+    meta: AnnounceMeta | undefined,
+  ): void {
+    const { identity } = entry;
+    if (entry.staged !== null) {
+      this.log(`  后台    回调先于 handoff 已暂存 ${identity.taskId}:${identity.attemptId}，保留首份、忽略后到`);
+      return;
+    }
+    entry.staged = { speech, emotion, meta };
+    this.log(`  后台    回调先于 handoff 到达，暂存 ${identity.taskId}:${identity.attemptId}`);
+  }
+
+  /** 删除等待记录；有暂存时按正常回调路径重放一次。 */
+  private releaseAwaiting(identity: LedgerTaskIdentity, reason: string): void {
+    const entry = this.awaitingEntry.get(identity.deliveryId);
+    if (entry === undefined) return;
+    this.awaitingEntry.delete(identity.deliveryId);
+    const staged = entry.staged;
+    if (staged === null) return;
+    this.log(`  后台    重放暂存回调 ${identity.taskId}:${identity.attemptId}（${reason}）`);
+    this.onAnnouncement(staged.speech, staged.emotion, staged.meta);
+  }
+
+  /** 删除等待记录并丢弃暂存；日志只含身份与原因。 */
+  private dropAwaiting(identity: LedgerTaskIdentity, reason: string): void {
+    const entry = this.awaitingEntry.get(identity.deliveryId);
+    if (entry === undefined) return;
+    this.awaitingEntry.delete(identity.deliveryId);
+    if (entry.staged !== null) {
+      this.log(`  后台    丢弃暂存回调 ${identity.taskId}:${identity.attemptId}（${reason}）`);
+    }
+  }
+
+  /** 异步移交的宿主证据：缺 target/kind（continuable 还缺 child）一律不绑定。 */
+  private asyncEvidence(reply: AgentReplyView): HandoffInput | null {
+    if (reply.asyncDispatched !== true) return null;
+    const target = (reply.asyncTargetId ?? '').trim();
+    if (target === '') return null;
+    const kind = reply.asyncKind;
+    if (kind !== 'job' && kind !== 'continuable_subagent') return null;
+    const childId = (reply.asyncChildId ?? '').trim();
+    if (kind === 'continuable_subagent' && childId === '') return null;
+    const parentSessionId = (reply.asyncParentSessionId ?? '').trim();
+    const dshSessionId = this.inner.sessionId ?? '';
+    return {
+      kind,
+      asyncTargetId: target,
+      delegated: true,
+      ...(kind === 'continuable_subagent' ? { childId } : {}),
+      ...(parentSessionId === '' ? {} : { parentSessionId }),
+      ...(dshSessionId === '' ? {} : { dshSessionId }),
+    };
+  }
+
+  private onAnnouncement(speech: string, emotion?: string, meta?: AnnounceMeta): void {
+    if (this.disposed) return;
+    if (typeof speech !== 'string' || speech.trim() === '') return;
+    const identity = readTaskIdentity({
+      taskId: meta?.taskId,
+      attemptId: meta?.attemptId,
+      deliveryId: meta?.deliveryId,
+    });
+    if (identity === null || identity.kind !== 'ledger') {
+      this.log('  后台    回调缺少完整 task/attempt/delivery 身份，仅审计（不按 target 猜测）');
+      return;
+    }
+    const { taskId, attemptId } = identity;
+    const task = (() => {
+      try {
+        return this.ledger.get(taskId);
+      } catch {
+        return undefined;
+      }
+    })();
+    const attempt = task?.attempts.find((entry) => entry.attemptId === attemptId);
+    // S25.2：身份已发出但账本还没有这个 task/attempt（或还没有 handoff）时，
+    // 只暂存第一份；这里绝不写账本、AnnounceStore 或播报出口。
+    const awaiting = this.awaitingEntry.get(identity.deliveryId);
+    // 重试会从旧 attempt 复制 continuation descriptor，但 `delegated` 不会复制；
+    // 那份副本还不是本次执行已确认的 handoff，所以同样先暂存，等 bindHandoff
+    // 成功后再重放。
+    if (awaiting !== undefined
+      && (task === undefined || attempt === undefined
+        || attempt.handoff === undefined || attempt.delegated !== true)) {
+      this.stageAwaiting(awaiting, speech, emotion, meta);
+      return;
+    }
+    if (task === undefined) {
+      this.log(`  后台    回调指向未知任务 ${taskId}，仅审计`);
+      return;
+    }
+    if (attempt === undefined) {
+      this.log(`  后台    回调指向未知尝试 ${taskId}:${attemptId}，仅审计`);
+      return;
+    }
+    if (task.activeAttemptId !== attemptId) {
+      this.log(`  后台    回调属于旧尝试 ${taskId}:${attemptId}，仅审计`);
+      return;
+    }
+    if (attempt.supersededBy !== undefined) {
+      this.log(`  后台    回调属于已取代尝试 ${taskId}:${attemptId}，仅审计`);
+      return;
+    }
+    if (attempt.state !== 'running' && attempt.state !== 'unknown') {
+      this.log(`  后台    回调尝试状态 ${attempt.state} 不接受结果，仅审计`);
+      return;
+    }
+    if (attempt.handoff === undefined || attempt.asyncTargetId === undefined || attempt.asyncTargetId === '') {
+      this.log(`  后台    回调缺少持久 handoff ${taskId}:${attemptId}，仅审计`);
+      return;
+    }
+    const callbackTarget = (meta?.targetId ?? '').trim();
+    if (callbackTarget !== attempt.asyncTargetId) {
+      this.log(`  后台    回调 target 不匹配 ${taskId}:${attemptId}，仅审计`);
+      return;
+    }
+    if (attempt.handoff === 'continuable_subagent') {
+      const callbackChild = (meta?.childId ?? '').trim();
+      if (attempt.childId === undefined || attempt.childId === '' || callbackChild !== attempt.childId) {
+        this.log(`  后台    回调 child 不匹配 ${taskId}:${attemptId}，仅审计`);
+        return;
+      }
+    }
+    const parsed = parseCanonicalUserTag(speech);
+    const summary = parsed.body;
+    if (summary.trim() === '') return;
+    let recorded: { readonly outcome: 'recorded'; readonly deliveryId: string } | { readonly outcome: 'deferred' };
+    try {
+      recorded = this.ledger.recordResult(taskId, attemptId, {
+        attemptId,
+        status: 'completed',
+        summary,
+        speech: summary,
+        ...(emotion === undefined ? {} : { emotion }),
+        ...(parsed.canonicalUser === undefined ? {} : { canonicalUser: parsed.canonicalUser }),
+        query: task.query,
+      });
+    } catch (error) {
+      this.log(`  后台    账本回调结算被拒 ${taskId}:${attemptId}：${describeError(error)}`);
+      return;
+    }
+    if (recorded.outcome === 'deferred') {
+      this.log(`  后台    回调结果暂存 ${taskId}:${attemptId}（取消待决，不播报）`);
+      return;
+    }
+    if (task.silent) return;
+    this.emitResult(summary, emotion, {
+      taskId,
+      attemptId,
+      deliveryId: recorded.deliveryId,
+    }, task.query);
+  }
+
+  /**
+   * 结算后的唯一出口。有播报口就先交给它；没有出口时只写 AnnounceStore
+   * （deliveryId 幂等），绝不绕过账本身份直接丢进离线队列。
+   */
+  private emitResult(
+    speech: string,
+    emotion: string | undefined,
+    identity: Required<Pick<DeliveryIdentity, 'taskId' | 'attemptId' | 'deliveryId'>>,
+    query: string,
+  ): void {
+    const announcer = this.announcer;
+    if (announcer !== null) {
+      try {
+        announcer(speech, emotion, {
+          taskId: identity.taskId,
+          attemptId: identity.attemptId,
+          deliveryId: identity.deliveryId,
+        });
+      } catch (error) {
+        this.log(`  后台    播报出口异常 ${identity.deliveryId}：${describeError(error)}`);
+      }
+      return;
+    }
+    const store = this.store;
+    if (store !== null) {
+      store.push(speech, emotion, identity.taskId, {
+        attemptId: identity.attemptId,
+        deliveryId: identity.deliveryId,
+        ...(query === '' ? {} : { query }),
+      });
+      return;
+    }
+    this.log(`  后台    结果已落账但无播报出口 ${identity.deliveryId}，仅审计`);
+  }
+
+  private settleDelivery(item: DeliveryItem, outcome: 'spoken' | 'interrupted' | 'dropped'): void {
+    if (this.disposed) return;
+    const taskId = item.taskId;
+    const attemptId = item.attemptId;
+    const deliveryId = item.deliveryId
+      ?? (taskId === undefined || attemptId === undefined ? undefined : `${taskId}:${attemptId}`);
+    if (taskId === undefined || taskId === '' || attemptId === undefined || attemptId === ''
+      || deliveryId === undefined || deliveryId === '') {
+      return;
+    }
+    try {
+      this.ledger.recordDelivery(taskId, attemptId, deliveryId, outcome);
+    } catch (error) {
+      this.log(`  后台    播报结算失败 ${deliveryId}：${describeError(error)}`);
+    }
+  }
+
+  /** 重试的新执行分支：原 query + 新 attempt 信封直接交给 dsh，回报走 S17。 */
+  private async dispatchRetry(input: BackgroundRetryDispatchInput): Promise<BackgroundRetryOutcome> {
+    const key: CascadeLedgerTurnKey = { taskId: input.taskId, attemptId: input.attemptId };
+    if (this.disposed) {
+      return {
+        outcome: 'unknown', taskId: input.taskId, attemptId: input.attemptId, reason: '已释放，未派发',
+      };
+    }
+    const identity = this.identityOfTurn(key);
+    // S25.1：重试的新执行分支同样在发起 dsh 回复前登记，早到回调才有地方落。
+    this.trackAwaiting(identity);
+    let reply: AgentReplyView;
+    try {
+      reply = await this.inner.reply(input.query, undefined, this.noteFor(key, undefined));
+    } catch (error) {
+      this.dropAwaiting(identity, '重试执行未知');
+      return this.markRetryUnknown(input, `重试执行未知：${describeError(error)}`);
+    }
+    if (this.disposed) {
+      this.dropAwaiting(identity, '已释放');
+      return {
+        outcome: 'unknown', taskId: input.taskId, attemptId: input.attemptId, reason: '已释放',
+      };
+    }
+    const evidence = this.asyncEvidence(reply);
+    if (evidence !== null) {
+      const conflict = handoffConflict(input.handoff, evidence);
+      if (conflict !== null) {
+        this.dropAwaiting(identity, conflict);
+        return this.markRetryUnknown(input, conflict);
+      }
+      try {
+        this.ledger.bindHandoff(input.taskId, input.attemptId, mergeHandoff(input.handoff, evidence));
+      } catch (error) {
+        this.dropAwaiting(identity, '重试 handoff 落盘失败');
+        return this.markRetryUnknown(input, `重试 handoff 落盘失败：${describeError(error)}`);
+      }
+      this.releaseAwaiting(identity, '重试 handoff 已落盘');
+      return { outcome: 'dispatched', taskId: input.taskId, attemptId: input.attemptId };
+    }
+    if (reply.asyncDispatched === true) {
+      this.dropAwaiting(identity, '异步移交缺少宿主目标证据');
+      return this.markRetryUnknown(input, '异步移交缺少宿主目标证据');
+    }
+    // 非异步回复意味着这轮不会再有 handoff；早到回调不能替它结算。
+    this.dropAwaiting(identity, '重试回复不是异步移交');
+    const summary = reply.speech !== '' ? reply.speech : reply.text;
+    let recorded: { readonly outcome: 'recorded'; readonly deliveryId: string } | { readonly outcome: 'deferred' };
+    try {
+      recorded = this.ledger.recordResult(input.taskId, input.attemptId, {
+        attemptId: input.attemptId,
+        status: 'completed',
+        summary,
+        ...(reply.speech === '' ? {} : { speech: reply.speech }),
+        ...(reply.emotion === undefined ? {} : { emotion: reply.emotion }),
+        query: input.query,
+      });
+    } catch (error) {
+      return this.markRetryUnknown(input, `重试结果落账失败：${describeError(error)}`);
+    }
+    if (!input.silent && summary.trim() !== '') {
+      this.emitResult(summary, reply.emotion, {
+        taskId: input.taskId,
+        attemptId: input.attemptId,
+        deliveryId: recorded.outcome === 'recorded' ? recorded.deliveryId : `${input.taskId}:${input.attemptId}`,
+      }, input.query);
+    }
+    return { outcome: 'dispatched', taskId: input.taskId, attemptId: input.attemptId };
+  }
+
+  private markRetryUnknown(
+    input: BackgroundRetryDispatchInput,
+    reason: string,
+  ): BackgroundRetryOutcome {
+    this.markUnknownQuiet(input, reason);
+    return { outcome: 'unknown', taskId: input.taskId, attemptId: input.attemptId, reason };
+  }
+
+  private markUnknownQuiet(key: CascadeLedgerTurnKey, reason: string): void {
+    try {
+      this.ledger.markUnknown(key.taskId, key.attemptId, reason);
+    } catch (error) {
+      this.log(`  后台    重试 markUnknown 失败 ${key.taskId}:${key.attemptId}：${describeError(error)}`);
+    }
+  }
+}
+
+/** 新宿主证据与旧 descriptor 的归属冲突；`null` = 可以按复制目标移交。 */
+function handoffConflict(old: HandoffInput | undefined, next: HandoffInput): string | null {
+  if (old === undefined) return null;
+  if (old.kind !== next.kind) return '新宿主证据的 handoff 类型与旧 descriptor 不一致';
+  if (old.asyncTargetId !== next.asyncTargetId) return '新宿主证据的目标与旧 descriptor 不一致';
+  if (old.kind === 'continuable_subagent'
+    && old.childId !== undefined && next.childId !== undefined
+    && old.childId !== next.childId) {
+    return '新宿主证据的 child 与旧 descriptor 不一致';
+  }
+  if (old.parentSessionId !== undefined && next.parentSessionId !== undefined
+    && old.parentSessionId !== next.parentSessionId) {
+    return '新宿主证据的 parent 会话与旧 descriptor 不一致';
+  }
+  if (old.dshSessionId !== undefined && next.dshSessionId !== undefined
+    && old.dshSessionId !== next.dshSessionId) {
+    return '新宿主证据的 dsh 会话与旧 descriptor 不一致';
+  }
+  return null;
+}
+
+/** 复制目标不得改绑：新证据缺失的会话索引从旧 descriptor 补齐。 */
+function mergeHandoff(old: HandoffInput | undefined, next: HandoffInput): HandoffInput {
+  const childId = next.kind === 'continuable_subagent'
+    ? (next.childId ?? old?.childId)
+    : undefined;
+  const parentSessionId = next.parentSessionId ?? old?.parentSessionId;
+  const dshSessionId = next.dshSessionId ?? old?.dshSessionId;
+  return {
+    kind: next.kind,
+    asyncTargetId: next.asyncTargetId,
+    delegated: true,
+    ...(childId === undefined ? {} : { childId }),
+    ...(old?.childLabel === undefined ? {} : { childLabel: old.childLabel }),
+    ...(old?.childCreatedAt === undefined ? {} : { childCreatedAt: old.childCreatedAt }),
+    ...(parentSessionId === undefined ? {} : { parentSessionId }),
+    ...(dshSessionId === undefined ? {} : { dshSessionId }),
+  };
+}
+
+/**
+ * 直连 dsh 的 cascade 装配（无快车道）也要在交给 dsh 前预生成身份、
+ * 异步移交落账、回调严格归属。这里用 Proxy 只覆盖四个口，其余可选能力
+ * （取消、放手、`continueSubagent` 等）原样转发给 inner。
+ */
+export function wrapCascadeWithLedger(
+  inner: AgentProvider,
+  bridge: CascadeLedgerBridge,
+): AgentProvider {
+  const reply = async (
+    userText: string,
+    image?: AgentImage,
+    note?: string,
+    turn?: TurnContext,
+  ): Promise<AgentReplyView> => {
+    // 宠物负票不是用户轮：不注入信封、不写账，原样交给 inner。
+    if (turn?.ticket !== undefined && turn.ticket.no < 0) {
+      return inner.reply(userText, image, note, turn);
+    }
+    const key = bridge.beginTurn();
+    const promise = inner.reply(userText, image, bridge.noteFor(key, note), turn);
+    bridge.settleAsync(key, promise, userText);
+    return await promise;
+  };
+  const setAnnouncer = (cb: AgentAnnouncer | null): void => {
+    bridge.setAnnouncer(cb);
+  };
+  return new Proxy(inner, {
+    get(target, prop) {
+      if (prop === 'reply') return reply;
+      if (prop === 'setAnnouncer') return setAnnouncer;
+      if (prop === 'retryBackgroundTask') {
+        return (taskId: string, reason?: string) => bridge.retry(taskId, reason);
+      }
+      if (prop === 'constructor') return Reflect.get(target, prop, target);
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  }) as AgentProvider;
 }
 
 interface EngineDeps {

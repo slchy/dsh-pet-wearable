@@ -75,6 +75,10 @@ export interface AnnounceItem {
   readonly emotion?: string;
   /** 后台任务标识（Pure Live 模式用于防重复回注与上下文关联） */
   readonly taskId?: string;
+  /** ADR-0005 执行身份；有它时去重/结算按 attempt 而不是只看 taskId。 */
+  readonly attemptId?: string;
+  /** `taskId + ':' + attemptId`；跨 attempt 的播报门控优先用它。 */
+  readonly deliveryId?: string;
   /** 触发任务的用户原问（供前台汇报对齐指代） */
   readonly query?: string;
   /** 为真时必须走逐字朗读路径（如精确数字/端口/长报告），不交给对话态 Omni 自由转述 */
@@ -455,6 +459,12 @@ export class AnnounceScheduler {
     const item: AnnounceItem = typeof speechOrItem === 'string'
       ? { speech: speechOrItem, ...(emotion === undefined ? {} : { emotion }) }
       : speechOrItem;
+    // S16.5 / R2-M2：同一 deliveryId 已在播或已在队列时不再入第二份。
+    // 重复副本会挤掉队列里的正常条目，还可能把同一 delivery 结算成 dropped。
+    if (this.hasDeliveryInFlight(item.deliveryId)) {
+      this.options.log(`  播报    重复 delivery 已在播或排队，忽略 ${item.deliveryId ?? ''}`);
+      return;
+    }
     this.queue.push(item);
     this.trimQueueToLimit();
     if (this.wearGateState() !== 'allow') {
@@ -947,8 +957,18 @@ export class AnnounceScheduler {
         break;
       }
       this.options.log(`  播报    队列超过上限 ${this.maxQueue}，淘汰最旧条目`);
+      // 只结算真正被淘汰的那一份；同一 deliveryId 若还有副本在播/在队，
+      // 不得把它提前结算成 dropped（S16.5）。
+      if (this.hasDeliveryInFlight(evicted.deliveryId)) continue;
       this.settleAnnounceDropped(evicted);
     }
+  }
+
+  /** 该 deliveryId 是否仍挂在正在播的活动条或队列里。无 deliveryId 的 legacy 不算。 */
+  private hasDeliveryInFlight(deliveryId: string | undefined): boolean {
+    if (deliveryId === undefined || deliveryId === '') return false;
+    if (this.activeAttempt?.item.deliveryId === deliveryId) return true;
+    return this.queue.some((item) => item.deliveryId === deliveryId);
   }
 
   /** 将未出声条目排回队首，同时维持 `queue.length <= maxQueue` 硬上限。 */

@@ -16,17 +16,24 @@
  * `**加粗**` 念成「星号星号加粗星号星号」，列表念成「短横线」。
  * 模型的默认输出是给人看的，不是给嘴念的。
  */
-import type { AskResult, ImageAttachment } from './session.ts';
+import type { AnnounceEvidence, AskResult, ImageAttachment } from './session.ts';
 import { DshSession } from './session.ts';
 import type { AnnounceStore } from './announce-store.ts';
+import { parseTaskResultEnvelope } from './background-task-ledger.ts';
 import type {
   AgentAnnouncer,
   AgentProvider,
+  AnnounceMeta,
   DelegateReason,
   RollbackOutcome,
 } from './providers.ts';
 import { cleanForSpeech, parseEmotion } from './emotion.ts';
 import type { TurnTicket } from './dialog-fsm.ts';
+import {
+  SubagentContinuationAdapter,
+  type ContinuationInput,
+  type ContinuationResult,
+} from './subagent-continuation.ts';
 
 export { cleanForSpeech } from './emotion.ts';
 
@@ -83,6 +90,22 @@ export interface AgentReply extends AskResult {
   asyncDispatched?: boolean;
   /** 异步移交的底层目标 id（`subagent` 的 `childId`/`agent_id` 或后台 `jobId`），回调时精确配对。 */
   asyncTargetId?: string;
+  /** `subagent` 的 child id；与 target 分开保存，continuable 结算时两个都要匹配。 */
+  asyncChildId?: string;
+  /** child 所属的主会话 id，用于续作时核对 resume 结果。 */
+  asyncParentSessionId?: string;
+  /** 本次异步移交的是后台 job 还是可续作 child。 */
+  asyncKind?: 'job' | 'continuable_subagent';
+}
+
+/** S24：没有播报出口时最多暂存多少条带账本信封的回调。 */
+const STAGED_ANNOUNCEMENT_CAPACITY = 32;
+
+interface StagedAnnouncement {
+  readonly deliveryId: string;
+  readonly speech: string;
+  readonly emotion: string;
+  readonly meta: AnnounceMeta;
 }
 
 export class VoiceAgent implements AgentProvider {
@@ -97,6 +120,15 @@ export class VoiceAgent implements AgentProvider {
   private lastContextTokens: number | undefined;
   /** 没有连接时把汇报存下来，等下次连上补播（null = 不持久化） */
   private readonly announceStore: AnnounceStore | null;
+  /**
+   * S24：断连期间到达的账本回调。它们**不能**进 `AnnounceStore` —— 那会绕过
+   * 账本的身份校验和原子落盘；这里只按到达顺序暂存，等新出口接上再原样交出。
+   */
+  private readonly stagedAnnouncements: StagedAnnouncement[] = [];
+  private readonly stagedDeliveryIds = new Set<string>();
+  private disposed = false;
+  /** ADR-0005 续作：显式 resume + 串行 ask，accepted 只认结构化宿主回执。 */
+  private readonly continuation: SubagentContinuationAdapter;
 
   constructor(
     session: DshSession,
@@ -108,39 +140,166 @@ export class VoiceAgent implements AgentProvider {
     // ⚠️ 不能写成构造函数参数属性：Node 22 的类型擦除不支持，tsc 通过、跑起来
     // 直接 ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX（`dialog-fsm.ts` 里也记过这条）。
     this.announceStore = announceStore;
+    this.continuation = new SubagentContinuationAdapter(this.session);
 
     // 后台作业结算后 dsh 会自己开一轮；把那轮文本清洗成可朗读的句子交出去
-    this.session.onAnnounce = (text: string) => {
+    this.session.onAnnounce = (text: string, evidence?: AnnounceEvidence) => {
+      // S24.3：关闭之后到达的回调不再进入任何出口或离线队列；只记身份。
+      if (this.disposed) {
+        const dropped = parseTaskResultEnvelope(text);
+        if (dropped !== null) {
+          this.log(`  后台    已关闭，丢弃任务回调 ${dropped.taskId}:${dropped.attemptId}`);
+        }
+        return;
+      }
+      // ADR-0005：child 必须回多行信封。信封只用于路由，正文才可播；
+      // 标记在但形状不合法时整条丢弃，绝不把 taskId/attemptId 念给用户。
+      const envelope = parseTaskResultEnvelope(text);
+      if (envelope === null && text.trimStart().startsWith('【TASK_RESULT】')) {
+        this.log('  后台    任务结果信封不合法，丢弃');
+        return;
+      }
+      const content = envelope?.body ?? text;
       // 后台汇报也可能带情绪标签，同样处理
-      const { emotion, rest } = parseEmotion(text);
+      const leading = parseEmotion(content);
+      let emotion = leading.emotion;
+      const rest = leading.rest;
       // 异步移交标记不是给人听的内容，静默丢掉
       if (ASYNC_HANDOFF_TAG.test(rest.trim())) {
         return;
       }
       const canonical = CANONICAL_USER_TAG.exec(rest);
       const canonicalPrefix = canonical !== null ? (canonical[0] ?? '') : '';
-      const body = canonicalPrefix !== '' ? rest.slice(canonicalPrefix.length) : rest;
+      let body = canonicalPrefix !== '' ? rest.slice(canonicalPrefix.length) : rest;
+      // `[原意: …]` 可能排在情绪标签前面（child 的正文约定先写身份后写语气）。
+      // 只按开头解析会把它当成 `calm`，所以剥掉身份行后再读一次开头的标签。
+      if (canonicalPrefix !== '') {
+        const tagged = parseEmotion(body);
+        if (tagged.rest !== body) {
+          emotion = tagged.emotion;
+          body = tagged.rest;
+        }
+      }
       const speech = cleanForSpeech(body);
       if (!speech) {
         return;
       }
       const out = canonicalPrefix !== '' ? `${canonicalPrefix.trimEnd()}\n${speech}` : speech;
+      const meta: AnnounceMeta | undefined = envelope === null
+        ? (evidence === undefined ? undefined : { targetId: evidence.targetId })
+        : {
+            taskId: envelope.taskId,
+            attemptId: envelope.attemptId,
+            deliveryId: `${envelope.taskId}:${envelope.attemptId}`,
+            childId: envelope.childId,
+            // 目标只认宿主事件（`user/message.source`）；信封里的 childId 是
+            // child 自报字段，不能拿来冒充 target，否则伪造信封即可满足匹配。
+            ...(evidence === undefined ? {} : { targetId: evidence.targetId }),
+          };
       if (this.announcer === null) {
+        // 带信封 = 账本路径的结果。没有播报出口时**不能**直接塞进离线队列：
+        // 那会绕过账本的身份校验和原子落盘，条目之后还可能被补播。
+        // 持久结果由账本负责；断连期间的这一份按 S24 暂存，等新出口接上再交出。
+        if (envelope !== null) {
+          if (meta !== undefined) {
+            this.stageAnnouncement(out, emotion, meta);
+          } else {
+            this.log(
+              `  后台    有账本信封但没有播报出口且缺少身份 → 只审计 ${envelope.taskId}:${envelope.attemptId}`,
+            );
+          }
+          return;
+        }
+        // 无信封的 legacy 文本保持原行为：没有连接就攒进离线待补播。
         const pending = this.announceStore?.push(speech, emotion) ?? 0;
         this.log(`  后台    没有连接，存入待补播（积压 ${pending} 条）`);
         return;
       }
-      this.log(`  后台    任务完成 → 播报 ${JSON.stringify(speech.slice(0, 60))}`);
-      this.announcer(out, emotion);
+      if (envelope !== null) {
+        // S16.6 / R2-M6：严格归属校验（信封 + 宿主证据）在播报出口里完成。
+        // 在校验通过之前，日志不得出现回调正文或其预览，只记身份。
+        this.log(
+          `  后台    任务回调 ${envelope.taskId}:${envelope.attemptId} → 交给播报出口`,
+        );
+      } else {
+        this.log(`  后台    任务完成 → 播报 ${JSON.stringify(speech.slice(0, 60))}`);
+      }
+      this.announcer(out, emotion, meta);
     };
   }
 
   /**
    * 设置播报出口。连接建立时设、断开时清 —— 后台任务属于**会话**，
    * 但播报要落到当时在线的那个连接上。
+   *
+   * S24.2：新出口接上时，把断连期间暂存的回调按到达顺序原样交出；
+   * `setAnnouncer(null)` 只摘出口，不清暂存（下一次接上时还要补交）。
    */
   setAnnouncer(cb: AgentAnnouncer | null): void {
+    if (this.disposed) {
+      this.announcer = null;
+      return;
+    }
     this.announcer = cb;
+    if (cb === null || this.stagedAnnouncements.length === 0) return;
+    const staged = this.stagedAnnouncements.splice(0, this.stagedAnnouncements.length);
+    this.stagedDeliveryIds.clear();
+    for (const item of staged) {
+      cb(item.speech, item.emotion, item.meta);
+    }
+  }
+
+  /**
+   * S24.3：关闭时整体丢弃暂存。只记身份，不把回调正文写进日志。
+   *
+   * 当前生产装配没有调用它；它存在是为了让“连接对象被丢弃”有明确的
+   * 生命周期终点，也让测试能证明暂存不会漏到下一个出口。
+   */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.announcer = null;
+    const staged = this.stagedAnnouncements.splice(0, this.stagedAnnouncements.length);
+    this.stagedDeliveryIds.clear();
+    for (const item of staged) {
+      const taskId = item.meta.taskId ?? '?';
+      const attemptId = item.meta.attemptId ?? '?';
+      this.log(`  后台    关闭时丢弃暂存回调 ${taskId}:${attemptId}`);
+    }
+  }
+
+  /**
+   * S24.1：有界 FIFO（容量 32，按 deliveryId 去重）。同一投递只保留第一份；
+   * 溢出淘汰最早一条。这里不写账本、不写 AnnounceStore、不播报。
+   */
+  private stageAnnouncement(speech: string, emotion: string, meta: AnnounceMeta): void {
+    const taskId = meta.taskId ?? '?';
+    const attemptId = meta.attemptId ?? '?';
+    if (this.disposed) {
+      this.log(`  后台    已关闭，丢弃任务回调 ${taskId}:${attemptId}`);
+      return;
+    }
+    const deliveryId = meta.deliveryId;
+    if (deliveryId === undefined || deliveryId === '') {
+      this.log(`  后台    有账本信封但没有播报出口且缺少 deliveryId → 只审计 ${taskId}:${attemptId}`);
+      return;
+    }
+    if (this.stagedDeliveryIds.has(deliveryId)) {
+      this.log(`  后台    暂存回调已存在 ${taskId}:${attemptId}，保留首份、忽略后到`);
+      return;
+    }
+    if (this.stagedAnnouncements.length >= STAGED_ANNOUNCEMENT_CAPACITY) {
+      const evicted = this.stagedAnnouncements.shift();
+      if (evicted !== undefined) {
+        this.stagedDeliveryIds.delete(evicted.deliveryId);
+        this.log(
+          `  后台    暂存回调溢出淘汰 ${evicted.meta.taskId ?? '?'}:${evicted.meta.attemptId ?? '?'}`,
+        );
+      }
+    }
+    this.stagedAnnouncements.push({ deliveryId, speech, emotion, meta });
+    this.stagedDeliveryIds.add(deliveryId);
+    this.log(`  后台    没有播报出口，暂存任务回调 ${taskId}:${attemptId}`);
   }
 
   /** 放手那一轮跑完之后把答案交出去（回注记忆，见 `DshSession.onDetachedAnswer`）。 */
@@ -214,6 +373,14 @@ export class VoiceAgent implements AgentProvider {
     return this.session.taskStatus();
   }
 
+  /**
+   * ADR-0005 续作入口：显式 resume 预期 parent，再用同一条串行队列让主模型
+   * 调 `send_message`。接受证据只认本轮结构化 tool/result，不从文本猜。
+   */
+  continueSubagent(input: ContinuationInput): Promise<ContinuationResult> {
+    return this.continuation.continue(input);
+  }
+
   async reply(
     asrText: string,
     image?: ImageAttachment,
@@ -230,7 +397,28 @@ export class VoiceAgent implements AgentProvider {
     // dsh 已把这一轮异步移交后台：不要当失败，也不要有声 —— 结果稍后从播报口回流
     if (ASYNC_HANDOFF_TAG.test(rest.trim())) {
       this.log('  dsh     异步移交后台，本轮主对话结束');
-      return { ...r, text: '', speech: '', emotion, path: 'dsh', asyncDispatched: true };
+      // 旧版 DshSession 可能只给 `[ASYNC]`；新版若已从 host 事件带出目标身份，
+      // 这里必须原样透传，后续才能先 bind handoff 再接收 child 回调。
+      const asyncMeta = r as AskResult & {
+        readonly asyncTargetId?: string;
+        readonly asyncChildId?: string;
+        readonly asyncParentSessionId?: string;
+        readonly asyncKind?: 'job' | 'continuable_subagent';
+      };
+      return {
+        ...r,
+        text: '',
+        speech: '',
+        emotion,
+        path: 'dsh',
+        asyncDispatched: true,
+        ...(asyncMeta.asyncTargetId === undefined ? {} : { asyncTargetId: asyncMeta.asyncTargetId }),
+        ...(asyncMeta.asyncChildId === undefined ? {} : { asyncChildId: asyncMeta.asyncChildId }),
+        ...(asyncMeta.asyncParentSessionId === undefined
+          ? {}
+          : { asyncParentSessionId: asyncMeta.asyncParentSessionId }),
+        ...(asyncMeta.asyncKind === undefined ? {} : { asyncKind: asyncMeta.asyncKind }),
+      };
     }
     const speech = cleanForSpeech(rest);
     if (!speech) {

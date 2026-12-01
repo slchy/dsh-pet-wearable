@@ -4,9 +4,21 @@
  * 效果是显式数据：轮次机不持有 `DshSession`，也不直接碰播报回调。
  */
 import type { TokenUsage } from './usage.ts';
+import type { SessionToolReceipt } from '../subagent-continuation.ts';
+
+/** 宿主侧观察到的异步目标身份（不是 child 自报的信封字段）。 */
+export interface HostAsyncTarget {
+  readonly targetId: string;
+  /** 证据来自哪类宿主事件；只用于诊断，匹配只认 targetId。 */
+  readonly kind?: 'job' | 'continuable_subagent';
+}
+
+/** 自发播报轮带的宿主证据：这条结果对应哪个 child / job。 */
+export type AnnounceEvidence = HostAsyncTarget;
 
 export interface AskResult {
   text: string;
+  toolReceipts?: readonly SessionToolReceipt[];
   /** 本次实际使用的会话 id（新会话时是刚拿到的） */
   sessionId: string | null;
   usage: TokenUsage | null;
@@ -21,6 +33,19 @@ export interface AskResult {
    * 上层看到它就别把空 `text` 当失败 —— 那只是「这一轮不再等它」。
    */
   detached?: boolean;
+  /**
+   * 本轮由宿主事件观察到的异步目标：本轮**匹配成功**的 `send_message`
+   * tool/result（resultObserved、非 error、非 accepted:false），或本轮的
+   * `job/registered` / `subagent/catalog`。只在 `[ASYNC]` 轮有意义；缺失时调用方
+   * 不得用信封自报字段补位，也不得从上一轮或旧 SDK 代次的事件补。
+   *
+   * 真实宿主的 `job/registered` / `subagent/catalog` 不带 `turn`，按当前 SDK
+   * 代次与本轮 `turn/start` → `turn/end` 的到达窗口归属；窗口外迟到的事件不算。
+   */
+  asyncTargetId?: string;
+  asyncChildId?: string;
+  asyncParentSessionId?: string;
+  asyncKind?: 'job' | 'continuable_subagent';
 }
 
 /**
@@ -147,7 +172,7 @@ export type TurnEffect =
     readonly answer: string;
     readonly spoken: boolean;
   }
-  | { readonly type: 'announce'; readonly text: string };
+  | { readonly type: 'announce'; readonly text: string; readonly evidence?: AnnounceEvidence };
 
 /** `cancelTurn` 的决定。RPC 与宽限定时由门面执行。 */
 export type CancelDecision =

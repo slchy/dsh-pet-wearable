@@ -25,6 +25,8 @@ export const OPTIONAL_AGENT_KEYS = {
   taskStatus: true,
   setTaskReporter: true,
   cancelBackgroundTasks: true,
+  continueSubagent: true,
+  retryBackgroundTask: true,
   prefetch: true,
   speculatePartial: true,
   attachAudioLane: true,

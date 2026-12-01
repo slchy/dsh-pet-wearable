@@ -5,6 +5,8 @@
  * `scripts/time-knobs.py` 的扫描点，保持单行，不要改写成别的读法。
  */
 import type { AnnounceExtra, AnnounceStore } from '../announce-store.ts';
+import type { AnnounceItem } from '../app/dialog.ts';
+import type { BackgroundTaskLedger } from '../background-task-ledger.ts';
 import type { EngineEvent, FastVoiceEngine } from '../engine-contract.ts';
 import { trackActivity, type ActivityState } from '../keepalive.ts';
 import {
@@ -13,6 +15,7 @@ import {
   type VoicePipelineMode,
 } from '../pipeline-mode.ts';
 import { CascadeAgent, LiveOrchestrator } from '../pipelines/index.ts';
+import { CascadeLedgerBridge, wrapCascadeWithLedger } from '../pipelines/cascade-agent.ts';
 import type { AgentAnnouncer, AgentProvider, BackgroundTaskReport, TtsProvider } from '../providers.ts';
 import { realtimeLiveDefaults, resolveRealtimeDialect } from '../realtime-dialect.ts';
 import { resolveLiveApiKey } from '../voice-config.ts';
@@ -149,6 +152,8 @@ function armLiveOfflineAnnounce(
       verbatim: report.verbatim !== undefined,
       needsConfirm: report.needsConfirm,
       query: report.query,
+      ...(report.attemptId === undefined ? {} : { attemptId: report.attemptId }),
+      ...(report.deliveryId === undefined ? {} : { deliveryId: report.deliveryId }),
     });
   };
   orch.setAnnouncer(fallbackAnnouncer);
@@ -277,6 +282,8 @@ export interface AssembleStreamingAgentDeps {
   readonly audit: (name: string, data: Record<string, unknown>) => void;
   readonly speculate: boolean;
   readonly announceStore?: AnnounceStore | null;
+  /** ADR-0005 持久账本；不给时 Live 总线保持 legacy 协议。 */
+  readonly ledger?: BackgroundTaskLedger;
   readonly log?: (line: string) => void;
   readonly memorySummary?: () => string;
   readonly clockContext?: () => string;
@@ -309,6 +316,56 @@ export interface AssembledStreamingPipeline {
   /** `speakAnnounce` 失败的可观测口。失败保持 `pending`，不是结算。 */
   readonly onAnnounceFailed?: VoiceSessionOptions['onAnnounceFailed'];
   readonly dispose: () => void;
+}
+
+/** `runVoiceServer` 实际接收的播报回调子集。 */
+export type VoiceServerAnnounceOptions = Partial<Pick<VoiceSessionOptions,
+  | 'speakAnnounce'
+  | 'cancelAnnounce'
+  | 'onFallbackAnnounceSpoken'
+  | 'shouldSkipAnnounce'
+  | 'onAnnounceDropped'
+  | 'onAnnounceFailed'>>;
+
+/**
+ * 把流式装配的播报出口折成 `runVoiceServer` 的入参。
+ *
+ * 只复制确实存在的回调，不能让 `{ speakAnnounce: undefined }` 这种键混进
+ * `runVoiceServer`：`DialogRuntime` 用「键是否存在」判断能力，例如
+ * `cancelAnnounce` 只在同一装配里真的能接管播报时才有意义。其余四个结算/
+ * 门控回调与 `speakAnnounce` 相互独立 —— Cascade 没有自定义播报口，但
+ * 仍要结算账本投递，不能因为 `speakAnnounce` 缺席就被一起丢掉。
+ */
+export function voiceServerAnnounceOptions(
+  streaming: Pick<AssembledStreamingPipeline,
+    | 'speakAnnounce'
+    | 'cancelAnnounce'
+    | 'onFallbackAnnounceSpoken'
+    | 'shouldSkipAnnounce'
+    | 'onAnnounceDropped'
+    | 'onAnnounceFailed'> | null | undefined,
+): VoiceServerAnnounceOptions {
+  if (streaming === null || streaming === undefined) return {};
+  const {
+    speakAnnounce,
+    cancelAnnounce,
+    onFallbackAnnounceSpoken,
+    shouldSkipAnnounce,
+    onAnnounceDropped,
+    onAnnounceFailed,
+  } = streaming;
+  return {
+    ...(speakAnnounce === undefined
+      ? {}
+      : {
+        speakAnnounce,
+        ...(cancelAnnounce === undefined ? {} : { cancelAnnounce }),
+      }),
+    ...(onFallbackAnnounceSpoken === undefined ? {} : { onFallbackAnnounceSpoken }),
+    ...(shouldSkipAnnounce === undefined ? {} : { shouldSkipAnnounce }),
+    ...(onAnnounceDropped === undefined ? {} : { onAnnounceDropped }),
+    ...(onAnnounceFailed === undefined ? {} : { onAnnounceFailed }),
+  };
 }
 
 /**
@@ -350,10 +407,15 @@ export function assembleStreamingAgent(input: AssembleStreamingAgentDeps): Assem
       // 编排器要的是一整段注记；记忆文件返回的是几条，调用方已经拼好。
       memory,
       log,
+      ...(input.ledger === undefined ? {} : { ledger: input.ledger }),
       ...(refineAsr === null ? {} : { refineAsr }),
       ...(input.onAsrRefined === undefined ? {} : { onAsrRefined: input.onAsrRefined }),
       ...(refineHotwords !== '' ? { refineHotwords } : {}),
     });
+    // ADR-0005 §7：回调路由已在构造器里装好，这里只把账本当前 attempt 投影
+    // 进 LiveSessionStore。旧 attempt 的 pending 已由启动入口交给 AnnounceStore，
+    // 不再覆盖当前投影；种子事件不派单、不续作、不写账。
+    if (input.ledger !== undefined) orch.seedRecoveredTasks();
     const surfaced = armLiveOfflineAnnounce(orch, announceStore, log);
     const agent = trackActivity(surfaced, activity);
     const engine = watchEngineActivity(orch.toEngine(), activity);
@@ -380,6 +442,15 @@ export function assembleStreamingAgent(input: AssembleStreamingAgentDeps): Assem
   const fastBaseUrl = baseUrl === undefined ? {} : { baseUrl };
   // time-knobs 扫这一行。不要拆行，也不要改成 process.env。
   const delegateEnabled = (env['FAST_LANE_DELEGATE'] ?? '0') !== '0';
+  // S17：cascade 与 Live 同等接账本。桥只挂在真正的 dsh 上，快车道路由不变。
+  const ledgerBridge = input.ledger === undefined
+    ? null
+    : new CascadeLedgerBridge({
+      ledger: input.ledger,
+      inner: dshAgent,
+      announceStore,
+      log,
+    });
   let agent: AgentProvider;
   let engine: FastVoiceEngine | undefined;
   if (plan.useCascadeFastLane) {
@@ -404,11 +475,15 @@ export function assembleStreamingAgent(input: AssembleStreamingAgentDeps): Assem
       memory: memoryLines(memory),
       log,
       audit,
+      ...(ledgerBridge === null ? {} : { ledgerBridge }),
     });
     agent = trackActivity(cascadeAgent, activity);
     engine = watchEngineActivity(cascadeAgent.toEngine(tts), activity);
   } else {
-    agent = trackActivity(dshAgent, activity);
+    agent = trackActivity(
+      ledgerBridge === null ? dshAgent : wrapCascadeWithLedger(dshAgent, ledgerBridge),
+      activity,
+    );
     engine = undefined;
   }
   const omniShadow = streamingOmniShadow(plan, env, log, {
@@ -422,6 +497,16 @@ export function assembleStreamingAgent(input: AssembleStreamingAgentDeps): Assem
     agent,
     ...(engine === undefined ? {} : { engine }),
     ...(omniShadow === undefined ? {} : { omniShadow }),
-    dispose: () => {},
+    ...(ledgerBridge === null ? {} : {
+      shouldSkipAnnounce: (item: AnnounceItem) => ledgerBridge.shouldSkipAnnounce(item),
+      onFallbackAnnounceSpoken: (item: AnnounceItem, interrupted: boolean) => {
+        ledgerBridge.onFallbackAnnounceSpoken(item, interrupted);
+      },
+      onAnnounceDropped: (item: AnnounceItem) => { ledgerBridge.onAnnounceDropped(item); },
+      onAnnounceFailed: (item: AnnounceItem, error: Error) => {
+        ledgerBridge.onAnnounceFailed(item, error);
+      },
+    }),
+    dispose: () => { ledgerBridge?.dispose(); },
   };
 }

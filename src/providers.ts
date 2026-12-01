@@ -13,6 +13,7 @@
 import type { CommitSeq, TicketCoordinate } from './causal.ts';
 import type { TurnTicket } from './dialog-fsm.ts';
 import type { AsrCommitRecord } from './voice/asr-commit-history.ts';
+import type { ContinuationInput, ContinuationResult } from './subagent-continuation.ts';
 
 /** 一轮的上下文：现在只有票据，将来要加东西就放这里，别再加位置参数。 */
 export interface TurnContext {
@@ -203,6 +204,10 @@ export type InjectKind = 'spoken' | 'unspoken';
 export interface AnnounceMeta {
   /** 触发这次后台回调的目标 id（`subagent` 的 `senderSessionId` 或 `jobId`），用于与挂起任务精确归并结算。 */
   readonly targetId?: string;
+  readonly taskId?: string;
+  readonly attemptId?: string;
+  readonly deliveryId?: string;
+  readonly childId?: string;
 }
 
 /**
@@ -278,6 +283,9 @@ export interface AgentReplyView {
    * 用于回调时精确配对并归并同目标任务。
    */
   readonly asyncTargetId?: string;
+  readonly asyncChildId?: string;
+  readonly asyncParentSessionId?: string;
+  readonly asyncKind?: 'job' | 'continuable_subagent';
 }
 
 export type BackgroundTaskSource =
@@ -295,6 +303,8 @@ export type BackgroundTaskSource =
  */
 export interface BackgroundTaskReport {
   readonly taskId: string;
+  readonly attemptId?: string;
+  readonly deliveryId?: string;
   readonly source: BackgroundTaskSource;
   /** 触发这条任务的用户原话/意图（用于指代对齐与上下文回注） */
   readonly query: string;
@@ -327,6 +337,21 @@ export interface BackgroundTaskReport {
  * 时不加说明；其余三种都要保守地按「上一轮可能已经进了 dsh 历史、用户没听到」处理。
  */
 export type RollbackOutcome = 'ok' | 'failed' | 'unknown' | 'pending' | 'none';
+
+/**
+ * 显式重试的唯一结构化结果（ADR-0005 §8「重试」）。
+ *
+ * 用户明确要求重试时才会走到这里；恢复、超时、断线等自动路径绝不调用。
+ * - `dispatched`：新建执行尝试已派出，结果之后按新 attempt/delivery 回流；
+ * - `continuing`：旧 descriptor 可续作，已让宿主向原 child 发出续作指令；
+ * - `rejected`：前置状态不允许、宿主明确拒绝或缺少续作能力，**没有**派出；
+ * - `unknown`：请求可能已被接受但归属不明（断线/目标冲突），不得自动重发。
+ */
+export type BackgroundRetryOutcome =
+  | { readonly outcome: 'dispatched'; readonly taskId: string; readonly attemptId: string }
+  | { readonly outcome: 'continuing'; readonly taskId: string; readonly attemptId: string }
+  | { readonly outcome: 'rejected'; readonly taskId: string; readonly attemptId?: string; readonly reason: string }
+  | { readonly outcome: 'unknown'; readonly taskId: string; readonly attemptId: string; readonly reason: string };
 
 /**
  * 这一次撤回是否需要「用户没听到」的补偿说明。
@@ -531,6 +556,20 @@ export interface AgentProvider {
   setTaskReporter?(cb: ((report: BackgroundTaskReport) => void) | null): void;
   /** 显式取消所有在途后台任务（「算了 / 别查了」）；返回是否确实取消了任务 */
   cancelBackgroundTasks?(): boolean;
+  /** 可选能力：按 ADR-0005 用新 attempt 续作 local continuable subagent。 */
+  continueSubagent?(input: ContinuationInput): Promise<ContinuationResult>;
+  /**
+   * 可选能力：**用户明确要求重试**某个后台任务（ADR-0005 §8「重试」）。
+   *
+   * 这是重试的唯一入口：恢复、超时、断线等任何自动路径都不得调用。实现方
+   * 只在**有持久账本**时提供它；没有账本时保持 `undefined`，旧协议不变。
+   *
+   * 返回值是结构化结果（{@link BackgroundRetryOutcome}），不靠抛错表达「没派出去」。
+   */
+  retryBackgroundTask?(
+    taskId: string,
+    reason?: string,
+  ): Promise<BackgroundRetryOutcome>;
   /**
    * @param note 可选的**上下文注记**（例如"上一轮被打断、还剩哪句没说"）。
    *   实现方应当把它和用户话术分开，别让模型以为这是用户说的。

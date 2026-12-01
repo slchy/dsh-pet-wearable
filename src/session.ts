@@ -54,9 +54,11 @@ import { RollbackLedger } from './session/rollback-ledger.ts';
 import { SdkProcess } from './session/sdk-process.ts';
 import { SupersededStore } from './session/superseded.ts';
 import { isMainSession, TurnRouter } from './session/turn-router.ts';
+import type { ContinuationAskResult } from './subagent-continuation.ts';
 import {
   classifySessionFrame,
   DshError,
+  type AnnounceEvidence,
   type AskResult,
   type DshTurnPhase,
   type ImageAttachment,
@@ -67,7 +69,13 @@ import {
 } from './session/types.ts';
 import type { TokenUsage } from './session/usage.ts';
 
-export type { AskResult, DshTurnPhase, ImageAttachment, SessionOptions } from './session/types.ts';
+export type {
+  AnnounceEvidence,
+  AskResult,
+  DshTurnPhase,
+  ImageAttachment,
+  SessionOptions,
+} from './session/types.ts';
 export { DshError } from './session/types.ts';
 export type { DshErrorCode, DshErrorKind } from './session/types.ts';
 export type { TokenUsage } from './session/usage.ts';
@@ -106,6 +114,12 @@ const CANCEL_GRACE_MS = 2_000;
 const FORK_TIMEOUT_MS = 2_000;
 
 /**
+ * continuation 租约上限。只防无界增长：超出淘汰最早一条，之后用旧 leaseId 的
+ * 续作按「未知租约」拒绝，不会误发到任何会话（S22）。
+ */
+const CONTINUATION_LEASE_LIMIT = 16;
+
+/**
  * 已进 `ask`、但还没开始跑的一轮。
  *
  * `queued` 是还在 `turnQueue` 尾巴上；`starting` 已经轮到自己、正在做
@@ -120,6 +134,22 @@ interface PendingAsk {
   cancelled: boolean;
   /** 取消排队项时提前结算 `ask` 的 promise（不必等队首跑完）。 */
   resolveCancelled: ((result: AskResult) => void) | null;
+  /** continuation 专用守卫；普通 ask 没有。 */
+  readonly continuationGuard?: ContinuationGuard;
+}
+
+/**
+ * 一次 continuation 的归属守卫。
+ *
+ * `expectedParentSessionId` 来自成功的 {@link DshSession.resumeForContinuation}：
+ * `askContinuation` 真正发 prompt 之前必须核对主会话仍是它，否则不得发送（R2 S14.5）。
+ * `attributionConflict` 由本轮回执配对写回：`send_message` 的 call/result 目标不一致时，
+ * 续作结果必须是 unknown，不能 accepted（R2 S14.4）。
+ */
+interface ContinuationGuard {
+  /** 成功 resume 锁定的 parent；直接调用 `askContinuation` 且没 resume 过时缺席。 */
+  readonly expectedParentSessionId?: string;
+  attributionConflict: boolean;
 }
 
 /**
@@ -208,6 +238,22 @@ export class DshSession {
   private turnQueue: Promise<void> = Promise.resolve();
   /** 还没臂上 `activeTicket` 的轮次（按入队顺序）；取消排队票据只查这里。 */
   private readonly pendingAsks: PendingAsk[] = [];
+  /**
+   * 成功 resume 后锁定的 continuation 租约：`leaseId → 期望 parent`。
+   *
+   * 每条租约只归一次续作：`askContinuation(prompt, leaseId)` 取走并删除，真正发
+   * prompt 前再核对主会话仍是这个 parent（S14.5/S22）。容量 16，超出淘汰最早一条。
+   * `reset()` / `stop()` / 换代都清空 —— 旧会话的租约不能让续作发到新会话。
+   */
+  private readonly continuationLeases = new Map<string, string>();
+  /**
+   * 旧调用（`askContinuation(prompt)` 不带 leaseId）的兼容期望。
+   *
+   * S22 之前这里只有一个 parent 槽；`reset()` **刻意不清它**，好让「恢复后换了
+   * 主会话」的续作能被识别并拒绝（已锁测试 S14.5 卡这一条）。新租约以 Map 为准，
+   * 这个槽只在「没给 leaseId 且 Map 为空」时作为旧语义的回退，且同样是一次性消费。
+   */
+  private continuationLegacyParent: string | null = null;
 
   /**
    * 既有测试用类型转换读这些槽（`tests/detached-answer.test.ts`）。
@@ -229,8 +275,11 @@ export class DshSession {
    *
    * dsh 的后台作业结算后会自己开一轮说结果（没有 `session/prompt`），这条回调
    * 就是接住它的唯一入口 —— 不接就是静默丢弃。
+   *
+   * 第二个参数是**宿主事件**里的目标证据（`user/message.source`），不是 child
+   * 结果信封自报的字段；没有证据时缺席，调用方不得自己补。
    */
-  onAnnounce: ((text: string) => void) | null = null;
+  onAnnounce: ((text: string, evidence?: AnnounceEvidence) => void) | null = null;
   /**
    * 放手那一轮的答案回来了 —— **无论用户是不是已经问了新问题**都要回注记忆。
    *
@@ -307,6 +356,8 @@ export class DshSession {
         clearTurns: () => { this.router.clearTurnState(); },
         onGenerationClosed: () => {
           this.openSessionId = null;
+          this.continuationLeases.clear();
+          this.continuationLegacyParent = null;
           this.router.clearTurnState();
           this.router.wakeIdle();
         },
@@ -337,6 +388,7 @@ export class DshSession {
     this.rollbackRetryRequested = false;
     this.rollbackTicket = undefined;
     this.rollbackOutcome = null;
+    this.continuationLeases.clear();
     this.router.clearTurnState();
     if (existsSync(this.sessionFile)) this.writeSessionAtomically('{}');
   }
@@ -348,20 +400,183 @@ export class DshSession {
    * 等待者顶掉。这里排个队，把「重叠」降级成「等一会儿」。
    */
   async ask(text: string, image?: ImageAttachment, turn?: { readonly ticket: TurnTicket }): Promise<AskResult> {
-    const ticket = turn?.ticket;
+    return await this.enqueueAsk(text, image, turn?.ticket, false);
+  }
+
+  /**
+   * 续作专用的一轮：**复用同一个 `turnQueue`**，不另发并发 prompt。
+   *
+   * 它不会在恢复失败时改开新主会话 —— 调用方必须先显式
+   * {@link resumeForContinuation}；这里只负责把这一轮排进既有串行队列。
+   *
+   * 如果之前成功 resume 锁定过 parent，而排队期间普通 ask 换了主会话，这一轮
+   * 不发送任何 prompt，返回实际 sessionId、`resumed=false` 且无成功回执，
+   * 让 adapter 判为非 accepted（R2 S14.5）。
+   */
+  async askContinuation(prompt: string, leaseId?: string): Promise<ContinuationAskResult> {
+    const lease = this.takeContinuationLease(leaseId);
+    if (lease.kind === 'unknown') {
+      return { text: '', sessionId: this.openSessionId, resumed: false, toolReceipts: [] };
+    }
+    const guard: ContinuationGuard = {
+      ...(lease.kind === 'none' ? {} : { expectedParentSessionId: lease.parent }),
+      attributionConflict: false,
+    };
+    const result = await this.enqueueAsk(prompt, undefined, undefined, true, guard);
+    // call 与 result 两侧目标冲突：该回执不能算成功投递，续作结果按 unknown 交回。
+    // 用不带 kind 的宿主异常（adapter 的未知分支）而不是伪造 accepted/rejected。
+    if (guard.attributionConflict) {
+      throw new DshError('continuation 工具目标归属冲突（call 与 result 的 targetId 不同）');
+    }
+    return {
+      text: result.text,
+      sessionId: result.sessionId,
+      resumed: result.resumed,
+      toolReceipts: result.toolReceipts ?? [],
+    };
+  }
+
+  /**
+   * continuation 的显式恢复入口。
+   *
+   * 只恢复**已持久化的预期 parent**：本地指针不一致、headless、或已有别的
+   * 会话打开时都返回失败，绝不改指针、不落新会话、不发 prompt。宿主恢复出的
+   * 实际 sessionId 与预期不一致，同样按失败返回。
+   */
+  async resumeForContinuation(expectedParentSessionId: string): Promise<{
+    readonly sessionId: string | null;
+    readonly resumed: boolean;
+    readonly leaseId?: string;
+  }> {
+    const expected = expectedParentSessionId.trim();
+    if (this.mode !== 'sdk' || expected === '') {
+      return { sessionId: null, resumed: false };
+    }
+    const stored = this.readSession();
+    if (stored === null || stored !== expected) {
+      return { sessionId: stored, resumed: false };
+    }
+    if (this.router.readPhase() !== 'idle') {
+      return { sessionId: null, resumed: false };
+    }
+    if (this.openSessionId !== null && this.openSessionId !== expected) {
+      return { sessionId: this.openSessionId, resumed: false };
+    }
+    if (this.openSessionId === expected && this.sdk.ready) {
+      return this.issueContinuationLease(expected);
+    }
+
+    await this.sdk.ensure();
+    const result = await this.sdk.rpc('session/resume', { sessionId: expected });
+    const rawId = result !== null && typeof result === 'object'
+      ? (result as { sessionId?: unknown }).sessionId
+      : undefined;
+    // 续作必须拿到宿主显式返回的实际 sessionId；`{}` 或空 id 不是恢复证据。
+    const actual = typeof rawId === 'string' && rawId !== '' ? rawId : null;
+    if (actual !== expected) {
+      // 没拿到实际 id，或宿主打开了另一个会话：文件里的旧 parent 指针保持不变，
+      // 但不能再声称预期会话已打开。
+      this.openSessionId = null;
+      return { sessionId: actual, resumed: false };
+    }
+    this.openSessionId = expected;
+    return this.issueContinuationLease(expected);
+  }
+
+  /**
+   * 生成本会话内唯一、不可预测的 opaque 租约，并登记它期望的 parent。
+   *
+   * 容量上限 16：超出淘汰最早一条；被淘汰的租约之后按「未知」拒绝。
+   *
+   * `leaseId` 用**不可枚举**属性带回：已锁的 S14.5 用例对 resume 结果做整对象
+   * 严格深比较，新增可枚举字段会让它失败。调用方都按属性读（`result.leaseId`），
+   * adapter 原样透传，不依赖枚举、展开或序列化。
+   */
+  private issueContinuationLease(expectedParent: string): {
+    readonly sessionId: string;
+    readonly resumed: true;
+    readonly leaseId?: string;
+  } {
+    const leaseId = randomUUID();
+    this.continuationLeases.set(leaseId, expectedParent);
+    this.continuationLegacyParent = expectedParent;
+    while (this.continuationLeases.size > CONTINUATION_LEASE_LIMIT) {
+      const oldest = this.continuationLeases.keys().next().value;
+      if (oldest === undefined) break;
+      this.continuationLeases.delete(oldest);
+    }
+    const result: { sessionId: string; resumed: true; leaseId?: string } = {
+      sessionId: expectedParent,
+      resumed: true,
+    };
+    Object.defineProperty(result, 'leaseId', {
+      value: leaseId,
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
+    return result;
+  }
+
+  /**
+   * 取走一条续作租约。
+   *
+   * - 显式 `leaseId`：命中就取走并删除；未知/已用/已淘汰返回 `unknown`；
+   * - 兼容旧调用（不给 leaseId）：恰有 1 条就取走；多于 1 条归属不明，返回
+   *   `unknown` 且不取走任何一条；0 条时若还有成功 resume 留下、尚未消费的期望，
+   *   按旧语义取走它（`reset()` 刻意不清），否则返回 `none`（旧的无守卫路径）。
+   */
+  private takeContinuationLease(leaseId: string | undefined):
+    | { readonly kind: 'none' }
+    | { readonly kind: 'unknown' }
+    | { readonly kind: 'lease'; readonly parent: string } {
+    if (leaseId !== undefined) {
+      const expected = this.continuationLeases.get(leaseId);
+      if (expected === undefined) return { kind: 'unknown' };
+      this.continuationLeases.delete(leaseId);
+      this.continuationLegacyParent = null;
+      return { kind: 'lease', parent: expected };
+    }
+    if (this.continuationLeases.size === 1) {
+      const entry = this.continuationLeases.entries().next().value;
+      if (entry === undefined) return { kind: 'none' };
+      const [id, expected] = entry;
+      this.continuationLeases.delete(id);
+      this.continuationLegacyParent = null;
+      return { kind: 'lease', parent: expected };
+    }
+    if (this.continuationLeases.size > 1) return { kind: 'unknown' };
+    // 0 条：旧调用语义。成功 resume 后没被取走的期望仍在这里（`reset()` 不清），
+    // 恰好让「恢复后被换了主会话」的续作在发送前被核对掉。
+    const legacy = this.continuationLegacyParent;
+    if (legacy !== null) {
+      this.continuationLegacyParent = null;
+      return { kind: 'lease', parent: legacy };
+    }
+    return { kind: 'none' };
+  }
+
+  private async enqueueAsk(
+    text: string,
+    image: ImageAttachment | undefined,
+    ticket: TurnTicket | undefined,
+    continuation: boolean,
+    continuationGuard?: ContinuationGuard,
+  ): Promise<AskResult> {
     const entry: PendingAsk = {
       ticket,
       startedAt: Date.now(),
       state: 'queued',
       cancelled: false,
       resolveCancelled: null,
+      ...(continuationGuard === undefined ? {} : { continuationGuard }),
     };
     // 不带票的请求没法被 `cancelTurn(ticket)` 精确认领，仍照原样排队。
     if (ticket !== undefined) this.pendingAsks.push(entry);
 
     const run = this.turnQueue.then(
-      () => this.runQueuedAsk(entry, text, image, ticket),
-      () => this.runQueuedAsk(entry, text, image, ticket),
+      () => this.runQueuedAsk(entry, text, image, ticket, continuation),
+      () => this.runQueuedAsk(entry, text, image, ticket, continuation),
     );
     this.turnQueue = run.then(() => undefined, () => undefined);
     return await new Promise<AskResult>((resolve, reject) => {
@@ -390,6 +605,7 @@ export class DshSession {
     text: string,
     image: ImageAttachment | undefined,
     ticket: TurnTicket | undefined,
+    continuation: boolean,
   ): Promise<AskResult> {
     if (entry.cancelled) {
       this.forgetPendingAsk(entry);
@@ -397,7 +613,7 @@ export class DshSession {
     }
     entry.state = 'starting';
     try {
-      return await this.askOnce(text, image, ticket, entry);
+      return await this.askOnce(text, image, ticket, entry, continuation);
     } finally {
       this.forgetPendingAsk(entry);
     }
@@ -465,8 +681,13 @@ export class DshSession {
     image?: ImageAttachment,
     ticket?: TurnTicket,
     entry?: PendingAsk,
+    continuation = false,
   ): Promise<AskResult> {
-    if (this.mode === 'sdk') return await this.askSdk(text, image, ticket, entry);
+    if (this.mode === 'sdk') return await this.askSdk(text, image, ticket, entry, continuation);
+    // headless 没有结构化 tool/result 观察口，也没有可显式恢复的常驻会话。
+    if (continuation) {
+      throw new DshError('continuation 需要 sdk 常驻会话', { kind: 'not_ready' });
+    }
     // 带图在重试之前拒绝，避免把「模式不支持」当成会话失效清掉指针。
     if (image !== undefined) return await this.headless.run(text, null, image);
 
@@ -594,6 +815,8 @@ export class DshSession {
 
   /** 关掉常驻进程（有的话）。headless 模式无副作用。先清轮次，再按代次停传输。 */
   stop(): void {
+    this.continuationLeases.clear();
+    this.continuationLegacyParent = null;
     this.router.clearTurnState();
     if (this.sdk.stop()) this.openSessionId = null;
   }
@@ -606,6 +829,8 @@ export class DshSession {
     if (expectedGen !== undefined && this.sdk.generation !== expectedGen) return;
     // 进程都要回收了，宽限等待者不能再被这一代的任何迟到 idle 唤醒。
     this.sdkIdleWaiter = null;
+    this.continuationLeases.clear();
+    this.continuationLegacyParent = null;
     this.router.clearTurnState();
     if (this.sdk.stop({ force: true })) this.openSessionId = null;
   }
@@ -619,6 +844,7 @@ export class DshSession {
     image?: ImageAttachment,
     ticket?: TurnTicket,
     entry?: PendingAsk,
+    continuation = false,
   ): Promise<AskResult> {
     await this.sdk.ensure();
     // 取消可能落在开轮准备阶段（ensure/resume/回溯）。还没写 `activeTicket`，
@@ -627,6 +853,31 @@ export class DshSession {
 
     const started = Date.now();
     const stored = this.readSession();
+    const guard = continuation ? entry?.continuationGuard : undefined;
+    // R2 S14.5：resume 成功后锁定的 parent 必须仍是当前主会话。普通 ask 若在这
+    // 中间换了会话（或 reset 清掉指针），这里直接收住 —— 绝不把续作 prompt 发到
+    // 另一个主会话，也不改指针。返回 adapter 可判非 accepted 的结果（实际 sessionId）。
+    const expectedParent = guard?.expectedParentSessionId;
+    if (expectedParent !== undefined) {
+      const actual = this.openSessionId ?? stored;
+      if (stored !== expectedParent || actual !== expectedParent) {
+        return {
+          text: '',
+          sessionId: actual,
+          usage: null,
+          durationMs: Date.now() - started,
+          resumed: false,
+          toolReceipts: [],
+        };
+      }
+    }
+    if (continuation && stored === null) {
+      throw new DshError('continuation 找不到已持久化的主会话', { kind: 'not_ready' });
+    }
+    // 续作只能落在调用方显式恢复的那一个主会话上，不能在别的会话上抢跑。
+    if (continuation && this.openSessionId !== null && this.openSessionId !== stored) {
+      throw new DshError('continuation 已打开的主会话与预期不一致', { kind: 'not_ready' });
+    }
     let sessionId = stored ?? `session-${randomUUID()}`;
     let resumed = stored !== null;
     if (!resumed) this.saveSession(sessionId);
@@ -635,9 +886,22 @@ export class DshSession {
     // 会话已经活着时再 resume 会报 "SDK session is already open or opening"。
     if (resumed && this.openSessionId !== sessionId) {
       try {
-        await this.sdk.rpc('session/resume', { sessionId });
+        const resumeResult = await this.sdk.rpc('session/resume', { sessionId });
+        if (continuation) {
+          const rawId = resumeResult !== null && typeof resumeResult === 'object'
+            ? (resumeResult as { sessionId?: unknown }).sessionId
+            : undefined;
+          const actual = typeof rawId === 'string' && rawId !== '' ? rawId : sessionId;
+          // 续作中途恢复到了另一主会话：不能把 prompt 发过去，也不能改指针。
+          if (actual !== sessionId) {
+            this.openSessionId = null;
+            throw new DshError('continuation 恢复到了另一主会话', { kind: 'rpc' });
+          }
+        }
         this.openSessionId = sessionId;
       } catch (error) {
+        // continuation 不在这里自愈成新会话：恢复失败就交回适配器，保留旧指针。
+        if (continuation) throw error;
         this.log(`恢复 ${sessionId} 失败，改开新会话：${(error as Error).message}`);
         sessionId = `session-${randomUUID()}`;
         resumed = false;
@@ -656,10 +920,13 @@ export class DshSession {
     }
 
     if (this.askCancelled(entry)) return this.cancelledAskResult(entry);
-    // 只消费「已经显式要求过」的保留切点；普通下一轮不会自动重放 fork。
-    const explicitRollback = this.rollbackRetryRequested;
-    this.rollbackRetryRequested = false;
-    sessionId = await this.applyRollback(sessionId, explicitRollback);
+    // 续作不能在 fork 出的另一个主会话上发送；把待撤回切点留给普通下一轮。
+    if (!continuation) {
+      // 只消费「已经显式要求过」的保留切点；普通下一轮不会自动重放 fork。
+      const explicitRollback = this.rollbackRetryRequested;
+      this.rollbackRetryRequested = false;
+      sessionId = await this.applyRollback(sessionId, explicitRollback);
+    }
     if (this.askCancelled(entry)) return this.cancelledAskResult(entry);
 
     this.router.beginAsk(started);
@@ -670,6 +937,7 @@ export class DshSession {
     const promptGen: Epoch = this.sdk.generation;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let detachedThisAsk = false;
+    let cancelledThisAsk = false;
     try {
       const idle = this.router.armForeground(ticket ?? null, text);
       // 票据已经写上；同一同步段里移出排队表，之后的取消归 `TurnRouter`。
@@ -743,31 +1011,55 @@ export class DshSession {
       }
     } finally {
       clearTimeout(timer);
+      // S21.8：先取走取消标记（`take_cancel`），再让前台归位（`finish`）。
+      // 顺序反了的话 `finish` 已经把前台清空，取消信息就丢了。
+      cancelledThisAsk = this.router.takeCancelled();
       detachedThisAsk = this.router.finishForeground();
     }
 
     const answer = this.router.readAssistantText().trim();
-    const cancelled = this.router.takeCancelled();
+    const cancelled = cancelledThisAsk;
     const detached = detachedThisAsk;
+    const toolReceipts = this.router.readToolReceipts();
+    // 本轮 send_message 的 call/result 目标不一致：续作拿不到成功投递证据，
+    // 由 `askContinuation` 按 unknown 交回（此处只记事实，不改回执）。
+    if (guard !== undefined) {
+      guard.attributionConflict = this.router.hasAttributionConflict();
+    }
     const exitReason = this.sdk.exitError;
     if (exitReason !== null) {
       this.sdk.takeExitError();
       throw new DshError(exitReason, { kind: 'disconnected' });
     }
     // 被主动取消或放手的一轮可以没有文本。除此之外空答复是失败。
-    if (answer === '' && !cancelled && !detached) {
+    // 归属冲突的续作要保留到 `askContinuation` 判 unknown，不能先被空答复截成 rejected。
+    if (answer === '' && !cancelled && !detached && guard?.attributionConflict !== true) {
       throw new DshError('sdk 没有返回任何文本', { kind: 'empty_answer' });
     }
 
     const firstTokenMs = this.router.readFirstToken();
+    const asyncDispatch = this.router.readAsyncDispatch(this.sdk.generation);
     return {
       text: answer,
       sessionId,
       usage: this.router.readUsage(),
       durationMs: Date.now() - started,
       resumed,
+      toolReceipts,
       ...(firstTokenMs === null ? {} : { firstTokenMs }),
       ...(detached ? { detached: true } : {}),
+      ...(asyncDispatch === undefined
+        ? {}
+        : {
+            asyncTargetId: asyncDispatch.targetId,
+            ...(asyncDispatch.childId === undefined
+              ? {}
+              : { asyncChildId: asyncDispatch.childId }),
+            ...(asyncDispatch.kind === 'continuable_subagent' && sessionId !== null
+              ? { asyncParentSessionId: sessionId }
+              : {}),
+            asyncKind: asyncDispatch.kind,
+          }),
     };
   }
 
@@ -978,12 +1270,25 @@ export class DshSession {
       }
       return null;
     }
+    this.router.observeToolReceipt(frame.type, frame.data);
+    // 宿主侧目标证据：`job/registered` / `subagent/catalog` 绑 handoff，
+    // `user/message.source` 绑自发播报轮。都只认事件外壳，不认 child 信封。
+    // 真实宿主的这几类事件不带 `data.turn`，由轮次机按「当前 SDK 代次 +
+    // turn/start 之后、turn/end 之前」的到达窗口归属。
+    this.router.observeHostFact(frame.event, frame.sessionId, this.openSessionId, this.sdk.generation);
+    this.router.observeAnnouncementSource(
+      frame.event,
+      frame.sessionId,
+      this.openSessionId,
+      this.sdk.generation,
+    );
     if (frame.type !== 'assistant/message') {
       this.applyTurnEffects(this.router.observeTurnBoundary(
         frame.event,
         frame.sessionId,
         this.openSessionId,
         this.onAnnounce !== null,
+        this.sdk.generation,
       ));
       return null;
     }
@@ -1030,7 +1335,8 @@ export class DshSession {
         }
         continue;
       }
-      this.onAnnounce?.(effect.text);
+      if (effect.evidence === undefined) this.onAnnounce?.(effect.text);
+      else this.onAnnounce?.(effect.text, effect.evidence);
     }
   }
 

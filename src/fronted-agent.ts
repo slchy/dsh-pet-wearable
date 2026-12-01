@@ -51,7 +51,7 @@ import {
 } from './persona.ts';
 import { normalizeForCompare, PrefetchSlot, SPEC_MIN_CHARS } from './prefetch-slot.ts';
 import { rollbackNeedsCompensation } from './providers.ts';
-import type { AgentAnnouncer, AgentImage, AgentProvider, AgentReplyView, DelegateReason, FastLaneAudioLane, InjectKind, TtsProvider, TurnContext } from './providers.ts';
+import type { AgentAnnouncer, AgentImage, AgentProvider, AgentReplyView, BackgroundRetryOutcome, DelegateReason, FastLaneAudioLane, InjectKind, TtsProvider, TurnContext } from './providers.ts';
 import {
   isCancelRequest,
   looksLikeAnswer,
@@ -488,6 +488,19 @@ export class FrontedAgent implements AgentProvider {
 
   get sessionId(): string | null | undefined {
     return this.inner.sessionId;
+  }
+
+  /**
+   * 显式重试入口：本层不实现重试状态机，只把内层的能力原样转出去。
+   *
+   * 内层没有账本（`VoiceAgent` / 无账本的编排器）时保持 `undefined`，不发请求、
+   * 也不凭空造一个函数 —— 否则调用方会以为重试能力存在。
+   */
+  get retryBackgroundTask():
+  ((taskId: string, reason?: string) => Promise<BackgroundRetryOutcome>) | undefined {
+    const inner = this.inner.retryBackgroundTask;
+    if (inner === undefined) return undefined;
+    return (taskId: string, reason?: string) => inner.call(this.inner, taskId, reason);
   }
 
   /**

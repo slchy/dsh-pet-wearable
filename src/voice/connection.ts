@@ -38,6 +38,7 @@ import {
   type PhotoInbox,
 } from '../photo-inbox.ts';
 import type {
+  AnnounceMeta,
   BackgroundTaskReport,
   RealtimeUplinkLane,
   SttSession,
@@ -754,8 +755,11 @@ export class VoiceConnection {
       this.options.agent.attachAudioLane?.(this.omni);
     }
 
-    // 后台任务完成后的播报落在这条连接上
-    this.options.agent.setAnnouncer?.((speech, emotion) => { this.onAnnounce(speech, emotion); });
+    // 后台任务完成后的播报落在这条连接上。meta 必须原样带到条目里：
+    // task/attempt/delivery 是 Live 结算与离线补播的身份，不能在连接层丢掉。
+    this.options.agent.setAnnouncer?.((speech, emotion, meta) => {
+      this.onAnnounce(speech, emotion, meta);
+    });
     // Pure Live：`BackgroundTaskReport` 进播报空窗。没这个口的 agent 是空操作。
     this.options.agent.setTaskReporter?.((report) => {
       this.onTaskReport(report);
@@ -772,9 +776,13 @@ export class VoiceConnection {
       for (const item of backlog) {
         try {
           this.dialog.enqueueAnnounce({
+            // identity 必须一起回队：否则断线时再回灌会退化成 taskId 幂等，
+            // 同一逻辑任务的下一次尝试就无法单独补播。
+            ...(item.taskId === undefined ? {} : { taskId: item.taskId }),
+            ...(item.attemptId === undefined ? {} : { attemptId: item.attemptId }),
+            ...(item.deliveryId === undefined ? {} : { deliveryId: item.deliveryId }),
             speech: item.text,
             ...(item.emotion === undefined ? {} : { emotion: item.emotion }),
-            ...(item.taskId === undefined ? {} : { taskId: item.taskId }),
             // 逐字 / 确认追问 / 原问题都是补播语义的一部分：漏一个，
             // 离线攒下的精确播报就会被对话态 Omni 自由转述。
             ...(item.verbatim === true ? { verbatim: true } : {}),
@@ -884,9 +892,21 @@ export class VoiceConnection {
    * 排队、让位、开麦的顺序都在 `app/dialog.ts`（与模拟器同一份实现），
    * 这里只记档并把话交进去。
    */
-  private onAnnounce(speech: string, emotion?: string): void {
-    this.archive?.event(EVENTS.announce, { len: speech.length, emotion });
-    this.dialog.enqueueAnnounce(speech, emotion);
+  private onAnnounce(speech: string, emotion?: string, meta?: AnnounceMeta): void {
+    this.archive?.event(EVENTS.announce, {
+      len: speech.length,
+      emotion,
+      ...(meta?.taskId === undefined ? {} : { taskId: meta.taskId }),
+      ...(meta?.attemptId === undefined ? {} : { attemptId: meta.attemptId }),
+      ...(meta?.deliveryId === undefined ? {} : { deliveryId: meta.deliveryId }),
+    });
+    this.dialog.enqueueAnnounce({
+      speech,
+      ...(emotion === undefined ? {} : { emotion }),
+      ...(meta?.taskId === undefined ? {} : { taskId: meta.taskId }),
+      ...(meta?.attemptId === undefined ? {} : { attemptId: meta.attemptId }),
+      ...(meta?.deliveryId === undefined ? {} : { deliveryId: meta.deliveryId }),
+    });
   }
 
   /**
@@ -913,6 +933,8 @@ export class VoiceConnection {
       speech: report.verbatim ?? report.summary,
       emotion: report.emotion,
       taskId: report.taskId,
+      ...(report.attemptId === undefined ? {} : { attemptId: report.attemptId }),
+      ...(report.deliveryId === undefined ? {} : { deliveryId: report.deliveryId }),
       query: report.query,
       verbatim: report.verbatim !== undefined,
       needsConfirm: report.needsConfirm,
@@ -1003,6 +1025,8 @@ export class VoiceConnection {
     this.drainedAnnounces = true;
     for (const item of this.dialog.drainUnsentAnnounces()) {
       const extra = {
+        ...(item.attemptId === undefined ? {} : { attemptId: item.attemptId }),
+        ...(item.deliveryId === undefined ? {} : { deliveryId: item.deliveryId }),
         ...(item.verbatim === true ? { verbatim: true } : {}),
         ...(item.needsConfirm === undefined ? {} : { needsConfirm: item.needsConfirm }),
         ...(item.query === undefined ? {} : { query: item.query }),

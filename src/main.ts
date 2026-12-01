@@ -18,6 +18,10 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import { AnnounceStore, DEFAULT_ANNOUNCE_MAX } from './announce-store.ts';
+import {
+  PersistentTaskLedger,
+  recoverPendingAnnouncements,
+} from './background-task-ledger.ts';
 import { DEVICE_MODELS, describeCapabilities, resolveV1Device } from './devices/index.ts';
 import { FrontedAgent } from './fronted-agent.ts';
 import { DEFAULT_KEEPALIVE_MS, installHttpAgent } from './http-agent.ts';
@@ -44,6 +48,7 @@ import {
   assemblePipelinePlan,
   assembleStreamingAgent,
   shouldCreateFrontedAgent,
+  voiceServerAnnounceOptions,
   type AssembledStreamingPipeline,
 } from './runtime/pipeline-assembly.ts';
 import { buildAgent, buildStt, buildTts } from './runtime/providers-factory.ts';
@@ -390,6 +395,43 @@ async function main(): Promise<void> {
     maxItems: envNumber('MIAI_ANNOUNCE_MAX', DEFAULT_ANNOUNCE_MAX),
     log: (line) => { console.log(line); },
   });
+
+  /**
+   * ADR-0005 持久账本。`MIAI_TASK_LEDGER_FILE` 可覆盖路径，缺省放在
+   * `~/.voice-agent/` 下；**空串显式关闭**（不创建文件、不拿锁）。
+   *
+   * 顺序不能换：先打开并回放，再把上一进程遗留的 queued/running 收成
+   * unknown，随后把所有 attempt 的 pending 结果补进 AnnounceStore。做完这些
+   * 才构造 dsh 会话和 Live 装配，所以启动恢复本身不会 spawn dsh，也不会自动
+   * 续作 child。锁冲突直接退出，绝不退化成第二个写者。
+   */
+  let taskLedger: PersistentTaskLedger | null = null;
+  const ledgerFile = process.env['MIAI_TASK_LEDGER_FILE'];
+  if (ledgerFile !== '') {
+    try {
+      const opened = PersistentTaskLedger.open({
+        file: ledgerFile ?? join(homedir(), '.voice-agent', 'background-tasks.jsonl'),
+        log: (line) => { console.log(line); },
+      });
+      taskLedger = opened;
+      opened.markRecoveredUnknown(opened.processEpoch);
+      recoverPendingAnnouncements(opened, announceStore);
+    } catch (error) {
+      // 只关闭本次真正拿到的账本；锁冲突时 `open` 没有返回句柄，不能碰别人的锁。
+      try { taskLedger?.close(); } catch { /* 退出路径上不再制造第二个错误 */ }
+      taskLedger = null;
+      console.error(`任务账本打开失败: ${(error as Error).message}`);
+      process.exit(2);
+    }
+    // 退出时先让编排器收掉在途任务（可能还要写账），最后只释放本 epoch 的锁。
+    // 这条 exit 监听注册在装配之前，闭包里的 `disposeStreaming` 会在装配后生效。
+    process.on('exit', () => {
+      try { disposeStreaming(); } catch { /* 退出路径不抛 */ }
+      try { taskLedger?.close(); } catch { /* 锁已被人工处理时不覆盖原错误 */ }
+      taskLedger = null;
+    });
+  }
+
   try {
     ({ agent, dsh: dshSession } = await buildAgent(agentSpec, {
       workDir,
@@ -613,6 +655,7 @@ async function main(): Promise<void> {
       audit: (name, data) => { auditSlot.emit(name, data); },
       speculate: pending.speculate,
       announceStore,
+      ...(taskLedger === null ? {} : { ledger: taskLedger }),
       log, memorySummary: pending.memorySummary, asrCorpusText: pending.asrCorpusText, asrLanguage: pending.asrLanguage,
     });
   };
@@ -917,24 +960,9 @@ async function main(): Promise<void> {
       tts,
       ...(plan === null ? {} : { pipelineMode: plan.mode }),
       ...(engine === undefined ? {} : { engine }),
-      ...(streaming?.speakAnnounce === undefined
-        ? {}
-        : {
-          speakAnnounce: streaming.speakAnnounce,
-          cancelAnnounce: streaming.cancelAnnounce,
-          onFallbackAnnounceSpoken: streaming.onFallbackAnnounceSpoken,
-        }),
-      ...(streaming?.shouldSkipAnnounce === undefined
-        ? {}
-        : { shouldSkipAnnounce: streaming.shouldSkipAnnounce }),
-      // 播报结算出口（清空 dropped / 失败可观测）也要一路带到每条连接；
-      // 只装配、不传下去等于没接。
-      ...(streaming?.onAnnounceDropped === undefined
-        ? {}
-        : { onAnnounceDropped: streaming.onAnnounceDropped }),
-      ...(streaming?.onAnnounceFailed === undefined
-        ? {}
-        : { onAnnounceFailed: streaming.onAnnounceFailed }),
+      // 播报出口（含 Cascade 的 fallback 结算、清空 dropped、失败可观测）
+      // 由装配层按能力逐项折出；只装配、不传下去等于没接。
+      ...voiceServerAnnounceOptions(streaming),
       // omni 影子旁路：默认不传 = 这条连接不会去连 DashScope，零成本
       ...(omniShadow === undefined ? {} : { omniShadow }),
       ...(voice.turnJudge === undefined ? {} : { turnJudge: voice.turnJudge }),

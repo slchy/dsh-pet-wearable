@@ -180,12 +180,9 @@ function makeBus(options: BusWithAsyncClock): BackgroundTaskBus {
   } as unknown as BackgroundTaskBusOptions);
 }
 
-/** `asyncPending` 是要求的等待集合；兼容未来用 Set 实现。 */
+/** 已移交、等待 dsh 回调的任务数。R3 S23.4 删除了 `asyncPending` 集合，等待集合改为从单一登记表按 handed_off 相位派生（Main 裁定 2026-11-30，断言不变）。 */
 function pendingAsyncCount(bus: BackgroundTaskBus): number {
-  const store = (bus as unknown as {
-    readonly asyncPending: { readonly size?: number; readonly length?: number };
-  }).asyncPending;
-  return store.size ?? store.length ?? 0;
+  return (bus as unknown as { handedOffCount(): number }).handedOffCount();
 }
 
 function terminalEventsFor(
