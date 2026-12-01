@@ -48,8 +48,14 @@ export interface LiveTurnRecord {
   readonly taskId?: string;
 }
 
-/** 后台结论有没有送到用户耳朵里。`pending` 才会进未播列表。 */
-export type LiveTaskDelivery = 'pending' | 'spoken' | 'interrupted' | 'silent' | 'dropped';
+/** 后台结论有没有送到用户耳朵里。`pending` 才会进未播列表；`awaiting_speech` 表示执行已终态、等待自发轮正文。 */
+export type LiveTaskDelivery =
+  | 'pending'
+  | 'awaiting_speech'
+  | 'spoken'
+  | 'interrupted'
+  | 'silent'
+  | 'dropped';
 
 /**
  * 任务执行态。终态是 `completed` / `failed` / `cancelled`，进去之后不能再回到
@@ -159,12 +165,20 @@ export type LiveSessionEvent =
     readonly turnNo?: number;
     readonly canonicalUser?: string;
     readonly silent?: boolean;
+    readonly awaitingSpeech?: boolean;
   }
   | {
     readonly type: 'task.failed';
     readonly report: BackgroundTaskReport;
     readonly turnNo?: number;
     readonly silent?: boolean;
+    readonly awaitingSpeech?: boolean;
+  }
+  | {
+    readonly type: 'task.speech_ready';
+    readonly report: BackgroundTaskReport;
+    readonly turnNo?: number;
+    readonly canonicalUser?: string;
   }
   | {
     readonly type: 'announce.settled';
@@ -419,6 +433,8 @@ function applyEvent(state: LiveSessionState, event: LiveSessionEvent): Reduced |
       return applyCompleted(state, event);
     case 'task.failed':
       return applyFailed(state, event);
+    case 'task.speech_ready':
+      return applySpeechReady(state, event);
     case 'announce.settled':
       return applyAnnounceSettled(state, event);
     case 'task.seeded':
@@ -981,7 +997,9 @@ function applyCompleted(
       });
     }
   }
-  if (!silent) {
+  // `awaitingSpeech` 的正文由 Phase B 的 `task.speech_ready` 补投；
+  // 此刻只登记投递态，不能提前发一次空正文的 `deliver_report`。
+  if (!silent && event.awaitingSpeech !== true) {
     effects.push(deliverEffect(report, {
       turnNo,
       canonicalUser: canonical,
@@ -1012,7 +1030,8 @@ function applyFailed(
   const order = withTaskId(state.taskOrder, task.taskId);
   const located = turnNo === undefined ? undefined : locateTurn(state.turns, task.epoch, turnNo);
   const effects: LiveSessionEffect[] = [];
-  if (!silent) {
+  // 同 `applyCompleted`：终态待正文时不发空汇报，等 `task.speech_ready` 补齐。
+  if (!silent && event.awaitingSpeech !== true) {
     effects.push(deliverEffect(report, {
       turnNo,
       previousUserText: located?.turn.rawAsr,
@@ -1020,6 +1039,68 @@ function applyFailed(
   }
   return {
     state: { ...state, seq, tasks, taskOrder: order },
+    effects,
+  };
+}
+
+/**
+ * Phase B：原生预结算（`awaiting_speech`）的正文到达，经 reducer 推进投递。
+ *
+ * 执行终态由 Phase A 决定，这里绝不改写 `state` / `executed`：failed 仍是
+ * failed/executed=false，completed 仍是 completed/executed=true。只把正文与
+ * 投递身份并进来，把 `delivered` 从「等待正文」推进为 `pending`，再发射唯一一次
+ * `deliver_report`；随后 `announce.settled` 才能按正常口径收成 `spoken`。
+ */
+function applySpeechReady(
+  state: LiveSessionState,
+  event: Extract<LiveSessionEvent, { type: 'task.speech_ready' }>,
+): Reduced | null {
+  if (!hasValidEventIdentity(event.report)) return null;
+  const existing = state.tasks[event.report.taskId];
+  if (existing === undefined) return null;
+  if (!projectionMatches(existing, event.report)) return null;
+  if (isSilentTask(existing)) return null;
+  if (existing.state !== 'completed' && existing.state !== 'failed') return null;
+  if (existing.delivered !== 'awaiting_speech') return null;
+  const seq = state.seq + 1;
+  const turnNo = event.turnNo ?? existing.turnNo;
+  const canonical = trimmed(event.canonicalUser) ?? trimmed(event.report.canonicalUser);
+  const next: LiveTaskRecord = {
+    ...existing,
+    summary: event.report.summary,
+    verbatim: event.report.verbatim,
+    needsConfirm: event.report.needsConfirm,
+    emotion: event.report.emotion ?? existing.emotion,
+    announceId: event.report.announceId ?? existing.announceId,
+    canonicalUser: canonical ?? existing.canonicalUser,
+    query: completedQuery(existing, event.report.query),
+    delivered: 'pending',
+    updatedSeq: seq,
+  };
+  const located = turnNo === undefined
+    ? undefined
+    : locateTurn(state.turns, existing.epoch, turnNo);
+  let turns = state.turns;
+  const effects: LiveSessionEffect[] = [];
+  if (canonical !== undefined && located !== undefined) {
+    if (located.turn.canonicalUser !== canonical) {
+      turns = replaceAt(turns, located.index, { ...located.turn, canonicalUser: canonical });
+    }
+    if (canonical !== located.turn.rawAsr.trim()) {
+      effects.push({
+        type: 'emit_ui_asr_replace',
+        text: canonical,
+        previous: located.turn.rawAsr,
+      });
+    }
+  }
+  effects.push(deliverEffect(completeReportIdentity(event.report, readAttemptRef(next)), {
+    turnNo,
+    canonicalUser: canonical,
+    previousUserText: located?.turn.rawAsr,
+  }));
+  return {
+    state: { ...state, seq, tasks: putTask(state.tasks, next), turns },
     effects,
   };
 }
@@ -1332,7 +1413,11 @@ function taskForCompleted(
     needsConfirm: event.report.needsConfirm,
     emotion: event.report.emotion ?? existing?.emotion,
     ...(event.report.announceId === undefined ? {} : { announceId: event.report.announceId }),
-    delivered: patch.silent ? 'silent' : 'pending',
+    delivered: patch.silent
+      ? 'silent'
+      : event.awaitingSpeech === true
+        ? 'awaiting_speech'
+        : 'pending',
     updatedSeq: patch.seq,
   });
 }
@@ -1378,7 +1463,11 @@ function taskForFailed(
     needsConfirm: event.report.needsConfirm,
     emotion: event.report.emotion ?? existing?.emotion,
     ...(event.report.announceId === undefined ? {} : { announceId: event.report.announceId }),
-    delivered: silent ? 'silent' : 'pending',
+    delivered: silent
+      ? 'silent'
+      : event.awaitingSpeech === true
+        ? 'awaiting_speech'
+        : 'pending',
     updatedSeq: seq,
   });
 }
@@ -1689,6 +1778,8 @@ function deliveryLabel(delivered: LiveTaskDelivery): string {
   switch (delivered) {
     case 'pending':
       return '尚未播报给哥';
+    case 'awaiting_speech':
+      return '等待回传正文';
     case 'spoken':
       return '已口头告知哥';
     case 'interrupted':
@@ -1870,15 +1961,21 @@ function withTaskId(order: readonly string[], taskId: string): readonly string[]
 }
 
 /**
- * 有界账本：已进入终态且投递已经结算（`delivered !== 'pending'`）的任务最多留
- * {@link MAX_TERMINAL_TASKS} 条。超出部分按 `taskOrder` 从最旧开始淘汰；
- * `queued` / `running` 与仍在等播报的 `pending` 任务永不参与。
+ * 有界账本：已进入终态且投递已经结算（`delivered` 既不是 `pending` 也不是
+ * `awaiting_speech`）的任务最多留 {@link MAX_TERMINAL_TASKS} 条。超出部分按
+ * `taskOrder` 从最旧开始淘汰；`queued` / `running` 与仍在等播报的 `pending`、
+ * 等正文的 `awaiting_speech` 任务永不参与，避免正文到达前投影被提前淘汰。
  */
 function pruneSettledTerminalTasks(state: LiveSessionState): LiveSessionState {
   let settled = 0;
   for (const taskId of state.taskOrder) {
     const task = state.tasks[taskId];
-    if (task !== undefined && isTerminal(task.state) && task.delivered !== 'pending') {
+    if (
+      task !== undefined
+      && isTerminal(task.state)
+      && task.delivered !== 'pending'
+      && task.delivered !== 'awaiting_speech'
+    ) {
       settled += 1;
     }
   }
@@ -1889,7 +1986,13 @@ function pruneSettledTerminalTasks(state: LiveSessionState): LiveSessionState {
     if (excess <= 0) break;
     const task = state.tasks[taskId];
     if (task === undefined) continue;
-    if (!isTerminal(task.state) || task.delivered === 'pending') continue;
+    if (
+      !isTerminal(task.state)
+      || task.delivered === 'pending'
+      || task.delivered === 'awaiting_speech'
+    ) {
+      continue;
+    }
     removed.add(taskId);
     excess -= 1;
   }

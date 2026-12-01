@@ -544,12 +544,34 @@ function copyHandoffBinding(value: unknown): PersistedHandoffBinding {
   };
 }
 
+function isRebindableUndelegatedJob(
+  previous: PersistedHandoffBinding,
+  next: PersistedHandoffBinding,
+): boolean {
+  return previous.delegated === false && previous.kind === 'job' && next.kind === 'job';
+}
+
 function mergeBindings(
   previous: PersistedHandoffBinding | undefined,
   next: PersistedHandoffBinding,
 ): PersistedHandoffBinding {
   if (previous === undefined) return next;
   if (previous.kind !== next.kind) fail('binding.kind cannot change');
+  if (previous.parentSessionId !== undefined && next.parentSessionId !== undefined
+    && previous.parentSessionId !== next.parentSessionId) {
+    fail('binding.parentSessionId cannot change');
+  }
+  if (isRebindableUndelegatedJob(previous, next) && previous.asyncTargetId !== next.asyncTargetId) {
+    const parentSessionId = previous.parentSessionId ?? next.parentSessionId;
+    const dshSessionId = next.dshSessionId ?? previous.dshSessionId;
+    const toolCallId = next.toolCallId ?? previous.toolCallId;
+    return {
+      ...next,
+      ...(parentSessionId === undefined ? {} : { parentSessionId }),
+      ...(dshSessionId === undefined ? {} : { dshSessionId }),
+      ...(toolCallId === undefined ? {} : { toolCallId }),
+    };
+  }
   if (previous.asyncTargetId !== next.asyncTargetId) fail('binding.asyncTargetId cannot change');
   if (previous.childId !== undefined && next.childId !== undefined
     && previous.childId !== next.childId) {
@@ -2131,21 +2153,6 @@ export class FileBackgroundTaskLedgerV2 implements BackgroundTaskLedgerV2 {
       fail('bindHandoff cannot change a settled attempt');
     }
     const nextBinding = copyHandoffBinding(binding);
-    if (attempt.binding !== undefined) {
-      if (attempt.binding.kind !== nextBinding.kind) fail('binding.kind cannot change');
-      if (attempt.binding.asyncTargetId !== nextBinding.asyncTargetId) {
-        fail('binding.asyncTargetId cannot change');
-      }
-      if (attempt.binding.childId !== undefined && nextBinding.childId !== undefined
-        && attempt.binding.childId !== nextBinding.childId) {
-        fail('binding.childId cannot change');
-      }
-      if (attempt.binding.parentSessionId !== undefined
-        && nextBinding.parentSessionId !== undefined
-        && attempt.binding.parentSessionId !== nextBinding.parentSessionId) {
-        fail('binding.parentSessionId cannot change');
-      }
-    }
     const merged = mergeBindings(attempt.binding, nextBinding);
     if (attempt.binding !== undefined && sameHandoffBinding(attempt.binding, merged)) {
       return;

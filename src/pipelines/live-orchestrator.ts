@@ -569,10 +569,16 @@ export class LiveOrchestrator implements AgentProvider {
         this.onBusLifecycle(ev);
       },
       onReport: (report) => {
-        // S16.3：原生 settled 已把投影收成 completed/failed（无正文），随后到达
-        // 的自发轮正文仍要送达用户，但不改写终态（重复回调已在总线侧拒绝）。
+        // S16.3 / TB-H1.1：原生 settled 已把投影收成 completed/failed（无正文），
+        // 随后到达的自发轮正文经 reducer 推进投递（awaiting_speech → pending），
+        // 由 `deliver_report` 发一次；执行终态与 executed 不改写。
         if (this.isTerminalProjectionAwaitingSpeech(report)) {
-          this.commitReport(report);
+          this.apply({
+            type: 'task.speech_ready',
+            report,
+            ...(report.turnNo !== undefined ? { turnNo: report.turnNo } : {}),
+            ...(report.canonicalUser !== undefined ? { canonicalUser: report.canonicalUser } : {}),
+          });
           return;
         }
         // 总线内任务的终态已经由 onLifecycle 写过；这里再来一次 `task.completed`
@@ -1549,18 +1555,19 @@ export class LiveOrchestrator implements AgentProvider {
   }
 
   /**
-   * S16.3：投影已是 completed/failed 终态、但尚无正文（`delivered === 'silent'`），
+   * TB-H1.1：投影已是 completed/failed 终态、但尚无正文（`delivered === 'awaiting_speech'`），
    * 而同一 attempt 的 Outbox 汇报随后到达。
    *
-   * 执行终态不改写；只把真实正文交给播报口。正常路径的 lifecycle 已经带
-   * report（`delivered: pending`），那里仍由状态机去重，不会二次出声。
+   * 执行终态不改写；正文经 `task.speech_ready` 交给 reducer，把投递推进到
+   * `pending` 并走正常播报口。正常路径的 lifecycle 已经带 report
+   * （`delivered: pending`），那里仍由状态机去重，不会二次出声。
    */
   private isTerminalProjectionAwaitingSpeech(report: BackgroundTaskReport): boolean {
     if (report.announceId === undefined || report.announceId === '') return false;
     const task = this.state.tasks[report.taskId];
     if (task === undefined) return false;
     if (task.state !== 'completed' && task.state !== 'failed') return false;
-    if (task.delivered !== 'silent') return false;
+    if (task.delivered !== 'awaiting_speech') return false;
     const incoming = readAttemptRef(report);
     if (incoming === null) return false;
     const stored = readAttemptRef(task);
@@ -1677,7 +1684,8 @@ export class LiveOrchestrator implements AgentProvider {
             summary: '',
           },
           ...(ev.turnNo !== undefined ? { turnNo: ev.turnNo } : {}),
-          silent: true,
+          silent: ev.silent,
+          ...(ev.silent !== true ? { awaitingSpeech: true } : {}),
         });
         return;
       case 'failed':
@@ -1699,7 +1707,8 @@ export class LiveOrchestrator implements AgentProvider {
             summary: '',
           },
           ...(ev.turnNo !== undefined ? { turnNo: ev.turnNo } : {}),
-          silent: true,
+          silent: ev.silent,
+          ...(ev.silent !== true ? { awaitingSpeech: true } : {}),
         });
         return;
       default: {

@@ -578,8 +578,11 @@ test('S26.2 bridges online speech to the persisted announcement and handles sile
     ]),
   );
 
-  assert.ok(result !== null && result !== 'silent');
-  assert.deepEqual(result.sourceRefs, [
+  assert.equal(result.kind, 'enqueued');
+  if (result.kind !== 'enqueued') {
+    assert.fail('expected enqueued bridge outcome');
+  }
+  assert.deepEqual(result.announcement.sourceRefs, [
     { taskId: task.taskId, attemptId: task.attemptId },
   ]);
   assert.equal(enqueue.calls(), 1);
@@ -595,7 +598,7 @@ test('S26.2 bridges online speech to the persisted announcement and handles sile
     ]),
   );
 
-  assert.equal(silentResult, 'silent');
+  assert.deepEqual(silentResult, { kind: 'silent_consumed' });
   assert.equal(enqueue.calls(), 1);
   assert.notEqual(silentTask.taskId, task.taskId);
 
@@ -618,8 +621,13 @@ test('S26.2 bridges online speech to the persisted announcement and handles sile
       noticeId: 'notice-online-env-1',
     },
   });
-  assert.ok(envBridged !== null && envBridged !== 'silent');
-  assert.deepEqual(envBridged.sourceRefs, [{ taskId: envTask.taskId, attemptId: envTask.attemptId }]);
+  assert.equal(envBridged.kind, 'enqueued');
+  if (envBridged.kind !== 'enqueued') {
+    assert.fail('expected enqueued envelope bridge outcome');
+  }
+  assert.deepEqual(envBridged.announcement.sourceRefs, [
+    { taskId: envTask.taskId, attemptId: envTask.attemptId },
+  ]);
   assert.equal(enqueue.calls(), 2);
 
   const envSilentTask = createRunningTask(ledger, 'online-env-silent', {
@@ -639,7 +647,7 @@ test('S26.2 bridges online speech to the persisted announcement and handles sile
       noticeId: 'notice-online-env-silent',
     },
   });
-  assert.equal(envSilentResult, 'silent');
+  assert.deepEqual(envSilentResult, { kind: 'silent_consumed' });
   assert.equal(enqueue.calls(), 2);
   enqueue.restore();
 });

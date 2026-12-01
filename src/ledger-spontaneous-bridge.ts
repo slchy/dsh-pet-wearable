@@ -10,6 +10,7 @@ import type {
   PersistedAttemptV2,
   PersistedBackgroundTaskV2,
   PersistedExecutionResult,
+  PersistentAttemptStateV2,
   RecordResultV2Outcome,
 } from './background-task-ledger-v2.ts';
 import type { AnnounceMeta } from './providers.ts';
@@ -37,6 +38,12 @@ export interface SpontaneousSpeechInput {
   readonly emotion?: string;
   readonly meta?: AnnounceMeta;
 }
+
+/** 离线→重连在线桥接结果（彻底取代 `'silent'` 字符串过载）。 */
+export type BridgeOnlineSpeechOutcome =
+  | { readonly kind: 'enqueued'; readonly announcement: PersistedAnnouncement }
+  | { readonly kind: 'silent_consumed' }
+  | { readonly kind: 'unmatched' };
 
 /** 待播正文登记项的最小账本核验形状。 */
 export interface AwaitingSpeechAttemptRef {
@@ -315,11 +322,43 @@ export function resolveEvidenceStatus(
   return 'completed';
 }
 
+/** 终态 attempt 状态：不再参与后续目标匹配的歧义判断。 */
+function isTerminalAttemptState(state: PersistentAttemptStateV2): boolean {
+  return state === 'completed' || state === 'failed' || state === 'cancelled';
+}
+
+/**
+ * 同一任务内的其他 attempt 是否允许当前活动 attempt 按目标 id 匹配。
+ *
+ * 终态历史 attempt 可安全忽略；非终态历史 attempt 只有在「已被取代 + 有绑定 +
+ * 目标与 childId 都不与当前活动 attempt 重叠」时才不构成归属歧义。
+ */
+function otherAttemptsAllowTargetMatch(
+  task: PersistedBackgroundTaskV2,
+  active: PersistedAttemptV2,
+  targetId: string,
+): boolean {
+  const activeChildId = active.binding?.childId;
+  for (const other of task.attempts) {
+    if (other.attemptId === active.attemptId) continue;
+    if (isTerminalAttemptState(other.state)) continue;
+    if (other.supersededBy === undefined) return false;
+    const otherBinding = other.binding;
+    if (otherBinding === undefined) return false;
+    if (otherBinding.asyncTargetId === targetId) return false;
+    if (activeChildId !== undefined && otherBinding.childId === activeChildId) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * 宿主原生终局事件能唯一落到的运行中执行。
  *
- * 只认本进程代次、未重试、未取代、活动 attempt 仍在 `running`，且
- * `binding` 已确认委派、目标与类型全匹配的候选。0 条或 ≥2 条由调用方审计。
+ * 只认本进程代次、未取代、活动 attempt 仍在 `running`，且 `binding` 已确认委派、
+ * 目标与类型全匹配的候选；同任务内其他 attempt 还须满足非歧义约束（见
+ * `otherAttemptsAllowTargetMatch`）。0 条或 ≥2 条由调用方审计。
  */
 export function findNativeSettledCandidates(
   ledger: BackgroundTaskLedgerV2,
@@ -327,39 +366,58 @@ export function findNativeSettledCandidates(
 ): readonly NativeSettledCandidate[] {
   const candidates: NativeSettledCandidate[] = [];
   for (const task of ledger.list()) {
-    if (task.attempts.length !== 1) continue;
-    const attempt = task.attempts[0];
-    if (attempt === undefined) continue;
-    if (attempt.attemptId !== task.activeAttemptId) continue;
-    if (attempt.processEpoch !== ledger.processEpoch) continue;
-    if (attempt.state !== 'running') continue;
-    if (attempt.supersededBy !== undefined) continue;
-    const binding = attempt.binding;
+    const active = task.attempts.find((entry) => entry.attemptId === task.activeAttemptId);
+    if (active === undefined) continue;
+    if (active.processEpoch !== ledger.processEpoch) continue;
+    if (active.state !== 'running') continue;
+    if (active.supersededBy !== undefined) continue;
+    const binding = active.binding;
     if (binding === undefined || binding.delegated !== true) continue;
     if (binding.asyncTargetId !== event.targetId) continue;
     if (binding.kind !== event.kind) continue;
-    candidates.push({ task, attemptId: attempt.attemptId });
+    if (!otherAttemptsAllowTargetMatch(task, active, event.targetId)) continue;
+    candidates.push({ task, attemptId: active.attemptId });
   }
   return candidates;
 }
 
-/** 账本里同一个 child（无 child 时用 target）是否只出现过一次。 */
+/**
+ * 账本里同一个 child（无 child 时用 target）是否只在当前 attempt 上唯一命中。
+ *
+ * 跨任务一律严格唯一；同任务内已被取代且处于终态的历史 attempt 不阻断当前
+ * 活动 attempt，未取代或仍非终态的历史 attempt 依旧视为归属冲突。
+ */
 export function isUniqueChildTargetInLedger(
   ledger: BackgroundTaskLedgerV2,
   attempt: PersistedAttemptV2,
 ): boolean {
   const key = attempt.binding?.childId ?? attempt.binding?.asyncTargetId;
   if (key === undefined || key === '') return false;
-  let seen = 0;
-  for (const task of ledger.list()) {
+  const tasks = ledger.list();
+  const ownerTasks = tasks.filter((task) =>
+    task.attempts.some((entry) => entry.attemptId === attempt.attemptId));
+  if (ownerTasks.length !== 1) return false;
+  const ownerTask = ownerTasks[0];
+  if (ownerTask === undefined) return false;
+  let selfMatches = 0;
+  for (const task of tasks) {
+    if (task.taskId !== ownerTask.taskId) {
+      for (const entry of task.attempts) {
+        const entryKey = entry.binding?.childId ?? entry.binding?.asyncTargetId;
+        if (entryKey === key) return false;
+      }
+      continue;
+    }
     for (const entry of task.attempts) {
+      if (entry.attemptId === attempt.attemptId) selfMatches += 1;
       const entryKey = entry.binding?.childId ?? entry.binding?.asyncTargetId;
       if (entryKey !== key) continue;
-      seen += 1;
-      if (seen > 1) return false;
+      if (entry.attemptId === attempt.attemptId) continue;
+      if (entry.supersededBy !== undefined && isTerminalAttemptState(entry.state)) continue;
+      return false;
     }
   }
-  return seen === 1;
+  return selfMatches === 1;
 }
 
 /**
@@ -438,7 +496,7 @@ export class LedgerSpontaneousSettlement {
   /**
    * 宿主原生终局事件：落执行终态并登记待播正文。
    *
-   * 仅在恰好一条本进程代次、未重试、running、`delegated=true`、目标与类型全匹配、
+   * 仅在恰好一条本进程代次、未取代、running、`delegated=true`、目标与类型全匹配、
    * 且 child/target 在账本里唯一的执行上生效；0 条、歧义或 `deferred`（取消待决）
    * 都只审计，不登记待播。
    */
@@ -551,7 +609,9 @@ export class LedgerSpontaneousSettlement {
       }
       const task = running[0];
       if (task !== undefined) {
-        const attempt = task.attempts[0];
+        const attempt = task.attempts.find(
+          (entry) => entry.attemptId === task.activeAttemptId,
+        );
         if (attempt === undefined || !isUniqueChildTargetInLedger(ledger, attempt)) {
           this.log(
             `  自发    离线结算目标 ${target} 的 child/target 在账本中不唯一，仅审计（不猜测）`,
@@ -579,7 +639,9 @@ export class LedgerSpontaneousSettlement {
       }
       const settledTask = awaiting[0];
       if (settledTask === undefined) return;
-      const settledAttempt = settledTask.attempts[0];
+      const settledAttempt = settledTask.attempts.find(
+        (entry) => entry.attemptId === settledTask.activeAttemptId,
+      );
       if (
         settledAttempt === undefined
         || !isUniqueChildTargetInLedger(ledger, settledAttempt)
@@ -623,7 +685,9 @@ export class LedgerSpontaneousSettlement {
           this.log(`  自发    离线合批目标 ${target} 未命中可结算或待播正文执行，仅审计`);
           return;
         }
-        const attempt = task.attempts[0];
+        const attempt = task.attempts.find(
+          (entry) => entry.attemptId === task.activeAttemptId,
+        );
         if (attempt === undefined || !isUniqueChildTargetInLedger(ledger, attempt)) {
           this.log(
             `  自发    离线合批目标 ${target} 的 child/target 在账本中不唯一，仅审计（不猜测）`,
@@ -725,13 +789,15 @@ export class LedgerSpontaneousSettlement {
 
   /**
    * 离线→重连桥接：自发轮命中的目标若曾在本进程离线期间经原生 settled 预结算，
-   * 先按真实 `sourceRefs` 入队 Outbox（成功后删除登记），返回 `PersistedAnnouncement`
-   * 供在线总线 / Cascade 桥直接投递；全部为静默任务时返回 `'silent'`；未命中返回 `null`。
+   * 先按真实 `sourceRefs` 入队 Outbox（成功后删除登记）；入队成功返回
+   * `{ kind: 'enqueued', announcement }` 供在线总线 / Cascade 桥直接投递；
+   * 全部为静默任务时返回 `{ kind: 'silent_consumed' }`；
+   * 未命中、歧义或写失败返回 `{ kind: 'unmatched' }`。
    */
   bridgeOnlineSpeech(
     ledger: BackgroundTaskLedgerV2,
     input: SpontaneousSpeechInput,
-  ): PersistedAnnouncement | 'silent' | null {
+  ): BridgeOnlineSpeechOutcome {
     const speech = input.speech;
     const emotion = input.emotion ?? '';
     const meta = input.meta;
@@ -746,7 +812,7 @@ export class LedgerSpontaneousSettlement {
     // 路径 1：显式信封指向已在本进程登记的原生预结算 attempt。
     if (taskId !== '' && attemptId !== '') {
       const key = attemptRefKey({ taskId, attemptId });
-      if (!this.awaiting.has(key)) return null;
+      if (!this.awaiting.has(key)) return { kind: 'unmatched' };
       const task = ledger.get(taskId);
       const corroborated = terminalTargets.length > 0
         ? terminalTargets
@@ -762,11 +828,11 @@ export class LedgerSpontaneousSettlement {
         || attempt === null
         || (attempt.state !== 'completed' && attempt.state !== 'failed')
       ) {
-        return null;
+        return { kind: 'unmatched' };
       }
       if (task.silent) {
         this.awaiting.delete(key);
-        return 'silent';
+        return { kind: 'silent_consumed' };
       }
       const noticeId = this.noticeIdFor(
         summary,
@@ -784,15 +850,15 @@ export class LedgerSpontaneousSettlement {
           ...(noticeId === '' ? {} : { idempotencyKey: noticeId }),
         });
         this.awaiting.delete(key);
-        return enqueued;
+        return { kind: 'enqueued', announcement: enqueued };
       } catch (error) {
         this.log(`  自发    ✗ 重连桥接原生预结算入队失败：${describeError(error)}`);
-        return null;
+        return { kind: 'unmatched' };
       }
     }
 
     // 路径 2：单目标或 N:1 终局证据全部命中本进程的原生预结算登记（且无冲突 running）。
-    if (terminalTargets.length === 0) return null;
+    if (terminalTargets.length === 0) return { kind: 'unmatched' };
     const matched: Array<{
       readonly key: string;
       readonly task: PersistedBackgroundTaskV2;
@@ -802,12 +868,14 @@ export class LedgerSpontaneousSettlement {
     for (const target of terminalTargets) {
       const running = this.offlineRunningCandidates(ledger, target);
       const awaiting = this.offlineAwaitingSpeechCandidates(ledger, target);
-      if (running.length > 0 || awaiting.length !== 1) return null;
+      if (running.length > 0 || awaiting.length !== 1) return { kind: 'unmatched' };
       const only = awaiting[0];
-      if (only === undefined || seenTasks.has(only.taskId)) return null;
-      const onlyAttempt = only.attempts[0];
+      if (only === undefined || seenTasks.has(only.taskId)) return { kind: 'unmatched' };
+      const onlyAttempt = only.attempts.find(
+        (entry) => entry.attemptId === only.activeAttemptId,
+      );
       if (onlyAttempt === undefined || !isUniqueChildTargetInLedger(ledger, onlyAttempt)) {
-        return null;
+        return { kind: 'unmatched' };
       }
       seenTasks.add(only.taskId);
       matched.push({
@@ -819,7 +887,7 @@ export class LedgerSpontaneousSettlement {
     const nonSilent = matched.filter((item) => !item.task.silent);
     if (nonSilent.length === 0) {
       for (const item of matched) this.awaiting.delete(item.key);
-      return 'silent';
+      return { kind: 'silent_consumed' };
     }
     const sourceRefs: AttemptRef[] = nonSilent.map((item) => ({
       taskId: item.task.taskId,
@@ -844,10 +912,10 @@ export class LedgerSpontaneousSettlement {
       });
       // 入队成功才消费登记：写盘失败保留待播，允许重连后重试。
       for (const item of matched) this.awaiting.delete(item.key);
-      return enqueued;
+      return { kind: 'enqueued', announcement: enqueued };
     } catch (error) {
       this.log(`  自发    ✗ 重连桥接原生预结算合批入队失败：${describeError(error)}`);
-      return null;
+      return { kind: 'unmatched' };
     }
   }
 
@@ -983,52 +1051,51 @@ export class LedgerSpontaneousSettlement {
   }
 
   /**
-   * 场景 B/C 的候选：本进程代次、未重试、未取代、活动 attempt 为 running、
-   * 已确认委派，且 `binding.asyncTargetId` 精确等于目标 id。
+   * 场景 B/C 的候选：本进程代次、未取代、活动 attempt 为 running、已确认委派，
+   * `binding.asyncTargetId` 精确等于目标 id，且同任务内其他 attempt 不构成歧义。
    */
   private offlineRunningCandidates(
     ledger: BackgroundTaskLedgerV2,
     targetId: string,
   ): readonly PersistedBackgroundTaskV2[] {
     return ledger.list({ state: 'running' }).filter((task) => {
-      if (task.attempts.length !== 1) return false;
-      const attempt = task.attempts[0];
-      if (attempt === undefined) return false;
-      if (attempt.attemptId !== task.activeAttemptId) return false;
-      if (attempt.processEpoch !== ledger.processEpoch) return false;
-      if (attempt.state !== 'running') return false;
-      if (attempt.supersededBy !== undefined) return false;
-      const binding = attempt.binding;
+      const active = task.attempts.find((entry) => entry.attemptId === task.activeAttemptId);
+      if (active === undefined) return false;
+      if (active.processEpoch !== ledger.processEpoch) return false;
+      if (active.state !== 'running') return false;
+      if (active.supersededBy !== undefined) return false;
+      const binding = active.binding;
       if (binding === undefined || binding.delegated !== true) return false;
-      return binding.asyncTargetId === targetId;
+      if (binding.asyncTargetId !== targetId) return false;
+      return otherAttemptsAllowTargetMatch(task, active, targetId);
     });
   }
 
   /**
    * Phase B 的候选：目标 attempt 已被原生 settled 落成终态，且仍在本进程的
-   * 「等待正文入队」登记表里。已消费 / 旧终态 / 老代次一律不返回。
+   * 「等待正文入队」登记表里。已消费 / 旧终态 / 老代次 / 歧义一律不返回。
    */
   private offlineAwaitingSpeechCandidates(
     ledger: BackgroundTaskLedgerV2,
     targetId: string,
   ): readonly PersistedBackgroundTaskV2[] {
     return ledger.list().filter((task) => {
-      if (task.attempts.length !== 1) return false;
-      const attempt = task.attempts[0];
-      if (attempt === undefined) return false;
-      if (attempt.processEpoch !== ledger.processEpoch) return false;
-      const binding = attempt.binding;
+      const active = task.attempts.find((entry) => entry.attemptId === task.activeAttemptId);
+      if (active === undefined) return false;
+      if (active.processEpoch !== ledger.processEpoch) return false;
+      const binding = active.binding;
       if (binding === undefined) return false;
       if (!isAwaitingAttemptLive(ledger, {
         taskId: task.taskId,
-        attemptId: attempt.attemptId,
+        attemptId: active.attemptId,
         targetId,
         kind: binding.kind,
       })) {
         return false;
       }
+      if (!otherAttemptsAllowTargetMatch(task, active, targetId)) return false;
       return this.awaiting.has(
-        attemptRefKey({ taskId: task.taskId, attemptId: attempt.attemptId }),
+        attemptRefKey({ taskId: task.taskId, attemptId: active.attemptId }),
       );
     });
   }

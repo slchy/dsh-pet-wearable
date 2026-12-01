@@ -2245,12 +2245,12 @@ export class InProcessDshAgent implements AgentProvider {
         emotion,
         meta,
       });
-      if (bridged === 'silent') return;
-      if (bridged !== null) {
+      if (bridged.kind === 'silent_consumed') return;
+      if (bridged.kind === 'enqueued') {
         outgoingMeta = {
           ...(meta ?? {}),
-          announceId: bridged.announceId,
-          sourceRefs: bridged.sourceRefs,
+          announceId: bridged.announcement.announceId,
+          sourceRefs: bridged.announcement.sourceRefs,
         };
       }
     }
