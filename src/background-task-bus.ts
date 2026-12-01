@@ -20,7 +20,6 @@ import { SystemClock, type Cancel, type Clock } from './app/clock.ts';
 import type {
   BackgroundTaskLedgerV2,
   PersistedAttemptV2,
-  PersistedBackgroundTaskV2,
   PersistedExecutionResult,
   PersistedHandoffBinding,
   RecordResultV2Outcome,
@@ -35,10 +34,12 @@ import {
 import { asEpoch, nextEpoch, type Epoch } from './causal.ts';
 import { asEmotion, DEFAULT_EMOTION, parseEmotion } from './emotion.ts';
 import {
+  AwaitingSpeechRegistry,
   buildBatchIdempotencyKey,
-  findNativeSettledCandidates,
+  isAwaitingAttemptLive,
   isUniqueChildTargetInLedger,
   resolveEvidenceStatus,
+  settleNativeCandidateToLedger,
 } from './ledger-spontaneous-bridge.ts';
 import { parseTaskResultEnvelope } from './task-envelope.ts';
 import type { HostSettledEvent, HostSettledStatus } from './session/types.ts';
@@ -65,7 +66,7 @@ const DEFAULT_MAX_ASYNC_PENDING = 32;
  */
 const MAX_EXPIRED_ASYNC_TARGETS = 256;
 /** 原生 settled 已落账、等待自发轮正文的登记表上限。 */
-const MAX_NATIVE_SETTLED_AWAITING_SPEECH = 256;
+const NATIVE_SETTLED_AWAITING_SPEECH_CAPACITY = 256;
 const FAILURE_SUMMARY = '刚才那个任务没跑成，稍后可以再让我试一次。';
 
 const VERBATIM_TAG = /[\[【]\s*VERBATIM\s*[\]】]/;
@@ -726,7 +727,12 @@ export class BackgroundTaskBus {
    * 有界 256：满了淘汰最早一条并记审计，避免长会话泄漏。
    */
   private readonly nativeSettledAwaitingSpeech =
-    new Map<string, NativeSettledAwaitingSpeech>();
+    new AwaitingSpeechRegistry<NativeSettledAwaitingSpeech>({
+      capacity: NATIVE_SETTLED_AWAITING_SPEECH_CAPACITY,
+      onEvict: (oldest) => {
+        this.writeLog(`  后台    原生结算待播登记容量淘汰 ${oldest}，仅审计`);
+      },
+    });
   /** 离线阶段由宿主 agent 预入队的 announceId 去重集合（重连桥接，防二次投递）。 */
   private readonly deliveredPreEnqueued = new Set<string>();
   /** 每次 `resetSession()` 加一。去重只认当前这一代。 */
@@ -884,65 +890,50 @@ export class BackgroundTaskBus {
     if (ledger === undefined) return false;
     const targetId = typeof event.targetId === 'string' ? event.targetId.trim() : '';
     if (targetId === '') return false;
-    interface Match {
-      readonly task: TaskRecord;
-      readonly persisted: PersistedBackgroundTaskV2;
-      readonly attempt: PersistedAttemptV2;
-    }
-    const matches: Match[] = [];
-    for (const candidate of findNativeSettledCandidates(ledger, {
-      targetId,
-      kind: event.kind,
-    })) {
-      const local = this.findTaskByIdentity(candidate.task.taskId, candidate.attemptId);
-      // 归属只在本地 handed_off 投影上推进；账本里的其他执行不归这条总线管。
-      if (local === undefined || local.phase.kind !== 'handed_off') continue;
-      const attempt = candidate.task.attempts.find(
-        (entry) => entry.attemptId === candidate.attemptId,
-      );
-      if (attempt === undefined) continue;
-      matches.push({ task: local, persisted: candidate.task, attempt });
-    }
-    if (matches.length !== 1) {
+    const outcome = settleNativeCandidateToLedger(ledger, event, {
+      filterCandidate: (candidate) => {
+        const local = this.findTaskByIdentity(candidate.task.taskId, candidate.attemptId);
+        // 归属只在本地 handed_off 投影上推进；账本里的其他执行不归这条总线管。
+        return local !== undefined && local.phase.kind === 'handed_off';
+      },
+    });
+    if (outcome.kind === 'no_match') {
       this.writeLog(
-        `  后台    原生结算目标 ${targetId}（${event.kind}）对应 ${matches.length} 条执行，仅审计`,
+        `  后台    原生结算目标 ${targetId}（${event.kind}）对应 ${outcome.matchCount} 条执行，仅审计`,
       );
       return false;
     }
-    const match = matches[0];
-    if (match === undefined) return false;
-    const { task, persisted, attempt } = match;
-    const attemptId = attempt.attemptId;
-    const detail = typeof event.detail === 'string' ? event.detail.trim() : '';
-    const summary = detail !== ''
-      ? detail
-      : event.status === 'failed' ? '后台任务失败' : '后台任务已完成';
-    const bindingChildId = attempt.binding?.childId;
-    let outcome: RecordResultV2Outcome;
-    try {
-      outcome = ledger.recordResult(
-        persisted.taskId,
-        attemptId,
-        {
-          attemptId,
-          status: event.status,
-          summary,
-          ...(persisted.query ? { query: persisted.query } : {}),
-        },
-        { enqueue: false },
-      );
-    } catch (err) {
+    if (outcome.kind === 'rejected_not_unique') {
       this.writeLog(
-        `  后台    原生结算账本写入失败 ${persisted.taskId}:${attemptId}：${errorText(err)}`,
+        `  后台    原生结算目标 ${targetId} 的 child/target 在账本中不唯一，仅审计`,
       );
       return false;
     }
-    if (outcome.outcome === 'deferred') {
+    if (outcome.kind === 'ledger_error') {
       this.writeLog(
-        `  后台    原生结算暂存 ${persisted.taskId}:${attemptId}（取消待决，不推进本地相位）`,
+        outcome.taskId === undefined || outcome.attemptId === undefined
+          ? `  后台    原生结算读取账本失败 ${targetId}（${event.kind}）：${errorText(outcome.error)}`
+          : `  后台    原生结算账本写入失败 ${outcome.taskId}:${outcome.attemptId}：${errorText(outcome.error)}`,
       );
       return false;
     }
+    if (outcome.kind === 'deferred') {
+      this.writeLog(
+        `  后台    原生结算暂存 ${outcome.taskId}:${outcome.attemptId}（取消待决，不推进本地相位）`,
+      );
+      return false;
+    }
+    const persisted = outcome.task;
+    const attemptId = outcome.attemptId;
+    const summary = outcome.summary;
+    const task = this.findTaskByIdentity(persisted.taskId, attemptId);
+    if (task === undefined) {
+      this.writeLog(
+        `  后台    原生结算无法推进本地相位 ${persisted.taskId}:${attemptId}，仅审计`,
+      );
+      return false;
+    }
+    const bindingChildId = outcome.bindingChildId;
     this.clearAsyncTimer(task);
     const applied = this.applyPhase(
       task,
@@ -964,16 +955,19 @@ export class BackgroundTaskBus {
         this.emitLifecycle({ type: 'completed', ...this.taskLifecycle(task) });
       }
     }
-    this.rememberNativeSettled(attemptRefKey({ taskId: persisted.taskId, attemptId }), {
-      taskId: persisted.taskId,
-      attemptId,
-      targetId,
-      kind: event.kind,
-      ...(bindingChildId === undefined ? {} : { childId: bindingChildId }),
-      status: event.status,
-      silent: persisted.silent,
-      query: persisted.query,
-    });
+    this.nativeSettledAwaitingSpeech.remember(
+      attemptRefKey({ taskId: persisted.taskId, attemptId }),
+      {
+        taskId: persisted.taskId,
+        attemptId,
+        targetId,
+        kind: event.kind,
+        ...(bindingChildId === undefined ? {} : { childId: bindingChildId }),
+        status: event.status,
+        silent: persisted.silent,
+        query: persisted.query,
+      },
+    );
     this.writeLog(
       `  后台    原生结算 ${persisted.taskId}:${attemptId} → ${event.status}（等待自发轮正文播报）`,
     );
@@ -1876,48 +1870,14 @@ export class BackgroundTaskBus {
     return undefined;
   }
 
-  /** 登记一条「原生 settled 已落账、等正文播报」；满了淘汰最早键并审计。 */
-  private rememberNativeSettled(key: string, entry: NativeSettledAwaitingSpeech): void {
-    this.nativeSettledAwaitingSpeech.set(key, entry);
-    while (this.nativeSettledAwaitingSpeech.size > MAX_NATIVE_SETTLED_AWAITING_SPEECH) {
-      const oldest = this.nativeSettledAwaitingSpeech.keys().next().value;
-      if (oldest === undefined) break;
-      this.nativeSettledAwaitingSpeech.delete(oldest);
-      this.writeLog(`  后台    原生结算待播登记容量淘汰 ${oldest}，仅审计`);
-    }
-  }
-
-  /**
-   * 本进程登记过的原生预结算条目是否仍可信：账本里仍是活动、未取代的终态
-   * attempt，且持久 binding 与登记的目标/类型一致。
-   */
-  private isNativeSettledEntryLive(entry: NativeSettledAwaitingSpeech): boolean {
-    const ledger = this.ledger;
-    if (ledger === undefined) return false;
-    let persisted: ReturnType<BackgroundTaskLedgerV2['get']>;
-    try {
-      persisted = ledger.get(entry.taskId);
-    } catch {
-      return false;
-    }
-    const attempt = persisted?.attempts.find((item) => item.attemptId === entry.attemptId);
-    if (persisted === undefined || attempt === undefined) return false;
-    if (persisted.activeAttemptId !== entry.attemptId) return false;
-    if (attempt.supersededBy !== undefined) return false;
-    if (attempt.state !== 'completed' && attempt.state !== 'failed') return false;
-    const binding = attempt.binding;
-    return binding !== undefined
-      && binding.delegated === true
-      && binding.asyncTargetId === entry.targetId
-      && binding.kind === entry.kind;
-  }
-
   /** 按宿主目标找唯一可信的原生预结算条目。 */
   private nativeSettledForTarget(targetId: string): NativeSettledMatch[] {
+    const ledger = this.ledger;
+    if (ledger === undefined) return [];
     const result: NativeSettledMatch[] = [];
     for (const [key, entry] of this.nativeSettledAwaitingSpeech) {
       if (entry.targetId !== targetId) continue;
-      if (!this.isNativeSettledEntryLive(entry)) continue;
+      if (!isAwaitingAttemptLive(ledger, entry)) continue;
       result.push({ key, entry });
     }
     return result;

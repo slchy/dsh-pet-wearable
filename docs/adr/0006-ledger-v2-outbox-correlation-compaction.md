@@ -2,13 +2,14 @@
 
 - 状态：已落地实施
 - 替代：[ADR-0005 持久化后台任务账本与子代理续作](./0005-persistent-background-task-ledger.md)
-- 对应切片规格：
-  - [Slice 1：执行与投递解耦 + 独立 Announcement Outbox + Schema v2](../../agents/specs/ledger-v2-slice1-outbox.md)
-  - [Slice 2：账本唯一真相 + 统一播报结算 + 退役 v1 与 `announce.jsonl`](../../agents/specs/ledger-v2-slice2-ssot.md)
-  - [Slice 3：显式宿主关联 + Per-Child Single-Flight](../../agents/specs/ledger-v2-slice3-correlation.md)
-  - [Slice 4：原子账本压缩（Bounded WAL）](../../agents/specs/ledger-v2-slice4-compaction.md)
-  - [Slice 5：Web 自发轮证据透传与离线直连](../../agents/specs/ledger-v2-slice5-web-progress-fallback.md)
-  - [Slice 6：原生 settled 即时落账 + 零回退 + 执行状态并集](../../agents/specs/ledger-v2-slice6-native-settled-unify.md)
+- 对应切片规格（Slice 1–7 实施记录，纯文本摘要，不链接到未跟踪的规格目录）：
+  - Slice 1：执行与投递解耦 + 独立 Announcement Outbox + Schema v2。
+  - Slice 2：账本唯一真相 + 统一播报结算 + 退役 v1 与 `announce.jsonl`。
+  - Slice 3：显式宿主关联 + Per-Child Single-Flight。
+  - Slice 4：原子账本压缩（Bounded WAL）。
+  - Slice 5：Web 自发轮证据透传与离线直连。
+  - Slice 6：原生 settled 即时落账 + 零回退 + 执行状态并集。
+  - Slice 7：bench 迁移与隔离、播报媒体时间分级、早段重播与 clear 结算、账本写失败不推进内存、CLI/Web 解析与归属原语共享。
 - 适用范围：后台任务执行账本、播报投递、宿主回调归属、子代理续作与账本压缩
 
 本 ADR 保留 ADR-0005 关于跨进程事实、attempt 级身份、`unknown` 状态、单写者锁和显式取消的结论；改变的是执行与投递的建模、真相源数量、回调归属协议以及 WAL 的生命周期。
@@ -88,7 +89,7 @@ ADR-0005 把投递身份定义为 `deliveryId = taskId + ":" + attemptId`。这�
 
 **进度不结算。** 活跃 child 的 `agent-message` 标 `isProgress: true`，`BackgroundTaskBus` / `CascadeLedgerBridge` 收到后只记审计或发独立进度通告（`sourceRefs: []`），绝不写 `attempt.result`、绝不提前结清任务。同一 turn 后续 `subagent-settled` 将同一 sender 的进度记录升级为终结证据；主证据优先选非进度的终局证据，`evidences[]` 保留本轮全部宿主通知。
 
-**作业精确关联。** `tool-jobs` 优先用显式 `source.jobId`；否则从 `data.content` 提取宿主固定格式 `background job <jobId>`，并与当前主会话、当前 SDK 代次的 `settledJobs` 交叉校验。未在 `settledJobs` 中的 ID 视为伪造，不绑定；只有提取不到且 `settledJobs` 恰好一条时才消费唯一候选。同一 turn 的多条终局 `tool-jobs` 若各自唯一对应一个运行中的账本 attempt，则逐个结算并产出 `sourceRefs: [ref1, ref2, ...]` 的 N:1 合批播报；任一目标缺失或歧义则不猜、只审计。
+**作业精确关联。** `tool-jobs` 优先用显式 `source.jobId`；否则从 `data.content` 提取宿主固定格式 `background job <jobId>`，并与当前主会话、当前 SDK 代次的 `settledJobs` 交叉校验。未在 `settledJobs` 中的 ID 视为伪造，不绑定；没有显式 `source.jobId` 且正文提取不到 `background job <jobId>` 时不绑定任何任务，只记审计。同一 turn 的多条终局 `tool-jobs` 若各自唯一对应一个运行中的账本 attempt，则逐个结算并产出 `sourceRefs: [ref1, ref2, ...]` 的 N:1 合批播报；任一目标缺失或歧义则不猜、只审计。
 
 **删除猜测。** `pickByOverlap`、`overlapScore`、`bigramsOf` 已删除。挂账本时，无显式 `targetId` 且无 `evidences` 的回调一律只记审计，不结算任何 attempt；legacy 路径有 `targetId` 才精确匹配，无 `targetId` 且只有一个挂起任务时才结算该唯一任务，多于一个时按独立外部公告（`dsh_background`）发出，不再按重合度或 FIFO 分配。
 
@@ -136,7 +137,7 @@ Slice 5–6 在不改变上述执行 / 投递分离、单一账本与宿主显�
 
 本决策**不做** schema 1 到 schema 2 的迁移，也不提供双读兼容。schema 1 的 `deliveryId`、`delivery.*` 事件与 `announce.jsonl` 无法表达独立的 `announceId` / `sourceRefs` / `coveredRefs`，强行迁移会把旧投递状态压进新执行模型。
 
-打开含 `schema: 1` 的账本立即抛 `LedgerSchemaMismatchError`。升级时需停写进程，备份或清理旧 `~/.voice-agent/background-tasks.jsonl` 及遗留 `announce.jsonl`，再以空账本启动。旧 `announce.jsonl` 不再读取，`MIAI_ANNOUNCE_MAX` 不再是有效旋钮。ADR-0005 仅作为历史背景保留；当前实现契约以本 ADR 与六份切片规格为准。
+打开含 `schema: 1` 的账本立即抛 `LedgerSchemaMismatchError`。升级时需停写进程，备份或清理旧 `~/.voice-agent/background-tasks.jsonl` 及遗留 `announce.jsonl`，再以空账本启动。旧 `announce.jsonl` 不再读取，`MIAI_ANNOUNCE_MAX` 不再是有效旋钮。ADR-0005 仅作为历史背景保留；当前实现契约以本 ADR 与各切片规格（Slice 1–7 实施记录）为准。
 
 ### 3.2 必须保持的不变量
 
@@ -151,17 +152,21 @@ Slice 5–6 在不改变上述执行 / 投递分离、单一账本与宿主显�
 
 ### 3.3 关键验证门禁
 
-以下门禁全部通过（零失败、零违例）才视为合并完成：
+以下仓内真实命令全部通过（零失败、零违例）才视为合并完成：
 
 | 门禁 | 覆盖 |
 | --- | --- |
 | `npm run typecheck` | 主仓 TypeScript |
 | `npm --prefix packages/dsh-voice-web run typecheck` | Web 同步副本 |
-| `npm run test:all` | 根测试、bench 与 web 全量 |
+| `python scripts/time-knobs.py --check` | 时间旋钮与 `docs/TIME-KNOBS.md` 一致性 |
 | `npm run verify:formal` | `INV-A9` 等形式化验证 |
+| `npm run verify:secrets` | 密钥与敏感信息扫描 |
+| `npm run mutate` | 变异测试 |
+| `npm run test:all` | 根测试、bench 与 web 全量 |
 | `npm run sim` | 仿真 |
 | `npm run sim -- --explore --runs 500` | 500 轮探索仿真 |
-| `caslatch_gate` | 整仓终检门禁 |
+
+以上列表以仓库当前 `package.json` 与 `scripts/` 为准。若存在与本次变更无关的既有上游失败，必须原样列出并说明归属，不得掩盖或改写为通过。
 
 针对性用例至少覆盖：
 

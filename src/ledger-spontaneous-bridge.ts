@@ -38,6 +38,201 @@ export interface SpontaneousSpeechInput {
   readonly meta?: AnnounceMeta;
 }
 
+/** 待播正文登记项的最小账本核验形状。 */
+export interface AwaitingSpeechAttemptRef {
+  readonly taskId: string;
+  readonly attemptId: string;
+  readonly targetId: string;
+  readonly kind?: 'job' | 'continuable_subagent';
+}
+
+/** 共享有界 FIFO 待播正文登记表（CLI 总线 / Cascade 桥 / Web 共用）。 */
+export class AwaitingSpeechRegistry<T> {
+  private readonly capacity: number;
+  private readonly onEvict: ((evictedKey: string, evictedEntry: T) => void) | undefined;
+  private readonly store = new Map<string, T>();
+
+  constructor(options?: {
+    readonly capacity?: number;
+    readonly onEvict?: (evictedKey: string, evictedEntry: T) => void;
+  }) {
+    this.capacity = Math.max(0, options?.capacity ?? 256);
+    this.onEvict = options?.onEvict;
+  }
+
+  get size(): number {
+    return this.store.size;
+  }
+
+  has(key: string): boolean {
+    return this.store.has(key);
+  }
+
+  get(key: string): T | undefined {
+    return this.store.get(key);
+  }
+
+  remember(key: string, entry: T): void {
+    // 同键刷新到队尾：先删再插，淘汰顺序只由最近一次 remember 决定。
+    this.store.delete(key);
+    this.store.set(key, entry);
+    while (this.store.size > this.capacity) {
+      const oldest = this.store.entries().next();
+      if (oldest.done === true) break;
+      const [evictedKey, evictedEntry] = oldest.value;
+      this.store.delete(evictedKey);
+      this.onEvict?.(evictedKey, evictedEntry);
+    }
+  }
+
+  delete(key: string): boolean {
+    return this.store.delete(key);
+  }
+
+  clear(): void {
+    this.store.clear();
+  }
+
+  entries(): IterableIterator<[string, T]> {
+    return this.store.entries();
+  }
+
+  [Symbol.iterator](): IterableIterator<[string, T]> {
+    return this.entries();
+  }
+}
+
+export function isAwaitingAttemptLive(
+  ledger: BackgroundTaskLedgerV2,
+  entry: AwaitingSpeechAttemptRef,
+): boolean {
+  let persisted: PersistedBackgroundTaskV2 | undefined;
+  try {
+    persisted = ledger.get(entry.taskId);
+  } catch {
+    return false;
+  }
+  if (persisted === undefined || persisted.activeAttemptId !== entry.attemptId) return false;
+  const attempt = persisted.attempts.find((item) => item.attemptId === entry.attemptId);
+  if (attempt === undefined || attempt.supersededBy !== undefined) return false;
+  if (attempt.state !== 'completed' && attempt.state !== 'failed') return false;
+  const binding = attempt.binding;
+  if (binding === undefined || binding.delegated !== true) return false;
+  if (binding.asyncTargetId !== entry.targetId) return false;
+  if (entry.kind !== undefined && binding.kind !== entry.kind) return false;
+  return true;
+}
+
+export interface SettleNativeCandidateOptions {
+  readonly filterCandidate?: (candidate: NativeSettledCandidate) => boolean;
+  readonly requireUniqueInLedger?: boolean;
+}
+
+export type SettleNativeCandidateOutcome =
+  | {
+      readonly kind: 'recorded';
+      readonly task: PersistedBackgroundTaskV2;
+      readonly attemptId: string;
+      readonly summary: string;
+      readonly bindingChildId?: string;
+    }
+  | {
+      readonly kind: 'deferred';
+      readonly taskId: string;
+      readonly attemptId: string;
+    }
+  | {
+      readonly kind: 'no_match';
+      readonly matchCount: number;
+    }
+  | {
+      readonly kind: 'rejected_not_unique';
+      readonly taskId: string;
+      readonly attemptId: string;
+    }
+  | {
+      readonly kind: 'ledger_error';
+      readonly taskId?: string;
+      readonly attemptId?: string;
+      readonly error: unknown;
+    };
+
+export function settleNativeCandidateToLedger(
+  ledger: BackgroundTaskLedgerV2,
+  event: HostSettledEvent,
+  options?: SettleNativeCandidateOptions,
+): SettleNativeCandidateOutcome {
+  const targetId = typeof event.targetId === 'string' ? event.targetId.trim() : '';
+  if (targetId === '') return { kind: 'no_match', matchCount: 0 };
+  let candidates: readonly NativeSettledCandidate[];
+  try {
+    candidates = findNativeSettledCandidates(ledger, { targetId, kind: event.kind });
+  } catch (error) {
+    return { kind: 'ledger_error', error };
+  }
+  const filterCandidate = options?.filterCandidate;
+  if (filterCandidate !== undefined) {
+    candidates = candidates.filter(filterCandidate);
+  }
+  if (candidates.length !== 1) {
+    return { kind: 'no_match', matchCount: candidates.length };
+  }
+  const candidate = candidates[0];
+  if (candidate === undefined) return { kind: 'no_match', matchCount: 0 };
+  const attempt = candidate.task.attempts.find(
+    (entry) => entry.attemptId === candidate.attemptId,
+  );
+  if (attempt === undefined) return { kind: 'no_match', matchCount: 0 };
+  if (options?.requireUniqueInLedger === true && !isUniqueChildTargetInLedger(ledger, attempt)) {
+    return {
+      kind: 'rejected_not_unique',
+      taskId: candidate.task.taskId,
+      attemptId: candidate.attemptId,
+    };
+  }
+  const detail = typeof event.detail === 'string' ? event.detail.trim() : '';
+  const summary = detail !== ''
+    ? detail
+    : event.status === 'failed' ? '后台任务失败' : '后台任务已完成';
+  let outcome: RecordResultV2Outcome;
+  try {
+    outcome = ledger.recordResult(
+      candidate.task.taskId,
+      candidate.attemptId,
+      {
+        attemptId: candidate.attemptId,
+        status: event.status,
+        summary,
+        ...(candidate.task.query ? { query: candidate.task.query } : {}),
+      },
+      { enqueue: false },
+    );
+  } catch (error) {
+    return {
+      kind: 'ledger_error',
+      taskId: candidate.task.taskId,
+      attemptId: candidate.attemptId,
+      error,
+    };
+  }
+  if (outcome.outcome === 'deferred') {
+    return {
+      kind: 'deferred',
+      taskId: candidate.task.taskId,
+      attemptId: candidate.attemptId,
+    };
+  }
+  return {
+    kind: 'recorded',
+    task: candidate.task,
+    attemptId: candidate.attemptId,
+    summary,
+    ...(attempt.binding?.childId === undefined
+      ? {}
+      : { bindingChildId: attempt.binding.childId }),
+  };
+}
+
 /** 原生 settled 已落账、等待正文入队的尝试登记项。 */
 interface AwaitingSpeechEntry {
   readonly taskId: string;
@@ -219,13 +414,17 @@ export function buildBatchIdempotencyKey(
  */
 export class LedgerSpontaneousSettlement {
   private readonly log: (line: string) => void;
-  private readonly capacity: number;
   /** 有界 FIFO：默认 64，超限淘汰最旧项。 */
-  private readonly awaiting = new Map<string, AwaitingSpeechEntry>();
+  private readonly awaiting: AwaitingSpeechRegistry<AwaitingSpeechEntry>;
 
   constructor(options?: { readonly log?: (line: string) => void; readonly capacity?: number }) {
     this.log = options?.log ?? (() => {});
-    this.capacity = options?.capacity ?? 64;
+    this.awaiting = new AwaitingSpeechRegistry<AwaitingSpeechEntry>({
+      capacity: options?.capacity ?? 64,
+      onEvict: (oldest) => {
+        this.log(`  后台    原生结算待播登记容量淘汰 ${oldest}，仅审计`);
+      },
+    });
   }
 
   hasAwaitingSpeech(): boolean {
@@ -244,63 +443,45 @@ export class LedgerSpontaneousSettlement {
    * 都只审计，不登记待播。
    */
   recordNativeSettled(ledger: BackgroundTaskLedgerV2, event: HostSettledEvent): boolean {
-    const candidates = findNativeSettledCandidates(ledger, event);
-    if (candidates.length !== 1) {
+    const targetId = typeof event.targetId === 'string' ? event.targetId.trim() : '';
+    const outcome = settleNativeCandidateToLedger(ledger, event, {
+      requireUniqueInLedger: true,
+    });
+    if (outcome.kind === 'no_match') {
       this.log(
-        `  后台    原生结算目标 ${event.targetId} 对应 ${candidates.length} 条执行，仅审计`,
+        `  后台    原生结算目标 ${targetId} 对应 ${outcome.matchCount} 条执行，仅审计`,
       );
       return false;
     }
-    const candidate = candidates[0];
-    if (candidate === undefined) return false;
-    const attempt = candidate.task.attempts.find(
-      (entry) => entry.attemptId === candidate.attemptId,
-    );
-    if (attempt === undefined || !isUniqueChildTargetInLedger(ledger, attempt)) {
+    if (outcome.kind === 'rejected_not_unique') {
       this.log(
-        `  后台    原生结算目标 ${event.targetId} 的 child/target 在账本中不唯一，仅审计`,
+        `  后台    原生结算目标 ${targetId} 的 child/target 在账本中不唯一，仅审计`,
       );
       return false;
     }
-    const attemptId = candidate.attemptId;
-    const detail = trimmed(event.detail);
-    const summary = detail !== ''
-      ? detail
-      : event.status === 'failed' ? '后台任务失败' : '后台任务已完成';
-    let outcome: RecordResultV2Outcome;
-    try {
-      outcome = ledger.recordResult(
-        candidate.task.taskId,
-        attemptId,
-        {
-          attemptId,
-          status: event.status,
-          summary,
-          ...(candidate.task.query ? { query: candidate.task.query } : {}),
-        },
-        { enqueue: false },
-      );
-    } catch (error) {
+    if (outcome.kind === 'ledger_error') {
       this.log(
-        `  后台    ✗ 原生结算落账被拒 ${candidate.task.taskId}:${attemptId}：${describeError(error)}`,
+        outcome.taskId === undefined || outcome.attemptId === undefined
+          ? `  后台    ✗ 原生结算读取账本失败：${describeError(outcome.error)}`
+          : `  后台    ✗ 原生结算落账被拒 ${outcome.taskId}:${outcome.attemptId}：${describeError(outcome.error)}`,
       );
       return false;
     }
-    if (outcome.outcome !== 'recorded') {
-      this.log(`  后台    原生结算暂存 ${candidate.task.taskId}:${attemptId}（取消待决）`);
+    if (outcome.kind === 'deferred') {
+      this.log(`  后台    原生结算暂存 ${outcome.taskId}:${outcome.attemptId}（取消待决）`);
       return false;
     }
     this.remember({
-      taskId: candidate.task.taskId,
-      attemptId,
-      targetId: event.targetId,
+      taskId: outcome.task.taskId,
+      attemptId: outcome.attemptId,
+      targetId,
       kind: event.kind,
       status: event.status,
-      silent: candidate.task.silent,
-      query: candidate.task.query,
+      silent: outcome.task.silent,
+      query: outcome.task.query,
     });
     this.log(
-      `  后台    原生结算 ${candidate.task.taskId}:${attemptId} → ${event.status}（等待正文入队）`,
+      `  后台    原生结算 ${outcome.task.taskId}:${outcome.attemptId} → ${event.status}（等待正文入队）`,
     );
     return true;
   }
@@ -835,13 +1016,17 @@ export class LedgerSpontaneousSettlement {
       if (task.attempts.length !== 1) return false;
       const attempt = task.attempts[0];
       if (attempt === undefined) return false;
-      if (attempt.attemptId !== task.activeAttemptId) return false;
       if (attempt.processEpoch !== ledger.processEpoch) return false;
-      if (attempt.state !== 'completed' && attempt.state !== 'failed') return false;
-      if (attempt.supersededBy !== undefined) return false;
       const binding = attempt.binding;
-      if (binding === undefined || binding.delegated !== true) return false;
-      if (binding.asyncTargetId !== targetId) return false;
+      if (binding === undefined) return false;
+      if (!isAwaitingAttemptLive(ledger, {
+        taskId: task.taskId,
+        attemptId: attempt.attemptId,
+        targetId,
+        kind: binding.kind,
+      })) {
+        return false;
+      }
       return this.awaiting.has(
         attemptRefKey({ taskId: task.taskId, attemptId: attempt.attemptId }),
       );
@@ -865,14 +1050,9 @@ export class LedgerSpontaneousSettlement {
 
   /** 登记待播尝试；同键刷新到队尾，超容 FIFO 淘汰最旧项。 */
   private remember(entry: AwaitingSpeechEntry): void {
-    const key = attemptRefKey({ taskId: entry.taskId, attemptId: entry.attemptId });
-    this.awaiting.delete(key);
-    this.awaiting.set(key, entry);
-    while (this.awaiting.size > this.capacity) {
-      const oldest = this.awaiting.keys().next().value;
-      if (oldest === undefined) break;
-      this.awaiting.delete(oldest);
-      this.log(`  后台    原生结算待播登记容量淘汰 ${oldest}，仅审计`);
-    }
+    this.awaiting.remember(
+      attemptRefKey({ taskId: entry.taskId, attemptId: entry.attemptId }),
+      entry,
+    );
   }
 }
