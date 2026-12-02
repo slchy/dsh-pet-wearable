@@ -7,6 +7,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { defaultLogSink } from '../logger.ts';
 import { expiryWarning } from '../tls-cert.ts';
 import {
   describeTokenProblem,
@@ -20,7 +21,7 @@ import {
  *
  * 不引依赖：格式就这么点。**已存在的环境变量优先**，所以命令行临时覆盖仍然有效。
  */
-export function loadDotEnv(): number {
+export function loadDotEnv(log: (line: string) => void = defaultLogSink): number {
   const path = join(process.cwd(), '.env');
   let text: string;
   try {
@@ -50,7 +51,7 @@ export function loadDotEnv(): number {
     }
   }
   if (count > 0) {
-    console.log(`凭据    ${path}（${count} 项）`);
+    log(`凭据    ${path}（${count} 项）`);
   }
   return count;
 }
@@ -62,7 +63,10 @@ export function loadDotEnv(): number {
  * `process.exit` 会把整个宿主带走。CLI 在 `main()` 里接住再转 `fail`，
  * 退出码与提示一字不变。
  */
-export function loadTls(): { key: Buffer; cert: Buffer } | undefined {
+export function loadTls(
+  log?: (line: string) => void,
+): { key: Buffer; cert: Buffer } | undefined {
+  const sink = log ?? defaultLogSink;
   const keyPath = process.env['MIAI_TLS_KEY'] ?? '';
   const certPath = process.env['MIAI_TLS_CERT'] ?? '';
   if (!keyPath || !certPath) {
@@ -79,7 +83,9 @@ export function loadTls(): { key: Buffer; cert: Buffer } | undefined {
     // 到期检查：过期的证书服务端照常启动、照常监听，只是每一次握手都失败 ——
     // 客户端只看到「连不上」，日志里一个字都没有。所以在这里喊出来。
     for (const line of expiryWarning(cert) ?? []) {
-      console.warn(`  ${line}`);
+      // 到期提醒不能落到 info：没有 ⚠ / ✗ 的行补一个标记，defaultLogSink 才会走 warn。
+      const marked = line.includes('✗') || line.includes('⚠') ? line : `⚠ ${line}`;
+      sink(`  ${marked}`);
     }
     return { key: readFileSync(keyPath), cert };
   } catch (error) {
@@ -98,7 +104,9 @@ export function loadTls(): { key: Buffer; cert: Buffer } | undefined {
  * 与 {@link loadTls} 一样：配置错误**抛异常**，由调用方决定是退出还是收下
  * （插件宿主不能退出）。
  */
-export function loadAuthenticator(log: (line: string) => void): ((hello: { deviceId?: string; token?: string }) => boolean) | undefined {
+export function loadAuthenticator(
+  log: (line: string) => void = defaultLogSink,
+): ((hello: { deviceId?: string; token?: string }) => boolean) | undefined {
   const path = process.env['MIAI_TOKENS'] ?? '';
   if (!path.trim()) return undefined;
 
@@ -116,6 +124,6 @@ export function loadAuthenticator(log: (line: string) => void): ((hello: { devic
   }
 
   const gate = new TokenGate(resolved, log);
-  console.log(`鉴权      ${entries.length} 个设备 token（来自 ${resolved}，改动会自动重读）`);
+  log(`鉴权      ${entries.length} 个设备 token（来自 ${resolved}，改动会自动重读）`);
   return (hello) => typeof hello.token === 'string' && gate.match(hello.token, hello.deviceId) !== null;
 }

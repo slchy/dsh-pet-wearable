@@ -13,6 +13,7 @@ import type { AnnounceItem } from '../app/dialog.ts';
 import type { BackgroundTaskLedgerV2 } from '../background-task-ledger-v2.ts';
 import type { EngineEvent, FastVoiceEngine } from '../engine-contract.ts';
 import { systemClock, trackActivity, type ActivityState } from '../keepalive.ts';
+import { defaultLogSink } from '../logger.ts';
 import {
   resolveVoicePipelineFromEnv,
   type PipelinePlan,
@@ -26,7 +27,6 @@ import { resolveLiveApiKey } from '../voice-config.ts';
 import type { VoiceSessionOptions } from '../voice-session.ts';
 import { formatCurrentDateContext, loadRefineHotwords } from './asr-context.ts';
 import { resolveAsrRefiner, type AsrRefiner } from './asr-refine.ts';
-
 /** `FrontedAgent` 的装配结论，见 {@link shouldCreateFrontedAgent}。 */
 export interface FrontedPlan {
   /** 要不要造这个装饰器。`false` 时 agent 保持原样（纯 `VoiceAgent`）。 */
@@ -340,7 +340,7 @@ export function assembleStreamingAgent(input: AssembleStreamingAgentDeps): Assem
   const {
     plan, env, dshAgent, tts, activity, memory, taskStatus, audit, speculate,
   } = input;
-  const log = input.log ?? ((line: string) => { console.log(line); });
+  const log = input.log ?? defaultLogSink;
   // 唯一共享 Outbox：显式注入优先，其次复用账本内的同一引用，最后退化为进程内实例。
   const outbox: AnnouncementOutbox = input.outbox ?? input.ledger?.outbox ?? new InMemoryAnnouncementOutbox();
 

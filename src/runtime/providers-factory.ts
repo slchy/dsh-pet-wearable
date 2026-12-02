@@ -12,6 +12,7 @@ import type { AnnouncementOutbox } from '../announcement-outbox.ts';
 import { cosyVoiceTts, DEFAULT_COSYVOICE_EMOTION_MODE } from '../cosyvoice.ts';
 import { EMOTIONS } from '../emotion.ts';
 import { EVENTS } from '../events.ts';
+import { defaultLogSink } from '../logger.ts';
 import { BASE_STYLE, DEFAULT_TTS_VOICE, mimoTts } from '../mimo.ts';
 import { omniTts } from '../omni-tts.ts';
 import { openAiHttpStt } from '../openai-stt.ts';
@@ -137,11 +138,12 @@ export async function buildStt(
     maxSentenceSilenceMs: number; vocabularyId?: string; corpusText?: string; language?: string;
   },
   env: Readonly<Record<string, string | undefined>> = process.env,
+  log: (line: string) => void = defaultLogSink,
 ): Promise<SttProvider> {
   if (spec === 'noop') return noopStt();
   if (spec === 'canned') return cannedStt();
   if (spec === 'aliyun') {
-    return aliyunStt(creds, (line) => { console.log(`  [asr] ${line}`); });
+    return aliyunStt(creds, (line) => { log(`  [asr] ${line}`); });
   }
   if (spec === 'qwen-realtime') {
     const apiKey = (env['DASHSCOPE_API_KEY'] ?? '').trim();
@@ -162,7 +164,7 @@ export async function buildStt(
         ...(corpusText ? { corpusText } : {}),
         ...(language ? { language } : {}),
       },
-      (line) => { console.log(`  [asr] ${line}`); },
+      (line) => { log(`  [asr] ${line}`); },
     );
   }
   if (spec === 'openai' || spec === 'openai-http' || spec === 'openai-stt') {
@@ -179,7 +181,7 @@ export async function buildStt(
         ...(corpusText ? { prompt: corpusText } : {}),
         ...(language ? { language } : {}),
       },
-      (line) => { console.log(`  [asr] ${line}`); },
+      (line) => { log(`  [asr] ${line}`); },
     );
   }
   if (spec === 'openai-realtime') {
@@ -202,7 +204,7 @@ export async function buildStt(
         ...(corpusText ? { corpusText } : {}),
         ...(language ? { language } : {}),
       },
-      (line) => { console.log(`  [asr] ${line}`); },
+      (line) => { log(`  [asr] ${line}`); },
     );
   }
   return loadProvider<SttProvider>(spec, 'stt', validateSttProvider);
@@ -229,6 +231,7 @@ export async function buildTts(
   spec: string,
   audit?: AuditSink,
   env: Readonly<Record<string, string | undefined>> = process.env,
+  log: (line: string) => void = defaultLogSink,
 ): Promise<TtsProvider> {
   const emit: AuditSink = audit ?? (() => {});
   if (spec === 'silent') return silentTts(24_000);
@@ -294,7 +297,7 @@ export async function buildTts(
       ...(url ? { url } : {}),
       model: env['LIVE_MODEL'] ?? env['OMNI_SHADOW_MODEL'],
       voice: env['LIVE_VOICE'] ?? env['OMNI_VOICE'],
-      log: (line) => { console.log(line); },
+      log: (line) => { log(line); },
     });
   }
   if (spec === 'mimo') {
@@ -344,7 +347,7 @@ export async function buildAgent(
       patch: process.env['DSH_PATCH'],
       provider: dsh.provider,
       model: dsh.model,
-      log: (l: string) => { console.log(`  [session] ${l}`); },
+      log: (l: string) => { dsh.log(`  [session] ${l}`); },
     });
 
     /**
@@ -357,11 +360,11 @@ export async function buildAgent(
     session.onLive = (event) => {
       if (event.type === 'start') {
         const chars = [...event.text].length;
-        console.log(
+        dsh.log(
           `  流式    释放前 ${chars} 字：${JSON.stringify(event.text.slice(0, 40))}`,
         );
       } else if (event.type === 'end') {
-        console.log(
+        dsh.log(
           `  流式    ${event.streaming ? '流式' : '整段'}交付 ${event.tokens} token`,
         );
       }

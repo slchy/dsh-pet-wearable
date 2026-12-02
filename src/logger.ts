@@ -88,6 +88,25 @@ export function parseLogLevel(raw?: string): LogLevel {
   }
 }
 
+/**
+ * 级别词只在独立标记位置生效：行首/空白/括号/冒号包住的 `WARN` / `ERROR`。
+ * 路径里的 `-warn-`、`_warn_`、`/error/` 是标识符，不是日志级别。
+ */
+const WARN_MARKER = /(?:^|[\s()\[\]（）【】:：])WARN(?:$|[\s()\[\]（）【】:：])/iu;
+const ERROR_MARKER = /(?:^|[\s()\[\]（）【】:：])ERROR(?:$|[\s()\[\]（）【】:：])/iu;
+
+/**
+ * 启动横幅描述的是配置，不是发生的事件：括号里的「超时」「退回」是参数语义。
+ * 这类行永远按 info 输出，不能因为解释文字触发 warn。
+ */
+function isStartupConfigLine(line: string): boolean {
+  if (line.includes('✗') || line.includes('⚠')) {
+    return false;
+  }
+  return /^\s*语义判停\s+开（END 标签/u.test(line)
+    || /^\s*快车道\s+投机=/u.test(line);
+}
+
 export function classifyLogLine(line: string): EmittableLogLevel {
   // 先认明确的对话转写 / ASR 中间流前缀：用户说出「失败」「超时」等词不应在 warn 级泄漏常规对话。
   if (/^\s*…\s/u.test(line)) {
@@ -96,9 +115,12 @@ export function classifyLogLine(line: string): EmittableLogLevel {
   if (/^\s*(?:---\s*本轮\s*---\s*$|句\s+\d+\s+"|文本\s+")/u.test(line)) {
     return 'info';
   }
+  if (isStartupConfigLine(line)) {
+    return 'info';
+  }
   if (
     line.includes('✗')
-    || /\bERROR\b/i.test(line)
+    || ERROR_MARKER.test(line)
     || /^\s*\[ffmpeg\]/i.test(line)
     || line.includes('Outbox 结算未生效')
   ) {
@@ -115,7 +137,8 @@ export function classifyLogLine(line: string): EmittableLogLevel {
     || line.includes('退回')
     || line.includes('未就绪')
     || line.includes('冲突')
-    || /\bWARN\b/i.test(line)
+    || (line.includes('TLS 证书') && line.includes('到期'))
+    || WARN_MARKER.test(line)
   ) {
     return 'warn';
   }

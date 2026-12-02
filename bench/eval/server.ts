@@ -247,7 +247,6 @@ async function main(): Promise<void> {
 
   // 隔离后台任务账本（含统一播报 outbox）：数据与单写者锁都只在 outDir 内
   const ledgerFile = join(outDir, 'background-tasks.jsonl');
-  const ledger = FileBackgroundTaskLedgerV2.open({ file: ledgerFile });
 
   const dshCallsFile = join(outDir, 'dsh-calls.jsonl');
   const bgReportsFile = join(outDir, 'bg-reports.jsonl');
@@ -279,6 +278,18 @@ async function main(): Promise<void> {
   const stt = await buildEvalStt(sttSpec, log, corpusText, language);
   const tts = await buildEvalTts(ttsSpec, (name, data) => { auditSlot.emit(name, data); }, log);
 
+  // 参数与管线全部校验通过后才获取单写者锁：任何启动早退都不得留下 .lock。
+  const ledger = FileBackgroundTaskLedgerV2.open({ file: ledgerFile });
+  let ledgerClosed = false;
+  const closeLedger = (): void => {
+    if (ledgerClosed) return;
+    ledgerClosed = true;
+    try { ledger.close(); } catch { /* 退出路径不掩盖原错误 */ }
+  };
+  // process.exit() 不执行 finally；exit 钩子同步释放锁，覆盖异常与早退路径。
+  process.on('exit', closeLedger);
+
+  try {
   let dshSession: DshSession | null = null;
   let dshAgent: AgentProvider;
   if (realDsh) {
@@ -496,6 +507,9 @@ async function main(): Promise<void> {
   });
   await cleanup();
   process.exit(code);
+  } finally {
+    closeLedger();
+  }
 }
 
 if (isMainModule(process.argv[1], import.meta.url)) {

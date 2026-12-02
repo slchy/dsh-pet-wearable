@@ -10,10 +10,10 @@ import {
   V2_WELCOME,
   type DeviceLink,
 } from '../devices/index.ts';
+import { defaultLogSink } from '../logger.ts';
 import type { Connection, HelloInfo } from '../transport.ts';
 import type { VoiceConnection } from './connection.ts';
 import type { VoiceService, VoiceSessionOptions } from './session-options.ts';
-
 /**
  * 没配鉴权时等 `Hello` 的上限。v1 手机不鉴权就不发 `Hello`，
  * 这么久没动静（或先来了别的帧）就按 v1 走。
@@ -41,6 +41,7 @@ export function handshake(
   service: VoiceService,
   create: VoiceConnectionFactory,
 ): void {
+  const log = options.log ?? defaultLogSink;
   let decided = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -57,7 +58,7 @@ export function handshake(
     if (link.proto === 2) {
       conn.sendWelcome(V2_WELCOME);
     } else if (hello?.proto !== undefined && hello.proto >= 2) {
-      console.log('  握手    设备要 v2 但能力不合法 → 不回 Welcome，按 v1 走');
+      log('  握手    设备要 v2 但能力不合法 → 不回 Welcome，按 v1 走');
     }
     // **单活**：同一时间只服务一台设备。新连接握手完成就顶掉旧的 ——
     // 手机重启 / 换机之后旧连接往往还挂着（对端已死，这边还没察觉），
@@ -69,7 +70,7 @@ export function handshake(
     // （构造方可能据此判断所有权），`create()` 返回后立刻换成新连接再 `start()`。
     const previous = service.activeSlot.current;
     if (previous !== null) {
-      console.log(`  连接    新连接接管（${conn.remote}）→ 主动断开旧连接`);
+      log(`  连接    新连接接管（${conn.remote}）→ 主动断开旧连接`);
       previous.evict();
     }
     let next: VoiceConnection;

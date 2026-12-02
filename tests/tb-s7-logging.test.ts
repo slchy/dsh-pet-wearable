@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -17,6 +17,8 @@ import {
 } from '../src/logger.ts';
 import type { LogRecord } from '../src/logger.ts';
 import type { AgentProvider, TtsProvider } from '../src/providers.ts';
+import { loadAuthenticator } from '../src/runtime/env-bootstrap.ts';
+import { buildAgent } from '../src/runtime/providers-factory.ts';
 
 function stripComments(source: string, removeStrings = false): string {
   let output = '';
@@ -599,5 +601,114 @@ test('TB-A2.2 CascadeAgent isolates audit sink failures without aborting fast-la
   });
   const reply2 = await nullProtoAgent.reply('你好');
   assert.equal(reply2.text, '你好呀');
+});
+
+test('TB-S7.1 classifyLogLine keeps path tokens and startup banners out of warn/error', () => {
+  const expected = new Map<string, string>([
+    ['agent     dsh  workDir=/tmp/tau2-run-dsh-warn-17  dsh=/usr/local/bin/dsh  mode=sdk', 'info'],
+    ['agent     dsh  workDir=/tmp/tau2-run-error-17', 'info'],
+    ['  workDir  /tmp/my-error-dir', 'info'],
+    ['  workDir  /tmp/_warn_/logs', 'info'],
+    ['  语义判停  开（END 标签，与静候窗重叠，超时按「说完了」）  SEMANTIC_END_TAG=0 关闭', 'info'],
+    ['  快车道    投机=关 → 退回串行（宿主没有 session/cancel，作废不了在途那一轮）', 'info'],
+    ['WARN quota low', 'warn'],
+    ['[WARN] slow', 'warn'],
+    ['WARN: quota low', 'warn'],
+    ['ERROR upstream failed', 'error'],
+    ['[ERROR] boom', 'error'],
+    ['ERROR: upstream failed', 'error'],
+    ['  判停    ✗ 语义判停超时（400 ms）', 'error'],
+    ['TLS 证书 2027-02-11 到期（还剩 12 天），记得安排轮换。', 'warn'],
+  ]);
+
+  for (const [line, level] of expected) {
+    assert.equal(classifyLogLine(line), level, line);
+  }
+});
+
+test('TB-S7.2 logger-owned runtime modules never bypass the sink with console.log', () => {
+  const files = [
+    '../src/runtime/providers-factory.ts',
+    '../src/runtime/env-bootstrap.ts',
+    '../src/runtime/pipeline-assembly.ts',
+    '../src/voice/handshake.ts',
+  ];
+
+  for (const file of files) {
+    const code = stripComments(readFileSync(new URL(file, import.meta.url), 'utf8'));
+    assert.doesNotMatch(code, /\bconsole\s*\.\s*log\s*\(/u, file);
+  }
+});
+
+test('TB-S7.3 loadAuthenticator sends its startup banner to the injected sink', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tb-s7-auth-'));
+  const tokens = join(dir, 'tokens.txt');
+  writeFileSync(tokens, `${'a'.repeat(64)}\n`, 'utf8');
+  const previous = process.env['MIAI_TOKENS'];
+  process.env['MIAI_TOKENS'] = tokens;
+  t.after(() => {
+    if (previous === undefined) delete process.env['MIAI_TOKENS'];
+    else process.env['MIAI_TOKENS'] = previous;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const lines: string[] = [];
+  const authenticate = loadAuthenticator((line) => lines.push(line));
+  assert.equal(typeof authenticate, 'function');
+  assert.ok(
+    lines.some((line) => line.includes('鉴权') && line.includes('1 个设备 token')),
+    `expected auth banner, got: ${lines.join(' | ')}`,
+  );
+});
+
+test('TB-S7.4 buildAgent sends session and live-stream lines to dsh.log', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tb-s7-agent-'));
+  const lines: string[] = [];
+  const bundle = await buildAgent('dsh', {
+    workDir: dir,
+    useSdk: false,
+    provider: 'deepseek-official',
+    model: 'deepseek-flash',
+    log: (line) => lines.push(line),
+  }, null);
+  t.after(() => {
+    bundle.dsh?.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const session = bundle.dsh;
+  assert.ok(session !== null);
+  session.onLive?.({ type: 'start', text: '流式输出' });
+  session.onLive?.({ type: 'end', streaming: true, tokens: 4 });
+  assert.ok(
+    lines.some((line) => line.includes('释放前') && line.includes('流式输出')),
+    `expected session start line, got: ${lines.join(' | ')}`,
+  );
+  assert.ok(
+    lines.some((line) => line.includes('交付') && line.includes('4 token')),
+    `expected session end line, got: ${lines.join(' | ')}`,
+  );
+});
+
+test('TB-S7.5 buildStt/buildTts route diagnostics through their log parameter', () => {
+  const source = stripComments(
+    readFileSync(new URL('../src/runtime/providers-factory.ts', import.meta.url), 'utf8'),
+  );
+  const sttStart = source.indexOf('export async function buildStt');
+  const ttsStart = source.indexOf('export async function buildTts');
+  const agentStart = source.indexOf('export async function buildAgent');
+  assert.ok(sttStart >= 0 && ttsStart > sttStart && agentStart > ttsStart);
+
+  const stt = source.slice(sttStart, ttsStart);
+  assert.match(stt, /log:\s*\(line: string\) => void = defaultLogSink/u);
+  assert.equal((stt.match(/log\(`  \[asr\] \$\{line\}`\)/gu) ?? []).length, 4);
+
+  const tts = source.slice(ttsStart, agentStart);
+  assert.match(tts, /log:\s*\(line: string\) => void = defaultLogSink/u);
+  assert.match(tts, /log: \(line\) => \{ log\(line\); \}/u);
+
+  const agent = source.slice(agentStart);
+  assert.match(agent, /dsh\.log\(`  \[session\] \$\{l\}`\)/u);
+  assert.ok((agent.match(/dsh\.log\(/gu) ?? []).length >= 3);
 });
 

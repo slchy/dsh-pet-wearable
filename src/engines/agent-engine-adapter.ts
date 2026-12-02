@@ -43,6 +43,8 @@ export interface AgentEngineAdapterOptions {
    * 墙钟。`firstSynthAtMs` 用 `0` 当「还没送过文本」的哨兵，时钟不要回 0。
    */
   readonly clock: () => number;
+  /** 调用方明确期望底层 agent 挂有音频车道（如 omni 旁路）；为真时缺失 `willServeAudio` 视为装配异常。 */
+  readonly expectAudioLane?: boolean;
   readonly log?: (line: string) => void;
 }
 
@@ -308,7 +310,9 @@ export class AgentEngineAdapter implements FastVoiceEngine {
     const omniTurn = turn.hasImage
       ? false
       : agent.willServeAudio?.(turn.text) === true;
-    if (!turn.hasImage && typeof agent.willServeAudio !== 'function') {
+    const expectsAudioLane = this.options.expectAudioLane === true
+      || typeof agent.attachAudioLane === 'function';
+    if (!turn.hasImage && expectsAudioLane && typeof agent.willServeAudio !== 'function') {
       this.log('  车道    ✗ agent 上没有 `willServeAudio`（装配层把可选能力吞了）');
     }
 

@@ -731,7 +731,7 @@ async function main(): Promise<void> {
       region,
       maxSentenceSilenceMs: sentenceSilenceMs,
       ...(vocabularyId ? { vocabularyId } : {}), corpusText, language,
-    });
+    }, process.env, log);
     if (sttIsPluginPath && pendingStreaming !== null) {
       try {
         const rechecked = assemblePipelinePlan(process.env, {
@@ -781,7 +781,7 @@ async function main(): Promise<void> {
 
     const tts = await buildTts(
       ttsSpec === '' ? 'mimo' : ttsSpec,
-      (name, data) => { auditSlot.emit(name, data); },
+      (name, data) => { auditSlot.emit(name, data); }, process.env, log,
     );
     log(`可替换件 STT=${stt.name}  TTS=${tts.name}（${tts.sampleRate} Hz）\n`);
 
@@ -920,7 +920,7 @@ async function main(): Promise<void> {
     let tls: { key: Buffer; cert: Buffer } | undefined;
     let authenticate: ((hello: { deviceId?: string; token?: string }) => boolean) | undefined;
     try {
-      tls = loadTls();
+      tls = loadTls(log);
       authenticate = loadAuthenticator(log);
     } catch (error) {
       fail((error as Error).message);

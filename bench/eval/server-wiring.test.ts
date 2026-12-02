@@ -4,8 +4,36 @@
  * tau2 / replay 启动脚本对 `MIAI_TASK_LEDGER_FILE` 的隔离。
  */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const serverFile = fileURLToPath(new URL('./server.ts', import.meta.url));
+const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
+
+function runEvalServer(outDir: string, ...args: readonly string[]): { status: number | null; output: string } {
+  const result = spawnSync(
+    process.execPath,
+    ['--experimental-strip-types', serverFile, '--pipeline', 'cascade', '--out-dir', outDir, ...args],
+    {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      timeout: 60_000,
+      windowsHide: true,
+    },
+  );
+  return {
+    status: result.status,
+    output: `${result.stdout ?? ''}${result.stderr ?? ''}`,
+  };
+}
+
+function lockFile(outDir: string): string {
+  return join(outDir, 'background-tasks.jsonl.lock');
+}
 
 test('S20 评测沙盒调用同一份配置并按 Ledger v2 / Outbox 隔离装配', () => {
   const server = readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
@@ -47,6 +75,34 @@ test('S20.4 server 模块可真实动态加载，main() 由 isMainModule 守卫'
   const serverModule = await import('./server.ts');
 
   assert.equal(typeof serverModule.createRecordingStubDsh, 'function');
+});
+
+test('S20.5 --stt noop 启动早退非零退出且不残留 background-tasks.jsonl.lock', () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'miai-eval-early-exit-'));
+  try {
+    const run = runEvalServer(outDir, '--stt', 'noop');
+
+    assert.equal(run.status, 1, run.output);
+    assert.equal(existsSync(lockFile(outDir)), false);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S20.6 同一 outDir 连续早退不会因残留锁报 EEXIST', () => {
+  const outDir = mkdtempSync(join(tmpdir(), 'miai-eval-repeat-exit-'));
+  try {
+    const first = runEvalServer(outDir, '--stt', 'noop');
+    assert.equal(first.status, 1, first.output);
+    assert.equal(existsSync(lockFile(outDir)), false);
+
+    const second = runEvalServer(outDir, '--stt', 'canned', '--tts', 'noop');
+    assert.equal(second.status, 1, second.output);
+    assert.doesNotMatch(second.output, /EEXIST|cannot acquire .*background-tasks\.jsonl\.lock/u);
+    assert.equal(existsSync(lockFile(outDir)), false);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
 });
 
 test('S21 bench 启动脚本显式隔离 MIAI_TASK_LEDGER_FILE 且不再依赖已废弃的 MIAI_ANNOUNCE_FILE', () => {
