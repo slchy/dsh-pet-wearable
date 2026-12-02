@@ -264,6 +264,15 @@ const DEFAULT_DIALOG_TURNS = 4;
 /** 去重口径：只留中文、字母、数字，空白与标点都不参与 2-gram。 */
 const COMPACT_DROP = /[^\p{L}\p{N}]+/gu;
 
+/**
+ * 后台汇报是不是在向用户追问/索要参数/请求确认。
+ *
+ * 只认两种形态：以问号收尾，或含明确的索要/确认说法。陈述性完成
+ * （「已经改到 641 室了。」）不算等待，下一轮必须恢复直答。
+ */
+const AWAITING_SUMMARY_TAIL = /[？?]\s*$/u;
+const AWAITING_SUMMARY_FORMS = /请提供|告诉我|请确认|确认一下|核对一下|订单号是多少|新地址是什么|邮编是多少/u;
+
 const SNAPSHOT_TITLE = '【当前后台任务与已核实事实（唯一真相源：未标注 completed 的一律视为尚未执行，禁止声称已办成）】';
 const DIALOG_TITLE = '【最近前台对话（仅供理解代词与指代，不要重复回答）】';
 
@@ -1828,14 +1837,26 @@ function appendDialogLines(lines: string[], turn: LiveTurnRecord): void {
   }
 }
 
-/** 启动恢复的任务跟随新车道代际；旧连接创建的任务保持原 epoch（故意被快照滤掉）。 */
+/**
+ * 启动恢复的任务跟随新车道代际；旧连接创建的任务保持原 epoch（故意被快照滤掉）。
+ * 只迁移仍 `pending` 的恢复任务：已经 `spoken` / `interrupted` / `dropped` 的
+ * 恢复任务不得在后续 `lane.replaced` 时跨代续命，否则旧追问会在新代际继续算等待。
+ */
 function rebaseRecoveredTasks(
   tasks: Readonly<Record<string, LiveTaskRecord>>,
   epoch: Epoch,
 ): Readonly<Record<string, LiveTaskRecord>> {
   let next: Record<string, LiveTaskRecord> | null = null;
   for (const [taskId, task] of Object.entries(tasks)) {
-    if (task.recovered !== true || task.epoch === epoch) continue;
+    // 仍待播的恢复任务可持续跨连接补播；启动期（epoch 0）已播出的恢复结论只在首次接入时
+    // 随首条车道迁入一次，之后已播/已结的恢复任务不再跨后续连接代际续命。
+    if (
+      task.recovered !== true
+      || task.epoch === epoch
+      || (task.delivered !== 'pending' && task.epoch > 0)
+    ) {
+      continue;
+    }
     if (next === null) next = { ...tasks };
     next[taskId] = { ...task, epoch };
   }
@@ -2244,4 +2265,39 @@ function joinAsrTerms(terms: readonly string[], budget: number): string {
     break;
   }
   return kept.join(' ');
+}
+
+/**
+ * 当前连接最新一条已播报的可播后台任务是否仍在等待用户补充信息或确认。
+ *
+ * 反向扫描 `taskOrder`，只看当前代际里**最新一条非静默**任务：静默记忆
+ * （`memory_silent` / `delivered === 'silent'`）不顶掉前一条可播追问。
+ * 更新的可播任务一旦出现（queued/running/completed/failed/cancelled 都算），
+ * 它就成为「最新」，前一条追问立刻不再待复；`lane.replaced` 推进 epoch 后，
+ * 旧代际的追问同样不再算数。
+ *
+ * 只有**已播到用户耳朵里**（`spoken` / `interrupted`）的 completed 任务才可能
+ * 进入待复：未播（`pending` / `awaiting_speech`）与已丢弃（`dropped`）都不算。
+ * 最后看结论本身：`needsConfirm` 去空白后非空，或 `summary` 呈追问形态时为真；
+ * 陈述句完成返回 `false`。
+ */
+export function hasAwaitingBackendReply(state: LiveSessionState): boolean {
+  let latest: LiveTaskRecord | null = null;
+  for (let i = 0; i < state.taskOrder.length; i += 1) {
+    const taskId = state.taskOrder[i];
+    if (taskId === undefined) continue;
+    const task = state.tasks[taskId];
+    if (task === undefined) continue;
+    if (task.epoch !== state.epoch || isSilentTask(task)) continue;
+    if (latest === null || task.updatedSeq >= latest.updatedSeq) {
+      latest = task;
+    }
+  }
+  if (latest === null) return false;
+  if (latest.state !== 'completed') return false;
+  if (latest.delivered !== 'spoken' && latest.delivered !== 'interrupted') return false;
+  if ((latest.needsConfirm?.trim() ?? '') !== '') return true;
+  const summary = latest.summary?.trim() ?? '';
+  if (summary === '') return false;
+  return AWAITING_SUMMARY_TAIL.test(summary) || AWAITING_SUMMARY_FORMS.test(summary);
 }

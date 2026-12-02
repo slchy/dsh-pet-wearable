@@ -59,12 +59,77 @@ const NARRATIVE_CONTEXT =
 const ASSISTANT_REQUEST =
   /(帮我|给我|请|替我|把我|把刚才)/u;
 
+/**
+ * 外部业务 / 订单 / 账户的写操作与变更请求。
+ *
+ * 这一类「话很生活、后果很实在」：改收货地址、取消订单、退货退款、改签、重新下单。
+ * 快车道两条都只是"会说"，接住的后果不是慢，是**静默失败**——用户听到「好的，
+ * 已经帮你改了」，而订单根本没动。所以和 {@link ACTION_CUES} 一样直接交给 dsh。
+ *
+ * 判据刻意绑在**交易对象或变更动词**上，不写裸「查」「确认」「取消」：
+ * 「查好没？」「还没好吗」「姓名朱娜，邮编430074，确认」都是进度查询或补参，
+ * 不能因为两个字就被派去后台。叙述句仍由 `NARRATIVE_CONTEXT` 挡住。
+ */
+const BUSINESS_WRITE_CUES =
+  /(改(?:一下)?(?:我的)?(?:收货)?地址|(?:修改|更改|变更|更新)(?:一下)?(?:收货地址|收货信息|地址|订单|账户|账号|资料|信息|手机号|电话|密码|设置)|(?:帮我|给我|请|替我)(?:修改|更改|变更|更新|取消|退掉|退订|退票|退货|退款|换货|改签|下单|停掉|关闭|暂停)|取消(?:这个|那个|一下|掉|我的)?(?:订单|预订|预约|机票|航班|酒店|订阅|业务|账户|账号|服务)|(?:退货|退款|换货|退换|退票|改签|退订)(?!.{0,4}(?:进度|状态|到账|到哪|怎么样|了吗|了没))|(?:重新)?下单|查(?:询|一下)?(?:订单|物流|快递|账单|发票))/u;
+
+/**
+ * 对象在前、动词在后的「把/将」句式。
+ *
+ * 真机：「帮我把这个订单取消掉」「把这个预约退掉」「把订单W8665881的地址改成641室」——
+ * 旧表只认「取消订单」这种动词在前，全部漏判。这里要求「把/将」之后先出现
+ * **交易/业务对象**，再出现变更动词；因此「把牛奶换成豆浆会影响蛋糕口感吗？」
+ * 这类没有业务对象的烹饪/假设问答不会命中。
+ */
+const OBJECT_FIRST_WRITE =
+  /(?:把|将)[^，。！？,.!?]{0,24}?(?:订单|预约|预订|收货地址|收货信息|地址|账户|账号|机票|航班|酒店|订阅|业务|服务|物流|快递|账单|发票)[^，。！？,.!?]{0,24}?(?:取消|退掉|退订|退票|退货|退款|换货|改签|改成|改到|改为|修改|更改|变更|更新|换掉|下单|停掉|关闭|暂停)/u;
+
+/**
+ * 过去时陈述：时间词或第一人称完成体「了」且不带请求/祈使语气。
+ *
+ * 「我昨天已经退货了」「我退货了」是在讲已经发生的事，不是让助手现在去办；
+ * 祈使句尾「吧」（「把昨天的订单取消了吧」）或明确请求词（帮我/给我/请/替我/我要/我想/申请/麻烦）
+ * 优先视为当前请求。
+ */
+const PAST_TIME_CONTEXT =
+  /(?:昨天|前天|上周|上个月|去年|上次|之前|刚才|刚刚|已经|早就|早已|曾经|那次|那时)/u;
+
+const ACTIVE_REQUEST_INTENT =
+  /(?:帮我|给我|请|替我|把我|把刚才|我要|我想|麻烦|申请|吧$)/u;
+
+const SELF_COMPLETED_TRADE =
+  /^我[^，。！？,.!?]{0,8}(?:退货|退款|换货|退换|退票|改签|退订|下单)了$/u;
+
+function isPastStatement(clause: string): boolean {
+  const trimmed = clause.replace(/[。！!？?…\s]+$/u, '');
+  if (ACTIVE_REQUEST_INTENT.test(trimmed)) {
+    return false;
+  }
+  if (SELF_COMPLETED_TRADE.test(trimmed)) {
+    return true;
+  }
+  return PAST_TIME_CONTEXT.test(trimmed) && /了/u.test(trimmed);
+}
+
+function matchesActionClause(clause: string): boolean {
+  return ACTION_CUES.test(clause)
+    || BUSINESS_WRITE_CUES.test(clause)
+    || OBJECT_FIRST_WRITE.test(clause);
+}
+
 /** 这句是不是「有副作用」的动作请求。路由与早规则竞速共用这一份动词表 */
 export function isActionRequest(text: string): boolean {
   if (NARRATIVE_CONTEXT.test(text) && !ASSISTANT_REQUEST.test(text)) {
     return false;
   }
-  return ACTION_CUES.test(text);
+  const clauses = text
+    .split(/[，,；;。！？!?\n]+/u)
+    .map((part) => part.trim())
+    .filter((part) => part !== '');
+  if (clauses.length === 0) {
+    return false;
+  }
+  return clauses.some((clause) => !isPastStatement(clause) && matchesActionClause(clause));
 }
 
 /**

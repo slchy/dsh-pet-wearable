@@ -59,6 +59,7 @@ import type {
 } from '../providers.ts';
 import type { AsrRefiner } from '../runtime/asr-refine.ts';
 import {
+  hasAwaitingBackendReply,
   hasVerifiedContextFor,
   initialLiveSessionState,
   listUnspokenReports,
@@ -356,6 +357,8 @@ export interface LiveTurnFacts {
   readonly entityAlreadyVerified?: boolean;
   /** 本轮存在同 `commitSeq` 的显著 pre-commit partial / final 分歧。 */
   readonly hasAsrDivergence?: boolean;
+  /** 最新一条已播报的后台任务正在等用户补充信息或确认（见 `hasAwaitingBackendReply`）。 */
+  readonly awaitingBackendReply?: boolean;
 }
 
 export function decideLiveTurn(facts: LiveTurnFacts): LiveTurnDecision {
@@ -368,6 +371,7 @@ export function decideLiveTurn(facts: LiveTurnFacts): LiveTurnDecision {
   const guard = isActionRequest(facts.text)
     || isRealtimeFactRequest(facts.text)
     || needsBackendVerification(facts.text)
+    || facts.awaitingBackendReply === true
     || entityGuard;
   if (facts.willServe || facts.canTryText) {
     if (guard) return 'live_with_bg_guard';
@@ -2346,9 +2350,12 @@ export class LiveOrchestrator implements AgentProvider {
         // 同一轮严格互斥：要么在首块音频前走守卫轮丢弃前台直答并派后台，
         // 要么由前台直接回答；不再在直答放完后再事后补派 dsh 造成双答。
         if (signal.aborted || this.disposed) break;
-        const said = preferAck ? (ackText || origSaid) : (origSaid !== '' ? origSaid : ackText);
+        // 守卫轮零音频未调工具：只要走过 ack 回执，就只能播回执文本。
+        // 即便回执一个字都没产出，也绝不能回落到 Omni 未核实的 origSaid，
+        // 或把原 ev 透出去 —— 那等于把刚拦下的未核实话原样放行。
+        const said = preferAck ? ackText : (origSaid !== '' ? origSaid : ackText);
         this.remember(turn, said, 'live', this.recordedExtra(answer, linkedTaskId));
-        if ((preferAck && ackText !== '') || (origSaid === '' && ackText !== '')) {
+        if (preferAck || (origSaid === '' && ackText !== '')) {
           yield { type: 'done', fullText: ackText, speech: ackText };
         } else {
           yield ev;
@@ -2410,6 +2417,9 @@ export class LiveOrchestrator implements AgentProvider {
     const lane = this.audioLane;
     const subject = extractQuestionSubject(turn.text);
     const entityAlreadyVerified = subject !== null && hasVerifiedContextFor(this.state, subject);
+    // 上一轮后台结论已播、且正在等用户补参/确认：这一轮即使没有动作词也要守住，
+    // 防止 Omni 把「姓名朱娜，邮编430074」当成普通闲聊自己编一句。
+    const awaitingBackendReply = hasAwaitingBackendReply(this.state);
     // 同 `commitSeq` 的显著分歧只看第一条：候选列表本来按句绑定，跨号不配对。
     const divergence = turn.asrCandidates?.[0];
     const decision = decideLiveTurn({
@@ -2423,6 +2433,7 @@ export class LiveOrchestrator implements AgentProvider {
       laneCanAnswer: this.laneCanAnswer(),
       willServe: lane?.willServe() === true,
       canTryText: typeof lane?.answerFromText === 'function',
+      awaitingBackendReply,
       hasAsrDivergence: divergence !== undefined,
       ...(entityAlreadyVerified ? { entityAlreadyVerified: true } : {}),
     });
@@ -2431,6 +2442,10 @@ export class LiveOrchestrator implements AgentProvider {
       decision !== 'cancel_bg'
       && decision !== 'photo_delegate'
       && decision !== 'confirm_asr'
+      // 守卫轮与无车道兜底已经（或即将）把原话交给后台；再派 memory_silent
+      // 会让「我叫朱娜，邮编430074，确认」这类补参句被双重提交。
+      && decision !== 'live_with_bg_guard'
+      && decision !== 'fallback_dsh'
       && looksMemorable(turn.text)
     ) {
       this.dispatchTracked({ source: 'memory_silent', silent: true, query: turn.text });
