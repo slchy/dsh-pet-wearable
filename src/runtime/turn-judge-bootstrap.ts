@@ -72,7 +72,12 @@ export async function loadSharedTurnJudge(
     return null;
   }
 
-  const judge = new TurnJudge({ modelPath, log: report });
+  // 默认 Worker 线程；只有显式 TURN_JUDGE_MODE=inline 才留在主线程（对照/回退）。
+  const judgeMode = (env['TURN_JUDGE_MODE'] ?? '').trim().toLowerCase() === 'inline'
+    ? 'inline'
+    : 'worker';
+  const modeLabel = judgeMode === 'worker' ? 'Worker 线程' : '主线程 inline';
+  const judge = new TurnJudge({ modelPath, mode: judgeMode, log: report });
   const startedAt = performance.now();
   try {
     // 低幅正弦而不是全零：全零在 log-mel 里是 −∞ dB，不该拿它当「正常输入」试模型
@@ -85,7 +90,7 @@ export async function loadSharedTurnJudge(
       const elapsedMs = Math.round(performance.now() - startedAt);
       report(
         `声学判停  Smart Turn v3.2 进程内 ONNX 已就绪（${elapsedMs} ms，`
-        + `p=${p.toFixed(3)}，${modelPath}）`,
+        + `${modeLabel}，p=${p.toFixed(3)}，${modelPath}）`,
       );
       return judge;
     }
