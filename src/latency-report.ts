@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 把一份会话档案（`events.jsonl`）折算成**逐轮延迟分解**。
  *
  * <h2>为什么需要它</h2>
@@ -146,6 +146,8 @@ export interface TurnLatency {
   readonly ttsSynthMs: number | null;
   /** 是否被用户插话中断 */
   readonly interrupted: boolean;
+  /** 配对到的 `gate.close` 携带的 `gapMs`；旧档案缺字段或未配到门时为 `null` */
+  readonly gateGapMs?: number | null;
   /** 这一轮对应的 ASR 文本（截断，便于人肉对上） */
   readonly text: string;
   /**
@@ -384,9 +386,12 @@ function speechStopAt(events: readonly ArchiveEvent[], at: number): number | nul
  * 配对规则（每条都限定了搜索边界，避免跨轮串味）：
  * - `asr.sentence` 只在本轮 `turn.start` **与上一轮 `turn.start` 之间**找
  * - `tts.first` / `turn.end` 只在本轮 `turn.start` **与下一轮 `turn.start` 之间**找
- * - `gate.close` 从本轮 `asr.sentence` **往后**找（它必然晚于 asr，见
- *   {@link speechStopAt}），且**一个只给一轮用**。找不到就记缺失 ——
- *   宁可少一个数，也不能拿上一轮的停嘴时刻冒充这一轮（会把静音等待算进延迟）。
+ * - `gate.close` 优先从本轮 `asr.sentence` **往后**找（它必然晚于 asr，见
+ *   {@link speechStopAt}），且**一个只给一轮用**；若向后命中的门反推出负 `①`
+ *   （那是后一段语音的门），再在 `(prevAt, gateFrom)` 里回退找能算出非负 `①`
+ *   的前置门；仍找不到有效门就保留向后那个，按坏样本剔除。连门都没有才记缺失
+ *   —— 宁可少一个数，也不能拿上一轮的停嘴时刻冒充这一轮（会把静音等待算进
+ *   延迟）。
  *
  * 主动播报（`announce`）没有 `asr.sentence`，所以它的 ①② 为 `null`；
  * 若它触发了 `turn.start`，仍会算进 ③④。
@@ -429,16 +434,54 @@ export function computeTurns(events: readonly ArchiveEvent[]): TurnLatency[] {
     // 静音只有 0.8 s，所以属于**这段语音**的 `gate.close` 必然晚于本轮的
     // `asr.sentence`（甚至晚于 `turn.start`）。
     //
-    // 从 `asr.sentence` 往后找，找不到就记缺失。**绝不回退去抢上一轮的**：
-    // 真机上出现过「上一轮说完、用户静音 6 s 才开口」，回退抓到的那个
-    // `gate.close` 属于上一轮，于是 ① 被算成 7.6 s（真实约 1.3 s）。
-    // 一个能量门只对应一次停嘴，所以 `usedGates` 保证不复用。
+    // 从 `asr.sentence` 往后找；若抓到的门反推出负 ①（属于后一段语音），才在
+    // `(prevAt, gateFrom)` 里回退找**能算出非负 ①** 的前置门。找不到就保留向后
+    // 抓到的门，让下面的坏样本判据（① < 0）把它剔除；连门都没有才记缺失。
+    // 回退**不抢上一轮已经用掉的门**（`usedGates`）：真机上出现过「上一轮说完、
+    // 用户静音 6 s 才开口」，抓到上一轮的门会把 ① 算成 7.6 s（真实约 1.3 s）。
+    // 一个能量门只对应一次停嘴，所以不复用。
+    const asrEv = asrAt < 0 ? undefined : events[asrAt];
     let gateAt = -1;
     const gateFrom = asrAt >= 0 ? asrAt : at;
+    let forwardGateAt = -1;
     for (let i = gateFrom; i < nextAt; i += 1) {
       if (events[i]?.ev === EVENTS.gateClose && !usedGates.has(i)) {
-        gateAt = i;
+        forwardGateAt = i;
         break;
+      }
+    }
+    gateAt = forwardGateAt;
+    /**
+     * 向后抓到的门可能属于**后一段语音**：反推的停嘴晚于本轮定稿（① < 0）。
+     *
+     * 真机上本句的门常常晚于 `asr.sentence`，下一句的门又更晚；只按「向后第一个」
+     * 配对就会抓到下一句，把 ① 算成负数。这时先回本轮定稿之前找一个**能算出
+     * 非负 ①** 的未使用门 —— 除了 `stopAt <= asr.t`，带 `gapMs` 的候选还必须满足
+     * `① <= gapMs`：① 的上界就是 `gapMs`，超过它说明门落在定稿之前（见下面
+     * `impossibleA1`），同样不能当起点。
+     *
+     * 找不到有效前置门才保留原来的坏样本契约（① < 0 → `badSample`），让统计把
+     * 它剔除；向后那个门也不占用，留给它真正所属的下一轮。
+     */
+    if (forwardGateAt >= 0 && asrEv !== undefined) {
+      const forwardStop = speechStopAt(events, forwardGateAt);
+      if (forwardStop !== null && forwardStop > asrEv.t) {
+        for (let i = gateFrom - 1; i > prevAt; i -= 1) {
+          const ev = events[i];
+          if (ev === undefined || ev.ev !== EVENTS.gateClose || usedGates.has(i)) {
+            continue;
+          }
+          const candidateStop = speechStopAt(events, i);
+          if (candidateStop === null || candidateStop > asrEv.t) {
+            continue;
+          }
+          const candidateGap = num(ev.gapMs);
+          if (candidateGap !== undefined && asrEv.t - candidateStop > candidateGap) {
+            continue;
+          }
+          gateAt = i;
+          break;
+        }
       }
     }
     // 旧档案里 `gate.close` 也可能记在 `turn.start` 之前，此时才回退一次
@@ -450,7 +493,18 @@ export function computeTurns(events: readonly ArchiveEvent[]): TurnLatency[] {
         }
       }
     }
-    if (gateAt >= 0) {
+    // 负 ① 的错配门实际属于后一段语音；无 ASR 的主动播报轮同样不得占用能量门：
+    // 否则若门落在下一轮 asr.sentence 与 turn.start 之间，会把下一轮自己合法的门抢走。
+    if (asrAt < 0) {
+      gateAt = -1;
+    }
+    const matchedStopAt = gateAt >= 0 ? speechStopAt(events, gateAt) : null;
+    const isFutureMispairedGate =
+      gateAt >= 0
+      && asrEv !== undefined
+      && matchedStopAt !== null
+      && matchedStopAt > asrEv.t;
+    if (gateAt >= 0 && !isFutureMispairedGate) {
       usedGates.add(gateAt);
     }
 
@@ -542,7 +596,6 @@ export function computeTurns(events: readonly ArchiveEvent[]): TurnLatency[] {
 
     // ① 和「首字总延迟」都以**停嘴时刻**为起点（不是 gate.close 的记录时刻）
     const stopAt = speechStopAt(events, gateAt);
-    const asrEv = asrAt < 0 ? undefined : events[asrAt];
     const firstEv = firstAt < 0 ? undefined : events[firstAt];
     const silenceToAsr = stopAt === null || asrEv === undefined ? null : asrEv.t - stopAt;
     // ① 的两段。缺 `asr.commit`（旧档案 / 主动播报）就都是 `null` —— 不拿 0 冒充。
@@ -564,8 +617,10 @@ export function computeTurns(events: readonly ArchiveEvent[]): TurnLatency[] {
     // 首字延迟必须以「用户停嘴」为起点：缺任何一环都不猜
     const rawFirstWord = stopAt === null || firstEv === undefined ? null : firstEv.t - stopAt;
     /**
-     * `① < 0` = `gate.close` 配到了**上一段语音**（能量门要 `holdMs` 才关，所以属于
-     * 本段的门常常晚于 `asr.sentence`，配对时容易抓到上一轮的）。
+     * `① < 0` = `gate.close` 配到了**本句之外**的语音：反推的停嘴晚于本轮定稿。
+     *
+     * 向后搜索抓到的门最可能是**后一段语音**的（本句的门没等到）；若回退也找不到
+     * 能算出非负 ① 的前置门，就只能认下这个坏样本（见上面 gate.close 的搜索）。
      *
      * 这种样本不能进统计：它不是「延迟很小」，是**算错了**。按 `QOS.md` 口径规则 3
      * 「坏样本自动剔除，不靠人眼」—— 这里直接把它降成 `null`，让下游分组表自动
@@ -651,6 +706,8 @@ export function computeTurns(events: readonly ArchiveEvent[]): TurnLatency[] {
       ttsFeedMs: ttsFeed,
       ttsSynthMs: ttsSynth,
       interrupted: end?.interrupted === true,
+      /** 实际配对门的 `gapMs`：缺字段 / 未配到门都是 `null`（不拿 0 冒充） */
+      gateGapMs: gateGap,
       text: preview(asrAt < 0 ? undefined : events[asrAt]?.text),
       path: typeof end?.path === 'string' ? end.path : null,
       // 有真实判停决定就按 `action` 判；没有才退回 `②` 这个代理（老档案 / 黄金测试）
@@ -974,15 +1031,27 @@ export function formatReport(turns: readonly TurnLatency[], header = ''): string
     );
   }
   // ① 为负 = ASR 定稿早于能量门关门。正常情况下不可能（门要等 holdMs 才关），
-  // 说明这份档案是**旧格式**、`gate.close` 没带 `gapMs`，起点实际偏晚一大截，
-  // 于是首字延迟被低估。这种数字不能当真，必须说出来。
-  const unreliable = turns.filter((t) => t.silenceToAsr !== null && t.silenceToAsr < 0).length;
-  if (unreliable > 0) {
-    lines.push(
-      `⚠ 起点不可靠：${unreliable}/${turns.length} 轮的 ① 为负 —— 这份档案的 `
-      + '`gate.close` 没有 `gapMs`（旧格式），停嘴时刻只能取记录时刻（比真实停嘴晚'
-      + ` holdMs），**首字延迟被低估**。重录一次即得准数，新档案带 \`gapMs\`。`,
-    );
+  // 但根因有两种，必须分开说，否则会把「配对错」误诊成「档案旧」：
+  // - 旧档案的 `gate.close` 没带 `gapMs`：起点只能取记录时刻，比真实停嘴晚一大截，
+  //   于是首字延迟被低估；
+  // - 新档案的 `gate.close` 错配到了**后一段语音**（本轮缺自己的门，且没有可用的
+  //   前置门）：`gapMs` 明明在，再提示「没有 `gapMs`（旧格式）」就是误导。
+  const unreliableTurns = turns.filter((t) => t.silenceToAsr !== null && t.silenceToAsr < 0);
+  if (unreliableTurns.length > 0) {
+    const legacyGap = unreliableTurns.some((t) => t.gateGapMs === null || t.gateGapMs === undefined);
+    if (legacyGap) {
+      lines.push(
+        `⚠ 起点不可靠：${unreliableTurns.length}/${turns.length} 轮的 ① 为负 —— 这份档案的 `
+        + '`gate.close` 没有 `gapMs`（旧格式），停嘴时刻只能取记录时刻（比真实停嘴晚'
+        + ` holdMs），**首字延迟被低估**。重录一次即得准数，新档案带 \`gapMs\`。`,
+      );
+    } else {
+      lines.push(
+        `⚠ 起点不可靠：${unreliableTurns.length}/${turns.length} 轮的 ① 为负 —— 这些轮次的 `
+        + '`gate.close` 错配到后一段语音（本轮缺自己的 `gate.close`，已自动从首字延迟统计剔除），'
+        + '不再把后一段的停嘴时刻算进本轮首字延迟。',
+      );
+    }
   }
   return lines.join('\n');
 }

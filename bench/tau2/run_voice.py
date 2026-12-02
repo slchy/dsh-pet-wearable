@@ -32,6 +32,7 @@ DSH_PATCH=<repo>/mcp/tau2-bench.yml TAU2_BRIDGE_URL=http://127.0.0.1:8799 \\
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import sys
@@ -105,6 +106,10 @@ def bench_env(
       `pipeline`（默认 `cascade`）。`cascade` 时同时把 `OMNI_SHADOW=""`、
       `OMNI_ANSWER=off`，免得 .env 里的 live 播放漏进来；只有调用方故意设
       `TAU2_KEEP_OMNI_PROBE=1` 才保留原来的 `OMNI_*`（cascade 上的只读探针）。
+    - `FAST_LANE_DELEGATE`：`cascade` 时显式设为 `"1"`，否则会继承生产
+      `.env` 里的 `FAST_LANE_DELEGATE=0`，整场 bench 都走不到委派路径。
+      调用方显式给了非空 `TAU2_FAST_LANE_DELEGATE` 时以它为准（空串视同没给），
+      这样既能测到默认委派，也能故意关掉委派做对照。
 
     将来把这个框架单独发布时，这一组就是「产物不许落到别人生产目录、管道不许继承别人的 .env」的最小要求。
     """
@@ -122,7 +127,41 @@ def bench_env(
     if pipeline == "cascade" and os.environ.get("TAU2_KEEP_OMNI_PROBE") != "1":
         env["OMNI_SHADOW"] = ""
         env["OMNI_ANSWER"] = "off"
+    # 生产 .env 里常见 FAST_LANE_DELEGATE=0；cascade 不显式打开就整场测不到委派。
+    # 调用方的 TAU2_FAST_LANE_DELEGATE 是显式覆盖（空串视同没给），优先于默认值。
+    if pipeline == "cascade":
+        env["FAST_LANE_DELEGATE"] = "1"
+    delegate_override = os.environ.get("TAU2_FAST_LANE_DELEGATE")
+    if delegate_override:
+        env["FAST_LANE_DELEGATE"] = delegate_override
     return env
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """同目录独占临时文件 + os.replace 原子落盘，避免超时强杀留下半截 JSON 或撞符号链接。"""
+    import tempfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            handle.write(content)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def spawn_dsh(
@@ -163,58 +202,78 @@ def spawn_dsh(
     )
     log_path = Path("/tmp/dsh-bench.log")
     log_file = log_path.open("w", encoding="utf-8")
-    proc = subprocess.Popen(  # noqa: S603 —— 参数是我们自己拼的，无 shell
-        [
-            os.environ.get("TAU2_NODE", "node"),
-            str(repo / "src" / "main.ts"),
-            "--listen", str(port),
-            "--stt", stt,
-            "--sentence-silence", str(sentence_silence_ms),
-            "--tts", tts,
-            "--agent", "dsh",
-            "--dsh-sdk",
-            "--work-dir", str(work_dir),
-        ],
-        cwd=str(repo),
-        env=env,
-        stdout=log_file,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    proc.dsh_log = str(log_path)  # type: ignore[attr-defined]
-    proc.dsh_log_file = log_file  # type: ignore[attr-defined]
-    deadline = time.time() + 90
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
-            raise RuntimeError(f"dsh 起不来：\n{tail}")
+    proc: "subprocess.Popen[str] | None" = None
+    try:
+        proc = subprocess.Popen(  # noqa: S603 —— 参数是我们自己拼的，无 shell
+            [
+                os.environ.get("TAU2_NODE", "node"),
+                str(repo / "src" / "main.ts"),
+                "--listen", str(port),
+                "--stt", stt,
+                "--sentence-silence", str(sentence_silence_ms),
+                "--tts", tts,
+                "--agent", "dsh",
+                "--dsh-sdk",
+                "--work-dir", str(work_dir),
+            ],
+            cwd=str(repo),
+            env=env,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        proc.dsh_log = str(log_path)  # type: ignore[attr-defined]
+        proc.dsh_log_file = log_file  # type: ignore[attr-defined]
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
+                raise RuntimeError(f"dsh 起不来：\n{tail}")
+            try:
+                with _socket.create_connection(("127.0.0.1", port), timeout=1):
+                    log.info("dsh 已监听 %d", port)
+                    return proc
+            except OSError:
+                time.sleep(1)
+        proc.kill()
+        raise RuntimeError(f"dsh 90s 内没监听 {port}")
+    except BaseException:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
         try:
-            with _socket.create_connection(("127.0.0.1", port), timeout=1):
-                log.info("dsh 已监听 %d", port)
-                return proc
-        except OSError:
-            time.sleep(1)
-    proc.kill()
-    raise RuntimeError(f"dsh 90s 内没监听 {port}")
+            log_file.close()
+        except Exception:  # noqa: BLE001
+            pass
+        raise
 
 
-def audit_archive(archive_root: Path) -> int:
+def audit_archive(
+    archive_root: Path,
+    *,
+    exclude_names: set[str] | frozenset[str] | None = None,
+) -> int:
     """跑完审一次时序与状态轮转。
 
     **这是这个 bench 的主要出口**：reward 说明任务做没做成，审计说明这条链
     （停嘴 → 出句 → 开轮 → 首块 → 播完）和状态轮转有没有一处不符合设计。
-    只审**最新**那一场（本次的连接）。
+    只审**本场新建**的那一场（本次的连接）：`exclude_names` 是开跑前就存在的
+    旧目录名，先排除再按 mtime 挑最新；若排除后一个目录都没有，说明本场没产出
+    档案（dsh 没连上、仿真提前崩），此时只报告、返回 2，**绝不回退去审旧档案**。
     """
     import shutil
     import subprocess
 
+    excluded = set(exclude_names or ())
     candidates = sorted(
-        (p for p in archive_root.glob("*") if p.is_dir()),
+        (p for p in archive_root.glob("*") if p.is_dir() and p.name not in excluded),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
     if not candidates:
-        print("    审计     ✗ 没找到本次的档案目录")
+        print("    审计     ✗ 未产出新档案（本次没有新建目录，不审旧档案）")
         return 2
     target = candidates[0]
     # 找审计器：部署时它在被测方仓库里（`$TAU2_DSH_DIR`，默认 `~/miai-cloud`）；
@@ -350,6 +409,15 @@ def main() -> int:
     # 政策喂给 dsh；同时把工具桥起起来，让 `mcp__tau2__*` 有落脚点
     work_dir = Path(args.work_dir or "/tmp/tau2-bench-work")
     os.environ.setdefault("TAU2_DSH_MEMORY", str(work_dir / "MEMORY.md"))
+    archive_root = work_dir / "archive"
+    # 开跑前先记下已有档案目录：跑完只审本场新建的那一个。否则本场没产出档案时，
+    # audit_archive 会按 mtime 挑到上一场的旧档案，审出一个和本场无关的假结果。
+    existing_archives = (
+        {p.name for p in archive_root.glob("*") if p.is_dir()}
+        if archive_root.is_dir()
+        else set()
+    )
+    out = Path(os.environ.get("TAU2_SIM_OUT") or f"results/{args.domain}-{task.id}.json")
     policy_path = write_policy_for_dsh(orchestrator.environment.get_policy(), args.language)
     if policy_path is not None:
         log.info("政策已写入 dsh 的 %s", policy_path)
@@ -358,15 +426,33 @@ def main() -> int:
     log.info("工具桥 http://127.0.0.1:%d（%d 个工具）", server.server_address[1], len(bridge.tools()))
 
     dsh_proc = None
-    if args.spawn_dsh:
-        # 必须先有桥再有 dsh：dsh 的 MCP 在启动时就要拉工具表（failOnStartupError）
-        dsh_proc = spawn_dsh(
-            work_dir, args.dsh_port, args.bridge_port, args.stt, args.tts, args.sentence_silence, args.pipeline,
-        )
-
-    log.info("开始：domain=%s task=%s tick=%dms 顾客=%s", args.domain, task.id, args.tick_ms, args.language)
+    simulation = None
+    sim_failed = False
     try:
+        if args.spawn_dsh:
+            # 必须先有桥再有 dsh：dsh 的 MCP 在启动时就要拉工具表（failOnStartupError）
+            dsh_proc = spawn_dsh(
+                work_dir, args.dsh_port, args.bridge_port, args.stt, args.tts, args.sentence_silence, args.pipeline,
+            )
+
+        log.info("开始：domain=%s task=%s tick=%dms 顾客=%s", args.domain, task.id, args.tick_ms, args.language)
         simulation = run_simulation(orchestrator)
+    except Exception as exc:  # noqa: BLE001 —— dsh 启动失败或仿真异常均原子落盘并以退出码 3 退出
+        sim_failed = True
+        _atomic_write_text(
+            out,
+            json.dumps(
+                {
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "domain": args.domain,
+                    "task_id": task.id,
+                    "tool_calls": list(bridge.calls),
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+        )
+        log.error("运行异常（%s），失败结果已写入 %s", exc, out)
     finally:
         agent = orchestrator.agent
         user = orchestrator.user
@@ -376,27 +462,43 @@ def main() -> int:
                     closer()
                 except Exception as exc:  # noqa: BLE001 —— 收尾失败不该盖住结果
                     log.warning("收尾失败：%s", exc)
-        server.shutdown()
+        try:
+            server.shutdown()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("关闭工具桥失败：%s", exc)
         if dsh_proc is not None:
-            dsh_proc.kill()
+            try:
+                dsh_proc.kill()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("终止 dsh 失败：%s", exc)
             log_path = Path(getattr(dsh_proc, "dsh_log", "/tmp/dsh-bench.log"))
-            tail = log_path.read_text(encoding="utf-8", errors="replace")[-1500:]
-            log.info("dsh 日志尾部：\n%s", tail)
+            try:
+                tail = log_path.read_text(encoding="utf-8", errors="replace")[-1500:]
+                log.info("dsh 日志尾部：\n%s", tail)
+            except OSError as exc:  # noqa: BLE001 —— 日志读不到不该盖住真正的失败
+                log.warning("读 dsh 日志失败：%s", exc)
+            log_file = getattr(dsh_proc, "dsh_log_file", None)
+            if log_file is not None:
+                try:
+                    log_file.close()
+                except Exception as exc:  # noqa: BLE001 —— 已经关了/不是文件对象都算了
+                    log.warning("关闭 dsh 日志失败：%s", exc)
+
+    if sim_failed or simulation is None:
+        return 3
 
     reward = simulation.reward_info.reward if simulation.reward_info else None
     print(f"\n=== {args.domain}/{task.id} reward={reward} "
           f"ticks={len(orchestrator.get_ticks()) if hasattr(orchestrator, 'get_ticks') else '?'}")
     print(f"    工具调用 {len(bridge.calls)} 次：{[c['name'] for c in bridge.calls]}")
-    out = Path(os.environ.get("TAU2_SIM_OUT") or f"results/{args.domain}-{task.id}.json")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(simulation.model_dump_json(indent=2), encoding="utf-8")
+    _atomic_write_text(out, simulation.model_dump_json(indent=2))
     print(f"    结果写入 {out}")
 
     # **时序与状态轮转审计**：这才是这个 bench 的主要出口。reward 说明任务做没做成，
     # 但「停嘴 → 出句 → 开轮 → 首块 → 播完」和 `listening → thinking → speaking →
     # listening` 有没有一处不符合设计，只有档案能回答。
     # 不参与退出码：reward=0 且审计干净，是「这题难」；审计有违规才是「链路坏了」。
-    audit_rc = audit_archive(work_dir / "archive")
+    audit_rc = audit_archive(archive_root, exclude_names=existing_archives)
     return 0 if reward else 1
 
 

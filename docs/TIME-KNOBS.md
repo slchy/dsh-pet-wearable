@@ -87,9 +87,9 @@
 | `DEFAULT_MAX_STOP_TO_FIRST_MS` | 15000 | wall | `src/fsm-trace.ts:72` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_BARGE_STOP_WITHIN_MS` | 500 | wall | `src/fsm-trace.ts:73` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_KEEPALIVE_MS` | 50000 | wall（连接空闲） | `src/http-agent.ts:27` | 无关首声（不产生延迟，只在超过服务端空闲时导致连接失效） | — |
-| `WAITED_THRESHOLD_MS` | 100 | —（统计判据） | `src/latency-report.ts:210` | 无（报告分组门槛，不参与调度） | — |
-| `FIRST_WORD_BUDGET_MS` | 1200 | wall | `src/latency-report.ts:717` | 无（它是报警线，不约束任何环节） | — |
-| `SLOW_TURN_MS` | 1500 | —（统计判据） | `src/latency-report.ts:720` | 无（报告里的「慢轮」门槛） | — |
+| `WAITED_THRESHOLD_MS` | 100 | —（统计判据） | `src/latency-report.ts:212` | 无（报告分组门槛，不参与调度） | — |
+| `FIRST_WORD_BUDGET_MS` | 1200 | wall | `src/latency-report.ts:774` | 无（它是报警线，不约束任何环节） | — |
+| `SLOW_TURN_MS` | 1500 | —（统计判据） | `src/latency-report.ts:777` | 无（报告里的「慢轮」门槛） | — |
 | `RESOLUTION_MS` | 25 | wall | `src/loop-lag.ts:29` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_SENTENCE_SILENCE_MS` | 200 | audio（服务端） | `src/main.ts:207` | 仅旧 NLS 路径（`--stt aliyun`）：服务端判句纯静音等待；`qwen-realtime` 与 Pure Live 不用 | — |
 | `DEFAULT_PET_TICK_MS` | 3000 | wall | `src/main.ts:210` | 无关首声（不在停嘴→出声路径上） | — |

@@ -34,10 +34,24 @@ pkill -f -- '--listen 8766'
 # 默认的 --stt aliyun，main.ts 会直接退出。没指定就钉死 cascade。
 CALLER_PIPELINE="${VOICE_PIPELINE:-}"
 
+# FAST_LANE / TAU2_FAST_LANE_DELEGATE 同理：.env 里可能有生产值，source 后会把
+# 调用方传参盖掉。用 ${VAR+x} 区分「调用方设过（哪怕是空串）」与「压根没设」——
+# 没设时不要在 source 后导出空串，否则反而把 .env 的值清掉了。
+CALLER_FAST_LANE_SET="${FAST_LANE+x}"
+CALLER_FAST_LANE="${FAST_LANE-}"
+CALLER_FAST_LANE_DELEGATE_SET="${TAU2_FAST_LANE_DELEGATE+x}"
+CALLER_FAST_LANE_DELEGATE="${TAU2_FAST_LANE_DELEGATE-}"
+
 set -a
 . "$DSH_DIR/.env"
 set +a
 export TAU2_PIPELINE="${CALLER_PIPELINE:-cascade}"
+if [ -n "$CALLER_FAST_LANE_SET" ]; then
+  export FAST_LANE="$CALLER_FAST_LANE"
+fi
+if [ -n "$CALLER_FAST_LANE_DELEGATE_SET" ]; then
+  export TAU2_FAST_LANE_DELEGATE="$CALLER_FAST_LANE_DELEGATE"
+fi
 export TAU2_DSH_TOKEN="$(cat /tmp/bench-token.txt)"
 # SimulationRun 不叫 tau2-lat-*：那个前缀是打点文件专用的，汇总脚本按它通配。
 # 以前叫 tau2-lat-sim.json，汇总时被当成打点读进去，每场都崩在 r['ms'] 上。
@@ -65,11 +79,19 @@ if [ "$TAU2_PIPELINE" = "live" ]; then
   esac
 fi
 
-timeout $((SECS + 60)) "$PYTHON" run_voice.py "${run_args[@]}" \
+# 外层上限 = SECS + 120：最坏情况是 90s 等 dsh 起来 + SECS 仿真 + 30s 收尾。
+# 原来只加 60s，dsh 冷启动慢时会先被外层 timeout 杀掉，run_voice 自己的落盘/审计
+# 来不及跑，现场只剩半截日志。
+timeout $((SECS + 120)) "$PYTHON" run_voice.py "${run_args[@]}" \
   > "/tmp/bench-lat-${TASK}.log" 2>&1
 CODE=$?
-# run_voice.py：0 = reward 非零，1 = reward 为 0（**不是崩了**），2 = 没取到任务或管道/STT 不配，124 = 超时被杀
-echo "run_voice 退出码 $CODE（1 表示 reward=0，不是崩溃）"
+# run_voice.py：0 = reward 非零，1 = reward 为 0（**不是崩了**），2 = 没取到任务或管道/STT 不配，3 = 仿真异常，124 = 超时被杀
+echo "run_voice 退出码 $CODE（1 表示 reward=0，2=配置/任务错，3=仿真异常，124=超时）"
 grep -E '^=== |工具调用' "/tmp/bench-lat-${TASK}.log"
 
 python3 lat_summary.py
+SUM_RC=$?
+if [ "$CODE" -ge 2 ]; then
+  exit "$CODE"
+fi
+exit "$SUM_RC"
