@@ -133,11 +133,12 @@ omni：     封段 ────── 670 ──────▶ 首块
 > 旧档案里 `agent.lane` 仍用 [`fsm-trace.ts`](../src/fsm-trace.ts) 的 `isLaneFallback()` 读：
 > `why === 'live-down'`（路由自己说车道挂了），或者
 > `has_lane === true && lane_ok === false && lane !== 'dsh'`（车道挂着却没接住）。
-> **这个数应当是 0**，§12.4 列了剩余路径。Pure Live 的 `LiveOrchestrator` 不打
-> `agent.lane`，同一件事看 `turn.end.path`。
+> **这个数应当是 0**，§12.4 列了剩余路径。Pure Live 也打 `agent.lane`：每轮
+> `respond()` 的决策写一条 `{ lane: 'live', decision, ... }`，守卫拦截再写一条
+> `guard_intercept`；接线是否接住仍以 `turn.end.path` 为准。
 >
-> `text_ok` 这一栏**已经没了**：路由搬进 `routeTurn()` 之后，`agent.lane` 报的是
-> `{has_lane, lane_ok, ok, lane, why}` 加 `explain()` 摊开的排障字段。旧的
+> `text_ok` 这一栏**已经没了**：路由搬进 `routeTurn()` 之后，旧入口的 `agent.lane`
+> 报的是 `{has_lane, lane_ok, ok, lane, why}` 加 `explain()` 摊开的排障字段。旧的
 > `lane_ok:false && text_ok:true` 只剩审计器对老会话的向后兼容，别拿它当现行判据。
 
 前台仍是这三个方法。后台汇报走同一条连接上的 `speakFromText`，空闲条件与 §4.2 是同一条。
@@ -532,7 +533,10 @@ onFrame(frame)      → assembler.addFrame(frame) → stt.feed(pcm, voiced)
    `injectAnswer(..., 'unspoken')` 一次，免得下一轮被问「跑完没」时现编。
 3. 纯函数 `decideLiveTurn()` 定这一支，只走一条：取消 → 识图 → 钟点 →
    `live_with_bg_guard` / `live_direct` → `fallback_dsh`。
-   `live_with_bg_guard` 的判据是 `isActionRequest(text) || isRealtimeFactRequest(text)`。
+   `live_with_bg_guard` 的判据是六类守卫任一命中：`isActionRequest`、
+   `isRealtimeFactRequest`、`needsBackendVerification`、`awaitingBackendReply`、
+   `pendingBackendQuestion`（最新一条待播追问 + 用户这句给了实质补参，不是纯短应声），
+   以及未核实专名（`entityGuard`：问具体专名，但快照里没有已核实说法）。
    条件假设里顺口提到下雨（「如果明天下午不下雨的话我们就去公园」）被
    `isConditionalWeatherAside` 排除，不进守卫轮；假设后面又显式问天气的仍要查。
 4. 不是取消、也不是识图，并且 `looksMemorable`：`dispatch({ source: 'memory_silent', silent: true })`。
@@ -621,7 +625,8 @@ TTS」说的是另开一条朗读连接去念 dsh 正文，不是这条空窗汇
 
 | 条件 | 结果 |
 |:---|:---|
-| 可以开口（含 `verbatim`） | Pure Live **不切外部 TTS**。`buildLiveReportPrompt`（[`persona.ts`](../src/persona.ts)）写成一条 user 文本，精确数字留在提示里让 omni 念准。优先 `enqueueSpeech`，否则 `speakFromText`。`playAudio` 确认播过或被打断之后，`announce.settled` 写进单槽，快照跟着变。不再为这一条 `injectAnswer` |
+| 可以开口（含 `verbatim`） | Pure Live **不切外部 TTS**。`buildLiveReportPrompt`（[`persona.ts`](../src/persona.ts)）写成一条 user 文本，精确数字留在提示里让 omni 念准。优先 `enqueueSpeech`，否则 `speakFromText`。`playAudio` 确认播过字节（或已有字节的打断）之后，`announce.settled` 写进单槽，快照跟着变。不再为这一条 `injectAnswer` |
+| 可以开口，但 0 字节且 `wasCancelled() === true`（车道取消） | 按早段打断（`progress: 'none'`）走 `defer_cancelled`：条目先排回队首，**不立即写 `announce.settled`**，等下一个空窗重试；重试耗尽后才结算 `interrupted_settled`。并记 `announce.outcome` |
 | `canSpeakBackground()` 为假 | `'defer'`：条目排回队首，等下一个 800 ms 空窗。忙着发 `response.create` 会被服务端丢掉（§4.2） |
 | 车道已断，或既没有 `enqueueSpeech` 也没有 `speakFromText` | `'fallback'`。`pipelineMode === 'live'` 时 `allowTtsFallback` 为 false：只把文字交给界面，不调用 `speakCanned`。`onFallbackAnnounceSpoken(item, true)` 把投递记成 `interrupted` |
 | 旧假车道、没有 `updateDynamicContext`、而且没被打断 | `noteFallbackAnnounceSpoken` 才 `injectAnswer(..., 'spoken')` 一次。真车道在记完 `announce.settled` 之后返回 |
@@ -762,7 +767,9 @@ cascade 引擎在自己的 `respond()` 里把文本送去合成。
 
 没参战时只有 `{seq, skipped:'broken'|'idle'|'connecting', why?}`。
 
-### 7.2 `agent.lane`（每次 `willServeAudio()` 一条）
+### 7.2 `agent.lane`（每次车道决策一条）
+
+旧入口 / 路由快照：
 
 ```json
 { "has_lane": true, "lane_ok": false, "ok": false, "lane": "cascade", "why": "live-down",
@@ -772,8 +779,14 @@ cascade 引擎在自己的 `respond()` 里把文本送去合成。
 
 前五栏是路由的判据快照（`has_lane` / `lane_ok` / `ok` / `lane` / `why`，来自
 `willServeAudio()` + `routeTurn()`）；后面是 `explain()` 摊开的车道内部状态，
-**只进档案、不参与决策**。Pure Live 的 `LiveOrchestrator` 不打这一条，看 `turn.end.path`
-（`omni` / `dsh`）。这一事件留给仍调用 `willServeAudio()` 的级联与旧装配。
+**只进档案、不参与决策**。Pure Live 的 `LiveOrchestrator` 也打这一条：每轮
+`respond()` 的决策写 `{ "lane": "live", "decision": ..., "awaiting_backend": ...,
+"pending_backend": ..., "action": ..., "realtime_fact": ... }`；守卫拦截再写
+`{ "lane": "live", "decision": "guard_intercept", "delegated": false, "dispatched": ... }`。
+三种形状（旧入口 / Cascade / Live）的字段见
+[`state-machines.md`](state-machines.md) §5.6。播报结算的全路径另走
+`announce.outcome`（各出口都记），不混进 `agent.lane`；接线是否接住仍可看
+`turn.end.path`（`omni` / `dsh`）。
 
 **为什么需要**：`willServe()` 是个布尔，false 的时候看不出是「没开」「没 response」
 「被取消了」还是「路由判给了 dsh」——这几种的修法完全不同，而线上没法打日志重放。

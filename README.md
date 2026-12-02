@@ -131,7 +131,7 @@ VOICE_PIPELINE=cascade node src/main.ts --listen 8766 --stt qwen-realtime --tts 
 |:---|:---:|:---|
 | `VOICE_PIPELINE` | （未设则推断） | `live` 或 `cascade`（显式值优先，非法值启动即拒；未设时 `OMNI_SHADOW=1` 且 `OMNI_ANSWER!=off` 推断为 `live`） |
 | `VOICE_VAD` | `auto` | `energy` / `0` / `off` / `false` 关闭神经 VAD。缺 `models/silero_vad.onnx`、加载失败同样退回能量门，不阻断启动。模型路径用 `VOICE_VAD_MODEL` |
-| `TURN_JUDGE` | `auto` | 声学判停（Smart Turn v3.2，**进程内 ONNX**）。`0` / `off` / `false` 关闭；缺 `models/smart-turn-v3.2-cpu.onnx` 或加载失败退回固定合并窗口。模型路径用 `TURN_JUDGE_MODEL`（兼容旧名 `SMART_TURN_MODEL`），**不需要 Python** |
+| `TURN_JUDGE` | `auto` | 声学判停（Smart Turn v3.2，**进程内 ONNX**）。默认在独立 Worker 线程推理，不阻塞主线程事件循环；`TURN_JUDGE_MODE=inline` 显式回退主线程。`0` / `off` / `false` 关闭；缺 `models/smart-turn-v3.2-cpu.onnx` 或加载失败退回固定合并窗口。模型路径用 `TURN_JUDGE_MODEL`（兼容旧名 `SMART_TURN_MODEL`），**不需要 Python** |
 | `MIAI_STT` / `--stt` | `(空)` | `qwen-realtime` / `openai-realtime`（`live` 需手动封段）/ `aliyun` / `canned` / `noop`，也可给模块路径 |
 | `MIAI_TTS` / `--tts` | `mimo`（未显式指定时） | `cosyvoice` / `omni`（单音色逐字朗读）/ `mimo` / `openai` / `silent`，也可给模块路径 |
 | `LIVE_API_KEY` / `OMNI_API_KEY` / `DASHSCOPE_API_KEY` / `OPENAI_API_KEY` | - | `live` 按 `LIVE_API_KEY` > `OMNI_API_KEY` > 方言回落（OpenAI 方言用 `OPENAI_API_KEY`，其余 `DASHSCOPE_API_KEY`）取音频 key；`cascade` 下配合 `OMNI_SHADOW=1` + `OMNI_ANSWER=off` 可挂只读测速探针 |
@@ -170,7 +170,7 @@ node scripts/probe-omni-inject-speak.mjs          # 真 DashScope 后台同嗓�
 `.github/workflows/` 下共有四个工作流：
 
 - `ci.yml`：`guards`（防泄漏扫描、两端 typecheck、时间参数不变量、形式验证、变异检查）与 `test-matrix`（Linux Node 22 逐文件隔离，Linux Node 24 与 Windows Node 24 跑 `npm run test:all`；Linux Node 24 另跑 `verify:pack`）。
-- `model-parity.yml`：只在 VAD / 判停 / 特征相关文件变动时拉取两个 ONNX 模型，按 SHA256 校验后跑真模型单测，并断言 `skipped 0`、`fail 0`（防止静默跳过假绿）。
+- `model-parity.yml`：只在 VAD / 判停 / Worker / 特征相关文件变动时拉取两个 ONNX 模型，按 SHA256 校验后跑真模型单测（含 `tests/slice-b-turn-judge-worker.test.ts` 的 Worker 线程路径），并断言 `skipped 0`、`fail 0`（防止静默跳过假绿）。
 - `release.yml`：推送 `vX.Y.Z` tag 或手动触发时执行全量闸门与净室打包冒烟；非 `dry_run` 时以 OIDC Trusted Publishing（或 `NPM_TOKEN`）发布 `dsh-voice-web` 至 npm、创建 GitHub Release 并附双包与 `SHA256SUMS.txt`，随后调用 `deploy.yml`（可跳过 npm 或部署）。
 - `deploy.yml`：将干净服务端部署包通过严格 `known_hosts` SSH 上传至生产主机，由 `scripts/remote-deploy.sh` 完成 `releases/<id> + shared/ + current` 原子切换、探活与失败自动回滚（完整配置见 [docs/CD.md](https://github.com/slchy/dsh-pet-wearable/blob/main/docs/CD.md)）。
 

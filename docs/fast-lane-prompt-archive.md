@@ -1,6 +1,6 @@
 # 快车道提示词存档
 
-> 备份时间：2026-11-19 ｜ 对应代码：`src/fronted-agent.ts` 的 `SYSTEM_PROMPT_WITH_DELEGATE`
+> 备份时间：2026-11-19 ｜ 对应代码：`src/persona.ts` 的 `SYSTEM_PROMPT_WITH_DELEGATE`
 > 备份原因：按要求把快车道切成「一般聊天模型」（禁用委派能力）之前，留一份可恢复的原文。
 >
 > **恢复方法**：把 `FAST_LANE_DELEGATE` 设回 `1`（或不设）即可回到这份提示词 + 委派能力。

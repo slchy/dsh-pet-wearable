@@ -168,7 +168,7 @@ const PROMISE_AWAIT_MARKERS: readonly string[] = [
 
 /** 正在向用户索要信息 / 请求确认，也是在等回话。 */
 const REQUEST_INFO_MARKERS: readonly string[] = [
-  '请提供', '请把', '订单号给我', '确认一下',
+  '请提供', '请说一下', '请把', '确认一下',
 ];
 
 export function awaitsReply(speech: string): boolean {

@@ -163,7 +163,7 @@ P90 用**线性插值**（`percentile()`），不是最近秩 —— 两者在 6
 | 脚本 | 作用 |
 |---|---|
 | `scripts/observe.ts` | **单入口**：分段 + 审计 + dsh 对齐，头部列出这场会话有哪些事实源可用 |
-| `scripts/latency-report.ts` | 档案 → 逐轮 ①②③④（**分段口径的唯一实现**）。加 `--standard` 出标准三表：按车道 / 按判停是否等待 / 按台词类别 |
+| `scripts/latency-report.ts` | 档案 → 逐轮 ①②③④（**分段口径的唯一实现**）。加 `--standard` 出标准三表：按车道 / 按判停是否等待 / 按台词类别。报告末尾另给 `事件循环  本轮最大停顿 中位 / p90 / 最大`（`turn.end.loop_max_ms` 汇总；档案缺这个字段时不出这一行） |
 | `scripts/fsm-trace-check.ts` | 档案 → 状态轮转违规 |
 | `scripts/dsh-timeline.ts` | Miai 档案 × dsh session log 同轴对齐（**一轮内部/工具/作业的唯一源**） |
 | **`scripts/partial-timeline.py`** | partial 时序：投机到底能提前多少。给三个覆盖口径、按句长分组，`--asks` 直接对 `agent.ask` 的实际发出账 |
@@ -289,6 +289,13 @@ P90 用**线性插值**（`percentile()`），不是最近秩 —— 两者在 6
 详见 `bench/replay/README.md`。
 
 ## 5. 判停（TurnJudge 进程内声学判停）
+
+推理默认在**独立 Worker 线程**（`src/turn-judge-worker.ts`）里跑：主线程只把最后 8 s PCM16
+拷成 `ArrayBuffer` transfer 过去，Whisper 特征与 ONNX 推理都在 Worker 内完成，
+`loop_max_ms` 不再被 ~75–81 ms 的同步推理抬高。`TURN_JUDGE_MODE=inline` 才回退主线程同步
+执行（对照 / 紧急回退）；缺省或其它值都按 `worker`。
+就绪日志带模式字段：`声学判停  Smart Turn v3.2 进程内 ONNX 已就绪（… ms，Worker 线程，p=…，模型路径）`；
+inline 回退时同一位置写 `主线程 inline`。
 
 | 脚本 | 作用 |
 |---|---|
@@ -460,8 +467,8 @@ P90 用**线性插值**（`percentile()`），不是最近秩 —— 两者在 6
 
 | 脚本 | 作用 |
 |---|---|
-| `bench/tau2/run_voice.py` | 跑一题中文语音 τ²（被测方是 dsh，顾客是 Qwen realtime） |
-| `bench/tau2/harness_adapter.py` | 把 dsh 语音链路伪装成一台设备给 τ² |
+| `bench/tau2/run_voice.py` | 跑一题中文语音 τ²（被测方是 dsh，顾客是 Qwen realtime）。`SimulationRun` 结果用同目录独占临时文件 + `os.replace` **原子落盘**，超时强杀不会留下半截 JSON；仿真或 dsh 启动异常时写失败 JSON（`error` / `domain` / `task_id` / `tool_calls`）并以退出码 3 结束，不伪装成正常结果 |
+| `bench/tau2/harness_adapter.py` | 把 dsh 语音链路伪装成一台设备给 τ²。`lat` 打点仍直接 `write_text` 到 `TAU2_LAT_OUT`（缺省 `/tmp/tau2-lat.json`），**不是原子写**，只用于跑完后的汇总 |
 | `bench/tau2/bridge_server.py` | 把 τ² `Environment` 暴露成本地 HTTP，给 MCP 工具回程 |
 | `bench/tau2/mcp-tau2.mjs` | stdio MCP 代理，工具名 `mcp__tau2__<tool>` |
 | `bench/tau2/bench-lat-run.sh` | 跑一场 bench 后出「说完→首字节」p50/p90/p95 |
@@ -605,8 +612,9 @@ Node 24 上自然转绿。这是 runner 的问题，不是代码问题，只在�
 | `call.send` | `json` | 下行原语（`audio.stop` / `listen.stop` …） |
 | `device.played` | — | v2 设备「真播完」回执 |
 | `announce` / `announce.replay` | `len`、`emotion` / `count` | 后台汇报要播 / 补播了几条 |
+| **`announce.outcome`** | `task_id`、`announce_id`、`outcome`、`spoken_bytes`、`interrupted`、`cancelled_by_lane` | **一条后台播报最后怎么收的**（`live` 车道的审计出口）：`outcome` = `spoken` / `skipped_terminal` / `defer_busy` / `defer_cancelled` / `defer_interrupted` / `defer_outbox_pending` / `fallback_zero_bytes` / `interrupted_settled`。`skipped_terminal` + `spoken_bytes=0` = Outbox 已给出终局、不再重复播报；`fallback_zero_bytes` = 播放端 0 字节且未被打断，保持 pending 等重试 |
 | **`agent.ask`** | `kind`（`prefetch`/`spec`/`live`）、`model`、`hedge`、`text`、**`msgs`** | **快车道问了什么**：`msgs` 是**全量** messages（system + 历史窗 + 当前句），不截断 |
-| **`agent.done`** | `ok`、`ms`、`first_token_ms`、**`raw`**、`opened`、`delegated` / 失败时 `err` | **模型答了什么**：`raw` 是原文（含情绪标签、可能被 `[[DELEGATE]]` 早退）；`opened` = 有没有已经推给 TTS（推过就撤不回） |
+| **`agent.done`** | 快车道：`kind`、`ok`、`ms`、`first_token_ms`、**`raw`**、`opened`、`delegated`（失败时 `ok:false` + `err`）；dsh：`kind:'dsh'`、`ok`、`ms`、`tool_calls`、`tool_names`、`verbal_promise_no_tool`；omni：`path:'omni'`、`len`、`text`、`truncated` | **模型答了什么**：快车道的 `raw` 是原文（含情绪标签、可能被 `[[DELEGATE]]` 早退），`opened` = 有没有已经推给 TTS（推过就撤不回）；dsh 的 `tool_calls` / `tool_names` 是这一轮真正回执的工具，`verbal_promise_no_tool` = 零工具却出现「待查 / 已办」表述；omni 是直出轮事后补记（`len` 是字数，`truncated` 是用户少听了一段） |
 | **`agent.drop`** / **`agent.claim`** | `why` / `ok` + `ran_for_ms` | 预跑为什么作废、有没有被认领 —— **预跑不一定变成一轮**，只有这两条能看见被丢掉的那几趟 |
 | **`agent.spec`** | `spec`、`final`、`coverage`、**`missing`**、`ran_for_ms` | 投机被定稿确认时，**缺了哪几个字**。认领已收紧成「去标点后完全一致」（2026-11-19），所以这一条现在应该几乎总是 `missing: ""`；一旦出现非空，就说明闸门又松了 |
 | **`asr.commit`** | `seq`（ASR 自己的封段号）、`silence_ms`（实际静音）、`front_silence_ms`（能量门算的真静音）、`want_ms`（配置的 `VOICE_STT_COMMIT_MS`）、**`lane_seq`** | **停嘴→封段**的真实间隔。`asr.commit` 在 `VOICE_STT_COMMIT_MS`（默认 150 ms）才封段，omni 车道先按 `VOICE_COMMIT_MS`（默认 20 ms）`seal` —— 两个号**不再相等**，想配对看 `lane_seq`（`omni.shadow.seq` 与它同源），别假设 `seq` 一样。静音计时已从组装器拆到 [`src/silence-triggers.ts`](../src/silence-triggers.ts)，由 `AudioFrame`（`UtteranceAssembler.addFrame`）驱动；`silence_ms − front_silence_ms` 就是「静音开始 → 真有音频帧到达」的 tick 延迟 —— 上行包多大、设备静音时推不推帧，全在这一条上显形 |
@@ -639,8 +647,17 @@ qwen 现场回的是 200–660，`dsh` 是 885–1342 —— **三段有重叠**
 |---|---|
 | **回执的时长 / 首块** | 回执的**文本**已有（`receipt` 事件带 `text` + `chars`），但**时长和首块**仍只有 console 的 `回执 … 0.65 s（首块 330ms）` 那一行 |
 | TTS 这条流走的是流式还是整段回退 | 看 console 的 `流式 分支=…` / `流式 ✗ 合成失败…` |
-| 判停 `predict` 那一趟往返的耗时 | 看 console 的 `声学判停  Smart Turn v3.2 进程内 ONNX 已就绪（… ms…）`（只有预热有数） |
+| 判停 `predict` 那一趟往返的耗时 | 看 console 的 `声学判停  Smart Turn v3.2 进程内 ONNX 已就绪（… ms，Worker 线程，p=…，模型路径）`（只有预热有数；`TURN_JUDGE_MODE=inline` 时模式字段写 `主线程 inline`） |
 | 作业 / 子代理的状态转移 | **不要往档案里抄** —— dsh 的 session log 已经写全，用 `dsh-timeline.ts` 去取 |
+
+**已经有的 console / 启动日志出口（不进档案）**：
+
+- `dsh` 轮的工具实况：`  dsh     … s  续会话  情绪=…  tokens=…/…  cache=…  ctx=…  tools=2[remember,search_sessions]`
+  —— `tools=n[...]` 是这一轮真正回执的工具数与名字；
+- 同一轮零工具却有「我查一下 / 已经记下」这类表述，紧跟一行
+  `  dsh     ⚠ 空工具口头承诺（toolCalls=0，回复含待查/已办表述）`；
+- 持久账本启停：正常启动 `账本      <路径>（epoch=…，seq=…，任务 N 条，待播 M 条，启动恢复 K 条）`；
+  显式关闭 `账本      已关闭（MIAI_TASK_LEDGER_FILE=""，仅进程内播报队列）`。
 
 前三条要补的话，各自是一个 `onEvent` 调用；**先问值不值**（新增字段 = 档案变长 + 一套要维护的读法）。
 

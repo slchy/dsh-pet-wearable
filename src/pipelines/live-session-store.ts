@@ -271,7 +271,7 @@ const COMPACT_DROP = /[^\p{L}\p{N}]+/gu;
  * （「已经改到 641 室了。」）不算等待，下一轮必须恢复直答。
  */
 const AWAITING_SUMMARY_TAIL = /[？?]\s*$/u;
-const AWAITING_SUMMARY_FORMS = /请提供|告诉我|请确认|确认一下|核对一下|订单号是多少|新地址是什么|邮编是多少/u;
+const AWAITING_SUMMARY_FORMS = /请提供|请说一下|告诉我|请确认|确认一下|核对一下|是多少|是什么|哪一个|哪条/u;
 
 const SNAPSHOT_TITLE = '【当前后台任务与已核实事实（唯一真相源：未标注 completed 的一律视为尚未执行，禁止声称已办成）】';
 const DIALOG_TITLE = '【最近前台对话（仅供理解代词与指代，不要重复回答）】';

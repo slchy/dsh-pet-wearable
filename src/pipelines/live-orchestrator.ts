@@ -395,9 +395,9 @@ export function isPurePendingFollowUpAck(core: string): boolean {
   return true;
 }
 
-/** 业务/身份/补参实词：出现任意一个就算用户真的在回答后台追问。 */
-const PENDING_FOLLOW_UP_BUSINESS =
-  /订单号|单号|订单|邮编|邮政编码|邮箱|手机|电话|地址|姓名|名字|我叫|我是|改成|改到|送到|寄到|发到/u;
+/** 个人身份/更正实词：出现任意一个就算用户真的在回答后台追问。 */
+const PENDING_FOLLOW_UP_CUES =
+  /邮箱|手机|电话|地址|姓名|名字|我叫|我是|改成|改到|换成/u;
 
 /** 订单号、邮编、手机号这类字母/数字编号。 */
 const PENDING_FOLLOW_UP_CODE = /[A-Za-z0-9０-９]{2,}/u;
@@ -407,7 +407,7 @@ export function isSubstantivePendingFollowUp(text: string): boolean {
   const core = text.replace(/[\s\p{P}\p{S}]+/gu, '');
   if (core === '') return false;
   if (isPurePendingFollowUpAck(core)) return false;
-  if (PENDING_FOLLOW_UP_BUSINESS.test(core)) return true;
+  if (PENDING_FOLLOW_UP_CUES.test(core)) return true;
   if (PENDING_FOLLOW_UP_CODE.test(core)) return true;
   return core.length >= 6;
 }

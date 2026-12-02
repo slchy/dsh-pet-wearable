@@ -13,6 +13,7 @@ import { awaitsReply as frontedAwaitsReply } from '../src/fronted-agent.ts';
 import { blankPending, liveControls, markPhaseDone } from '../src/omni/response.ts';
 import type { PendingResponse } from '../src/omni/types.ts';
 import { CascadeAgent, awaitsReply as cascadeAwaitsReply } from '../src/pipelines/cascade-agent.ts';
+import { LIVE_BACKEND_TASK_DIRECTIVE } from '../src/persona.ts';
 import {
   LiveOrchestrator,
   decideLiveTurn,
@@ -114,12 +115,15 @@ function completedTask(
   }).state;
 }
 
-test('S1 改址口语只在请求办理时命中动作', async (t) => {
+test('S1 动作路由只将显式对象请求作为通用动作', async (t) => {
   for (const [text, expected] of [
-    ['我想改成送到六四一室。', true],
-    ['改到六四一室', true],
-    ['换成发到武汉市江汉区新华路123号', true],
-    ['改成寄到123号', true],
+    ['帮我修改收货地址', true],
+    ['把地址改成新地点', true],
+    ['改一下我的地址', true],
+    ['我想改成送到六四一室。', false],
+    ['改到六四一室', false],
+    ['换成发到武汉市江汉区新华路123号', false],
+    ['改成寄到123号', false],
     ['电影里主角改成送到3号', false],
     ['昨天已经改成送到641室了', false],
   ] as const) {
@@ -144,6 +148,17 @@ test('S1 待播追问与已播待复是两种状态', async (t) => {
     });
   }
 
+  const genericQuestions = ['请说一下你的邮箱，我查一下。', '预约时间是多少。', '要改成哪一个。', '你想删哪条。'] as const;
+  for (const delivery of ['pending', 'awaiting_speech'] as const) {
+    for (const summary of genericQuestions) {
+      await t.test(`${delivery} 通用追问 ${summary}`, () => {
+        const state = completedTask(undefined, { summary }, delivery === 'awaiting_speech');
+        assert.equal(hasPendingBackendQuestion(state), true);
+        assert.equal(hasAwaitingBackendReply(state), false);
+      });
+    }
+  }
+
   for (const delivery of ['spoken', 'interrupted', 'dropped'] as const) {
     await t.test(delivery, () => {
       const state = reduceLiveSession(completedTask(), {
@@ -153,6 +168,17 @@ test('S1 待播追问与已播待复是两种状态', async (t) => {
       assert.equal(hasAwaitingBackendReply(state), delivery !== 'dropped');
       assert.equal(hasPendingBackendQuestion(state), false);
     });
+  }
+  for (const delivery of ['spoken', 'interrupted'] as const) {
+    for (const summary of genericQuestions) {
+      await t.test(`${delivery} 通用追问 ${summary}`, () => {
+        const pending = completedTask(undefined, { summary });
+        const state = reduceLiveSession(pending, {
+          type: 'announce.settled', taskId: 'bg-1', outcome: delivery,
+        }).state;
+        assert.equal(hasAwaitingBackendReply(state), true);
+      });
+    }
   }
   await t.test('陈述完成与空白确认字段', () => {
     assert.equal(hasPendingBackendQuestion(completedTask(undefined, {
@@ -207,7 +233,10 @@ test('S1 补参提供实质信息，短应声不触发待播守卫', async (t) =
     ['邮编是430074', true],
     ['我叫朱娜', true],
     ['我想改成送到六四一室', true],
+    ['换成蓝的', true],
+    ['单号', false], ['邮编', false], ['寄到', false], ['送到', false],
     ['嗯', false], ['好的', false], ['嗯，好的', false], ['嗯，对', false], ['行', false], ['谢谢', false],
+    ['嗯嗯，好的，谢谢你', false], ['嗯嗯，好的，没问题', false],
   ] as const) {
     await t.test(text, () => assert.equal(isSubstantivePendingFollowUp(text), expected));
   }
@@ -403,8 +432,19 @@ test('S3 personaPrefix 要求查办当轮调工具并同步使用轻业务查询
   await t.test('轻业务或查询 MCP 工具在主对话同步调用', () => {
     const exception = workRules.match(/^\s*4[.、]\s+([^\n]*(?:\n[ \t]+[^\n]+)*)/mu)?.[1];
     assert.ok(exception, '应在工作规则的第四条例外中明确同步工具');
-    assert.match(exception, /(?:轻量?业务|轻量?查询|查询)[\s\S]*(?:MCP|mcp__)/u);
-    assert.match(exception, /主(?:对话|会话)[\s\S]*同步[\s\S]*(?:调用|调)[\s\S]*结果/u);
+    assert.match(exception, /轻量[^。\n]*(?:外部|查询)|(?:外部|查询)[^。\n]*轻量/u);
+    assert.match(exception, /mcp__\*/u);
+    assert.match(exception, /主对话[\s\S]*(?:同步调用|同步调)[\s\S]*(?:直接给|直接返回)[\s\S]*结果/u);
+    assert.doesNotMatch(exception, /订单|物流|账单/u);
+  });
+  await t.test('LIVE_BACKEND_TASK_DIRECTIVE 的例外 4 同步轻量外部查询', () => {
+    const exception = LIVE_BACKEND_TASK_DIRECTIVE.match(/例外：[\s\S]*?4[.、]\s*([\s\S]*)/u)?.[1];
+    assert.ok(exception, '后台任务指令应包含第四条例外');
+    assert.match(exception, /轻量[^。\n]*(?:外部|查询)|(?:外部|查询)[^。\n]*轻量/u);
+    assert.match(exception, /mcp__\*/u);
+    assert.match(exception, /主对话[\s\S]*(?:同步调用|同步调)[\s\S]*(?:直接给|直接返回)[\s\S]*结果/u);
+    assert.doesNotMatch(exception, /订单|物流|账单/u);
+    assert.match(LIVE_BACKEND_TASK_DIRECTIVE, /(?:禁止|不许|不得|严禁)[\s\S]*(?:空口说|只说)[\s\S]*我查一下[\s\S]*我看看[\s\S]*我帮你改[\s\S]*(?:而不调工具|不调工具|不调用工具)/u);
   });
 });
 
@@ -415,6 +455,9 @@ test('S3 两条级联入口都把待查承诺视作 dsh 仍在等回话', async 
       ['我帮你查一下。', true],
       ['我查查。', true],
       ['我核实一下。', true],
+      ['请说一下你的邮箱。', true],
+      ['我帮你查到了，包裹已经签收。', false],
+      ['订单号给我。', false],
       ['今天天气真不错。', false],
       ['已经帮你改好了。', false],
     ] as const) {
@@ -610,7 +653,10 @@ const TOOL_RECEIPTS = [
 test('S7 空工具口头承诺只匹配零调用的待查或已办陈述', async (t) => {
   for (const [speech, tools, expected] of [
     [VERBAL_PROMISE, 0, true], ['已经帮你把地址改好了。', 0, true],
+    ['我看看。', 0, true], ['我帮你改。', 0, true],
+    ['订单号给我，我查一下。', 0, true],
     [VERBAL_PROMISE, 2, false], ['已经帮你把地址改好了。', 1, false],
+    ['请说一下你的邮箱，我查一下。', 0, false],
     ['请把订单号告诉我？', 0, false], ['我查一下之前，请提供邮箱？', 0, false],
     ['我查一下之前，请提供邮箱', 0, false], ['我查一下可以吗', 0, false],
     ['今天天气不错。', 0, false],

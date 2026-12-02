@@ -6,7 +6,7 @@
 | 文件 | 干什么用 | 许可证 |
 |---|---|---|
 | `silero_vad.onnx` | 可选 VAD（`--stt aliyun` 这条路不用它） | MIT |
-| `smart-turn-v3.2-cpu.onnx` | 声学判停模型，`src/turn-judge.ts` 通过 `onnxruntime-node` 进程内加载它 | BSD 2-Clause（Daily） |
+| `smart-turn-v3.2-cpu.onnx` | 声学判停模型；默认由 `src/turn-judge-worker.ts` 在独立 Worker 线程里经 `onnxruntime-node` 加载并推理（`src/turn-judge.ts` 调度、`src/runtime/turn-judge-bootstrap.ts` 启动预热），`TURN_JUDGE_MODE=inline` 退回主线程 | BSD 2-Clause（Daily） |
 
 第三方声明与许可证正文见 [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md)。
 
@@ -44,8 +44,11 @@ curl -L -o models/silero_vad.onnx \
 
 ## Smart Turn v3.2（判停）
 
-`smart-turn-v3.2-cpu.onnx`（8 679 182 字节）—— [src/turn-judge.ts](../src/turn-judge.ts)
-进程内加载它，回答「这一轮说完了吗」。特征提取在 [src/whisper-features.ts](../src/whisper-features.ts)
+`smart-turn-v3.2-cpu.onnx`（8 679 182 字节）—— 默认由 [src/turn-judge-worker.ts](../src/turn-judge-worker.ts)
+在独立 Worker 线程里加载并推理（[src/turn-judge.ts](../src/turn-judge.ts) 负责调度，
+[src/runtime/turn-judge-bootstrap.ts](../src/runtime/turn-judge-bootstrap.ts) 在启动时定位、加载并预热），
+回答「这一轮说完了吗」；`TURN_JUDGE_MODE=inline` 时退回主线程同步执行。
+特征提取在 [src/whisper-features.ts](../src/whisper-features.ts)
 （纯 TypeScript 移植，无 Python 运行时依赖）。
 
 ### 获取

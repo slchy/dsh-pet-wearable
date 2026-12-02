@@ -328,12 +328,15 @@ npm run pair -- new --device pixel-9 --host 203.0.113.10 --port 8766 --tls
 相对模块文件的三档路径、`~/.voice-agent/models/` 找第一个存在的
 `smart-turn-v3.2-cpu.onnx`；同样支持 `VOICE_AUTO_DOWNLOAD_MODELS` 的首次下载与
 SHA-256 校验。`loadSharedTurnJudge()` 在进程启动时加载一次并用 1 s 低幅正弦预热；
-CLI、Web 插件、评测沙盒三端共用。
+CLI、Web 插件、评测沙盒三端共用。推理默认在独立 Worker 线程（`src/turn-judge-worker.ts`）
+里执行，主线程只负责拷最后 8 s PCM、transfer 与收口；`TURN_JUDGE_MODE=inline` 才回退
+主线程同步推理（对照 / 紧急回退），缺省或其它值都按 `worker`。
 特征提取是纯 TypeScript（`src/whisper-features.ts`，400 点混合基 FFT），推理走
 `onnxruntime-node` 动态 `import` —— **不再需要 `TURN_JUDGE_PYTHON` / `TURN_JUDGE_SCRIPT`，
 也不需要 Python 运行时**。`TURN_JUDGE=0|off|false`（兼容 `SMART_TURN`）显式关闭；
 模型缺失、加载或预热失败都打一行日志并退回固定合并窗口，**不阻断启动**。
-接上的日志是 `声学判停  Smart Turn v3.2 进程内 ONNX 已就绪（… ms，p=…，模型路径）`。
+接上的日志是 `声学判停  Smart Turn v3.2 进程内 ONNX 已就绪（… ms，Worker 线程，p=…，模型路径）`；
+`TURN_JUDGE_MODE=inline` 时同一行写 `主线程 inline`。
 
 自签证书：
 
@@ -484,6 +487,11 @@ DASHSCOPE_API_KEY=<key> node scripts/probe-omni-inject-speak.mjs
 - **崩溃安全压缩**：账本支持 `compact()` 原子压缩（先写临时快照再 `fsync` + 原子 `rename`），始终保留所有 `pending` Outbox 条目、所有非终态任务及被公告引用的任务。
 
 排障先看权限与锁文件：文件或目录对服务用户不可写、或同机另一进程仍持有 `.lock` 时，会在启动期打账本打开失败日志；清理残留锁前先确认没有第二个进程正在使用同一账本文件。
+
+正常启动会打一行摘要：`账本      <路径>（epoch=…，seq=…，任务 N 条，待播 M 条，启动恢复 K 条）`。
+显式关闭持久化（`MIAI_TASK_LEDGER_FILE=""`）时是
+`账本      已关闭（MIAI_TASK_LEDGER_FILE=""，仅进程内播报队列）`；打不开是
+`任务账本打开失败: …` 并以退出码 2 结束（锁冲突不退化成第二个写者）。
 
 ## 会话指针与恢复
 

@@ -6,11 +6,13 @@ on:
     paths:
       - src/vad.ts
       - src/turn-judge.ts
+      - src/turn-judge-worker.ts
       - src/whisper-features.ts
       - src/runtime/vad-bootstrap.ts
       - src/runtime/turn-judge-bootstrap.ts
       - tests/vad-uplink.test.ts
       - tests/turn-judge.test.ts
+      - tests/slice-b-turn-judge-worker.test.ts
       - models/README.md
       - .github/workflows/model-parity.yml
   pull_request:
@@ -18,11 +20,13 @@ on:
     paths:
       - src/vad.ts
       - src/turn-judge.ts
+      - src/turn-judge-worker.ts
       - src/whisper-features.ts
       - src/runtime/vad-bootstrap.ts
       - src/runtime/turn-judge-bootstrap.ts
       - tests/vad-uplink.test.ts
       - tests/turn-judge.test.ts
+      - tests/slice-b-turn-judge-worker.test.ts
       - models/README.md
       - .github/workflows/model-parity.yml
   workflow_dispatch:
@@ -80,6 +84,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          NO_COLOR=1 node --test --test-reporter=spec tests/vad-uplink.test.ts tests/turn-judge.test.ts | tee /tmp/model-parity.log
+          NO_COLOR=1 node --test --test-reporter=spec tests/vad-uplink.test.ts tests/turn-judge.test.ts tests/slice-b-turn-judge-worker.test.ts | tee /tmp/model-parity.log
           grep -Eq '^(ℹ|#) skipped 0$' /tmp/model-parity.log
           grep -Eq '^(ℹ|#) fail 0$' /tmp/model-parity.log

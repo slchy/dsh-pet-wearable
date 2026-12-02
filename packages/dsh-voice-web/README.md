@@ -83,6 +83,7 @@ DASHSCOPE_API_KEY=your_api_key_here
 | `VOICE_PIPELINE` | 推断 | `live` 或 `cascade`（也可通过前端面板三档模式保存生效） |
 | `VOICE_VAD` / `VOICE_VAD_MODEL` | `auto` | 神经 VAD 开关与 `silero_vad.onnx` 路径；缺模型自动降级能量门 |
 | `TURN_JUDGE` / `TURN_JUDGE_MODEL` | `auto` | Smart Turn v3.2 进程内 ONNX 声学判停开关与模型路径 |
+| `TURN_JUDGE_MODE` | `worker` | `worker` = 独立 Worker 线程推理（默认）；`inline` = 回退主线程同步执行（对照 / 紧急回退） |
 | `MIAI_ARCHIVE_DIR` | `~/.voice-agent/archives` | 会话音频与事件归档目录；显式设为空串关闭 |
 | `DSHV_TRUSTED_HOSTS` | - | 宿主连接栅栏不可用时，逗号分隔的额外放行 Host |
 | `DSHV_ADMIN_HOSTS` | - | 非回环写请求（`/dsh-voice/config`、切换会话等）额外放行的 Host |

@@ -334,7 +334,7 @@ stateDiagram-v2
 ## 4 UtteranceAssembler —— 判停
 
 **持有**：`voice-session` 的 `assembler`（`src/utterance-assembler.ts`）。
-**驱动**：ASR 定稿（`addSentence`）、声学帧（`addFrame`）、预测器（`src/turn-judge.ts`，进程内 ONNX 声学判停）、定时器。
+**驱动**：ASR 定稿（`addSentence`）、声学帧（`addFrame`）、预测器入口（`src/turn-judge.ts`；默认把 PCM transfer 到 `src/turn-judge-worker.ts` 的 Worker 线程做 ONNX 声学判停，`TURN_JUDGE_MODE` 缺省为 `worker`，显式 `inline` 时回退主线程）、定时器。
 预测器特征在 `src/whisper-features.ts`，模型由 `src/runtime/turn-judge-bootstrap.ts` 的
 `loadSharedTurnJudge()` 进程级加载并预热；`TURN_JUDGE_MODEL`（兼容 `SMART_TURN_MODEL`）指定路径。
 相位只有 `setPhase` 能写；`disposed` 写进去之后 `setPhase` 直接返回。
@@ -945,20 +945,24 @@ discard 当场通常连 `created` 都没到。
 
 ### 验收：怎么知道硬约束还成立
 
-`agent.lane` 每次 `FrontedAgent.willServeAudio()` 落一条。`routeTurn()` 之后的格式是：
+`agent.lane` 有三种真实形状，按装配与会话形态各落各的：
 
-```text
-{ has_lane, lane_ok, ok, lane, why, ...explain() }
-```
+| 形态 | 写入点 | 字段 |
+|---|---|---|
+| 旧入口 | `FrontedAgent.willServeAudio()` / `routeTurn()` | `{ has_lane, lane_ok, ok, lane, why, ...explain() }` |
+| Cascade | `CascadeAgent.reply()` | `{ lane, why, awaiting, last_lane }`；`why` 含 `force:*` / `cancel-task` / `image` / `not-fast-candidate` / `overcap` / `abandon:*` |
+| Live | `LiveOrchestrator.respond()` 每轮决策；守卫拦截时另落一条 | 决策：`{ lane: 'live', decision, awaiting_backend, pending_backend, action, realtime_fact }`；拦截：`{ lane: 'live', decision: 'guard_intercept', delegated: false, dispatched }` |
 
-`text_ok` 已经不在这张单子里。`src/fsm-trace.ts` 的 `isLaneFallback()` 认「该 omni 答却退回级联」：
+`text_ok` 已经不在这张单子里。`src/fsm-trace.ts` 的 `isLaneFallback()` 仍认「该 omni 答却
+退回级联」的旧路由快照：
 
 - 新档案：`why === 'live-down'`，或者 `has_lane === true && lane_ok === false && lane !== 'dsh'`
 - 旧档案（只有 `lane_ok` / `text_ok`）：仍是 `lane_ok:false && text_ok:true`
 
-**这个数必须是 0。** 正常交给 dsh 的路由（`lane === 'dsh'`，以及旧档案里 `text_ok:false`）
-不是违约 —— 那种轮次本来就不属于这条车道。`omni.shadow` 的 `cancelled`/`skipped`
-另有口径（影子数据，不是接管）。
+Live 决策与 `guard_intercept` 形状没有 `why`，Cascade 快照的 `why` 是委派原因、也没有
+`has_lane` / `lane_ok`，两者都不计入这个违约数。**这个数必须是 0。** 正常交给 dsh 的
+路由（`lane === 'dsh'`，以及旧档案里 `text_ok:false`）不是违约 —— 那种轮次本来就不属于
+这条车道。`omni.shadow` 的 `cancelled`/`skipped` 另有口径（影子数据，不是接管）。
 
 ## 5.7 扁平 Pure Live —— 后台任务与播报投递
 
@@ -983,7 +987,7 @@ discard 当场通常连 `created` 都没到。
 | 带图但车道开不了口 | `fallback_dsh` | 同步 `inner.reply`，再排队让 omni 说；说不了就只留文本 |
 | 问钟点，且 `willServe()` 或 `canAnswerText()` | `clock_override` | 立刻 `discard()`，当场 `dispatchEarly`（`early_rule`），前台只念垫话 |
 | 问钟点但车道开不了口 | `fallback_dsh` | 同步 dsh，不经 omni |
-| `willServe()` 或有 `answerFromText`，且 `isActionRequest` 或 `isRealtimeFactRequest` | `live_with_bg_guard` | 先让 omni 开口。条件假设里的天气（「如果…不下雨的话就…」且没有显式问天气）不算实时事实 |
+| `willServe()` 或有 `answerFromText`，且命中任一守卫：`isActionRequest` / `isRealtimeFactRequest` / `needsBackendVerification` / `awaitingBackendReply` / `pendingBackendQuestion` / `entityGuard` | `live_with_bg_guard` | 先让 omni 开口，首块音频前没标 `delegate` 就丢弃并转后台。`pendingBackendQuestion` 只算「最新一条待播追问 + 用户这句给了实质补参」；`entityGuard` 是未核实专名。条件假设里的天气（「如果…不下雨的话就…」且没有显式问天气）不算实时事实 |
 | `willServe()` 或有 `answerFromText`，其余 | `live_direct` | `playLive`，没有可认领封段时改 `answerFromText` |
 | 车道两个入口都没有 | `fallback_dsh` | 同步 dsh。`remember` 把车道写成 `'dsh'`，`lastLedgerLane()` 原样读出来（`pet` 仍当成没答过） |
 
@@ -1131,9 +1135,13 @@ omni 这边再加一道空闲闸，空闲的定义是 `canSpeakBackground()`，�
 
 | 结果 | 条件 | 然后 |
 |---|---|---|
-| `spoken` | `canSpeakBackground()` 为真，`enqueueSpeech` 或 `speakFromText` 非 null，并且播过字节，或 0 字节但是被打断 | `announce.settled` 写成 `spoken` 或 `interrupted`，单槽快照跟着变。真车道不再 `injectAnswer` |
-| `defer` | 还没开口就 `disposed`、车道不空闲，或 `speakFromText` 返回 null；开口后 0 字节且已经 `disposed` 也走这里 | **排回队首**，不 `markInjected`。`finally` 再排一个 800 ms 重试 |
-| `fallback` | 车道没有 `enqueueSpeech` / `speakFromText`，或开口后 0 字节且不是打断 | `allowTtsFallback !== false` 时 `speakCanned`。`VOICE_PIPELINE=live` 关掉这个开关：只展示文字。`noteFallbackAnnounceSpoken` 在真车道上只记 `announce.settled`；没有 `updateDynamicContext` 的假车道、且没被打断，才 `injectAnswer(..., 'spoken')` |
+| `spoken` | `canSpeakBackground()` 为真，`enqueueSpeech` 或 `speakFromText` 非 null，并且播过字节；或 0 字节但已确认打断（车道取消的早期重试耗尽后才走到这里；非车道取消的 0 字节打断直接结算） | `announce.settled` 写成 `spoken` 或 `interrupted`，单槽快照跟着变。真车道不再 `injectAnswer` |
+| `defer` | 还没开口就 `disposed`、车道不空闲，或 `speakFromText` 返回 null；开口后 0 字节且已经 `disposed`；0 字节且 `wasCancelled() === true` 且早期重试未耗尽（早段打断，`progress: 'none'`，`defer_cancelled`） | **排回队首**，不立即写 `announce.settled`、不 `markInjected`。`finally` 再排一个 800 ms 重试；重试耗尽后才结算 `interrupted_settled` |
+| `fallback` | 车道没有 `enqueueSpeech` / `speakFromText`，或开口后 0 字节、不是打断且未 `disposed` | `allowTtsFallback !== false` 时 `speakCanned`。`VOICE_PIPELINE=live` 关掉这个开关：只展示文字。`noteFallbackAnnounceSpoken` 在真车道上只记 `announce.settled`；没有 `updateDynamicContext` 的假车道、且没被打断，才 `injectAnswer(..., 'spoken')` |
+
+各出口都记 `announce.outcome`（`outcome` / `spoken_bytes` / `interrupted` /
+`cancelled_by_lane`），含 `spoken`、`defer_*`、`fallback_zero_bytes`、
+`interrupted_settled`、`skipped_terminal`；排障不靠 `announce.settled` 猜。
 
 出队前的 `shouldSkipAnnounce`（接 `shouldSkipBackgroundReport`）命中的条目不会进这张表：
 它已经是非 `pending`（前台代播 / 已播报 / 已 `dropped` / `interrupted`），直接跳过，
@@ -1155,7 +1163,7 @@ stateDiagram-v2
     四道闸 --> 开口判定 : 闸全过，且不是逐字稿
     四道闸 --> fallback : verbatim
     开口判定 --> spoken : canSpeakBackground 且播了出去
-    开口判定 --> defer : 车道不空闲或 speakFromText 为 null
+    开口判定 --> defer : 车道不空闲、speakFromText 为 null，或 0 字节车道取消
     开口判定 --> fallback : 没有 speakFromText，或 0 字节且不是打断
     defer --> 四道闸 : 排回队首
     fallback --> 逐字TTS : speakCanned
