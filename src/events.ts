@@ -225,6 +225,8 @@ export const EVENTS = {
 
   // ---- 后台汇报 ----
   announce: 'announce',
+  /** 后台汇报一次尝试的结算明细（spoken / defer_cancelled / defer_interrupted / fallback_zero_bytes / skipped_terminal） */
+  announceOutcome: 'announce.outcome',
   /** 补播：连上时把离线期间攒下的汇报一次性放出来 */
   announceReplay: 'announce.replay',
   /** 敲击撤掉了正在排队的后台汇报（不是一次主动开口） */

@@ -115,11 +115,16 @@ export function liveControls(read: () => PendingResponse | null): {
   delegateCallId: () => string | null;
   userItemId: () => string | null;
   assistantItemIds: () => readonly string[];
+  wasCancelled: () => boolean;
 } {
   return {
     delegateCallId: () => read()?.delegateCallId ?? null,
     userItemId: () => read()?.userItemId ?? null,
     assistantItemIds: () => [...(read()?.itemIds ?? [])],
+    wasCancelled: () => {
+      const r = read();
+      return r !== null && (isCancelled(r) || r.endedByCancel);
+    },
   };
 }
 

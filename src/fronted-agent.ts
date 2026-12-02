@@ -155,10 +155,28 @@ const ASK_MARKERS: readonly string[] = [
   '要不要', '能不能', '可不可以', '说一下', '告诉我',
 ];
 
+/**
+ * dsh 还没把活干完的口头承诺。句号结尾、字面上不是问句，但用户下一句短回应
+ * 其实是在等它 —— 必须当作「在等回话」，否则会被快车道抢答。
+ *
+ * 与 `pipelines/cascade-agent.ts` 保持同一份判据：两条级联入口的路由都靠它。
+ */
+const PROMISE_AWAIT_MARKERS: readonly string[] = [
+  '我查一下', '我帮你查一下', '我帮你查查', '我查查', '我去查', '我核实一下', '我这就查', '帮您查一下',
+  '查一下', '核实一下',
+];
+
+/** 正在向用户索要信息 / 请求确认，也是在等回话。 */
+const REQUEST_INFO_MARKERS: readonly string[] = [
+  '请提供', '请把', '订单号给我', '确认一下',
+];
+
 export function awaitsReply(speech: string): boolean {
   const t = speech.trim();
   if (t === '') return false;
-  return ASK_MARKERS.some((w) => t.includes(w));
+  return ASK_MARKERS.some((w) => t.includes(w))
+    || PROMISE_AWAIT_MARKERS.some((w) => t.includes(w))
+    || REQUEST_INFO_MARKERS.some((w) => t.includes(w));
 }
 
 export interface FastLaneOptions {

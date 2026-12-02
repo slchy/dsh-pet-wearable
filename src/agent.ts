@@ -42,6 +42,40 @@ import {
 
 export { cleanForSpeech } from './emotion.ts';
 
+/** 问句 / 索要信息 / 请求确认 —— 这些是正常对话，不是「空口承诺」。 */
+const PROMISE_QUESTION_MARKERS: readonly string[] = [
+  '?', '？', '吗', '请提供', '请把', '告诉我', '订单号给我', '确认一下',
+];
+
+/** 零工具调用时，这些说法意味着「活还没落地」或「谎称已经落地」。 */
+const UNBACKED_PROMISE_PATTERNS: readonly RegExp[] = [
+  /我查一下/u,
+  /我帮你查/u,
+  /我查查/u,
+  /我去查/u,
+  /这就查/u,
+  /我核实一下/u,
+  /我看看/u,
+  /我帮你改/u,
+  /帮您改/u,
+  /帮你改/u,
+  /已经帮你(?:把[^，。！？]{0,12})?(?:改|取消|退|更新|修改|办)/u,
+  /已帮您(?:把[^，。！？]{0,12})?(?:改|取消|退|更新|修改|办)/u,
+  /已经取消了/u,
+  /已经改好了/u,
+  /办好了/u,
+  /改好了/u,
+];
+
+/** 检测 dsh 在零工具调用时是否给出了未落地的待查/已办口头承诺。 */
+export function looksLikeUnbackedPromise(speech: string, toolCount: number): boolean {
+  if (toolCount > 0) return false;
+  const text = speech.trim();
+  if (text === '') return false;
+  if (PROMISE_QUESTION_MARKERS.some((marker) => text.includes(marker))) return false;
+  return UNBACKED_PROMISE_PATTERNS.some((pattern) => pattern.test(text));
+}
+
 /**
  * 异步移交标记。dsh 把任务派给 `subagent` / 后台 `job` 之后不再耽搁主对话，
  * 只回这一行；调用方据此结束本轮，结果稍后由 dsh 自己的回调轮经播报口流出。
@@ -368,9 +402,11 @@ export class VoiceAgent implements AgentProvider {
     const r = await this.session.ask(prompt, image, turn);
     // 情绪标签在最开头；剥掉它，剩下的才是要念的话
     const { emotion, rest } = parseEmotion(r.text);
+    const receipts = r.toolReceipts ?? [];
+    const toolsSummary = `tools=${receipts.length}${receipts.length > 0 ? `[${receipts.map((t) => t.name).join(',')}]` : ''}`;
     // dsh 已把这一轮异步移交后台：不要当失败，也不要有声 —— 结果稍后从播报口回流
     if (ASYNC_HANDOFF_TAG.test(rest.trim())) {
-      this.log('  dsh     异步移交后台，本轮主对话结束');
+      this.log(`  dsh     异步移交后台，本轮主对话结束  ${toolsSummary}`);
       // 旧版 DshSession 可能只给 `[ASYNC]`；新版若已从 host 事件带出目标身份，
       // 这里必须原样透传，后续才能先 bind handoff 再接收 child 回调。
       const asyncMeta = r as AskResult & {
@@ -385,6 +421,7 @@ export class VoiceAgent implements AgentProvider {
         speech: '',
         emotion,
         path: 'dsh',
+        toolReceipts: receipts,
         asyncDispatched: true,
         ...(asyncMeta.asyncTargetId === undefined ? {} : { asyncTargetId: asyncMeta.asyncTargetId }),
         ...(asyncMeta.asyncChildId === undefined ? {} : { asyncChildId: asyncMeta.asyncChildId }),
@@ -412,9 +449,13 @@ export class VoiceAgent implements AgentProvider {
       + ` cache=${usage?.cacheReadTokens ?? 0}`
       // 上下文规模：压缩阈值（12.5 万）看的是这条，累加的 input 看不出问题
       + ` ctx=${usage?.contextTokens ?? '?'}`
-      + this.compactionHint(usage?.contextTokens),
+      + this.compactionHint(usage?.contextTokens)
+      + ` ${toolsSummary}`,
     );
-    return { ...r, speech, emotion, path: 'dsh' };
+    if (looksLikeUnbackedPromise(speech, receipts.length)) {
+      this.log('  dsh     ⚠ 空工具口头承诺（toolCalls=0，回复含待查/已办表述）');
+    }
+    return { ...r, speech, emotion, path: 'dsh', toolReceipts: receipts };
   }
 
   /**

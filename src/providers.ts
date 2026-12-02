@@ -20,7 +20,11 @@ import type {
   HostSettledStatus,
 } from './session/types.ts';
 import type { AsrCommitRecord } from './voice/asr-commit-history.ts';
-import type { ContinuationInput, ContinuationResult } from './subagent-continuation.ts';
+import type {
+  ContinuationInput,
+  ContinuationResult,
+  SessionToolReceipt,
+} from './subagent-continuation.ts';
 
 /** 一轮的上下文：现在只有票据，将来要加东西就放这里，别再加位置参数。 */
 export interface TurnContext {
@@ -117,6 +121,8 @@ export interface AgentAudioAnswer {
   userItemId?(): string | null;
   /** 这一轮助手项（含 `function_call` 项）的 id。 */
   assistantItemIds?(): readonly string[];
+  /** 这一份回复是否已被实时车道主动取消（如用户开口/封段顶掉后台播报）。 */
+  wasCancelled?(): boolean;
 }
 
 /**
@@ -299,6 +305,8 @@ export interface AgentReplyView {
   readonly asyncChildId?: string;
   readonly asyncParentSessionId?: string;
   readonly asyncKind?: 'job' | 'continuable_subagent';
+  /** 本轮 dsh 实际执行过的结构化工具回执（用于日志与档案观测）。 */
+  readonly toolReceipts?: readonly SessionToolReceipt[];
 }
 
 export type BackgroundTaskSource =

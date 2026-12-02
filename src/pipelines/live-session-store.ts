@@ -2301,3 +2301,31 @@ export function hasAwaitingBackendReply(state: LiveSessionState): boolean {
   if (summary === '') return false;
   return AWAITING_SUMMARY_TAIL.test(summary) || AWAITING_SUMMARY_FORMS.test(summary);
 }
+
+/**
+ * 当前连接最新一条非静默后台任务是否已完成并处于待播队列（`pending` / `awaiting_speech`）
+ * 且结论正在等用户补参或确认。
+ *
+ * 与 {@link hasAwaitingBackendReply} 的唯一差别是投递态：那条只认**已经播到用户
+ * 耳朵里**的追问，这条只认**还在待播队列里**的追问。两者共用同一套「最新一条」
+ * 口径：当前代际、忽略静默记忆、按 `updatedSeq` 取最大；更新的可播任务一出现，
+ * 前一条追问就不再算数。
+ */
+export function hasPendingBackendQuestion(state: LiveSessionState): boolean {
+  let latest: LiveTaskRecord | null = null;
+  for (let i = 0; i < state.taskOrder.length; i += 1) {
+    const taskId = state.taskOrder[i];
+    if (taskId === undefined) continue;
+    const task = state.tasks[taskId];
+    if (task === undefined) continue;
+    if (task.epoch !== state.epoch || isSilentTask(task)) continue;
+    if (latest === null || task.updatedSeq >= latest.updatedSeq) {
+      latest = task;
+    }
+  }
+  if (latest === null || latest.state !== 'completed') return false;
+  if (latest.delivered !== 'pending' && latest.delivered !== 'awaiting_speech') return false;
+  if ((latest.needsConfirm?.trim() ?? '') !== '') return true;
+  const summary = latest.summary?.trim() ?? '';
+  return AWAITING_SUMMARY_TAIL.test(summary) || AWAITING_SUMMARY_FORMS.test(summary);
+}

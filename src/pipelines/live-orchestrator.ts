@@ -34,6 +34,7 @@ import { readAttemptRef, sameAttemptRef, type AttemptRef } from '../task-identit
 import { TTS_CHARS_PER_SEC } from '../interrupted-tail.ts';
 import { pcm16DurationMs } from '../pcm.ts';
 import type { AudioFrame, EngineEvent, FastVoiceEngine, TurnInput } from '../engine-contract.ts';
+import { EVENTS } from '../events.ts';
 import type { Epoch, TicketCoordinate } from '../causal.ts';
 import { streamLiveAnswer, type LiveAudioLane } from '../engines/live-voice-engine.ts';
 import { createAbortGate } from '../engines/stream-utils.ts';
@@ -60,6 +61,7 @@ import type {
 import type { AsrRefiner } from '../runtime/asr-refine.ts';
 import {
   hasAwaitingBackendReply,
+  hasPendingBackendQuestion,
   hasVerifiedContextFor,
   initialLiveSessionState,
   listUnspokenReports,
@@ -122,6 +124,8 @@ export interface LiveOrchestratorOptions {
   readonly ledger?: BackgroundTaskLedgerV2;
   /** 统一播报 Outbox（Slice 2）。 */
   readonly outbox?: AnnouncementOutbox;
+  /** 可选结构化事件审计出口（落 `events.jsonl`）。 */
+  readonly audit?: (name: string, data: Record<string, unknown>) => void;
 }
 
 interface SpokenItem {
@@ -359,6 +363,53 @@ export interface LiveTurnFacts {
   readonly hasAsrDivergence?: boolean;
   /** 最新一条已播报的后台任务正在等用户补充信息或确认（见 `hasAwaitingBackendReply`）。 */
   readonly awaitingBackendReply?: boolean;
+  /** 最新一条已完成但尚在待播队列的后台追问，且本轮用户主动给出了实质补参。 */
+  readonly pendingBackendQuestion?: boolean;
+}
+
+/** 纯应声/敷衍词表：待播追问期间的这些短句不构成「实质补参」，不能因此再守一轮。 */
+const PURE_ACK_PREFIXES = [
+  '谢谢你', '感谢你', '不客气', '知道了', '没问题', '辛苦了', '不用了', '没事了', '嗯好的',
+  '嗯好', '嗯对', '好的', '好呀', '好啊', '好哒', '好嘞', '行吧', '可以', '是的', '没事',
+  '谢谢', '感谢', '明白', '收到', '了解', '嗯', '哦', '喔', '啊', '好', '行', '对',
+] as const;
+
+/**
+ * 最长前缀词表剥离。词表按长度降序，游标只前进不后退，整体 O(N)。
+ * 纯应声可以叠加（「嗯嗯，好的，谢谢你」），剥到空才算纯应声。
+ */
+export function isPurePendingFollowUpAck(core: string): boolean {
+  if (core === '') return false;
+  let offset = 0;
+  while (offset < core.length) {
+    let matched = false;
+    for (const word of PURE_ACK_PREFIXES) {
+      if (core.startsWith(word, offset)) {
+        offset += word.length;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return false;
+  }
+  return true;
+}
+
+/** 业务/身份/补参实词：出现任意一个就算用户真的在回答后台追问。 */
+const PENDING_FOLLOW_UP_BUSINESS =
+  /订单号|单号|订单|邮编|邮政编码|邮箱|手机|电话|地址|姓名|名字|我叫|我是|改成|改到|送到|寄到|发到/u;
+
+/** 订单号、邮编、手机号这类字母/数字编号。 */
+const PENDING_FOLLOW_UP_CODE = /[A-Za-z0-9０-９]{2,}/u;
+
+/** 判断用户本轮话语是否属于后台待播追问期间的实质性业务补参（排除纯短应声）。 */
+export function isSubstantivePendingFollowUp(text: string): boolean {
+  const core = text.replace(/[\s\p{P}\p{S}]+/gu, '');
+  if (core === '') return false;
+  if (isPurePendingFollowUpAck(core)) return false;
+  if (PENDING_FOLLOW_UP_BUSINESS.test(core)) return true;
+  if (PENDING_FOLLOW_UP_CODE.test(core)) return true;
+  return core.length >= 6;
 }
 
 export function decideLiveTurn(facts: LiveTurnFacts): LiveTurnDecision {
@@ -372,6 +423,7 @@ export function decideLiveTurn(facts: LiveTurnFacts): LiveTurnDecision {
     || isRealtimeFactRequest(facts.text)
     || needsBackendVerification(facts.text)
     || facts.awaitingBackendReply === true
+    || facts.pendingBackendQuestion === true
     || entityGuard;
   if (facts.willServe || facts.canTryText) {
     if (guard) return 'live_with_bg_guard';
@@ -456,6 +508,8 @@ export class LiveOrchestrator implements AgentProvider {
   private readonly memory: ((text: string) => string) | undefined;
   private readonly now: () => number;
   private readonly log: (line: string) => void;
+  /** 结构化审计出口（`events.jsonl`）；不可用或抛错都不得影响热路径。 */
+  private readonly audit: ((name: string, data: Record<string, unknown>) => void) | undefined;
   private readonly backendDirective: string;
   private readonly refineAsr: AsrRefiner | null;
   private readonly onAsrRefined: ((refinedText: string, previousText: string) => void) | undefined;
@@ -466,6 +520,10 @@ export class LiveOrchestrator implements AgentProvider {
   private readonly ledger: BackgroundTaskLedgerV2 | null;
   /** 统一播报投递域；Live 的所有播报结算唯一真相源。 */
   private readonly announcementOutbox: AnnouncementOutbox;
+  /** 无 ID/任务 ID/来源引用的汇报：按条目对象记住已创建的 Outbox 条目。 */
+  private readonly unkeyedAnnouncements = new WeakMap<object, string>();
+  /** 取消造成 0 字节且没有 Outbox 条目时，只允许无账补排一次。 */
+  private readonly unbackedCancelRetries = new WeakMap<object, number>();
   /** 显式重试入口的状态机；没有账本时不存在（`retryBackgroundTask` 也不暴露）。 */
   private readonly retrier: BackgroundTaskRetrier | null;
   private state: LiveSessionState = initialLiveSessionState();
@@ -505,6 +563,7 @@ export class LiveOrchestrator implements AgentProvider {
     this.memory = options.memory;
     this.now = options.now ?? (() => Date.now());
     this.log = options.log ?? (() => {});
+    this.audit = options.audit;
     this.backendDirective = options.backendDirective ?? LIVE_BACKEND_TASK_DIRECTIVE;
     this.refineAsr = options.refineAsr ?? null;
     this.onAsrRefined = options.onAsrRefined;
@@ -913,6 +972,16 @@ export class LiveOrchestrator implements AgentProvider {
       } catch (error) {
         this.writeLog(`  播报    查询 Outbox 失败 ${announceId}（${describeError(error)}）`);
       }
+    } else {
+      const cachedId = this.unkeyedAnnouncements.get(item);
+      if (cachedId !== undefined) {
+        try {
+          const cached = this.announcementOutbox.get(cachedId);
+          if (cached !== undefined) return cached.status !== 'pending';
+        } catch (error) {
+          this.writeLog(`  播报    查询缓存的 Outbox 失败 ${cachedId}（${describeError(error)}）`);
+        }
+      }
     }
 
     const outboxStatus = this.outboxStatusFor(item);
@@ -1008,6 +1077,14 @@ export class LiveOrchestrator implements AgentProvider {
     if (this.shouldSkipBackgroundReport(item)) {
       const label = item.announceId ?? item.taskId ?? item.speech.slice(0, 24);
       this.writeLog(`  播报    跳过 ${label}（Outbox 已给出终局，不再重复播报）`);
+      this.emitAudit(EVENTS.announceOutcome, {
+        task_id: item.taskId ?? null,
+        announce_id: item.announceId ?? null,
+        outcome: 'skipped_terminal',
+        spoken_bytes: 0,
+        interrupted: false,
+        cancelled_by_lane: false,
+      });
       return 'spoken';
     }
     const lane = this.audioLane;
@@ -1017,8 +1094,42 @@ export class LiveOrchestrator implements AgentProvider {
     ) {
       return 'fallback';
     }
-    if (lane.canSpeakBackground?.() !== true) return 'defer';
+    if (lane.canSpeakBackground?.() !== true) {
+      this.emitAudit(EVENTS.announceOutcome, {
+        task_id: item.taskId ?? null,
+        announce_id: item.announceId ?? this.unkeyedAnnouncements.get(item) ?? null,
+        outcome: 'defer_busy',
+        spoken_bytes: 0,
+        interrupted: false,
+        cancelled_by_lane: false,
+      });
+      return 'defer';
+    }
     const announcement = this.ensureAnnouncement(item);
+    const announceId = announcement?.announceId ?? item.announceId ?? null;
+    const taskId = item.taskId ?? null;
+    const auditOutcome = (
+      outcome:
+        | 'spoken'
+        | 'defer_busy'
+        | 'defer_cancelled'
+        | 'defer_interrupted'
+        | 'defer_outbox_pending'
+        | 'fallback_zero_bytes'
+        | 'interrupted_settled',
+      spokenBytes: number,
+      interrupted: boolean,
+      cancelledByLane: boolean,
+    ): void => {
+      this.emitAudit(EVENTS.announceOutcome, {
+        task_id: taskId,
+        announce_id: announceId,
+        outcome,
+        spoken_bytes: spokenBytes,
+        interrupted,
+        cancelled_by_lane: cancelledByLane,
+      });
+    };
     const prompt = buildLiveReportPrompt({
       query: item.query ?? '',
       summary: item.speech,
@@ -1028,14 +1139,23 @@ export class LiveOrchestrator implements AgentProvider {
     const answer = typeof lane.enqueueSpeech === 'function'
       ? lane.enqueueSpeech(prompt, { kind: 'announce', taskId: item.taskId, query: item.query })
       : lane.speakFromText?.(prompt, { taskId: item.taskId, query: item.query }) ?? null;
-    if (answer === null) return 'defer';
+    if (answer === null) {
+      auditOutcome('defer_busy', 0, false, false);
+      return 'defer';
+    }
     const res = await playAudio(answer);
-    if (res.spokenBytes === 0 && !res.interrupted) {
+    // 车道在播放过程中被用户开口/封段取消：`OmniShadow.seal()` / `restart()`
+    // 会 cancel 当前回复，`playAudio` 可能既没字节也没报 `interrupted`。
+    // 这是取消导致的 0 字节，必须走重排，不能当成播放失败吞掉。
+    const cancelledByLane = answer.wasCancelled?.() === true;
+    const interrupted = res.interrupted || cancelledByLane;
+    if (res.spokenBytes === 0 && !interrupted) {
       // 0 字节且未被打断是播放失败，不是「已说完」；保持 pending 让调度器重试。
+      auditOutcome('fallback_zero_bytes', 0, false, false);
       return this.disposed ? 'defer' : 'fallback';
     }
 
-    if (res.interrupted) {
+    if (interrupted) {
       // 打断分级只认媒体时间（发送字节 / 采样率、播放器回报的总时长），
       // 不再比较「转述字数」与「原文 payload 字数」——转述本就会压缩或改述。
       const sentMs = pcm16DurationMs(res.spokenBytes, answer.sampleRate);
@@ -1058,33 +1178,62 @@ export class LiveOrchestrator implements AgentProvider {
         spokenMs,
         ...(totalMs === undefined ? {} : { totalMs }),
       });
-      const remainingText = remainingSpeech(item.speech, res.transcript);
+      // 0 字节说明生成端转写一个音都没发出去，不能当成「已听内容」去裁剪待补正文。
+      const effectiveSpokenText = res.spokenBytes > 0 ? res.transcript : '';
+      const remainingText = res.spokenBytes > 0 ? remainingSpeech(item.speech, res.transcript) : item.speech;
       if (announcement !== undefined) {
         let updated = announcement;
+        let recordFailed = false;
         try {
           updated = this.announcementOutbox.recordAttempt(announcement.announceId, {
             kind: 'interrupted',
             progress,
-            spokenText: res.transcript,
+            spokenText: effectiveSpokenText,
             remainingText,
           });
         } catch (error) {
+          recordFailed = true;
           this.writeLog(
             `  播报    记录打断失败 ${announcement.announceId}（${describeError(error)}）`,
           );
         }
         this.syncPartialNotes();
         if (updated.status === 'pending') {
+          if (recordFailed) {
+            const retries = this.unbackedCancelRetries.get(item) ?? 0;
+            if (retries >= 1) {
+              this.projectAnnouncementSettlement(item, announcement, 'interrupted');
+              auditOutcome('interrupted_settled', res.spokenBytes, true, cancelledByLane);
+              return 'spoken';
+            }
+            this.unbackedCancelRetries.set(item, retries + 1);
+          }
           // 早段打断且未超重试上限：投影保持 pending，调度器排回队首等安静窗。
+          auditOutcome(
+            cancelledByLane ? 'defer_cancelled' : 'defer_interrupted',
+            res.spokenBytes,
+            true,
+            cancelledByLane,
+          );
           return 'defer';
         }
+        auditOutcome('interrupted_settled', res.spokenBytes, true, cancelledByLane);
         if (updated.status === 'partially_delivered') {
           this.projectAnnouncementSettlement(item, announcement, 'interrupted');
           return 'spoken';
         }
         return 'spoken';
       }
+      if (res.spokenBytes === 0 && cancelledByLane) {
+        const retries = this.unbackedCancelRetries.get(item) ?? 0;
+        if (retries < 1) {
+          this.unbackedCancelRetries.set(item, retries + 1);
+          auditOutcome('defer_cancelled', 0, true, true);
+          return 'defer';
+        }
+      }
       this.projectAnnouncementSettlement(item, announcement, 'interrupted');
+      auditOutcome('interrupted_settled', res.spokenBytes, true, cancelledByLane);
       return 'spoken';
     }
 
@@ -1104,8 +1253,10 @@ export class LiveOrchestrator implements AgentProvider {
       this.syncPartialNotes();
     }
     if (!outboxRecorded) {
+      auditOutcome('defer_outbox_pending', res.spokenBytes, false, false);
       return 'defer';
     }
+    auditOutcome('spoken', res.spokenBytes, false, false);
     this.projectAnnouncementSettlement(item, announcement, 'spoken');
     return 'spoken';
   }
@@ -1193,17 +1344,34 @@ export class LiveOrchestrator implements AgentProvider {
     } else {
       const found = this.findAnnouncementFor(item);
       if (found !== undefined) return found;
+      const cachedId = this.unkeyedAnnouncements.get(item);
+      if (cachedId !== undefined) {
+        try {
+          const cached = this.announcementOutbox.get(cachedId);
+          if (cached !== undefined) return cached;
+        } catch (error) {
+          this.writeLog(`  播报    读取缓存的 Outbox 条目失败 ${cachedId}（${describeError(error)}）`);
+        }
+      }
     }
     try {
       const refs = this.refsFor(item);
       const legacyKey = explicit === undefined || explicit === ''
         ? this.legacyIdempotencyKey(item, refs)
         : undefined;
-      return this.announcementOutbox.enqueue({
+      const created = this.announcementOutbox.enqueue({
         ...(refs.length === 0 ? {} : { sourceRefs: refs }),
         ...(legacyKey === undefined ? {} : { idempotencyKey: legacyKey }),
         payload: announcementPayloadFor(item as SpokenItem),
       });
+      if (
+        (explicit === undefined || explicit === '')
+        && refs.length === 0
+        && legacyKey === undefined
+      ) {
+        this.unkeyedAnnouncements.set(item, created.announceId);
+      }
+      return created;
     } catch (error) {
       this.writeLog(`  播报    创建 Outbox 条目失败（${describeError(error)}）`);
       return undefined;
@@ -2190,6 +2358,11 @@ export class LiveOrchestrator implements AgentProvider {
     if (lane === null) return;
     const answer = lane.claim();
     if (answer === null) {
+      if (guardBackground) {
+        this.writeLog('  直播    守卫轮未能认领活流，改走同步 dsh 兜底');
+        yield* this.fallbackDsh(turn, signal, { type: 'meta', path: 'dsh' });
+        return;
+      }
       yield { type: 'done', fullText: '' };
       return;
     }
@@ -2232,6 +2405,12 @@ export class LiveOrchestrator implements AgentProvider {
           this.writeLog('  直播    守卫轮前台未调工具，拦截未核实音频并转交后台');
           this.audioLane?.discard?.();
           const early = this.dispatchEarly(turn, answer?.assistantItemIds?.() ?? []);
+          this.emitAudit(EVENTS.agentLane, {
+            lane: 'live',
+            decision: 'guard_intercept',
+            delegated: false,
+            dispatched: early !== null,
+          });
           await Promise.resolve();
           if (signal.aborted || this.disposed) return;
           if (early === null) {
@@ -2420,6 +2599,10 @@ export class LiveOrchestrator implements AgentProvider {
     // 上一轮后台结论已播、且正在等用户补参/确认：这一轮即使没有动作词也要守住，
     // 防止 Omni 把「姓名朱娜，邮编430074」当成普通闲聊自己编一句。
     const awaitingBackendReply = hasAwaitingBackendReply(this.state);
+    // 最新一条已完成、仍在待播队列里的追问 + 用户这句真的给了补参：也要守，
+    // 否则 Omni 会把「订单号是 W8665881」当闲聊自己编掉。
+    const pendingBackendQuestion = hasPendingBackendQuestion(this.state)
+      && isSubstantivePendingFollowUp(turn.text);
     // 同 `commitSeq` 的显著分歧只看第一条：候选列表本来按句绑定，跨号不配对。
     const divergence = turn.asrCandidates?.[0];
     const decision = decideLiveTurn({
@@ -2434,8 +2617,17 @@ export class LiveOrchestrator implements AgentProvider {
       willServe: lane?.willServe() === true,
       canTryText: typeof lane?.answerFromText === 'function',
       awaitingBackendReply,
+      pendingBackendQuestion,
       hasAsrDivergence: divergence !== undefined,
       ...(entityAlreadyVerified ? { entityAlreadyVerified: true } : {}),
+    });
+    this.emitAudit(EVENTS.agentLane, {
+      lane: 'live',
+      decision,
+      awaiting_backend: awaitingBackendReply,
+      pending_backend: pendingBackendQuestion,
+      action: isActionRequest(turn.text),
+      realtime_fact: isRealtimeFactRequest(turn.text),
     });
 
     if (
@@ -2593,6 +2785,15 @@ export class LiveOrchestrator implements AgentProvider {
       this.log(`${this.now()} ${line}`);
     } catch {
       // 日志自己抛错不能把这一轮带走。
+    }
+  }
+
+  /** 审计回调抛错一律隔离：观测失败不能改变播报/路由的结局。 */
+  private emitAudit(name: string, data: Record<string, unknown>): void {
+    try {
+      this.audit?.(name, data);
+    } catch {
+      // 隔离审计异常。
     }
   }
 }

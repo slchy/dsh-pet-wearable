@@ -375,6 +375,7 @@ export function assembleStreamingAgent(input: AssembleStreamingAgentDeps): Assem
       ...(refineAsr === null ? {} : { refineAsr }),
       ...(input.onAsrRefined === undefined ? {} : { onAsrRefined: input.onAsrRefined }),
       ...(refineHotwords !== '' ? { refineHotwords } : {}),
+      ...(audit === undefined ? {} : { audit }),
     });
     // ADR-0005 §7：回调路由已在构造器里装好，这里只把账本当前 attempt 投影
     // 进 LiveSessionStore。旧 attempt 的 pending 留在同一份 `outbox`，不再搬运；

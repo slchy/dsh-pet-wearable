@@ -316,6 +316,9 @@ def write_policy_for_dsh(policy: str, language: str) -> Path | None:
         "**每一条事实都必须先用工具查证，不许凭印象回答。**"
         "工具名以 `mcp__tau2__` 开头（如 `mcp__tau2__get_order_details`），"
         "该域的全部工具都在那里；没有调工具就说“已办妥”一律算错。\n\n"
+        "**用户给出订单号、邮箱或姓名加邮编后，必须在当前这一轮立刻调用对应的 "
+        "`mcp__tau2__*` 查询或修改工具，并基于工具返回结果回答；"
+        "严禁只回“我查一下 / 稍等”却不调用工具就结束本轮。**\n\n"
         f"{policy}\n",
         encoding="utf-8",
     )

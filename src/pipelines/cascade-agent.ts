@@ -7,7 +7,7 @@
  * 出话热路径是 {@link CascadeAgent.toEngine}：`reply()` 的文本增量直接送
  * `tts.synthesizeStream`，流式失败再退回整段 `synthesize`。
  */
-import { cleanForSpeech } from '../agent.ts';
+import { cleanForSpeech, looksLikeUnbackedPromise } from '../agent.ts';
 import type { HostSettledEvent } from '../session/types.ts';
 import {
   asTurnGen,
@@ -85,10 +85,26 @@ const ASK_MARKERS: readonly string[] = [
   '要不要', '能不能', '可不可以', '说一下', '告诉我',
 ];
 
-function awaitsReply(speech: string): boolean {
+/**
+ * dsh 还没把活干完的口头承诺。句号结尾、字面上不是问句，但用户下一句短回应
+ * 其实是在等它 —— 必须当作「在等回话」，否则会被快车道抢答。
+ */
+const PROMISE_AWAIT_MARKERS: readonly string[] = [
+  '我查一下', '我帮你查一下', '我帮你查查', '我查查', '我去查', '我核实一下', '我这就查', '帮您查一下',
+  '查一下', '核实一下',
+];
+
+/** 正在向用户索要信息 / 请求确认，也是在等回话。 */
+const REQUEST_INFO_MARKERS: readonly string[] = [
+  '请提供', '请把', '订单号给我', '确认一下',
+];
+
+export function awaitsReply(speech: string): boolean {
   const trimmed = speech.trim();
   if (trimmed === '') return false;
-  return ASK_MARKERS.some((word) => trimmed.includes(word));
+  return ASK_MARKERS.some((word) => trimmed.includes(word))
+    || PROMISE_AWAIT_MARKERS.some((word) => trimmed.includes(word))
+    || REQUEST_INFO_MARKERS.some((word) => trimmed.includes(word));
 }
 
 /** 只挡形态：空、超长、阿拉伯数字。语义委派交给模型的 `[[DELEGATE]]`。 */
@@ -433,11 +449,26 @@ export class CascadeAgent implements AgentProvider {
     if (stopped !== null) return stopped;
     if (turn?.forceDelegate !== undefined) {
       this.log(`  快车道    宿主指定转交（${turn.forceDelegate}）`);
+      this.auditSink(EVENTS.agentLane, {
+        lane: 'dsh',
+        why: `force:${turn.forceDelegate}`,
+        awaiting: this.lastDsh?.asked === true,
+        last_lane: this.lastLedgerLane(),
+      });
       return await this.delegate(userText, image, note, ticket, turn.forceDelegate, {
         silent: turn.receiptSpoken === true,
       });
     }
+    const emitLane = (lane: 'cascade' | 'dsh' | 'fast', why: string): void => {
+      this.auditSink(EVENTS.agentLane, {
+        lane,
+        why,
+        awaiting: this.lastDsh?.asked === true,
+        last_lane: this.lastLedgerLane(),
+      });
+    };
     if (isCancelRequest(userText) && this.cancelRunningTask()) {
+      emitLane('fast', 'cancel-task');
       return { text: '好，不查了。', speech: '好，不查了。', path: 'fast' };
     }
     const route = this.decisionFor(userText);
@@ -451,9 +482,11 @@ export class CascadeAgent implements AgentProvider {
       route.lane === 'cascade' && image === undefined && candidate && !overCap,
     );
     if (image !== undefined) {
+      emitLane('dsh', 'image');
       return await this.delegate(userText, image, note, ticket, 'task');
     }
     if (route.lane === 'dsh') {
+      emitLane('dsh', route.why);
       const why: DelegateReason = route.why === 'dsh-awaiting'
         ? 'answer'
         : route.why === 'memorable'
@@ -471,16 +504,21 @@ export class CascadeAgent implements AgentProvider {
       return await this.delegate(userText, image, note, ticket, why);
     }
     if (!candidate) {
+      emitLane('dsh', 'not-fast-candidate');
       return await this.delegate(userText, image, note, ticket, 'task');
     }
     if (overCap) {
+      emitLane('dsh', 'overcap');
       this.log('  快车道    攒满上限，这一轮强制交给 dsh（顺便刷上下文）');
       return await this.delegate(userText, image, note, ticket, 'overcap');
     }
 
+    // `decisionFor` 固定 `live: 'off'`；到这里只可能是级联快车道。
+    emitLane(route.lane as 'cascade', route.why);
     const startedAt = this.now();
     let emitted = '';
     let dsh: Promise<AgentReplyView> | null = null;
+    let dshStartedAt: number | undefined;
     const push = (text: string): void => {
       emitted += text;
       // 已经出口的字收不回来，这一刻就掐掉在途的 dsh
@@ -491,6 +529,7 @@ export class CascadeAgent implements AgentProvider {
       const stoppedBeforeInner = this.haltIfCancelled(ticket);
       if (stoppedBeforeInner !== null) return stoppedBeforeInner;
       this.innerMode = 'buffer';
+      dshStartedAt = this.now();
       dsh = this.startInner(userText, image, note, ticket);
       dsh.catch(() => undefined);
     }
@@ -522,6 +561,7 @@ export class CascadeAgent implements AgentProvider {
       const spent = (this.now() - startedAt).toFixed(0);
       return await this.abandon(
         dsh, userText, image, note, `✗ ${why}（快车道已耗 ${spent} ms）`, ticket, reason,
+        dshStartedAt,
       );
     }
 
@@ -530,10 +570,13 @@ export class CascadeAgent implements AgentProvider {
     if (answer.delegated) {
       return await this.abandon(
         dsh, userText, image, note, `判为需要 dsh（${answer.firstTokenMs} ms 早退）`, ticket, 'delegate',
+        dshStartedAt,
       );
     }
     if (spokenFromStream(answer.text) === '') {
-      return await this.abandon(dsh, userText, image, note, '空答复', ticket, 'empty');
+      return await this.abandon(
+        dsh, userText, image, note, '空答复', ticket, 'empty', dshStartedAt,
+      );
     }
     return this.commit(userText, answer.text, answer.firstTokenMs, dsh, ticket);
   }
@@ -713,9 +756,17 @@ export class CascadeAgent implements AgentProvider {
     why: string,
     ticket: TurnTicket,
     reason: DelegateReason,
+    dshStartedAt?: number,
   ): Promise<AgentReplyView> {
     const halted = this.haltIfCancelled(ticket, dsh);
     if (halted !== null) return halted;
+    const startedAt = dsh !== null && dshStartedAt !== undefined ? dshStartedAt : this.now();
+    this.auditSink(EVENTS.agentLane, {
+      lane: 'dsh',
+      why: `abandon:${reason}`,
+      awaiting: this.lastDsh?.asked === true,
+      last_lane: this.lastLedgerLane(),
+    });
     this.log(`  快车道    ${why} → 交给 dsh`);
     this.reportDelegate(reason);
     if (dsh !== null) this.log('  dsh 沿用开轮时就起跑的那一趟（不另起）');
@@ -731,6 +782,7 @@ export class CascadeAgent implements AgentProvider {
       throw error;
     }
     if (this.turnAborted(ticket)) return { text: '', speech: '' };
+    this.auditDshDone(startedAt, answer);
     this.rememberDsh(answer.speech, userText, ticket);
     return { ...answer, path: 'dsh', delegate: reason };
   }
@@ -745,6 +797,7 @@ export class CascadeAgent implements AgentProvider {
   ): Promise<AgentReplyView> {
     const halted = this.haltIfCancelled(ticket);
     if (halted !== null) return halted;
+    const startedAt = this.now();
     this.innerMode = 'pass';
     if (opts?.silent !== true) this.reportDelegate(reason);
     this.delegating = opts?.silent === true;
@@ -757,6 +810,7 @@ export class CascadeAgent implements AgentProvider {
         throw error;
       }
       if (this.turnAborted(ticket)) return { text: '', speech: '' };
+      this.auditDshDone(startedAt, answer);
       if (answer.speech !== '') this.rememberDsh(answer.speech, userText, ticket);
       return { ...answer, path: 'dsh', delegate: reason };
     } finally {
@@ -783,6 +837,19 @@ export class CascadeAgent implements AgentProvider {
       `  委派    放手的答案回来了（${[...speech].length} 字，${spoken ? '会补播' : '不补播'}） → 回注记忆`,
     );
     this.rememberDsh(speech, question);
+  }
+
+  /** dsh 委派轮的落档：耗时、工具实况、以及「零工具却给了口头承诺」。 */
+  private auditDshDone(startedAt: number, answer: AgentReplyView): void {
+    const receipts = answer.toolReceipts ?? [];
+    this.auditSink(EVENTS.agentDone, {
+      kind: 'dsh',
+      ok: true,
+      ms: Math.max(0, Math.round(this.now() - startedAt)),
+      tool_calls: receipts.length,
+      tool_names: receipts.map((receipt) => receipt.name),
+      verbal_promise_no_tool: looksLikeUnbackedPromise(answer.speech, receipts.length),
+    });
   }
 
   private rememberDsh(speech: string, userText: string, ticket?: TurnTicket): void {
