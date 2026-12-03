@@ -28,7 +28,9 @@ import {
   AwaitingSpeechRegistry,
   buildBatchIdempotencyKey,
   enqueueWithConflictScope,
+  findNativeSettledCandidates,
   isAwaitingAttemptLive,
+  isUniqueChildTargetInLedger,
   recordResultWithConflictScope,
   resolveEvidenceStatus,
   settleNativeCandidateToLedger,
@@ -36,7 +38,7 @@ import {
 import { attemptRefKey, readAttemptRef, type AttemptRef } from '../task-identity.ts';
 import type { TaskResultEnvelope } from '../task-envelope.ts';
 import { parseTaskResultEnvelope } from '../task-envelope.ts';
-import type { HostSettledEvent, HostSettledStatus } from '../session/types.ts';
+import type { HostCancelledEvent, HostSettledEvent, HostSettledStatus } from '../session/types.ts';
 import type {
   AgentAnnouncer,
   AgentImage,
@@ -148,6 +150,11 @@ export class CascadeLedgerBridge {
    * 非空时接收，落盘完成后立即重放；清空 `awaitingEntry` 或 `dispose` 时一并清空）。
    */
   private readonly pendingNativeSettled = new Map<string, HostSettledEvent>();
+  /**
+   * 早于 `bindHandoff` 落盘到达的原生取消暂存表（与 `pendingNativeSettled` 同口径：
+   * 仅当 `awaitingEntry` 非空时接收，落盘完成后优先重放；清空 `awaitingEntry` 或 `dispose` 时一并清空）。
+   */
+  private readonly pendingNativeCancelled = new Map<string, HostCancelledEvent>();
   /** 离线阶段由宿主 agent 预入队的 announceId 去重集合（重连桥接，防二次投递）。 */
   private readonly deliveredPreEnqueued = new Set<string>();
 
@@ -162,6 +169,10 @@ export class CascadeLedgerBridge {
     // S16.2：原生 settled 立即落执行账；自发轮正文随后按 Phase B 入 Outbox。
     this.inner.setNativeSettledHandler?.((event) => {
       this.onNativeSettled(event);
+    });
+    // S3b：宿主侧取消/中止同样即时闭环账本，不再等自发轮正文或冷启动恢复。
+    this.inner.setNativeCancelledHandler?.((event) => {
+      this.onNativeCancelled(event);
     });
     this.retrier = new BackgroundTaskRetrier({
       ledger: this.ledger,
@@ -300,6 +311,7 @@ export class CascadeLedgerBridge {
     this.announcer = null;
     this.inner.setAnnouncer?.(null);
     this.inner.setNativeSettledHandler?.(null);
+    this.inner.setNativeCancelledHandler?.(null);
     for (const ref of this.inFlightRetries.values()) {
       this.markUnknownQuiet(ref, 'disposed_during_retry');
     }
@@ -313,6 +325,7 @@ export class CascadeLedgerBridge {
     this.awaitingEntry.clear();
     this.nativeSettledAwaitingSpeech.clear();
     this.pendingNativeSettled.clear();
+    this.pendingNativeCancelled.clear();
     this.deliveredPreEnqueued.clear();
   }
 
@@ -383,6 +396,103 @@ export class CascadeLedgerBridge {
     );
   }
 
+  /**
+   * S3b：宿主原生取消/中止事件到达时即时闭环账本。
+   *
+   * 只认「唯一命中」的运行中 handoff，且必须通过 child/target 账本唯一性校验；
+   * 命中 0 条、≥2 条或校验失败都只审计，绝不猜测归属、不抛错。
+   */
+  private onNativeCancelled(event: HostCancelledEvent): void {
+    if (this.disposed) return;
+    const targetId = typeof event.targetId === 'string' ? event.targetId.trim() : '';
+    if (targetId === '') return;
+    let candidates: ReturnType<typeof findNativeSettledCandidates> = [];
+    try {
+      candidates = findNativeSettledCandidates(this.ledger, { targetId, kind: event.kind });
+    } catch (error) {
+      this.log(
+        `  后台    原生取消读取账本失败 ${targetId}（${event.kind}）：${describeError(error)}`,
+      );
+      return;
+    }
+    if (candidates.length !== 1) {
+      if (candidates.length === 0 && this.awaitingEntry.size > 0) {
+        const stagedKey = `${event.kind}\u0000${targetId}`;
+        this.pendingNativeSettled.delete(stagedKey);
+        this.pendingNativeCancelled.delete(stagedKey);
+        this.pendingNativeCancelled.set(stagedKey, event);
+        while (this.pendingNativeCancelled.size > PENDING_NATIVE_SETTLED_CAPACITY) {
+          const oldest = this.pendingNativeCancelled.keys().next().value;
+          if (oldest === undefined) break;
+          this.pendingNativeCancelled.delete(oldest);
+        }
+        this.log(
+          `  后台    原生取消早于 handoff 到达，暂存 ${targetId}（${event.kind}）`,
+        );
+        return;
+      }
+      this.log(
+        `  后台    原生取消目标 ${targetId}（${event.kind}）对应 ${candidates.length} 条执行，仅审计`,
+      );
+      return;
+    }
+    const candidate = candidates[0];
+    if (candidate === undefined) return;
+    const taskId = candidate.task.taskId;
+    const attemptId = candidate.attemptId;
+    const attempt = candidate.task.attempts.find((entry) => entry.attemptId === attemptId);
+    if (attempt === undefined) {
+      this.log(`  后台    原生取消未找到执行 ${taskId}:${attemptId}，仅审计`);
+      return;
+    }
+    try {
+      if (!isUniqueChildTargetInLedger(this.ledger, attempt)) {
+        this.log(
+          `  后台    原生取消目标 ${targetId}（${event.kind}）不满足账本唯一性，仅审计`,
+        );
+        return;
+      }
+    } catch (error) {
+      this.log(
+        `  后台    原生取消唯一性校验失败 ${taskId}:${attemptId}：${describeError(error)}`,
+      );
+      return;
+    }
+    const reason = typeof event.reason === 'string' && event.reason.trim() !== ''
+      ? event.reason.trim()
+      : 'host_cancelled';
+    try {
+      if (!this.ledger.requestCancel(taskId, attemptId, reason)) {
+        this.log(`  后台    原生取消被账本拒绝 ${taskId}:${attemptId}（${reason}），仅审计`);
+        return;
+      }
+    } catch (error) {
+      this.log(
+        `  后台    原生取消请求落账失败 ${taskId}:${attemptId}：${describeError(error)}`,
+      );
+      return;
+    }
+    try {
+      this.ledger.confirmCancelled(taskId, attemptId, reason);
+    } catch (error) {
+      this.log(
+        `  后台    原生取消确认落账失败 ${taskId}:${attemptId}：${describeError(error)}`,
+      );
+      this.markUnknownQuiet({ taskId, attemptId }, 'cancel_confirm_failed');
+      return;
+    }
+    // 取消已闭环：同一 attempt 不可能再等到自发轮正文/暂存结算，清掉残留登记。
+    const awaitingKey = attemptRefKey({ taskId, attemptId });
+    if (this.nativeSettledAwaitingSpeech.delete(awaitingKey)) {
+      this.log(`  后台    原生取消清理待播登记 ${taskId}:${attemptId}`);
+    }
+    const stagedKey = `${event.kind}\u0000${targetId}`;
+    if (this.pendingNativeSettled.delete(stagedKey)) {
+      this.log(`  后台    原生取消清理暂存原生结算 ${targetId}（${event.kind}）`);
+    }
+    this.log(`  后台    原生取消 ${taskId}:${attemptId} → cancelled（${reason}）`);
+  }
+
   private persistAsyncHandoff(
     turn: CascadeLedgerTurnKey,
     reply: AgentReplyView,
@@ -424,8 +534,18 @@ export class CascadeLedgerBridge {
       this.dropAwaiting(ref, 'bindHandoff 失败');
       return;
     }
-    // 若原生 settled 早于 bindHandoff 到达，先重放原生结算再重放暂存播报回调。
+    // 若原生取消早于 bindHandoff 到达，优先闭环取消并丢弃暂存结算/回调。
     const stagedNativeKey = `${handoff.kind}\u0000${handoff.asyncTargetId}`;
+    const stagedCancelled = this.pendingNativeCancelled.get(stagedNativeKey);
+    if (stagedCancelled !== undefined) {
+      this.pendingNativeCancelled.delete(stagedNativeKey);
+      this.pendingNativeSettled.delete(stagedNativeKey);
+      this.log(`  后台    重放暂存原生取消 ${handoff.asyncTargetId}（handoff 已落盘）`);
+      this.onNativeCancelled(stagedCancelled);
+      this.dropAwaiting(ref, '原生取消已闭环');
+      return;
+    }
+    // 若原生 settled 早于 bindHandoff 到达，先重放原生结算再重放暂存播报回调。
     const stagedNative = this.pendingNativeSettled.get(stagedNativeKey);
     if (stagedNative !== undefined) {
       this.pendingNativeSettled.delete(stagedNativeKey);
@@ -481,7 +601,10 @@ export class CascadeLedgerBridge {
     const entry = this.awaitingEntry.get(key);
     if (entry === undefined) return;
     this.awaitingEntry.delete(key);
-    if (this.awaitingEntry.size === 0) this.pendingNativeSettled.clear();
+    if (this.awaitingEntry.size === 0) {
+      this.pendingNativeSettled.clear();
+      this.pendingNativeCancelled.clear();
+    }
     const staged = entry.staged;
     if (staged === null) return;
     this.log(`  后台    重放暂存回调 ${ref.taskId}:${ref.attemptId}（${reason}）`);
@@ -494,7 +617,10 @@ export class CascadeLedgerBridge {
     const entry = this.awaitingEntry.get(key);
     if (entry === undefined) return;
     this.awaitingEntry.delete(key);
-    if (this.awaitingEntry.size === 0) this.pendingNativeSettled.clear();
+    if (this.awaitingEntry.size === 0) {
+      this.pendingNativeSettled.clear();
+      this.pendingNativeCancelled.clear();
+    }
     if (entry.staged !== null) {
       this.log(`  后台    丢弃暂存回调 ${ref.taskId}:${ref.attemptId}（${reason}）`);
     }
@@ -966,11 +1092,28 @@ export class CascadeLedgerBridge {
         this.dropAwaiting(ref, conflict);
         return this.markRetryUnknown(input, conflict);
       }
+      const merged = mergeHandoff(previous, evidence);
       try {
-        this.ledger.bindHandoff(input.taskId, input.attemptId, mergeHandoff(previous, evidence));
+        this.ledger.bindHandoff(input.taskId, input.attemptId, merged);
       } catch (error) {
         this.dropAwaiting(ref, '重试 handoff 落盘失败');
         return this.markRetryUnknown(input, `重试 handoff 落盘失败：${describeError(error)}`);
+      }
+      const stagedNativeKey = `${merged.kind}\u0000${merged.asyncTargetId}`;
+      const stagedCancelled = this.pendingNativeCancelled.get(stagedNativeKey);
+      if (stagedCancelled !== undefined) {
+        this.pendingNativeCancelled.delete(stagedNativeKey);
+        this.pendingNativeSettled.delete(stagedNativeKey);
+        this.log(`  后台    重放暂存原生取消 ${merged.asyncTargetId}（重试 handoff 已落盘）`);
+        this.onNativeCancelled(stagedCancelled);
+        this.dropAwaiting(ref, '重试原生取消已闭环');
+        return { outcome: 'dispatched', taskId: input.taskId, attemptId: input.attemptId };
+      }
+      const stagedSettled = this.pendingNativeSettled.get(stagedNativeKey);
+      if (stagedSettled !== undefined) {
+        this.pendingNativeSettled.delete(stagedNativeKey);
+        this.log(`  后台    重放暂存原生结算 ${merged.asyncTargetId}（重试 handoff 已落盘）`);
+        this.onNativeSettled(stagedSettled);
       }
       this.releaseAwaiting(ref, '重试 handoff 已落盘');
       return { outcome: 'dispatched', taskId: input.taskId, attemptId: input.attemptId };

@@ -8,7 +8,7 @@
  * `tts.synthesizeStream`，流式失败再退回整段 `synthesize`。
  */
 import { cleanForSpeech, looksLikeUnbackedPromise } from '../agent.ts';
-import type { HostSettledEvent } from '../session/types.ts';
+import type { HostCancelledEvent, HostSettledEvent } from '../session/types.ts';
 import {
   asTurnGen,
   asTurnNo,
@@ -313,6 +313,11 @@ export class CascadeAgent implements AgentProvider {
   /** S16.1 / S16.2：把宿主原生 settled 钩子透传给真正的 dsh provider。 */
   setNativeSettledHandler(cb: ((event: HostSettledEvent) => void) | null): void {
     this.inner.setNativeSettledHandler?.(cb);
+  }
+
+  /** 把宿主原生取消钩子透传给真正的 dsh provider。 */
+  setNativeCancelledHandler(cb: ((event: HostCancelledEvent) => void) | null): void {
+    this.inner.setNativeCancelledHandler?.(cb);
   }
 
   setDetachedAnswerSink(
@@ -1101,13 +1106,41 @@ class CascadeTurnEngine implements FastVoiceEngine {
         })
         : null;
 
+      const ENVELOPE_STREAM_PREFIX = '【TASK_RESULT】';
+      const streamGuard: { mode: 'pending' | 'passthrough' | 'suppressed'; buf: string } = {
+        mode: 'pending',
+        buf: '',
+      };
+      const emitDelta = (chunk: string): void => {
+        if (chunk === '') return;
+        streamedRaw += chunk;
+        markSynth();
+        queue.push({ type: 'text', delta: chunk });
+        if (pump !== null) pump.push(chunk);
+        else tokens.push(chunk);
+      };
+
       this.agent.attachLiveSink((delta) => {
         if (signal.aborted || delta === '') return;
-        streamedRaw += delta;
-        markSynth();
-        queue.push({ type: 'text', delta });
-        if (pump !== null) pump.push(delta);
-        else tokens.push(delta);
+        if (streamGuard.mode === 'suppressed') return;
+        if (streamGuard.mode === 'passthrough') {
+          emitDelta(delta);
+          return;
+        }
+        streamGuard.buf += delta;
+        const trimmed = streamGuard.buf.replace(/^\uFEFF/, '').trimStart();
+        if (trimmed === '') return;
+        if (trimmed.startsWith(ENVELOPE_STREAM_PREFIX)) {
+          // 信封头绝不能提前流向 TTS/text；等 `agent.reply()` 校验拆包后再由整段合成播报。
+          streamGuard.mode = 'suppressed';
+          streamGuard.buf = '';
+          return;
+        }
+        if (ENVELOPE_STREAM_PREFIX.startsWith(trimmed)) return;
+        streamGuard.mode = 'passthrough';
+        const flushed = streamGuard.buf;
+        streamGuard.buf = '';
+        emitDelta(flushed);
       });
 
       let streamFailed = false;
@@ -1136,7 +1169,24 @@ class CascadeTurnEngine implements FastVoiceEngine {
       } finally {
         this.agent.bindTurnAbort(null);
         this.agent.attachLiveSink(null);
+        if (reply !== null && !signal.aborted && streamGuard.mode === 'pending' && streamGuard.buf !== '') {
+          streamGuard.mode = 'passthrough';
+          const flushed = streamGuard.buf;
+          streamGuard.buf = '';
+          emitDelta(flushed);
+        } else {
+          streamGuard.buf = '';
+        }
         tokens.close();
+      }
+
+      if (streamGuard.mode === 'suppressed' && reply !== null && !signal.aborted) {
+        if (reply.speech !== '') {
+          queue.push({ type: 'text', delta: reply.speech });
+        }
+        if (pump === null) {
+          streamFailed = true;
+        }
       }
 
       if (pump !== null && reply !== null && !signal.aborted) {

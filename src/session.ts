@@ -61,6 +61,7 @@ import {
   type AnnounceEvidence,
   type AskResult,
   type DshTurnPhase,
+  type HostCancelledEvent,
   type HostSettledEvent,
   type HostSettledStatus,
   type ImageAttachment,
@@ -75,6 +76,7 @@ export type {
   AnnounceEvidence,
   AskResult,
   DshTurnPhase,
+  HostCancelledEvent,
   HostSettledEvent,
   HostSettledStatus,
   ImageAttachment,
@@ -282,6 +284,8 @@ export class DshSession {
   ) => void) | null = null;
   /** 宿主原生终局事件（`job/settled` / `subagent.finished`）的即时回调（S16.1）。 */
   onNativeSettled: ((event: HostSettledEvent) => void) | null = null;
+  /** 宿主原生取消/中止事件的即时回调。 */
+  onNativeCancelled: ((event: HostCancelledEvent) => void) | null = null;
   /**
    * 放手那一轮的答案回来了 —— **无论用户是不是已经问了新问题**都要回注记忆。
    *
@@ -1224,6 +1228,13 @@ export class DshSession {
         this.sdk.generation,
       );
       if (settled !== null) this.onNativeSettled?.(settled);
+      // 取消/中止不是执行终局（上面返回 null），单独走原生取消通道闭环账本。
+      const cancelled = this.router.observeSubagentCancellation(
+        frame,
+        this.openSessionId,
+        this.sdk.generation,
+      );
+      if (cancelled !== null) this.onNativeCancelled?.(cancelled);
       return;
     }
     this.stepTasks(frame);
@@ -1278,6 +1289,15 @@ export class DshSession {
       this.sdk.generation,
     );
     if (settled !== null) this.onNativeSettled?.(settled);
+    // 宿主原生取消（`job/settled(kill)` / `subagent-settled` 停止通知）：
+    // 与终局观察互斥，同步交给执行层即时闭环账本。
+    const cancelled = this.router.observeHostCancellation(
+      frame.event,
+      frame.sessionId,
+      this.openSessionId,
+      this.sdk.generation,
+    );
+    if (cancelled !== null) this.onNativeCancelled?.(cancelled);
     // 宿主侧目标证据：`job/registered` / `subagent/catalog` 绑 handoff，
     // `user/message.source` 绑自发播报轮。都只认事件外壳，不认 child 信封。
     // 真实宿主的这几类事件不带 `data.turn`，由轮次机按「当前 SDK 代次 +

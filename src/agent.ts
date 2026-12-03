@@ -19,6 +19,7 @@
 import type {
   AnnounceEvidence,
   AskResult,
+  HostCancelledEvent,
   HostSettledEvent,
   ImageAttachment,
 } from './session.ts';
@@ -33,7 +34,11 @@ import type {
 } from './providers.ts';
 import { cleanForSpeech, parseEmotion } from './emotion.ts';
 import type { TurnTicket } from './dialog-fsm.ts';
-import { parseTaskResultEnvelope } from './task-envelope.ts';
+import {
+  parseTaskResultEnvelope,
+  splitTrailingTaskResultBlock,
+  type TaskResultEnvelope,
+} from './task-envelope.ts';
 import {
   SubagentContinuationAdapter,
   type ContinuationInput,
@@ -116,6 +121,48 @@ export function compactionNote(current: number | undefined, previous: number | u
   return '';
 }
 
+/** 剥离可选情绪标签和 `[原意: …]` 后是否还剩可朗读正文。 */
+function hasSubstantivePrefix(prefix: string): boolean {
+  const { rest } = parseEmotion(prefix);
+  const canonical = CANONICAL_USER_TAG.exec(rest);
+  const afterCanonical = canonical !== null ? rest.slice((canonical[0] ?? '').length) : rest;
+  const { rest: body } = parseEmotion(afterCanonical);
+  return cleanForSpeech(body) !== '';
+}
+
+/**
+ * 统一解析顶层或尾随附带的 `【TASK_RESULT】` 信封：
+ * - 首行是 `【TASK_RESULT】`：严格解析，畸形返回 `invalid`；
+ * - 前文已有实质正文、后段另起一行附带 `【TASK_RESULT】`：保留前文正文并彻底剥除尾随信封块，
+ *   不提取尾随块路由元信息（避免污染宿主 Phase B 归属），同时防止 UUID 泄漏到语音/账本；
+ * - 前文仅有 `[原意: …]` / 情绪头、无实质正文：按严格信封解析尾段，合法则拼回前文头与正文，畸形返回 `invalid`。
+ */
+function resolveTaskResultText(raw: string):
+  | { readonly ok: true; readonly content: string; readonly envelope: TaskResultEnvelope | null; readonly rewritten: boolean }
+  | { readonly ok: false } {
+  const top = parseTaskResultEnvelope(raw);
+  if (top !== null) {
+    return { ok: true, content: top.body, envelope: top, rewritten: true };
+  }
+  if (raw.trimStart().startsWith('【TASK_RESULT】')) {
+    return { ok: false };
+  }
+  const trailing = splitTrailingTaskResultBlock(raw);
+  if (trailing === null) {
+    return { ok: true, content: raw, envelope: null, rewritten: false };
+  }
+  if (hasSubstantivePrefix(trailing.before)) {
+    return { ok: true, content: trailing.before, envelope: null, rewritten: true };
+  }
+  const tailEnvelope = parseTaskResultEnvelope(trailing.tail);
+  if (tailEnvelope === null) {
+    return { ok: false };
+  }
+  const prefix = trailing.before.trim();
+  const content = prefix === '' ? tailEnvelope.body : `${prefix}\n${tailEnvelope.body}`;
+  return { ok: true, content, envelope: tailEnvelope, rewritten: true };
+}
+
 export interface AgentReply extends AskResult {
   /** 清洗后、准备送 TTS 的文本 */
   speech: string;
@@ -181,13 +228,15 @@ export class VoiceAgent implements AgentProvider {
         return;
       }
       // ADR-0005：child 必须回多行信封。信封只用于路由，正文才可播；
-      // 标记在但形状不合法时整条丢弃，绝不把 taskId/attemptId 念给用户。
-      const envelope = parseTaskResultEnvelope(text);
-      if (envelope === null && text.trimStart().startsWith('【TASK_RESULT】')) {
+      // 标记在但形状不合法时整条丢弃，绝不把 taskId/attemptId 念给用户；
+      // 模型在前文已写出实质结论、文末另起一行附带信封块时，只留前文结论并剥除尾随信封。
+      const resolved = resolveTaskResultText(text);
+      if (!resolved.ok) {
         this.log('  后台    任务结果信封不合法，丢弃');
         return;
       }
-      const content = envelope?.body ?? text;
+      const envelope = resolved.envelope;
+      const content = resolved.content;
       // 后台汇报也可能带情绪标签，同样处理
       const leading = parseEmotion(content);
       let emotion: string | undefined = leading.emotion;
@@ -302,12 +351,18 @@ export class VoiceAgent implements AgentProvider {
     this.session.onNativeSettled = this.disposed ? null : cb;
   }
 
+  /** 注册宿主原生取消事件钩子。关闭之后注册不生效。 */
+  setNativeCancelledHandler(cb: ((event: HostCancelledEvent) => void) | null): void {
+    this.session.onNativeCancelled = this.disposed ? null : cb;
+  }
+
   /** 关闭后到达的回调不再进入任何出口；持久条目已在账本 Outbox 中。 */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
     this.announcer = null;
     this.session.onNativeSettled = null;
+    this.session.onNativeCancelled = null;
   }
 
   /** 放手那一轮跑完之后把答案交出去（回注记忆，见 `DshSession.onDetachedAnswer`）。 */
@@ -400,12 +455,26 @@ export class VoiceAgent implements AgentProvider {
     const context = note === undefined ? '' : `（系统注记：${note}）\n`;
     const prompt = `${context}哥刚才说：\n${asrText}`;
     const r = await this.session.ask(prompt, image, turn);
+    // S2：同步回复也可能是顶层或尾随的任务结果信封（带 UUID 头）。必须先拆信封再清洗，
+    // 否则 `taskId=` / `attemptId=` 会被当正文念出去、污染 summary 与账本。
+    // 标记在但形状不合法 → fail-closed，绝不把畸形头泄漏到 speech / text。
+    const resolved = resolveTaskResultText(r.text);
+    if (!resolved.ok) {
+      this.log('  dsh     任务结果信封不合法，拒绝输出');
+      throw new Error('任务结果信封不合法');
+    }
+    const envelope = resolved.envelope;
+    const content = resolved.content;
+    const textRewritten = resolved.rewritten;
     // 情绪标签在最开头；剥掉它，剩下的才是要念的话
-    const { emotion, rest } = parseEmotion(r.text);
+    const leading = parseEmotion(content);
+    let emotion = leading.emotion;
+    const rest = leading.rest;
     const receipts = r.toolReceipts ?? [];
     const toolsSummary = `tools=${receipts.length}${receipts.length > 0 ? `[${receipts.map((t) => t.name).join(',')}]` : ''}`;
-    // dsh 已把这一轮异步移交后台：不要当失败，也不要有声 —— 结果稍后从播报口回流
-    if (ASYNC_HANDOFF_TAG.test(rest.trim())) {
+    // dsh 已把这一轮异步移交后台：不要当失败，也不要有声 —— 结果稍后从播报口回流。
+    // 合法任务结果信封不是异步移交标记，即使正文恰好含 `[ASYNC]` 也按同步结果处理。
+    if (envelope === null && ASYNC_HANDOFF_TAG.test(rest.trim())) {
       this.log(`  dsh     异步移交后台，本轮主对话结束  ${toolsSummary}`);
       // 旧版 DshSession 可能只给 `[ASYNC]`；新版若已从 host 事件带出目标身份，
       // 这里必须原样透传，后续才能先 bind handoff 再接收 child 回调。
@@ -431,15 +500,36 @@ export class VoiceAgent implements AgentProvider {
         ...(asyncMeta.asyncKind === undefined ? {} : { asyncKind: asyncMeta.asyncKind }),
       };
     }
-    const speech = cleanForSpeech(rest);
+    // 与 `onAnnounce` 同口径：可选的 `[原意: …]` 首行原样保留给上游抽
+    // `canonicalUser`（`cleanForSpeech` 会啃掉左括号），标签后的正文才清洗。
+    const canonical = CANONICAL_USER_TAG.exec(rest);
+    const canonicalPrefix = canonical !== null ? (canonical[0] ?? '') : '';
+    let body = canonicalPrefix !== '' ? rest.slice(canonicalPrefix.length) : rest;
+    // `[原意: …]` 可能排在情绪标签前面（约定先写身份后写语气），剥掉身份行
+    // 后再读一次开头的标签，否则情绪会丢成 `calm`。
+    if (canonicalPrefix !== '') {
+      const tagged = parseEmotion(body);
+      if (tagged.rest !== body) {
+        emotion = tagged.emotion;
+        body = tagged.rest;
+      }
+    }
+    const speech = cleanForSpeech(body);
     if (!speech) {
       // 放手的那一轮：这一轮已经作废，空答复不是失败 —— 真正的答案之后从播报口出来
       if (r.detached === true) {
         this.log('  dsh     已放手（用户走了），答案之后从播报口出');
-        return { ...r, speech: '', emotion, path: 'dsh' };
+        return {
+          ...r,
+          ...(textRewritten ? { text: content } : {}),
+          speech: '',
+          emotion,
+          path: 'dsh',
+        };
       }
       throw new Error('清洗后没有可朗读的内容');
     }
+    const out = canonicalPrefix !== '' ? `${canonicalPrefix.trimEnd()}\n${speech}` : speech;
     const usage = r.usage;
     this.log(
       `  dsh     ${(r.durationMs / 1000).toFixed(2)} s  `
@@ -455,7 +545,15 @@ export class VoiceAgent implements AgentProvider {
     if (looksLikeUnbackedPromise(speech, receipts.length)) {
       this.log('  dsh     ⚠ 空工具口头承诺（toolCalls=0，回复含待查/已办表述）');
     }
-    return { ...r, speech, emotion, path: 'dsh', toolReceipts: receipts };
+    return {
+      ...r,
+      // 信封只用于路由：对外 `text` 也不得带 UUID 头，否则上游会把它当正文。
+      ...(textRewritten ? { text: content } : {}),
+      speech: out,
+      emotion,
+      path: 'dsh',
+      toolReceipts: receipts,
+    };
   }
 
   /**

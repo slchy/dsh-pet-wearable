@@ -102,8 +102,8 @@
 | `REFINE_MIN_DURATION_MS` | 200 | audio（门控） | `src/runtime/asr-refine.ts:22` | 无（纯判据：整句 PCM 不足 200 ms 跳过精转，不加任何延迟） | — |
 | `DEFAULT_TIMEOUT_MS` | 25000 | wall | `src/runtime/model-assets.ts:63` | 模块兜底默认（生产由 `SEMANTIC_END_TAG_BUDGET_MS` 覆写；仅直接调 `semanticEndpoint` 未传 `timeoutMs` 时生效） | — |
 | `SUPERSEDED_TTL_MS` | 7 * 24 * 60 * 60 * 1_000 | wall | `src/session/superseded.ts:10` | 无关首声（不在停嘴→出声路径上） | — |
-| `CANCEL_GRACE_MS` | 2000 | wall | `src/session.ts:109` | 无关首声（不在停嘴→出声路径上） | — |
-| `FORK_TIMEOUT_MS` | 2000 | wall | `src/session.ts:118` | 无关首声（不在停嘴→出声路径上） | — |
+| `CANCEL_GRACE_MS` | 2000 | wall | `src/session.ts:111` | 无关首声（不在停嘴→出声路径上） | — |
+| `FORK_TIMEOUT_MS` | 2000 | wall | `src/session.ts:120` | 无关首声（不在停嘴→出声路径上） | — |
 | `RECENT_MS` | 120000 | wall | `src/task-board.ts:44` | 无关首声（不在停嘴→出声路径上） | — |
 | `PLAYBACK_POLL_MS` | 100 | wall | `src/turn-runner.ts:70` | 设备播报期间（轮询，不加延迟） | — |
 | `PLAYED_GRACE_MS` | 3000 | wall | `src/turn-runner.ts:78` | 无关首声（不在停嘴→出声路径上） | — |

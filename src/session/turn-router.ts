@@ -23,6 +23,7 @@
  * 旧 `procGen` 不碰新进程是传输层的事，不在这台机器里。
  */
 import type { TurnTicket } from '../dialog-fsm.ts';
+import { parseEmotion } from '../emotion.ts';
 import { extractBackgroundJobIdsFromNotice } from '../host-notice-parser.ts';
 import { SpontaneousTurn } from '../spontaneous.ts';
 import type { SessionToolReceipt } from '../subagent-continuation.ts';
@@ -31,6 +32,7 @@ import {
   type AnnounceEvidence,
   type CancelDecision,
   type DshTurnPhase,
+  type HostCancelledEvent,
   type HostSettledEvent,
   type HostSettledStatus,
   type SessionSubagentFinishedFrame,
@@ -136,6 +138,43 @@ function recordField(
   const value = data?.[key];
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
   return value as Record<string, unknown>;
+}
+
+/** 宿主 `subagent-settled` 通知摘要里的中止措辞（短状态行，允许省略主语）。 */
+const CANCELLED_SUBAGENT_SUMMARY =
+  /\b(?:(?:was\s+)?stopped\s+before\s+it\s+finished|was\s+(?:interrupted|cancelled|canceled|aborted))\b/iu;
+
+/** 宿主 `subagent-settled` 通知正文里的中止措辞（自由正文须锚定执行体，避免把业务对象取消误判为子代理中止）。 */
+const CANCELLED_SUBAGENT_CONTENT =
+  /\b(?:was\s+)?stopped\s+before\s+it\s+finished\b|\b(?:subagent|agent|child|session|task)\b[^.\n]{0,40}\bwas\s+(?:interrupted|cancelled|canceled|aborted)\b/iu;
+
+/** 通知正文：字符串或 `{ type: 'text', text }` 数组块。 */
+function noticeTexts(value: unknown): string[] {
+  if (typeof value === 'string') return [value];
+  if (!Array.isArray(value)) return [];
+  const texts: string[] = [];
+  for (const block of value) {
+    if (block === null || typeof block !== 'object') continue;
+    const record = block as Record<string, unknown>;
+    if (record['type'] === 'text' && typeof record['text'] === 'string') {
+      texts.push(record['text']);
+    }
+  }
+  return texts;
+}
+
+/**
+ * 这条 `user/message` 是不是「子代理被宿主中止」的通知。
+ *
+ * 只认宿主给的摘要/正文措辞，不从 child 自报字段或任务名猜。取消通知不能被
+ * `observeAnnouncementSource` 当成完成证据播出去，否则用户会听到一条中止当结论。
+ */
+function isCancelledSubagentNotice(data: Record<string, unknown> | undefined): boolean {
+  if (data === undefined) return false;
+  const source = recordField(data, 'source');
+  const summary = stringField(source, 'summary');
+  if (summary !== undefined && CANCELLED_SUBAGENT_SUMMARY.test(summary)) return true;
+  return noticeTexts(data['content']).some((text) => CANCELLED_SUBAGENT_CONTENT.test(text));
 }
 
 /**
@@ -314,6 +353,80 @@ export class TurnRouter {
       this.catalogChildren.add(childSessionId);
     }
     return null;
+  }
+
+  /** 观察宿主 `subagent.finished` 取消/中止帧，生成原生取消事件。 */
+  observeSubagentCancellation(
+    frame: SessionSubagentStartedFrame | SessionSubagentFinishedFrame,
+    openSessionId: string | null,
+    generation?: number,
+  ): HostCancelledEvent | null {
+    // 与 `observeSubagentLifecycle` 同一道会话与代次守卫：子会话/旧代帧不算数。
+    if (!isMainSession(frame.parentSessionId, openSessionId)) return null;
+    if (!this.windowGenerationMatches(generation)) return null;
+    if (frame.kind !== 'subagent_finished') return null;
+    const childSessionId = frame.childSessionId.trim();
+    if (childSessionId === '') return null;
+    const status = (frame.status ?? '').toLowerCase();
+    const stopReason = (frame.stopReason ?? '').toLowerCase();
+    const cancelled = status === 'aborted' || status === 'cancelled' || status === 'canceled'
+      ? status
+      : stopReason === 'aborted' || stopReason === 'cancelled' || stopReason === 'canceled'
+        ? stopReason
+        : undefined;
+    if (cancelled === undefined) return null;
+    return { targetId: childSessionId, kind: 'continuable_subagent', reason: cancelled };
+  }
+
+  /** 观察宿主 `job/settled(kill)` 或 `user/message(subagent-settled 停止通知)`，生成原生取消事件。 */
+  observeHostCancellation(
+    event: Record<string, unknown>,
+    eventSessionId: unknown,
+    openSessionId: string | null,
+    generation?: number,
+  ): HostCancelledEvent | null {
+    if (!isMainSession(eventSessionId, openSessionId)) return null;
+    const type = typeof event['type'] === 'string' ? event['type'] : '';
+    const data = event['data'] as Record<string, unknown> | undefined;
+
+    if (type === 'job/settled') {
+      if (!this.windowGenerationMatches(generation)) return null;
+      const jobId = stringField(data, 'jobId');
+      const owner = stringField(data, 'owner');
+      if (jobId === undefined || openSessionId === null || owner !== openSessionId) return null;
+      const cause = stringField(data, 'cause');
+      const rawStatus = stringField(data, 'status');
+      // 进程换代 teardown 不是「用户取消」：即使同时带 status=killed 也不闭环账本。
+      if (cause === 'teardown') return null;
+      if (cause === 'kill' || rawStatus === 'killed') {
+        return {
+          targetId: jobId,
+          kind: 'job',
+          reason: cause === 'kill' ? 'host_job_kill' : 'host_job_killed',
+        };
+      }
+      return null;
+    }
+
+    if (type !== 'user/message') return null;
+    // 到达窗口与 `observeAnnouncementSource` 同一套：带轮号比当前轮，不带轮号看窗口。
+    const turn = eventTurn(data);
+    if (turn !== null) {
+      if (this.state.currentTurn === null || turn !== this.state.currentTurn) return null;
+      if (!this.windowGenerationMatches(generation)) return null;
+    } else if (!this.windowCovers(null, generation)) {
+      return null;
+    }
+    const source = recordField(data, 'source');
+    if (stringField(source, 'kind') !== 'subagent-settled') return null;
+    const senderSessionId = stringField(source, 'senderSessionId')?.trim();
+    if (senderSessionId === undefined || senderSessionId === '') return null;
+    if (!isCancelledSubagentNotice(data)) return null;
+    return {
+      targetId: senderSessionId,
+      kind: 'continuable_subagent',
+      reason: 'host_subagent_stopped',
+    };
   }
 
   /** 目标子代理在当前主会话与当前 SDK 代次下是否仍在运行。 */
@@ -764,6 +877,9 @@ export class TurnRouter {
     if (kind === 'agent-message' || kind === 'subagent-settled') {
       const targetId = stringField(source, 'senderSessionId')?.trim();
       if (targetId === undefined || targetId === '') return;
+      // 宿主明确说「子代理被中止」：这不是终局完成证据，不能拿去当播报归属，
+      // 也不能让取消通知压过同轮真正的完成通知。
+      if (kind === 'subagent-settled' && isCancelledSubagentNotice(data)) return;
       const evidence: AnnounceEvidence = {
         targetId,
         kind: 'continuable_subagent',
@@ -1151,6 +1267,19 @@ export class TurnRouter {
     const output = result.output;
     if (output === undefined || output.type !== 'assistant_routed') return false;
     if (output.to !== 'foreground') return false;
+    // S1：自发轮是「多步追加」不是「后一条覆盖前一条」。已经在播报正文时，
+    // 纯空白或只剩 `[ASYNC]`（可带情绪标签）的后续消息不能把正文冲掉。
+    // 前台轮保持既有覆盖语义（含「先说话、后回 [ASYNC]」触发异步移交）。
+    if (
+      this.spontaneous.isActive
+      && this.assistantText.trim() !== ''
+      && (
+        text.trim() === ''
+        || /^\s*[\[【]\s*ASYNC\s*[\]】]\s*$/iu.test(parseEmotion(text).rest)
+      )
+    ) {
+      return true;
+    }
     this.assistantText = text;
     return true;
   }

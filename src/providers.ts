@@ -16,6 +16,7 @@ import type { AttemptRef } from './task-identity.ts';
 import type {
   AnnounceEvidence,
   AnnounceSourceKind,
+  HostCancelledEvent,
   HostSettledEvent,
   HostSettledStatus,
 } from './session/types.ts';
@@ -616,6 +617,8 @@ export interface AgentProvider {
   setAnnouncer?(cb: AgentAnnouncer | null): void;
   /** 可选：宿主原生终局事件（`job/settled` / `subagent.finished`）到达时即时通知执行层落账。 */
   setNativeSettledHandler?(cb: ((event: HostSettledEvent) => void) | null): void;
+  /** 可选：宿主原生取消/中止事件到达时即时闭环账本与本地任务相位。 */
+  setNativeCancelledHandler?(cb: ((event: HostCancelledEvent) => void) | null): void;
   /**
    * 可选能力：**放手那一轮**（委派轮被打断、但没取消）跑完之后，把答案交出来。
    *

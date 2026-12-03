@@ -43,6 +43,8 @@ export interface AsrCommitCandidate {
 const MAX_COMMIT_RECORDS = 32;
 /** 每个号最多留多少版 partial（只留最近的）。 */
 const MAX_PARTIALS_PER_RECORD = 8;
+/** 语气助词：流式 partial 与定稿之间位置漂移 / 增删都不算「说岔了」。 */
+const FILLER_PARTICLES = /[啊呀哇呢吧嘛哦喔嗯哈啦嘞呗]+/gu;
 
 /** 归一化：去掉所有空白、标点与符号，只留文字/数字。 */
 function commitChars(text: string): string[] {
@@ -76,10 +78,11 @@ function editDistance(a: readonly string[], b: readonly string[]): number {
 /**
  * commit 前的稳定 partial 与同一号定稿是否「说岔了」。
  *
- * 判据分三层，顺序不能换：
+ * 判据分四层，顺序不能换：
  * 1. 任一侧实义字 < 3：没有足够上下文，短句的每一个字都可能是噪声；
  * 2. 相等 / 定稿把 partial 说完（前缀或包含）：正常流式续写，不是替换；
- * 3. 非续写替换且变更字数 ≥ 2、归一化编辑比 ≥ 0.25：显著分歧。
+ * 3. 剥离语气助词后仍是续写：语气词位置漂移 / 增删，不是替换；
+ * 4. 非续写替换且变更字数 ≥ 2、归一化编辑比 ≥ 0.25：显著分歧。
  *
  * 标点与空白不参与比较：同一句话的两种排版不是分歧。
  */
@@ -100,6 +103,15 @@ export function detectCommitDivergence(
   // 正常流式续写：定稿只是把 partial 说完。包含关系也按续写处理 ——
   // 服务端偶尔会把句首的垫字补出来，那不是「听岔了」。
   if (finalNorm.startsWith(preNorm) || finalNorm.includes(preNorm)) {
+    return { diverged: false, editRatio: 0 };
+  }
+  // 语气助词位置变化 / 增删：只影响语气，不是听岔。剥离后再看是否仍是续写，
+  // 命中就按正常流式演化处理，不进入编辑距离（否则「啊」挪个位置就被判成替换）。
+  const preCore = preNorm.replace(FILLER_PARTICLES, '');
+  const finalCore = finalNorm.replace(FILLER_PARTICLES, '');
+  const preCoreLen = [...preCore].length;
+  if ((preCoreLen >= 2 && finalCore.startsWith(preCore))
+    || (preCoreLen >= 3 && finalCore.includes(preCore))) {
     return { diverged: false, editRatio: 0 };
   }
   const distance = editDistance(preChars, finalChars);

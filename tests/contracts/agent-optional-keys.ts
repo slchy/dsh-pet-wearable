@@ -15,6 +15,7 @@ export type OptionalAgentKey = Exclude<keyof AgentProvider, 'name' | 'reply' | '
 export const OPTIONAL_AGENT_KEYS = {
   setAnnouncer: true,
   setNativeSettledHandler: true,
+  setNativeCancelledHandler: true,
   setDetachedAnswerSink: true,
   attachLiveSink: true,
   cancelTurn: true,

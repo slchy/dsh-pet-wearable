@@ -1295,7 +1295,11 @@ test('问时间时车道不可用才同步问 dsh', async () => {
   assert.equal(doneOf(events).speech, '下午四点整');
   assert.equal(host.lastLedgerLane(), 'dsh');
   assert.equal(dsh.calls.length, 1);
-  assert.equal(must(dsh.calls[0], '同步').note, '只此一次');
+  const syncNote = must(dsh.calls[0], '同步').note ?? '';
+  assert.ok(syncNote.startsWith('只此一次\n'), `应保留原有注记：${syncNote}`);
+  assert.ok(syncNote.includes('宿主当前本地时间：'), `应附加宿主本地钟点：${syncNote}`);
+  assert.match(syncNote, /UTC[+-]\d{2}:\d{2}/u);
+  assert.ok(syncNote.includes('无需调用 shell'));
 });
 
 test('守卫轮未调工具时拦截未核实音频，改播短应声并补派，闲聊不派', async () => {

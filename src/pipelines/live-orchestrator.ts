@@ -30,6 +30,11 @@ import {
   type PersistedAnnouncement,
 } from '../announcement-outbox.ts';
 import type { BackgroundTaskLedgerV2, PersistedAttemptV2 } from '../background-task-ledger-v2.ts';
+import {
+  findNativeSettledCandidates,
+  isUniqueChildTargetInLedger,
+} from '../ledger-spontaneous-bridge.ts';
+import type { HostCancelledEvent } from '../session/types.ts';
 import { readAttemptRef, sameAttemptRef, type AttemptRef } from '../task-identity.ts';
 import { TTS_CHARS_PER_SEC } from '../interrupted-tail.ts';
 import { pcm16DurationMs } from '../pcm.ts';
@@ -96,6 +101,59 @@ const BUSY_TOOL_OUTPUT = JSON.stringify({
 const ASR_CONTEXT_MAX_CHARS = 900;
 /** 同一轮最多列几条预提交候选：候选按 `commitSeq` 绑定，通常只有一条。 */
 const MAX_ASR_CANDIDATE_LINES = 4;
+
+/** 早于 `2000-01-01T00:00:00Z` 的时钟一律视为隔离测试虚拟时钟（如 `0` / `1000`）。 */
+const MIN_HOST_CLOCK_EPOCH = 946_684_800_000;
+/** 本地星期名，索引与 `Date#getDay()` 一致（0 = 星期日）。 */
+const HOST_CLOCK_WEEKDAYS = [
+  '星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六',
+] as const;
+
+function pad2(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+/**
+ * 格式化宿主本地钟点注记；早于 2000-01-01 的虚拟测试时钟返回 `null`。
+ *
+ * 注记在**执行时刻**生成（不是派发时刻），排队任务因此拿到最新钟点。
+ * 24 小时制，附 UTC 偏移，让模型不必 shell 查表。
+ */
+export function formatHostClockNote(nowMs: number): string | null {
+  if (!Number.isFinite(nowMs) || nowMs < MIN_HOST_CLOCK_EPOCH) {
+    return null;
+  }
+  const date = new Date(nowMs);
+  // 超出 Date 可表示范围的有限数同样没有可读钟点。
+  if (Number.isNaN(date.getTime())) return null;
+  const yyyy = String(date.getFullYear());
+  const mm = pad2(date.getMonth() + 1);
+  const dd = pad2(date.getDate());
+  const weekday = HOST_CLOCK_WEEKDAYS[date.getDay()] ?? '';
+  const hh = pad2(date.getHours());
+  const minute = pad2(date.getMinutes());
+  const ss = pad2(date.getSeconds());
+  // `getTimezoneOffset()` 是「UTC - 本地」，取反后东为正、西为负。
+  const offsetMin = -date.getTimezoneOffset();
+  const sign = offsetMin < 0 ? '-' : '+';
+  const offH = pad2(Math.floor(Math.abs(offsetMin) / 60));
+  const offM = pad2(Math.abs(offsetMin) % 60);
+  // 刻意不附带 IANA 时区名：`America/...`、`Europe/Amsterdam` 这类名字里的
+  // 字母组合会被「不得出现 AM/PM」的 24 小时制校验误伤，钟点本身已足够。
+  return `宿主当前本地时间：${yyyy}-${mm}-${dd} ${weekday} ${hh}:${minute}:${ss}`
+    + `（UTC${sign}${offH}:${offM}）。`
+    + '请直接据此回答用户当前时间或日期问题，无需调用 shell 查表。';
+}
+
+/** 把钟点注记追加到既有 note；非钟点 / 虚拟时钟（`null`）时原样返回。 */
+function appendHostClockNote(
+  note: string | undefined,
+  clockNote: string | null,
+): string | undefined {
+  if (clockNote === null) return note;
+  if (note === undefined || note.trim() === '') return clockNote;
+  return `${note}\n${clockNote}`;
+}
 
 export interface LiveOrchestratorOptions {
   /** 后台执行器（dsh） */
@@ -554,6 +612,8 @@ export class LiveOrchestrator implements AgentProvider {
   private foregroundActive = false;
   /** 正在等的那一次兜底的票据。对不上的 `cancelTurn` 直接丢掉。 */
   private activeForegroundTicket: TurnTicket | null = null;
+  /** 正在执行 `fallbackDsh`（`askForeground` → `adoptDispatched`）的未结计数，用于暂存早到原生取消。 */
+  private externalHandoffPending = 0;
   /** `dispose()` 之后所有异步恢复点都停在这里，不再派单、不再开口。 */
   private disposed = false;
 
@@ -576,6 +636,7 @@ export class LiveOrchestrator implements AgentProvider {
       now: this.now,
       log: this.log,
       outbox: this.announcementOutbox,
+      hasPendingExternalHandoff: () => this.externalHandoffPending > 0,
       ...(options.ledger === undefined ? {} : { ledger: options.ledger }),
       runner: {
         execute: async (req) => {
@@ -599,6 +660,10 @@ export class LiveOrchestrator implements AgentProvider {
           }
           if (req.signal.aborted || this.disposed) {
             return { text: '', speech: '' };
+          }
+          // S5：钟点注记取**执行时刻**（精转之后），排队任务不会拿到派发时的旧时间。
+          if (isClockTimeRequest(query) || isClockTimeRequest(req.query)) {
+            note = appendHostClockNote(note, formatHostClockNote(this.now()));
           }
           const reply = await this.inner.reply(query, req.image, note);
           // S15.6：可续作 handoff 需要本轮 dsh 主会话 id。宿主证据取 provider
@@ -694,6 +759,10 @@ export class LiveOrchestrator implements AgentProvider {
     if (this.ledger !== null) {
       this.inner.setNativeSettledHandler?.((event) => {
         this.bus.settleNativeExecution(event);
+      });
+      // S3b：宿主原生取消/中止即时闭环账本与本地任务相位（含续作分支），不等待冷启动恢复。
+      this.inner.setNativeCancelledHandler?.((event) => {
+        this.onNativeCancelled(event);
       });
     }
     // dsh 自己的后台作业不另开嗓子：收进同一条总线，再由空窗交给 omni。
@@ -1512,6 +1581,7 @@ export class LiveOrchestrator implements AgentProvider {
     if (this.ledger !== null) {
       this.inner.setAnnouncer?.(null);
       this.inner.setNativeSettledHandler?.(null);
+      this.inner.setNativeCancelledHandler?.(null);
     }
     this.bus.dispose();
     this.resetEffectCommit();
@@ -1801,6 +1871,79 @@ export class LiveOrchestrator implements AgentProvider {
       return effect.report;
     }
     return { ...effect.report, ...patch };
+  }
+
+  private onNativeCancelled(event: HostCancelledEvent): void {
+    if (this.disposed || this.ledger === null) return;
+    if (this.bus.cancelNativeExecution(event)) return;
+    // 续作分支（`BackgroundTaskRetrier.continueExisting`）不在 `this.bus` 本地任务表里，
+    // 仅在账本与 `this.state.tasks` 中投影；若账本唯一命中且对应前台活跃 attempt，即时闭环。
+    const targetId = typeof event.targetId === 'string' ? event.targetId.trim() : '';
+    if (targetId === '') return;
+    let matches: ReturnType<typeof findNativeSettledCandidates>;
+    try {
+      matches = findNativeSettledCandidates(this.ledger, { targetId, kind: event.kind });
+    } catch (error) {
+      this.writeLog(
+        `  后台    原生取消读取账本失败 ${targetId}（${event.kind}）：${describeError(error)}`,
+      );
+      return;
+    }
+    const candidates = matches.filter((candidate) => {
+      const projected = this.state.tasks[candidate.task.taskId];
+      return projected !== undefined && projected.attemptId === candidate.attemptId;
+    });
+    if (candidates.length !== 1) return;
+    const candidate = candidates[0]!;
+    const persisted = candidate.task;
+    const attemptId = candidate.attemptId;
+    const attempt = persisted.attempts.find((entry) => entry.attemptId === attemptId);
+    if (attempt === undefined || !isUniqueChildTargetInLedger(this.ledger, attempt)) return;
+    const reason = typeof event.reason === 'string' && event.reason.trim() !== ''
+      ? event.reason.trim()
+      : 'host_cancelled';
+    try {
+      if (!this.ledger.requestCancel(persisted.taskId, attemptId, reason)) return;
+    } catch (error) {
+      this.writeLog(
+        `  后台    续作原生取消请求失败 ${persisted.taskId}:${attemptId}：${describeError(error)}`,
+      );
+      return;
+    }
+    try {
+      this.ledger.confirmCancelled(persisted.taskId, attemptId, reason);
+    } catch (error) {
+      this.writeLog(
+        `  后台    续作原生取消确认失败 ${persisted.taskId}:${attemptId}：${describeError(error)}`,
+      );
+      try {
+        this.ledger.markUnknown(persisted.taskId, attemptId, 'cancel_confirm_failed');
+        this.apply({
+          type: 'task.lifecycle',
+          taskId: persisted.taskId,
+          status: 'unknown',
+          attemptId,
+          source: persisted.source,
+          query: persisted.query,
+          silent: persisted.silent,
+        });
+      } catch (markErr) {
+        this.writeLog(
+          `  后台    续作原生取消确认失败后 markUnknown 失败 ${persisted.taskId}:${attemptId}：${describeError(markErr)}`,
+        );
+      }
+      return;
+    }
+    this.writeLog(`  后台    续作原生取消 ${persisted.taskId}:${attemptId}（${reason}）`);
+    this.apply({
+      type: 'task.lifecycle',
+      taskId: persisted.taskId,
+      status: 'cancelled',
+      attemptId,
+      source: persisted.source,
+      query: persisted.query,
+      silent: persisted.silent,
+    });
   }
 
   private onBusLifecycle(ev: BackgroundTaskLifecycleEvent): void {
@@ -2290,36 +2433,47 @@ export class LiveOrchestrator implements AgentProvider {
       signal,
     );
     if (signal.aborted || this.disposed) return;
-    const reply = await this.askForeground(
-      refined.query,
-      toAgentImage(turn),
-      refined.note,
-      turnContext(turn),
-    );
-    if (signal.aborted || this.disposed) return;
-    // S15.2：异步移交先于 yield meta 同步登记进总线/账本，避免生成器挂起期间
-    // 宿主回调早到而找不到绑定的 attempt。
-    if (reply.asyncDispatched === true) {
-      const dshSessionId = this.inner.sessionId;
-      this.bus.adoptDispatched(
-        {
-          turnNo: turn.no,
-          source: 'tool_call',
-          query: refined.query,
-          ...(refined.note === undefined ? {} : { note: refined.note }),
-        },
-        {
-          ...(reply.asyncTargetId === undefined ? {} : { asyncTargetId: reply.asyncTargetId }),
-          ...(reply.asyncChildId === undefined ? {} : { asyncChildId: reply.asyncChildId }),
-          ...(reply.asyncParentSessionId === undefined
-            ? {}
-            : { asyncParentSessionId: reply.asyncParentSessionId }),
-          ...(reply.asyncKind === undefined ? {} : { asyncKind: reply.asyncKind }),
-          ...(typeof dshSessionId !== 'string' || dshSessionId === ''
-            ? {}
-            : { asyncDshSessionId: dshSessionId }),
-        },
+    // S5：只在钟点请求上补宿主本地时间；非钟点保持既有 note（含 undefined）原样。
+    const note = isClockTimeRequest(refined.query) || isClockTimeRequest(turn.text)
+      ? appendHostClockNote(refined.note, formatHostClockNote(this.now()))
+      : refined.note;
+    this.externalHandoffPending += 1;
+    let reply: AgentReplyView;
+    try {
+      reply = await this.askForeground(
+        refined.query,
+        toAgentImage(turn),
+        note,
+        turnContext(turn),
       );
+      if (signal.aborted || this.disposed) return;
+      // S15.2：异步移交先于 yield meta 同步登记进总线/账本，避免生成器挂起期间
+      // 宿主回调早到而找不到绑定的 attempt。
+      if (reply.asyncDispatched === true) {
+        const dshSessionId = this.inner.sessionId;
+        this.bus.adoptDispatched(
+          {
+            turnNo: turn.no,
+            source: 'tool_call',
+            query: refined.query,
+            ...(refined.note === undefined ? {} : { note: refined.note }),
+          },
+          {
+            ...(reply.asyncTargetId === undefined ? {} : { asyncTargetId: reply.asyncTargetId }),
+            ...(reply.asyncChildId === undefined ? {} : { asyncChildId: reply.asyncChildId }),
+            ...(reply.asyncParentSessionId === undefined
+              ? {}
+              : { asyncParentSessionId: reply.asyncParentSessionId }),
+            ...(reply.asyncKind === undefined ? {} : { asyncKind: reply.asyncKind }),
+            ...(typeof dshSessionId !== 'string' || dshSessionId === ''
+              ? {}
+              : { asyncDshSessionId: dshSessionId }),
+          },
+        );
+      }
+    } finally {
+      this.externalHandoffPending = Math.max(0, this.externalHandoffPending - 1);
+      this.bus.clearStagedNativeCancellationsIfIdle();
     }
     // dsh 也是文本 LLM：首 token 延迟是真的，照实透出（`llm.first` / `turn.report`）。
     // omni 直出那条没有这个相位，所以只在这一条兜底路径上补。

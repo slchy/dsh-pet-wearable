@@ -319,6 +319,8 @@ const CANCEL_PHRASES: readonly string[] = [
   '不用了',
   '别查了',
   '不查了',
+  '别看了',
+  '不看了',
   '停一下',
   '停一停',
   '别弄了',

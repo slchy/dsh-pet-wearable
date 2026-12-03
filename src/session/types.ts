@@ -20,6 +20,13 @@ export interface HostSettledEvent {
   readonly detail?: string;
 }
 
+/** 宿主原生取消/中止事件（`subagent.finished(aborted|cancelled)`、`subagent-settled` 停止通知、`job/settled(kill)`）。 */
+export interface HostCancelledEvent {
+  readonly targetId: string;
+  readonly kind: 'job' | 'continuable_subagent';
+  readonly reason: string;
+}
+
 /** 宿主侧观察到的异步目标身份（不是 child 自报的信封字段）。 */
 export interface HostAsyncTarget {
   readonly targetId: string;

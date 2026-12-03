@@ -142,6 +142,8 @@ export function cleanForSpeech(text: string): string {
     .replace(/&quot;/g, '"')
     .replace(/&#39;|&apos;/g, "'")
     .replace(/&amp;/g, '&') // 最后做，避免 `&amp;lt;` 被解两次
+    // 偶发泄入正文的 DSML 闭合/工具标记（如 `</｜｜DSML｜｜ calls>`），绝不能念给用户或进账本
+    .replace(/<\/?\s*[｜|]+\s*DSML\s*[｜|]+[^>\n]*>/giu, '')
     .replace(/```[\s\S]*?```/g, '')          // 代码块整块丢掉
     .replace(/`([^`]+)`/g, '$1')             // 行内代码留内容
     .replace(/^#{1,6}\s+/gm, '')             // 标题
