@@ -22,7 +22,8 @@ import { isDeepStrictEqual } from 'node:util';
 
 import { SystemClock } from '../src/app/clock.ts';
 import { DialogRuntime } from '../src/app/dialog.ts';
-import { resolveDeviceLink, V1Session, type DeviceCapabilities, type DeviceLink } from '../src/devices/index.ts';
+import { type DeviceCapabilities, type DeviceLink } from '../src/devices/index.ts';
+import { mustLink } from './capabilities.ts';
 import type { DialogState } from '../src/dialog-fsm.ts';
 import { UpstreamFrameType } from '../src/frame.ts';
 import {
@@ -56,7 +57,7 @@ const TTS: TtsProvider = {
 
 const DOWNLINK: DownlinkSink = { sendAudio: () => {}, sendControl: () => {} };
 
-const V1_CAPS: DeviceCapabilities = {
+const BASE_CAPS: DeviceCapabilities = {
   audioIn: 'pcm16',
   capture: {},
   presence: false,
@@ -244,8 +245,8 @@ test('新连接接管：旧连接的迟到收尾不许清掉新连接的车道 /
   const controlPort = await listeningPort(control);
   const service: VoiceService = { control, activeSlot: { current: null } };
   const options: VoiceSessionOptions = { ...makeOptions(agent), setAudit: audit.set };
-  const linkA = resolveDeviceLink({ proto: 2, deviceId: 'dev-a', capabilities: CAPS_A });
-  const linkB = resolveDeviceLink({ proto: 2, deviceId: 'dev-b', capabilities: CAPS_B });
+  const linkA = mustLink({ proto: 2, deviceId: 'dev-a', capabilities: CAPS_A });
+  const linkB = mustLink({ proto: 2, deviceId: 'dev-b', capabilities: CAPS_B });
   const a = fakeConnection('dev-a:1');
   const b = fakeConnection('dev-b:1');
   try {
@@ -409,7 +410,7 @@ function dialogRuntime(
 ): DialogRuntime {
   return new DialogRuntime({
     clock: new SystemClock(),
-    caps: V1_CAPS,
+    caps: BASE_CAPS,
     agent,
     tts: TTS,
     downlink: DOWNLINK,
@@ -467,8 +468,8 @@ test('重连接管：旧连接的迟到收尾不许清掉新连接的 setTaskRep
   await listeningPort(control);
   const service: VoiceService = { control, activeSlot: { current: null } };
   const options = makeOptions(agent);
-  const linkA = resolveDeviceLink({ proto: 2, deviceId: 'dev-a', capabilities: CAPS_A });
-  const linkB = resolveDeviceLink({ proto: 2, deviceId: 'dev-b', capabilities: CAPS_B });
+  const linkA = mustLink({ proto: 2, deviceId: 'dev-a', capabilities: CAPS_A });
+  const linkB = mustLink({ proto: 2, deviceId: 'dev-b', capabilities: CAPS_B });
   const a = fakeConnection('dev-a:1');
   const b = fakeConnection('dev-b:1');
   try {
@@ -518,7 +519,7 @@ test('cascade 只读影子：pipelineMode=cascade 且 serve=off 时不得把探�
     pipelineMode: 'cascade',
     omniShadow: { apiKey: 'probe-key', serve: 'off' },
   };
-  const link = resolveDeviceLink({ proto: 2, deviceId: 'dev-probe', capabilities: CAPS_A });
+  const link = mustLink({ proto: 2, deviceId: 'dev-probe', capabilities: CAPS_A });
   const fake = fakeConnection('dev-probe:1');
   const conn = new VoiceConnection(fake.conn, options, link, service);
   service.activeSlot.current = conn;
@@ -569,16 +570,12 @@ function delay(ms: number): Promise<void> {
 const LISTEN_CAPS: DeviceCapabilities = { ...CAPS_A, listenStart: true };
 
 function v2ListenLink(): DeviceLink {
-  return resolveDeviceLink({ proto: 2, deviceId: 'mic', capabilities: LISTEN_CAPS });
+  return mustLink({ proto: 2, deviceId: 'mic', capabilities: LISTEN_CAPS });
 }
 
-function v1ListenLink(): DeviceLink {
-  return {
-    proto: 1,
-    label: 'v1-mic',
-    capabilities: { ...V1_CAPS, listenStart: true },
-    v1: new V1Session(),
-  };
+/** 没声明 `listenStart` 的设备：播报前开麦这一步对它是空操作 */
+function noListenLink(): DeviceLink {
+  return mustLink({ proto: 2, deviceId: 'no-mic', capabilities: BASE_CAPS });
 }
 
 interface MicHarness {
@@ -660,8 +657,8 @@ test('电量帧缺字段（null / undefined）不覆盖已有读数', () => {
   assert.deepEqual(mergePowerReading(current, { percent: 0 }), { percent: 0, charging: true });
 });
 
-test('listen.start 发不出去时不卡在 opening', async () => {
-  await withMic(v1ListenLink(), async ({ fake, spoken, announce }) => {
+test('设备没声明 listenStart 时不卡在 opening', async () => {
+  await withMic(noListenLink(), async ({ fake, spoken, announce }) => {
     const started = Date.now();
     announce('报一句');
     const deadline = Date.now() + 800;
@@ -670,7 +667,7 @@ test('listen.start 发不出去时不卡在 opening', async () => {
     }
     assert.ok(spoken.includes('报一句'), '发送失败必须立刻放弃等麦，不能耗满 micOpenTimeoutMs');
     assert.ok(Date.now() - started < 800);
-    assert.equal(countOp(fake.calls, 'listen.start'), 0, 'v1 表达不了 listen.start');
+    assert.equal(countOp(fake.calls, 'listen.start'), 0, '设备没声明 listenStart');
   });
 });
 
@@ -705,7 +702,7 @@ test('onClose 以 false 立刻叫醒等麦的人，不再等开麦超时', async
   });
 });
 
-test('连接就绪不发 listen.start；end_session 后仍等 250ms 关闭，onClose 会取消它', async () => {
+test('连接就绪不发 listen.start；session.end 后仍等 250ms 关闭，onClose 会取消它', async () => {
   const control = startToolControl({ port: 0, photoTimeoutMs: 1_000, handlers: null });
   const port = await listeningPort(control);
   const { agent } = fakeAgent();
@@ -724,7 +721,8 @@ test('连接就绪不发 listen.start；end_session 后仍等 250ms 关闭，onC
 
     const end = await fetch(`http://127.0.0.1:${port}/end_session`, { method: 'POST' });
     assert.equal(end.status, 200);
-    assert.ok(closing.controls.includes('end_session'));
+    assert.equal(countOp(closing.calls, 'session.end'), 1, '收尾要发 Call{session.end}，不是控制串');
+    assert.equal(closing.controls.includes('end_session'), false, '不再下发已退役的 Control: end_session');
     await delay(1_700);
     assert.equal(countOp(closing.calls, 'listen.start'), 0, 'closing 期间不许再发 listen.start');
     assert.equal(closing.ended(), 1, '没人提前 onClose 时，250ms 后仍要 end');

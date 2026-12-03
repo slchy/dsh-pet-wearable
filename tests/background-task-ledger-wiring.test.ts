@@ -53,7 +53,7 @@ import {
   type RejectCancelV2Outcome,
 } from '../src/background-task-ledger-v2.ts';
 import { asCommitSeq, asTurnNo } from '../src/causal.ts';
-import { resolveDeviceLink } from '../src/devices/index.ts';
+import { mustLink } from './capabilities.ts';
 import type { FastVoiceEngine } from '../src/engine-contract.ts';
 import type { LiveAudioLane } from '../src/engines/live-voice-engine.ts';
 import { FrontedAgent } from '../src/fronted-agent.ts';
@@ -1249,7 +1249,7 @@ function connection(
     photoDir: '', controlPort: 0, photoTimeoutMs: 1_000, imageQuestion: '',
     pipelineMode: 'live',
     ...overrides,
-  }, resolveDeviceLink({
+  }, mustLink({
     proto: 2, deviceId: 'fixture-device',
     capabilities: {
       audioIn: 'pcm16', capture: {}, presence: false, power: false, summon: false,

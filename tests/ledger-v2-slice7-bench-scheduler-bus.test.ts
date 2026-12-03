@@ -10,7 +10,7 @@ import {
 } from '../src/announcement-outbox.ts';
 import { ANNOUNCE_QUIET_MS, AnnounceScheduler } from '../src/app/announce-scheduler.ts';
 import type { AnnounceItem, DialogRuntime } from '../src/app/dialog.ts';
-import { resolveDeviceLink } from '../src/devices/index.ts';
+import { mustLink } from './capabilities.ts';
 import { VirtualClock } from '../src/pet/sim/clock.ts';
 import {
   BackgroundTaskBus,
@@ -636,7 +636,7 @@ test('S23 fallback announcements replay early interruption automatically in the 
           item.announceId === undefined ? undefined : outbox1.recordAttempt(item.announceId, outcome)
         ),
       },
-      resolveDeviceLink({ proto: 2, deviceId: 's23-conn-1', capabilities: caps }),
+      mustLink({ proto: 2, deviceId: 's23-conn-1', capabilities: caps }),
       fakeService(),
     );
     const dialog1 = (conn1 as unknown as { readonly dialog: DialogRuntime }).dialog;
@@ -682,7 +682,7 @@ test('S23 fallback announcements replay early interruption automatically in the 
         pipelineMode: 'cascade',
         outbox: outbox2,
       },
-      resolveDeviceLink({ proto: 2, deviceId: 's23-conn-2', capabilities: caps }),
+      mustLink({ proto: 2, deviceId: 's23-conn-2', capabilities: caps }),
       fakeService(),
     );
     const dialog2 = (conn2 as unknown as { readonly dialog: DialogRuntime }).dialog;

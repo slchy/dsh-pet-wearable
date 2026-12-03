@@ -1,8 +1,8 @@
 /**
  * 一条连接上的设备状态与下行原语。
  *
- * 电量 / 佩戴只在字段真有值时合并。帧分发把 v1 状态帧和 v2 Event 收成同一种
- * `DeviceEvent`，再交给宠物环和收件箱。`listen.start` 的相位由 {@link MicController}
+ * 电量 / 佩戴只在字段真有值时合并。帧分发把 v2 `Event` 收成 `DeviceEvent`，
+ * 再交给宠物环和收件箱。`listen.start` 的相位由 {@link MicController}
  * 决定：能力不够或连接正在关，都不许先进入 `opening`。
  */
 import type { AppDeviceEvent } from '../app/session.ts';
@@ -18,7 +18,6 @@ import {
   type DeviceCapabilities,
   type DeviceEvent,
   type DeviceLink,
-  type V1Session,
 } from '../devices/index.ts';
 import type { CaptureRequest, PhotoOutcome } from '../photo-inbox.ts';
 import type { Connection } from '../transport.ts';
@@ -46,7 +45,6 @@ export interface DeviceReadingPorts {
   readonly conn: Connection;
   readonly link: DeviceLink;
   readonly caps: DeviceCapabilities;
-  readonly v1: V1Session | null;
   readonly mic: MicController;
   pipelineMode(): VoicePipelineMode | undefined;
   archive(name: string, fields?: Record<string, unknown>): void;
@@ -57,7 +55,6 @@ export interface DeviceReadingPorts {
   speakCanned(speech: string): void;
   devicePlayed(): void;
   requestPhoto(request: CaptureRequest): Promise<PhotoOutcome>;
-  forget(id: string): void;
   readonly log?: (line: string) => void;
 }
 
@@ -85,8 +82,7 @@ export class DeviceReading {
    * 把一次 `DeviceCall` 真正下发出去。
    *
    * - 能力先挡：设备没声明的操作不发（`supportsCall`）
-   * - v2 连接原样发 JSON（`Call` 帧）
-   * - v1 连接经垫片翻成控制串；v1 表达不了的（如 `listen.start`）明确记日志跳过
+   * - 走 `Call` 帧（v2 JSON）
    */
   sendCall(call: DeviceCall): boolean {
     // 关麦 / 已关：拒绝再发 listen.start。失败也不能先进入 opening，
@@ -101,27 +97,11 @@ export class DeviceReading {
       this.log(`  控制    ✗ 设备未声明 ${call.op}，已跳过`);
       return false;
     }
-    if (this.ports.v1 === null) {
-      const json = encodeV2Call(call);
-      this.ports.archive(EVENTS.callSend, { json });
-      this.ports.conn.sendCall(json);
-    } else {
-      const text = this.ports.v1.encode(call);
-      if (text === null) {
-        this.ports.archive(EVENTS.ctlSkip, { op: call.op, why: 'v1-cannot-express' });
-        this.log(`  控制    ✗ v1 无法表达 ${call.op}，已跳过`);
-        return false;
-      }
-      this.sendControl(text);
-    }
+    const json = encodeV2Call(call);
+    this.ports.archive(EVENTS.callSend, { json });
+    this.ports.conn.sendCall(json);
     this.ports.mic.noteListenSent(call);
     return true;
-  }
-
-  /** 下发控制串并记进档案：每次下发都能在时间线上对到当时的音频位置 */
-  sendControl(text: string): void {
-    this.ports.archive(EVENTS.ctlSend, { text });
-    this.ports.conn.sendControl(text);
   }
 
   /**
@@ -141,45 +121,8 @@ export class DeviceReading {
     return parts.length === 0 ? undefined : `设备现状：${parts.join('；')}`;
   }
 
-  /**
-   * v1 的 `Status` 帧。
-   *
-   * `hq_armed` / `hq_image` / `hq_failed` 由垫片翻译成原语事件；
-   * 收件箱只认 `DeviceEvent`。不认识的事件丢掉，不许盖掉已经记下的电量。
-   */
-  onStatus(payload: Buffer): void {
-    const v1 = this.ports.v1;
-    if (v1 === null) {
-      this.log('  ✗ v2 连接收到 v1 状态帧，已忽略（v2 用 Event 帧）');
-      return;
-    }
-    let json: Record<string, unknown>;
-    try {
-      json = JSON.parse(payload.toString('utf8')) as Record<string, unknown>;
-    } catch {
-      this.log(`  ✗ 状态帧不是合法 JSON：${payload.toString('utf8').slice(0, 120)}`);
-      return;
-    }
-    const name = typeof json['ev'] === 'string' ? json['ev'] : '';
-    this.ports.archive(EVENTS.statusRecv, { name, raw: JSON.stringify(json).slice(0, 200) });
-
-    // v1 的状态帧没有请求 id：垫片按它记着的在途请求补上
-    const result = v1.status(json);
-    if (!result.known) {
-      this.log(`  ✗ 未知状态事件 ${JSON.stringify(name)}，已忽略`);
-      return;
-    }
-    if (result.event !== null) {
-      this.onDeviceEvent(result.event);
-    }
-  }
-
   /** v2 的 `Event` 帧：JSON `DeviceEvent`。 */
   onV2Event(payload: Buffer): void {
-    if (this.ports.link.proto !== 2) {
-      this.log('  ✗ v1 连接收到 v2 Event 帧，已忽略');
-      return;
-    }
     let raw: unknown;
     try {
       raw = JSON.parse(payload.toString('utf8'));
@@ -258,10 +201,6 @@ export class DeviceReading {
       intent,
       needsUser: mode.needsUser,
     };
-    try {
-      return await this.ports.requestPhoto(request);
-    } finally {
-      this.ports.forget(request.id);
-    }
+    return await this.ports.requestPhoto(request);
   }
 }

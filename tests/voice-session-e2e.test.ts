@@ -870,8 +870,9 @@ describe('VoiceConnection 本地回环', { concurrency: false }, () => {
       await delay(300);
       const end = await httpText(session.controlPort, 'POST', '/end_session');
       assert.equal(end.status, 200);
-      await waitFor('end_session', () => session.client.controls.includes('end_session'), 1_500);
+      await waitFor('session.end', () => session.client.countOp('session.end') >= 1, 1_500);
       await waitFor('连接关闭', () => session.client.closed, 1_500);
+      assert.equal(session.client.controls.includes('end_session'), false, '不再下发已退役的 Control: end_session');
       assert.ok(session.client.countOp('listen.stop') >= 1);
       const code = await session.stop();
       assert.equal(code, 0);

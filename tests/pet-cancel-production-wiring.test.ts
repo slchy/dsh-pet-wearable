@@ -32,7 +32,7 @@ import { test } from 'node:test';
 import { nextTurnNo } from '../src/causal.ts';
 import { VoiceAgent } from '../src/agent.ts';
 import type { AppSession } from '../src/app/session.ts';
-import { resolveDeviceLink } from '../src/devices/index.ts';
+import { mustLink } from './capabilities.ts';
 import type { DeviceCapabilities } from '../src/devices/primitives.ts';
 import type { TurnTicket } from '../src/dialog-fsm.ts';
 import {
@@ -384,7 +384,7 @@ async function makeHarness(): Promise<Harness> {
     played: false,
     ignorePhrases: [],
   };
-  const link = resolveDeviceLink({ proto: 2, deviceId: 'pet-cancel', capabilities: caps });
+  const link = mustLink({ proto: 2, deviceId: 'pet-cancel', capabilities: caps });
   const service: VoiceService = { control, activeSlot: { current: null } };
   const options: VoiceSessionOptions = {
     port: 0,

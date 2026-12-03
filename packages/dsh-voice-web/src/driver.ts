@@ -81,7 +81,6 @@ export const Config: Schema<VoiceWebConfig> = Schema.object({
   tts: Schema.string().default('cosyvoice').description('下行合成实现：cosyvoice / openai / omni / mimo / silent / <模块路径>'),
   agent: Schema.string().default('dsh').description('接话的 agent：dsh / dsh-subprocess / echo / none'),
   workDir: Schema.string().default('').description('dsh 工作目录；留空 = 当前目录'),
-  device: Schema.string().default('').description('v1 手机的型号提示；浏览器用不到'),
 })
 
 export function apply(ctx: Context, config: VoiceWebConfig): void {

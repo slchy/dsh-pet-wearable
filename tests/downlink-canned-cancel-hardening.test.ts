@@ -159,7 +159,7 @@ test('drain 续写遇到 write 返回 false 或待写字节达到上限时保留
   assert.equal(conn.droppedAudioFrames, 0);
 });
 
-for (const operation of ['audio.stop', 'stop', 'end_session'] as const) {
+for (const operation of ['audio.stop', 'session.end', 'stop', 'end_session'] as const) {
   test(`${operation} 立即清空待发音频并原子写出，后续 drain 不补发旧帧`, { timeout: 10_000 }, (t) => {
     const { socket, conn } = makeConnection(t, 64);
     const welcome = JSON.stringify({ proto: 2 });
@@ -176,7 +176,7 @@ for (const operation of ['audio.stop', 'stop', 'end_session'] as const) {
 
     assert.equal(conn.queuedAudioBytes, 10);
     const writesBeforeStop = socket.writes.length;
-    const isCall = operation === 'audio.stop';
+    const isCall = operation === 'audio.stop' || operation === 'session.end';
     const payload = isCall ? JSON.stringify({ op: operation }) : operation;
     if (isCall) {
       conn.sendCall(payload);

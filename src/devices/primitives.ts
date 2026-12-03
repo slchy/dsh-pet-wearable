@@ -175,7 +175,8 @@ function parseMode(value: unknown): CaptureMode | undefined {
  *   "listenStart": true, "played": true, "ignorePhrases": [] }
  * ```
  *
- * - 缺 `audioIn` 或值不认识 → 返回 `null`：连音频都说不清，调用方该走 v1 兜底
+ * - 缺 `audioIn` 或值不认识 → 返回 `null`：连音频都说不清，握手期就该断开
+ * （`resolveDeviceLink` 会把它变成拒绝，没有降级兜底）
  * - 其余字段缺省或类型不对 → 按「没有」处理，**不猜**
  * - 未知字段忽略：老插件读新设备不会崩
  */

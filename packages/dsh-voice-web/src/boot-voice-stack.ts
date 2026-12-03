@@ -471,7 +471,6 @@ export async function bootVoiceStack(
         port: 0,
         host: '127.0.0.1',
         ...(sharedVad === null ? {} : { vad: sharedVad }),
-        device: config.device,
         ffmpegPath: process.env['MIAI_FFMPEG'] ?? 'ffmpeg',
         agent,
         stt,

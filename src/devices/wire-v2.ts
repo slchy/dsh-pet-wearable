@@ -1,18 +1,17 @@
 /**
  * v2 线协议：原语直接上线，不再翻译成控制串。
  *
- * **向下兼容**是这样做到的：帧头、`Audio` / `Image` / `Wake` / `Ping` / `Pong` / `Control`
- * 与 v1 完全一样，v2 只**新增**帧类型，不改任何旧帧的含义。
- *
+ * 帧头与基础帧（`Audio` / `Image` / `Wake` / `Ping` / `Pong`）沿用老格式，
+ * 新增三帧承载原语：
+
  * ```text
  * 设备 ── Hello{proto:2, capabilities} ──▶ 服务端
  *      ◀── Welcome{proto:2} ──────────── 认了：之后用 Call / Event / CaptureImage
- *      （没有 Welcome）                   老服务端或能力不合法：设备照 v1 说话
+ *      （直接断开）                       没 Hello / proto<2 / 能力不合法
  * ```
  *
- * - 老手机（不发 Hello、或 `proto:1`）→ 服务端走 v1 垫片，行为不变
- * - v2 设备连老服务端 → 老服务端不认识 `capabilities`、不回 `Welcome`，设备退回 v1
- * - 服务端只在发过 `Welcome` 之后才发 `Call`，所以 v1 手机永远收不到不认识的帧
+ * - **没有 v1 兜底**：能力说不清就断开（v1 垫片 2026-12-03 删除）
+ * - 服务端只在发过 `Welcome` 之后才发 `Call`
  *
  * | 方向 | type | 名字 | payload |
  * |---|---|---|---|
@@ -21,7 +20,7 @@
  * | 上行 | 7 | `Event` | UTF-8 JSON `DeviceEvent` |
  * | 上行 | 8 | `CaptureImage` | `[idLen:u8][id:UTF-8][JPEG]` |
  *
- * 用户自己拍的图（不属于任何请求）仍走 v1 的 `Image`。
+ * 用户自己拍的图（不属于任何请求）走 `Image`（type 2）。
  */
 import {
   parseCapabilities,
@@ -41,7 +40,7 @@ export const V2_WELCOME = JSON.stringify({ proto: V2_PROTO });
  * 握手：`Hello` 里有 `proto >= 2` 且能力合法 → 走 v2。
  *
  * 更高的 `proto` 也按 2 说（`Welcome` 里回 2，设备据此降到 2）。
- * 能力不合法时返回 `null`：**不发 `Welcome`**，设备会退回 v1 —— 宁可降级也不猜。
+ * 能力不合法时返回 `null`：**不发 `Welcome`**，调用方断开 —— 不猜、也不降级。
  */
 export function negotiateV2(
   hello: { readonly proto?: number; readonly capabilities?: unknown } | null,
@@ -133,10 +132,10 @@ export function encodeV2CaptureImage(id: string, jpeg: Buffer): Buffer {
   return Buffer.concat([Buffer.from([idBytes.length]), idBytes, jpeg]);
 }
 
-/** 解 `CaptureImage`；格式不对返回 `null`。 */
+/** 解 `CaptureImage`；格式不对返回 `null`（含「只有 id、没有 JPEG」的空载荷）。 */
 export function parseV2CaptureImage(payload: Buffer): { id: string; jpeg: Buffer } | null {
   const idLength = payload[0];
-  if (idLength === undefined || idLength === 0 || payload.length < 1 + idLength) {
+  if (idLength === undefined || idLength === 0 || payload.length <= 1 + idLength) {
     return null;
   }
   return {

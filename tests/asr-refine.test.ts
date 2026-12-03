@@ -12,7 +12,7 @@ import { test } from 'node:test';
 
 import { DialogRuntime } from '../src/app/dialog.ts';
 import { SystemClock } from '../src/app/clock.ts';
-import { V1_BASELINE } from '../src/devices/wire-v1.ts';
+import { MINIMAL_CAPABILITIES } from './capabilities.ts';
 import type { FastVoiceEngine, TurnInput } from '../src/engine-contract.ts';
 import { silentTts, type AgentProvider } from '../src/providers.ts';
 import { loadRefineHotwords, resolveAsrLanguage } from '../src/runtime/asr-context.ts';
@@ -312,7 +312,7 @@ test('utterancePcm：SessionCore → DialogRuntime → TurnRunner → 引擎输�
 
   const dialog = new DialogRuntime({
     clock: new SystemClock(),
-    caps: V1_BASELINE,
+    caps: MINIMAL_CAPABILITIES,
     agent,
     tts: silentTts(16_000),
     downlink: { sendAudio: () => {}, sendControl: () => {} },

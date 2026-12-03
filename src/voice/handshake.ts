@@ -15,8 +15,10 @@ import type { Connection, HelloInfo } from '../transport.ts';
 import type { VoiceConnection } from './connection.ts';
 import type { VoiceService, VoiceSessionOptions } from './session-options.ts';
 /**
- * 没配鉴权时等 `Hello` 的上限。v1 手机不鉴权就不发 `Hello`，
- * 这么久没动静（或先来了别的帧）就按 v1 走。
+ * 没配鉴权时等 `Hello` 的上限。
+ *
+ * `Hello` 现在是**必需**的（能力只能从它来）：等满这么久没等到、或先来了别的帧，
+ * 就断开 —— 不再有「按 v1 兜底」。
  */
 export const HANDSHAKE_WAIT_MS = 1_000;
 
@@ -29,11 +31,11 @@ export type VoiceConnectionFactory = (
 ) => VoiceConnection;
 
 /**
- * 先定这条连接说哪个版本，再建业务对象。
+ * 等到 `Hello` 定下能力，再建业务对象。
  *
  * - 配了鉴权：连接层保证 `Hello` 先到，等它
- * - 没配鉴权：`Hello` 先到就用它；先到的是别的帧或等满 {@link HANDSHAKE_WAIT_MS} → v1，
- *   那一帧原样转交，不丢
+ * - 没配鉴权：等 `Hello`；先到的是别的帧或等满 {@link HANDSHAKE_WAIT_MS} → **断开**
+ *   （没有 v1 兜底：能力说不清时继续服务，只会让每条原语各自静默失效）
  */
 export function handshake(
   conn: Connection,
@@ -54,12 +56,20 @@ export function handshake(
       clearTimeout(timer);
       timer = null;
     }
-    const link = resolveDeviceLink(hello, options.device);
-    if (link.proto === 2) {
-      conn.sendWelcome(V2_WELCOME);
-    } else if (hello?.proto !== undefined && hello.proto >= 2) {
-      log('  握手    设备要 v2 但能力不合法 → 不回 Welcome，按 v1 走');
+    if (first !== undefined) {
+      // 无鉴权时也要求 `Hello` 打头：能力只能从它来。收到别的帧说明对面在说旧协议。
+      log(`  握手    ✗ 首帧不是 Hello（type=${first.type}）→ 断开`);
+      conn.destroy();
+      return;
     }
+    const link = resolveDeviceLink(hello);
+    if (link === null) {
+      const why = hello === null ? '没收到 Hello' : `proto=${hello.proto ?? '未声明'}，能力不合法`;
+      log(`  握手    ✗ ${why} → 断开（v2 协议要求 Hello 自报能力）`);
+      conn.destroy();
+      return;
+    }
+    conn.sendWelcome(V2_WELCOME);
     // **单活**：同一时间只服务一台设备。新连接握手完成就顶掉旧的 ——
     // 手机重启 / 换机之后旧连接往往还挂着（对端已死，这边还没察觉），
     // 两条连接同时跑会让 ASR/TTS/播报互相抢，人也分不清声音来自哪一台。
@@ -83,7 +93,7 @@ export function handshake(
       throw error;
     }
     service.activeSlot.current = next;
-    next.start(first, hello?.resumed === true);
+    next.start(hello?.resumed === true);
   };
 
   conn.bind({

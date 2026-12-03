@@ -5,8 +5,6 @@
  * 全在 `AppSession` 里，这里一行都不抄。
  */
 import type { DeviceCapabilities } from '../../devices/primitives.ts';
-import { V1_BASELINE } from '../../devices/wire-v1.ts';
-import { XIAOMI_GLASSES_CAPABILITIES } from '../../devices/xiaomi.ts';
 import { AppSession } from '../../app/session.ts';
 import { closeAnnounceMic, speakAnnouncement } from '../../app/announce.ts';
 import { DEFAULT_PET_PARAMS, type PetParams } from '../brain/registry.ts';
@@ -19,28 +17,52 @@ import { TimelineSink, type Timeline } from './timeline.ts';
  * 设备预设。声明式场景只写名字，能力集**引用真实档位**，不另抄一份
  * （ADR-0002 §3.3）。
  *
- * `xiaomi` 的 `presence` 是 `false` —— 这是 `devices.test.ts` 钉住的现状，
- * 所以它正好用来测"设备不报佩戴 ⇒ 永不主动开口"。带佩戴的变体叫 `xiaomi-full`。
+ * `xiaomi` 是「手机上没装我们 App 的旧路径」的近似：只有低清直出、不上报任何状态，
+ * 正好用来测"设备不报佩戴 ⇒ 永不主动开口"。带佩戴的变体叫 `xiaomi-full`。
  */
 export type DevicePreset = 'xiaomi' | 'xiaomi-full' | 'no-camera' | 'no-mic' | 'v2-generic';
+
+/**
+ * 仿真的基线档：仿的是「手机不转发状态」的老链路，所以状态全关、没有忽略短语。
+ *
+ * 与 `devices/presets.ts` 的 `GLASSES_CAPABILITIES` **故意不同** —— 后者是真机
+ * 手机自报的能力（会带 `summon:false` 和「小爱同学」），仿真里要的是可控的最小档。
+ */
+const SIM_BASELINE: DeviceCapabilities = {
+  audioIn: 'msbc',
+  capture: { glance: { needsUser: false } },
+  presence: false,
+  power: false,
+  summon: false,
+  listenStart: false,
+  played: false,
+  ignorePhrases: [],
+};
+
+/** 眼镜档的仿真近似：低清直出不要确认、高清要人按快门、唤醒词烧在固件里。 */
+const SIM_GLASSES: DeviceCapabilities = {
+  ...SIM_BASELINE,
+  capture: { glance: { needsUser: false }, detail: { needsUser: true } },
+  ignorePhrases: ['小爱同学'],
+};
 
 export function capabilitiesOf(preset: DevicePreset): DeviceCapabilities {
   switch (preset) {
     case 'xiaomi':
-      return XIAOMI_GLASSES_CAPABILITIES;
+      return SIM_GLASSES;
     case 'xiaomi-full':
       return {
-        ...XIAOMI_GLASSES_CAPABILITIES,
+        ...SIM_GLASSES,
         presence: true,
         power: true,
         summon: true,
         listenStart: true,
       };
     case 'no-camera':
-      return { ...XIAOMI_GLASSES_CAPABILITIES, presence: true, power: true, summon: true, listenStart: true, capture: {} };
+      return { ...SIM_GLASSES, presence: true, power: true, summon: true, listenStart: true, capture: {} };
     case 'no-mic':
       return {
-        ...XIAOMI_GLASSES_CAPABILITIES,
+        ...SIM_GLASSES,
         presence: true,
         power: true,
         summon: true,
@@ -48,7 +70,7 @@ export function capabilitiesOf(preset: DevicePreset): DeviceCapabilities {
       };
     case 'v2-generic':
       return {
-        ...V1_BASELINE,
+        ...SIM_BASELINE,
         audioIn: 'pcm16',
         capture: { glance: { needsUser: false }, detail: { needsUser: false } },
         presence: true,

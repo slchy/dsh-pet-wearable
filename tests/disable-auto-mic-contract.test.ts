@@ -20,10 +20,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import {
-  resolveDeviceLink,
-  type DeviceCapabilities,
-} from '../src/devices/index.ts';
+import { type DeviceCapabilities } from '../src/devices/index.ts';
+import { mustLink } from './capabilities.ts';
 import { VirtualClock } from '../src/pet/sim/clock.ts';
 import {
   cannedStt,
@@ -152,7 +150,7 @@ test(
   async () => {
     const control = startToolControl({ port: 0, photoTimeoutMs: 1_000, handlers: null });
     const service: VoiceService = { control, activeSlot: { current: null } };
-    const link = resolveDeviceLink({
+    const link = mustLink({
       proto: 2,
       deviceId: 'no-auto-mic',
       capabilities: CAPS,
@@ -165,7 +163,7 @@ test(
         const conn = new VoiceConnection(fake.conn, makeOptions(fakeAgent(), clock), link, service);
         service.activeSlot.current = conn;
 
-        conn.start(undefined, resumed);
+        conn.start(resumed);
 
         await clock.runUntil(1_500);
         assert.equal(

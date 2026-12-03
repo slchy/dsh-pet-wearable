@@ -37,7 +37,7 @@
 ```text
 端侧（眼镜 / 耳机 / 手机）                     云端（单进程，一条主管道）
   PCM / mSBC · 拍照 · 佩戴 · 电量 ───TLS───► 共享底座
-                                              · devices/primitives（v1/v2 能力协商）
+                                              · devices/primitives（v2 能力自报与协商）
                                               · UplinkPipeline（Silero v5 32 ms 帧，或能量门）
                                               · kernel.ts + causal.ts（纯 step / 因果屏障）
                                               · AppSession · FloorArbiter · pet/brain
@@ -108,7 +108,7 @@ VOICE_PIPELINE=cascade node src/main.ts --listen 8766 --stt qwen-realtime --tts 
 
 ## 实测延迟
 
-> 本仓裸说 `p50` / `p90` **一律指端到端「闭嘴 → 出声」**（`firstWordMs` = `① 停嘴→定稿` + `② 判停` + `③ 模型与合成首块`）。
+> 本仓 `p50` / `p90` **一律指服务端「闭嘴 → 出声」**（`firstWordMs` = `① 停嘴→定稿` + `② 判停` + `③ 模型与合成首块`）。
 
 | 管道 / 轮次类型 | 真机实测表现 | 说明 |
 |:---|:---|:---|

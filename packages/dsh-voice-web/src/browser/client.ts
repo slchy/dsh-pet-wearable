@@ -3,8 +3,8 @@
  *
  * 只做「接线 + 帧分发」，不带任何业务判断 —— 判停、打断、快车道都在服务端。
  * 打断是**靠上行音频**完成的：全双工下用户一开口，服务端的能量门就会把正在播的
- * 那一轮掐掉，浏览器这边不需要额外发信号，只需要在收到 `Control: stop` 时
- * 把本地已排队的音频丢掉。
+ * 那一轮掐掉，浏览器这边不需要额外发信号，只需要在收到 `Call { op: 'audio.stop' }`
+ * 时把本地已排队的音频丢掉。
  */
 import { startCapture, type CaptureHandle } from './capture.ts';
 import {
@@ -227,11 +227,21 @@ export function createVoiceClient(options: VoiceClientOptions): VoiceClient {
       } catch {
         // 不是 JSON 就当空原语，别把整条连接搞崩
       }
-      // v2 的打断信号是 `Call {"op":"audio.stop"}`（v1 时代才是 `Control: stop`，
-      // 见 wire-v1.ts 的映射）。这里必须自己认：浏览器是 v2 设备，服务端不会再
-      // 为它发 `Control: stop`，漏掉这一步就会在用户插话后继续把已排队的回答播完。
+      // v2 下打断与收尾都是 `Call` 原语：`{"op":"audio.stop"}` 是用户插话，
+      // `{"op":"session.end"}` 是会话礼貌收尾。`audio.stop` 清空待播音频；
+      // `session.end` 清空播放并直接关闭会话，避免关闭完成前的残余 `Audio` 帧重新起播。
       if (isOp(json, 'audio.stop')) {
         playback?.stop();
+      }
+      if (isOp(json, 'session.end')) {
+        playback?.stop();
+        try {
+          emit({ type: 'call', json });
+        } finally {
+          closeInfo = { code: 1000, reason: 'session.end' };
+          teardown(true);
+        }
+        return;
       }
       emit({ type: 'call', json });
     }

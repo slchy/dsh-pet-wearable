@@ -9,7 +9,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { resolveDeviceLink, type DeviceCapabilities } from '../src/devices/index.ts';
+import { type DeviceCapabilities } from '../src/devices/index.ts';
+import { mustLink } from './capabilities.ts';
 import { UpstreamFrameType } from '../src/frame.ts';
 import { newActivityState } from '../src/keepalive.ts';
 import { OmniShadow } from '../src/omni-shadow.ts';
@@ -726,7 +727,7 @@ test('VoiceConnection：通过 realtimeLane 端口接入自定义 RealtimeUplink
       played: false,
       ignorePhrases: [],
     };
-    const link = resolveDeviceLink({ proto: 2, capabilities: caps });
+    const link = mustLink({ proto: 2, capabilities: caps });
     const options: VoiceSessionOptions = {
       port: 0,
       host: '127.0.0.1',

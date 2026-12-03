@@ -24,7 +24,6 @@ import {
   type DeviceCall,
   type DeviceCapabilities,
   type DeviceLink,
-  type V1Session,
 } from '../devices/index.ts';
 import type { DialogState, TurnTicket } from '../dialog-fsm.ts';
 import { EVENTS } from '../events.ts';
@@ -122,8 +121,6 @@ export class VoiceConnection {
   private readonly link: DeviceLink;
   private readonly service: VoiceService;
   private readonly caps: DeviceCapabilities;
-  /** v1 线协议垫片：原语 ↔ 控制串 / 状态帧，图像帧归属；v2 连接为 `null` */
-  private readonly v1: V1Session | null;
 
   /** 应用层（宠物环 + 心跳）；没开主动开口时为 null */
   private readonly app: AppSession | null;
@@ -239,7 +236,6 @@ export class VoiceConnection {
     // 版本与能力在握手时定好；往下全是能力
     this.link = link;
     this.caps = link.capabilities;
-    this.v1 = link.v1;
     this.uplinkCodec = this.caps.audioIn;
 
     // 整句精转的原料：30 s 上限（16000 × 2 B × 30），独立于判停器 8 s 窗 ——
@@ -272,7 +268,6 @@ export class VoiceConnection {
       conn,
       link,
       caps: this.caps,
-      v1: this.v1,
       mic,
       pipelineMode: () => this.options.pipelineMode,
       archive: (name, fields) => { this.archive?.event(name, fields); },
@@ -289,7 +284,6 @@ export class VoiceConnection {
       speakCanned: (speech) => { void this.runner.speakCanned(speech); },
       devicePlayed: () => { this.runner.devicePlayed(); },
       requestPhoto: (request) => this.photos.request(request),
-      forget: (id) => { this.v1?.forget(id); },
       log: this.log,
     });
     this.mic = mic;
@@ -338,12 +332,14 @@ export class VoiceConnection {
         // 只 `end()` 掉 socket 的话，App 那边只看到「对端关闭」，和网络掉线一模一样
         // —— supervisor 会在 1 秒后自己连回来，用户看到的就是「说完再见它又活了」。
         //
-        // 延迟关闭是给控制串留出发出去 + App 读线程处理的时间（它收到就置位，不再重连）。
+        // 这一条走 `Call{op:'session.end'}`（v2 原语），手机端 `DOWN_CALL` 的分支
+        // 与老的 `Control:end_session` 等价：都置 `stopRequested`，supervisor 不再重连。
+        // 延迟关闭是给这一帧留出发出去 + App 读线程处理的时间。
         end: () => {
           // 从这一刻起就是「正在关」：收尾窗内的 listen.start 必须拒绝，
           // 不能在告别的 250 ms 里再把麦打开。
           this.mic.beginClose();
-          this.conn.sendControl('end_session');
+          this.device.sendCall({ op: 'session.end' });
           this.clearEndSessionTimer();
           const timer = setTimeout(() => {
             if (this.endSessionTimer !== timer) {
@@ -358,7 +354,6 @@ export class VoiceConnection {
           timer.unref?.();
           this.endSessionTimer = timer;
         },
-        forget: (id) => { this.v1?.forget(id); },
         ...(this.caps.listenStart
           ? {
             announceMic: {
@@ -638,7 +633,7 @@ export class VoiceConnection {
       ffmpegPath: options.ffmpegPath,
       vadStream,
       isSpeaking: () => this.dialog.core.fsm.state === 'speaking',
-      // 上行编码由能力决定：v1 是 mSBC，自报 pcm16 的设备直接进增益/能量门
+      // 上行编码由能力决定：自报 mSBC 的解码，自报 pcm16 的直接进增益/能量门
       codec: this.uplinkCodec,
       sampleRate: UPSTREAM_SAMPLE_RATE,
       gate: options.gate,
@@ -759,15 +754,14 @@ export class VoiceConnection {
   }
 
   /**
-   * @param first 握手前先到的那一帧（v1 没发 `Hello` 时可能有）
-   * @param _resumed 保留第二参数以兼容调用方；连接就绪自动开麦已拆除，不再读它
+   * @param _resumed 保留参数以兼容调用方；连接就绪自动开麦已拆除，不再读它
    */
-  start(first?: { type: number; payload: Buffer }, _resumed = false): void {
+  start(_resumed = false): void {
     this.log(`已连接 ${this.conn.remote}\n`);
     this.log(
-      `  设备    ${this.link.label}（v${this.link.proto}）：${describeCapabilities(this.caps)}`,
+      `  设备    ${this.link.label}（v2）：${describeCapabilities(this.caps)}`,
     );
-    this.archive?.event(EVENTS.deviceLink, { proto: this.link.proto, label: this.link.label });
+    this.archive?.event(EVENTS.deviceLink, { proto: 2, label: this.link.label });
 
     // 影子握手（实测 ~1.3 s）与设备握手并行，不占关键路径。
     // 挂到 agent 上才会发声：显式 `live`，或没写管道模式且 `serve !== 'off'`
@@ -836,9 +830,6 @@ export class VoiceConnection {
       onFrame: (type, payload) => { this.onFrame(type, payload); },
       onClose: () => { this.onClose(); },
     });
-    if (first !== undefined) {
-      this.onFrame(first.type, first.payload);
-    }
     // 心跳由 AppSession 自己开（clock.every），这里不再 setInterval
     // 连接就绪**不自动开麦**：只认对话层显式发出的 `listen.start`
     // （播报前开麦，见 `DialogRuntime` 的 `announceMic`）。
@@ -882,24 +873,20 @@ export class VoiceConnection {
         this.uplink.push(payload);
         return;
       case UpstreamFrameType.Image: {
-        // v1：图属于哪个请求由垫片判（`hq_image` 公告 / 在途的 glance）；
-        // v2：带 id 的图走 CaptureImage，走 Image 的一律是用户自己拍的。
+        // 带 id 的图走 CaptureImage；走 Image 的一律是用户自己拍的 ——
         // 没人认领就是「看一眼」，起一轮识图
-        if (!this.photos.deliver(this.v1?.image() ?? null, payload)) {
+        if (!this.photos.deliver(null, payload)) {
           this.dialog.dispatch({ type: 'image', jpeg: payload });
         }
         return;
       }
-      case UpstreamFrameType.Status:
-        this.device.onStatus(payload);
-        return;
       case UpstreamFrameType.Event:
         this.device.onV2Event(payload);
         return;
       case UpstreamFrameType.CaptureImage: {
-        const parsed = this.link.proto === 2 ? parseV2CaptureImage(payload) : null;
+        const parsed = parseV2CaptureImage(payload);
         if (parsed === null) {
-          this.log(`  ✗ CaptureImage 帧格式不对或不在 v2 连接上（${payload.length} B），已丢弃`);
+          this.log(`  ✗ CaptureImage 帧格式不对（${payload.length} B），已丢弃`);
           return;
         }
         this.photos.deliver(parsed.id, parsed.jpeg);
@@ -1200,9 +1187,6 @@ export class VoiceConnection {
                 this.log(`  ✗ 宠物拍照失败: ${error.message}`);
                 this.app?.image(call.id, null);
               })
-              // 这一趟结束了（成功也算）：v1 垫片里它是"在途 glance"，
-              // 不清掉的话之后用户自己拍的图都会被当成它的迟到图吃掉
-              .finally(() => { this.v1?.forget(call.id); });
             return;
           }
           if (call.op === 'capture.cancel') {

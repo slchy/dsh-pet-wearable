@@ -9,9 +9,9 @@ import {
   captureMode,
   parseCapabilities,
   supportsCall,
-  V1_BASELINE,
-  XIAOMI_GLASSES_CAPABILITIES,
 } from '../src/devices/index.ts';
+import { GLASSES_CAPABILITIES } from '../src/devices/presets.ts';
+import { MINIMAL_CAPABILITIES } from './capabilities.ts';
 
 test('parseCapabilities：完整自报（雷鸟 X3 Pro 的 Hello）', () => {
   assert.deepEqual(parseCapabilities({
@@ -70,12 +70,12 @@ test('parseCapabilities：不认识的字段与非法值被忽略', () => {
 });
 
 test('captureMode / canCaptureUnprompted：按意图读能力', () => {
-  assert.deepEqual(captureMode(XIAOMI_GLASSES_CAPABILITIES, 'detail'), { needsUser: true });
-  assert.equal(captureMode(V1_BASELINE, 'detail'), null);
-  assert.equal(canCaptureUnprompted(XIAOMI_GLASSES_CAPABILITIES, 'glance'), true);
+  assert.deepEqual(captureMode(GLASSES_CAPABILITIES, 'detail'), { needsUser: true });
+  assert.equal(captureMode(MINIMAL_CAPABILITIES, 'detail'), null);
+  assert.equal(canCaptureUnprompted(GLASSES_CAPABILITIES, 'glance'), true);
   // 要人按快门的档不能用于主动拍照
-  assert.equal(canCaptureUnprompted(XIAOMI_GLASSES_CAPABILITIES, 'detail'), false);
-  assert.equal(canCaptureUnprompted(V1_BASELINE, 'detail'), false);
+  assert.equal(canCaptureUnprompted(GLASSES_CAPABILITIES, 'detail'), false);
+  assert.equal(canCaptureUnprompted(MINIMAL_CAPABILITIES, 'detail'), false);
 });
 
 test('supportsCall：停播 / 停麦 / 挂断 / 取消永远可以发', () => {
@@ -85,17 +85,17 @@ test('supportsCall：停播 / 停麦 / 挂断 / 取消永远可以发', () => {
     { op: 'session.end' },
     { op: 'capture.cancel', id: 'x' },
   ] as const) {
-    assert.equal(supportsCall(V1_BASELINE, call), true, call.op);
+    assert.equal(supportsCall(MINIMAL_CAPABILITIES, call), true, call.op);
   }
 });
 
 test('supportsCall：listen.start 看能力，capture 看意图', () => {
-  assert.equal(supportsCall(V1_BASELINE, { op: 'listen.start', maxMs: 5000 }), false);
+  assert.equal(supportsCall(MINIMAL_CAPABILITIES, { op: 'listen.start', maxMs: 5000 }), false);
   assert.equal(
-    supportsCall({ ...V1_BASELINE, listenStart: true }, { op: 'listen.start', maxMs: 5000 }),
+    supportsCall({ ...MINIMAL_CAPABILITIES, listenStart: true }, { op: 'listen.start', maxMs: 5000 }),
     true,
   );
   const detail = { op: 'capture', id: 'c', intent: 'detail', deadlineMs: 1 } as const;
-  assert.equal(supportsCall(V1_BASELINE, detail), false);
-  assert.equal(supportsCall(XIAOMI_GLASSES_CAPABILITIES, detail), true);
+  assert.equal(supportsCall(MINIMAL_CAPABILITIES, detail), false);
+  assert.equal(supportsCall(GLASSES_CAPABILITIES, detail), true);
 });

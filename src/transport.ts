@@ -276,7 +276,7 @@ export class Connection {
     this.armDrain();
   }
 
-  /** 下行控制串：`take_photo` / `stop` / `end_session` / `auth_*`。 */
+  /** 下行控制串：只剩鉴权失败（`auth_*`，握手期）与调试口的 `POST /control`。业务原语走 `sendCall`。 */
   sendControl(text: string): void {
     if (this.closed || this.closing) {
       return;
@@ -294,7 +294,9 @@ export class Connection {
     }
     try {
       const parsed = JSON.parse(json) as { readonly op?: unknown } | null;
-      if (parsed?.op === 'audio.stop') {
+      // `session.end` 之后不该再播出旧帧：和 `audio.stop` 一样先清队列，
+      // 收尾这一帧才能「原子」地落在 socket 上。
+      if (parsed?.op === 'audio.stop' || parsed?.op === 'session.end') {
         this.clearAudioQueue();
       }
     } catch {

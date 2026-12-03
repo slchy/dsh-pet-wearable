@@ -16,10 +16,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { XIAOMI_GLASSES_CAPABILITIES } from '../src/devices/xiaomi.ts';
+import { GLASSES_CAPABILITIES } from '../src/devices/presets.ts';
 import { DialogSim } from '../src/pet/sim/dialog.ts';
 
-const CAPS = { ...XIAOMI_GLASSES_CAPABILITIES, listenStart: true };
+const CAPS = { ...GLASSES_CAPABILITIES, listenStart: true };
 
 /** 17 字 × 200 ms ≈ 3.4 s 音频，够在中途插一句。 */
 const REPORT = '任务跑完了，一共八百三十三个文件。';

@@ -11,7 +11,8 @@ import { join } from 'node:path';
 import { BackgroundTaskBus, type BackgroundTaskLifecycleEvent } from '../../background-task-bus.ts';
 import { FileBackgroundTaskLedgerV2, InMemoryBackgroundTaskLedgerV2 } from '../../background-task-ledger-v2.ts';
 import { asCommitSeq, asTurnNo } from '../../causal.ts';
-import { XIAOMI_GLASSES_CAPABILITIES } from '../../devices/xiaomi.ts';
+import { GLASSES_CAPABILITIES } from '../../devices/presets.ts';
+import type { DeviceCapabilities } from '../../devices/primitives.ts';
 import type { LiveAudioLane } from '../../engines/live-voice-engine.ts';
 import { checkLedgerWalHealth } from '../../ledger-health.ts';
 import { LiveOrchestrator } from '../../pipelines/live-orchestrator.ts';
@@ -32,12 +33,14 @@ export interface DialogScenario {
   readonly run: (sim: DialogSim) => Promise<void>;
 }
 
-const CAPS = {
-  ...XIAOMI_GLASSES_CAPABILITIES,
+const CAPS: DeviceCapabilities = {
+  ...GLASSES_CAPABILITIES,
   presence: true,
   power: true,
   summon: true,
   listenStart: true,
+  // 场景里不认播放回执（`played` 的真机值由手机自报，仿真档要保持可控）。
+  played: false,
 };
 
 /** 一小段假 JPEG（只要非空，内容不影响判定）。 */

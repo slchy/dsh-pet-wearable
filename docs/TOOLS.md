@@ -73,7 +73,7 @@
 | 识别出字速度合理吗（幻觉判据） | `scripts/speed-check.py` | 字/秒（中文 3–5，>8 可疑） |
 | 判停 / VAD 阈值该取多少（底噪离人声多远） | `node scripts/calibrate.ts <a.wav> [...]` | 逐秒概率分布 + 10 个阈值下的判停点；底噪段与人声段的概率差就是余量 |
 | 上行 mSBC 损失了多少高频 | `scripts/hf-compare.py` | 对下行 24 kHz 比频谱斜率 |
-| 云端链路通不通（不碰真机） | `tools/fake-phone.ts`（v1）/ `tools/fake-v2-device.ts`（v2） | v1 退出码 0 = 收到下行 Audio 或至少 Pong/Control；v2 退出码 0 = 握手并成功回图（否则 2） |
+| 云端链路通不通（不碰真机） | `tools/fake-phone.ts`（带音频的整条链路）/ `tools/fake-v2-device.ts`（拍照与电量） | 都是 v2：退出码 0 = 握手成功且收到下行（fake-phone 看 Audio/Pong/Call，fake-v2-device 看能否回图） |
 | τ² 任务跑得好不好 | `bench/tau2/run_voice.py` | reward + 时序审计 |
 
 ---
@@ -482,7 +482,7 @@ inline 回退时同一位置写 `主线程 inline`。
 
 | 脚本 | 作用 |
 |---|---|
-| `tools/fake-phone.ts` | 假 v1 手机，也是协议的最小实现（开源时给客户端作者当参照） |
+| `tools/fake-phone.ts` | 假手机（v2）：`Hello` 自报能力 → 推 mSBC 音频 → 认 `Call`；`--hq` 会按 id 回 `CaptureImage`。也是协议的最小实现，给客户端作者当参照 |
 | `tools/fake-v2-device.ts` | 假 v2 设备：`CaptureImage` / 电量上报。`--host <服务器地址> --port <端口> --tls --token <hex>` |
 | `scripts/watch-tune.sh` | 两端日志同时抓、按时间对齐（本机或能 ssh 到 `<服务器地址>`） |
 | `scripts/env-dump.py` | 见 §7 |

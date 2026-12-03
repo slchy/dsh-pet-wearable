@@ -180,24 +180,22 @@ reducer 直接把仍为 `pending` 的投递写成 `dropped`。`speakAnnounce` �
 | 文件 | 职责 |
 |---|---|
 | `primitives.ts` | 原语类型、`captureMode()` / `canCaptureUnprompted()` / `supportsCall()`、`parseCapabilities()`（`Hello.capabilities`） |
-| `wire-v1.ts` | v1 垫片：`V1_BASELINE` + `V1Session`（原语 ↔ 控制串 / 状态帧，并判「这帧图属于哪个请求」） |
-| `xiaomi.ts` | 小米 v1 手机的默认能力与代说的话（真机验证） |
-| `wire-v2.ts` | v2 线协议：`negotiateV2()`、`Call` / `Event` / `CaptureImage` 的编解码 |
-| `index.ts` | 出口；`resolveDeviceLink()`：`Hello` 自报合法能力就走 v2，否则按型号提示走 v1 |
+| `wire-v2.ts` | 线协议：`negotiateV2()`、`Call` / `Event` / `CaptureImage` 的编解码 |
+| `index.ts` | 出口；`resolveDeviceLink()`：`Hello` 自报合法能力才建链，否则回 `null`（连接断开） |
 
 判定核只读能力，不认型号：「能不能自动拍细节」= `captureMode(caps, 'detail') !== null`，
 要不要等人 = 它的 `needsUser`。执行层每次下发前用 `supportsCall()` 挡一次，
-序列化交给 `V1Session.encode()`；`Control` / `Status` 的字面量不出现在业务代码里。
-上行编码来自 `caps.audioIn`。
+序列化交给 `encodeV2Call()`。上行编码来自 `caps.audioIn`。
+
+> v1 垫片（`wire-v1.ts` 的控制串 / `Status` 状态帧翻译）与 `xiaomi.ts` 的型号默认能力
+> 已于 2026-12-03 删除 —— 手机端只报 v2，过渡形态没有第二个使用者了。
 
 加一台设备 = 设备侧在 `Hello` 里自报能力（雷鸟 X3 Pro 的写法见
 [`devices/RAYNEO-X3-PRO.md`](devices/RAYNEO-X3-PRO.md)）；插件不加文件，**协议动词不增加**。
-`--device` 型号提示只为不会自报的 v1 手机存在，手机端改说新协议后随 `wire-v1.ts` / `xiaomi.ts` 一起删。
-
-连接时先握手再干活（`voice-session.ts` 的 `handshake()`）：配了鉴权就等 `Hello`；
-没配时等 1 秒，`Hello` 先到用它，别的帧先到或等满就按 v1 走，那一帧原样补交不丢。
-`resolveDeviceLink()` 判版本：v2 就回 `Welcome` 并用 `Call` / `Event` 帧，否则走 v1 垫片。
-`proto:2` 但能力不合法 → **不回 `Welcome`**，设备退回 v1，不拒绝连接。
+连接时先握手再干活（`voice/handshake.ts` 的 `handshake()`）：配了鉴权由传输层保证 `Hello` 先到；
+没配时等 1 秒 —— `Hello` 先到就用它，别的帧先到或等满**直接断开**（不再按 v1 兜底）。
+`resolveDeviceLink()` 判能力：合法就回 `Welcome` 并用 `Call` / `Event` 帧；
+没 `Hello` / `proto<2` / 能力不合法 → 记一行原因再 `destroy()`。
 
 `src/pet/` 这一侧只剩主动开口的判定与仿真（`brain/`、`pet-timing.ts`、`proactive.ts`、
 `sim/`）。v0 的设备端口（`battery-cache` / `device-host` / `ports`）**已删除** ——
@@ -251,8 +249,8 @@ drop            丢弃这句话（纯噪声）
 > `call:audio.stop`（否则同一次插话会发两遍）。谁执行、执行几次，见 §2.5 的
 > `kernel-runtime.ts` 与下文 §2.6 的热路径边界。
 
-判定核只产出 `DeviceCall`；`stop` / `stop_capture` / `take_photo_hq` 这些
-**v1 字符串只存在于 `wire-v1.ts` 的翻译里**，业务层不再直接拼控制串。
+判定核只产出 `DeviceCall`，执行层一律走 `Call` 帧（`encodeV2Call`）——
+业务层不拼字符串，也没有第二套线格式。
 
 ### 2.6 执行层
 
@@ -459,12 +457,10 @@ request({id, intent, needsUser}) ── capture ──▶ WAIT ◀── deliver
 **分叉点是意图上的 `needsUser`，不是第二个动词**：小米的 `detail` 为 true，
 自报能力的雷鸟为 false；执行层看到的都只是一次 `capture`。
 
-图属于哪个请求由线协议层判。v1 没有请求 id，`V1Session.image()` 按规则补，认领顺序
-固定为「公告的高清 → 取消后的迟到图 → 在途 `glance` 的第一帧」：v1 按序处理命令，
-旧请求的回图一定先于新请求到达，所以先认领旧请求的；宁可让新请求超时，也不把旧图当新图交。
-`hq_image` 公告之后那一帧归 `detail`；在途的 `glance` 认领第一帧，**认领即结束**（一趟只回一帧）；
-等快门期间相机顺手回的低清图不属于任何请求（收件箱吃掉）；取消 `detail` 后迟到的那一帧
-归已作废的 id（同样吃掉，不回落成识图轮），这个残留会一直留到那一帧到达或设备报 `hq_failed`。
+图属于哪个请求由**帧自己带的 id** 判：`CaptureImage` 的 payload 头就是 `[idLen][id]`，
+收件箱只按 `id` 认领。对不上任何在途请求的 `CaptureImage` 会被丢掉，**不会**起一轮
+识图（它仍是设备对某次 `capture` 的迟到回复，不是用户按快门拍的）。只有走 `Image`
+（type 2、不带 id）的帧才属于用户自己拍的图，并触发一轮识图。
 
 ### 4.4 开麦相位（`MicPhase`，`src/voice/mic-phase.ts`）
 
@@ -489,19 +485,23 @@ request({id, intent, needsUser}) ── capture ──▶ WAIT ◀── deliver
 | 上行（手机 → 云端） | 值 | payload |
 |---|---|---|
 | Audio | 1 | `msbc` 原始字节，或设备在 `Hello.capabilities.audioIn` 自报 `pcm16` 后直接给 PCM16 16 kHz 单声道（不做二次编码） |
-| Image | 2 | JPEG |
+| Image | 2 | JPEG（用户自己拍的图，不带请求 id） |
 | Wake | 3 | 唤醒事件的 ID（诊断用） |
 | Ping | 4 | 空；服务端回 Pong |
-| Status | 5 | UTF-8 JSON 状态事件（`hq_armed` / `hq_image` / `hq_failed`） |
-| Hello | 6 | 首帧身份：`{"proto":1\|2,"deviceId":…,"token":…,"capabilities":…}` |
+| Status | 5 | v1 状态帧，**已退役**（不再解析） |
+| Hello | 6 | 首帧身份（**必需**）：`{"proto":2,"deviceId":…,"token":…,"capabilities":…}` |
+| Event | 7 | v2 原语事件：UTF-8 JSON `DeviceEvent` |
+| CaptureImage | 8 | v2 拍照回图：`[idLen:u8][id:UTF-8][JPEG]` |
 
 | 下行（云端 → 手机） | 值 | payload |
 |---|---|---|
 | Audio | 1 | PCM16 24 kHz 单声道 |
-| Control | 2 | UTF-8 控制串：`take_photo` / `take_photo_hq` / `hq_cancel` / `stop` / `stop_capture` / `auth_*` |
+| Control | 2 | UTF-8 控制串，**只剩** `auth_required` / `auth_failed`（握手期）与调试口 `POST /control`；业务原语一律走 `Call` |
+| Call | 3 | v2 原语操作：UTF-8 JSON `DeviceCall`（如 `audio.stop` / `listen.stop` / `capture` / `session.end`） |
+| Welcome | 4 | v2 握手确认：UTF-8 JSON `{"proto":2}` |
 | Pong | 5 | 空 |
 
-- **首帧必须是 `Hello`**：鉴权不通过就发一条 `auth_required` / `auth_failed` 控制串再断开。
+- **首帧必须是 `Hello`**（`proto >= 2` 且携带合法 `capabilities`）：鉴权不通过就发一条 `auth_required` / `auth_failed` 控制串再断开；协议或能力不合法直接断开（仅未配鉴权时，握手前收到 `Ping` 会回 `Pong` 并继续等待 `Hello` 至超时；配了鉴权时握手前 `Ping` 直接回 `auth_required` 并断开）。
 - 空闲看门狗 45 s：这么久没收到**任何字节**就断开（手机侧有心跳，正常不会触发）。
 - 单帧上限 32 MB，超了直接断：高清图约 1 MB，留两个数量级余量。
 
@@ -640,7 +640,7 @@ fork 之后**旧会话还在磁盘上**（`~/.dsh/sessions/<workspace>/<id>`，�
 
 1. **超时要说出来**。早期实现里超时只打一行日志，用户听到的是彻底安静 ——
    和"没听见"无法区分。现在超时必须产出一句话。
-2. **状态帧坏掉不能断连接**。`Status` 帧 JSON 解析失败只记日志（否则一次脏字节会踢掉整条会话）。
+2. **事件帧坏掉不能断连接**。`Event` 帧 JSON 解析失败只记日志并丢弃（否则一次脏字节会踢掉整条会话）。
 3. **重试只在一处**。连接重试由手机侧负责；云端不做重连，一条连接就是一条连接。
 
 ---

@@ -25,7 +25,8 @@ import {
   InMemoryAnnouncementOutbox,
   type AnnouncementOutbox,
 } from '../src/announcement-outbox.ts';
-import { resolveDeviceLink } from '../src/devices/index.ts';
+import { mustLink } from './capabilities.ts';
+import type { DeviceLink } from '../src/devices/index.ts';
 import type { DeviceCall, DeviceCapabilities } from '../src/devices/primitives.ts';
 import { UpstreamFrameType } from '../src/frame.ts';
 import { VirtualClock } from '../src/pet/sim/clock.ts';
@@ -306,8 +307,8 @@ function makeVoiceOptions(
   };
 }
 
-function v2Link(): ReturnType<typeof resolveDeviceLink> {
-  return resolveDeviceLink({
+function v2Link(): DeviceLink {
+  return mustLink({
     proto: 2,
     deviceId: 'wear-gate-device',
     capabilities: caps({ presence: true, listenStart: true }),

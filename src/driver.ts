@@ -50,13 +50,6 @@ export interface PetConfig {
   /** 设备鉴权。`tokenFile` 为空 = 不鉴权（只允许用于本机地址） */
   auth: AuthConfig
   /**
-   * v1 手机的型号提示（见 `src/devices/`）。
-   *
-   * 新协议的设备在 `Hello` 里自报能力，用不到它；v1 手机不自报，
-   * 给 `xiaomi-glasses` 补上唤醒词过滤与「看清细节」档。留空 = v1 基线。
-   */
-  device: string
-  /**
    * TTS 音色。**留空表示用 provider 自己的默认值** —— 具体的可选音色是 provider
    * 的事，插件不该替它决定（换个 TTS 就换一套名字）。
    */
@@ -112,7 +105,6 @@ export const Config: Schema<PetConfig> = Schema.object({
   host: Schema.string().default('127.0.0.1').description('监听地址；非本机地址要求 tls 与 auth 同时配齐'),
   tls: TlsConfigSchema,
   auth: AuthConfigSchema,
-  device: Schema.string().default('').description('v1 手机的型号提示（如 xiaomi-glasses）；自报能力的设备不用填'),
   voice: Schema.string().default('').description('TTS 音色；留空 = 用 provider 自己的默认值'),
   turnThreshold: Schema.percent().default(0.5).description('判停阈值，调高更不容易被判为说完'),
   proactive: ProactiveConfig,
@@ -138,5 +130,5 @@ export function apply(ctx: Context, config: PetConfig): void {
 
   logger.info('骨架就位：语音栈尚未接线（本插件不监听端口，也不会连设备）')
   logger.info('要跑语音栈请用独立进程 src/main.ts（npm start）或 Web 插件 packages/dsh-voice-web')
-  logger.info(`port=${config.port} host=${config.host} device=${config.device || 'generic'} voice=${config.voice} turnThreshold=${config.turnThreshold}`)
+  logger.info(`port=${config.port} host=${config.host} voice=${config.voice} turnThreshold=${config.turnThreshold}`)
 }

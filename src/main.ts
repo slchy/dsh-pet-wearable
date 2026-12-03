@@ -23,7 +23,7 @@ import {
   InMemoryBackgroundTaskLedgerV2,
   type BackgroundTaskLedgerV2,
 } from './background-task-ledger-v2.ts';
-import { DEVICE_MODELS, describeCapabilities, resolveV1Device } from './devices/index.ts';
+import { describeCapabilities } from './devices/index.ts';
 import { FrontedAgent } from './fronted-agent.ts';
 import { DEFAULT_KEEPALIVE_MS, installHttpAgent } from './http-agent.ts';
 import {
@@ -258,12 +258,6 @@ async function main(): Promise<void> {
   const workDir = opt('--work-dir', join(homedir(), 'voice-workspace'));
   /** 冒烟用：把一张本地图片交给 dsh，打印它的描述后退出 */
   const askImage = opt('--ask-image', '');
-  /**
-   * 设备型号。**入参激活**：给了才启用该设备的专属优化，空串走通用路径
-   * （见 `src/devices/`）。`MIAI_DEVICE` 是旧名字，继续认。
-   */
-  const deviceSpec = opt('--device', process.env['PET_DEVICE'] ?? process.env['MIAI_DEVICE'] ?? '');
-
   // ---- 三个可替换件：都能按名字选内置实现，或给一个模块路径
   const sttSpec = opt('--stt', process.env['MIAI_STT'] ?? '');
   const ttsSpec = opt('--tts', process.env['MIAI_TTS'] ?? '');
@@ -349,7 +343,6 @@ async function main(): Promise<void> {
     console.error('                  MIAI_TOKENS 与 MIAI_TLS_KEY/MIAI_TLS_CERT，否则拒绝启动');
     console.error('  可替换件: --stt aliyun|qwen-realtime|openai-realtime|noop|canned|<path>  --tts cosyvoice|openai|omni|mimo|silent|<path>');
     console.error('            --agent dsh|echo|none|<path>（裸 --agent 等价 dsh）');
-    console.error(`  设备:     --device ${DEVICE_MODELS.join('|')}（v1 手机的型号提示；不给 = v1 基线）`);
     console.error('  其他:     [--work-dir <dir>] [--ffmpeg <path>] [--gap-ms 20]');
     console.error('            [--vocab-id <id>] 业务专属热词表 ID（控制台项目热词无需配置）');
     process.exit(2);
@@ -904,9 +897,8 @@ async function main(): Promise<void> {
       `增益    上行 ${voice.micGain}×（能量门 ${voice.peakDbfs} dBFS，按放大后算）  下行 ${ttsGain}×\n`,
     );
 
-    // 横幅只能先打 v1 的默认能力：真正走哪个版本要等连接时的 `Hello` 自报
-    const device = resolveV1Device(deviceSpec);
-    log(`设备     ${device.label}（v1 默认，v2 设备在 Hello 里自报能力）：${describeCapabilities(device.capabilities)}\n`);
+    // 能力只能等连接时的 `Hello` 自报：启动横幅不猜型号，每条连接自己打一行
+    log('设备     型号与能力由 Hello 自报（见每条连接的「设备」行）\n');
 
     // 宠物环开没开必须说出来。不说的话，「它一直不说话」分不清是
     // 「判断了但决定不说」还是「这一层根本没装」（见 archive/HANDOFF.md 的教训）
@@ -944,7 +936,7 @@ async function main(): Promise<void> {
       port: listen,
       ...(sharedVad === null ? {} : { vad: sharedVad }),
       host: opt('--host', '127.0.0.1'),
-      device: deviceSpec,
+
       ffmpegPath: ffmpeg,
       agent,
       stt,

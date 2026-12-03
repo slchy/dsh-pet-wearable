@@ -9,11 +9,9 @@ import { test } from 'node:test';
 import { asCommitSeq } from '../src/causal.ts';
 import { SessionCore, type CoreEffect } from '../src/session-core.ts';
 import { KernelRuntime } from '../src/kernel-runtime.ts';
-import {
-  V1_BASELINE,
-  XIAOMI_GLASSES_CAPABILITIES,
-  type DeviceCapabilities,
-} from '../src/devices/index.ts';
+import type { DeviceCapabilities } from '../src/devices/index.ts';
+import { GLASSES_CAPABILITIES } from '../src/devices/presets.ts';
+import { MINIMAL_CAPABILITIES } from './capabilities.ts';
 
 /** 自报能力的设备：两档都不用人动手、没有固件唤醒词（例：雷鸟 X3 Pro 的 Hello） */
 const SELF_REPORTED: DeviceCapabilities = {
@@ -28,7 +26,7 @@ const SELF_REPORTED: DeviceCapabilities = {
 };
 
 function newCore(
-  capabilities: DeviceCapabilities = XIAOMI_GLASSES_CAPABILITIES,
+  capabilities: DeviceCapabilities = GLASSES_CAPABILITIES,
 ): { core: SessionCore; lines: string[] } {
   const lines: string[] = [];
   const core = new SessionCore({
@@ -64,7 +62,7 @@ function newWiredCore(baseCommitSeq?: number): {
   const runtime = new KernelRuntime();
   const base = baseCommitSeq === undefined ? undefined : asCommitSeq(baseCommitSeq);
   const core = new SessionCore({
-    capabilities: XIAOMI_GLASSES_CAPABILITIES,
+    capabilities: GLASSES_CAPABILITIES,
     imageQuestion: '这张图里有什么？',
     log: (line) => { lines.push(line); },
     runtime,
@@ -408,14 +406,14 @@ test('等高清图期间收到低清回图：丢掉，不另起一轮', () => {
 // ---------------------------------------------------------------- 能力决定行为
 
 test('v1 基线：唤醒词不过滤（忽略短语来自能力）', () => {
-  const { core } = newCore(V1_BASELINE);
+  const { core } = newCore(MINIMAL_CAPABILITIES);
   assert.deepEqual(core.dispatch({ type: 'sentence', text: '小爱同学。' }), [
     { type: 'assemble', text: '小爱同学。' },
   ]);
 });
 
 test('v1 基线：没有 detail 意图，「看清细节」照常开一轮', () => {
-  const { core } = newCore(V1_BASELINE);
+  const { core } = newCore(MINIMAL_CAPABILITIES);
   const effects = core.dispatch({ type: 'utterance', text: '看看上面写的什么字' });
   assert.deepEqual(effects.map((e) => e.type), ['turn']);
   assert.equal(core.phase, 'listening');

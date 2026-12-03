@@ -244,7 +244,7 @@ test('handshake evicts the previous connection before constructing and starting 
     },
   );
 
-  (handlers as ConnectionHandlers | null)?.onHello?.({ proto: 1 });
+  (handlers as ConnectionHandlers | null)?.onHello?.({ proto: 2, deviceId: 'new', capabilities: { audioIn: 'msbc' } });
 
   assert.deepEqual(order, ['evict', 'create', 'start']);
   assert.strictEqual(service.activeSlot.current, next);

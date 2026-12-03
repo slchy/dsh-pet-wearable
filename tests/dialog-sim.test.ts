@@ -9,7 +9,7 @@ import { test } from 'node:test';
 
 import { DIALOG_SCENARIOS, runDialogScenarios } from '../src/pet/sim/dialog-scenarios.ts';
 import { DialogSim } from '../src/pet/sim/dialog.ts';
-import { XIAOMI_GLASSES_CAPABILITIES } from '../src/devices/xiaomi.ts';
+import { GLASSES_CAPABILITIES } from '../src/devices/presets.ts';
 
 test('全部对话场景通过', async () => {
   const results = await runDialogScenarios();
@@ -19,7 +19,7 @@ test('全部对话场景通过', async () => {
 
 test('对话：同一句在虚拟时间里可复现（时间戳稳定）', async () => {
   const caps = {
-    ...XIAOMI_GLASSES_CAPABILITIES,
+    ...GLASSES_CAPABILITIES,
     presence: true,
     power: true,
     summon: true,

@@ -4,22 +4,23 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { V1_BASELINE, type DeviceCapabilities } from '../src/devices/index.ts';
+import type { DeviceCapabilities } from '../src/devices/index.ts';
+import { MINIMAL_CAPABILITIES } from './capabilities.ts';
 import { planProactive, proactivePrompt } from '../src/pet/proactive.ts';
 
 const LOOKING: DeviceCapabilities = {
-  ...V1_BASELINE,
+  ...MINIMAL_CAPABILITIES,
   capture: { glance: { needsUser: false }, detail: { needsUser: false } },
   listenStart: true,
 };
 
 const NEEDS_USER: DeviceCapabilities = {
-  ...V1_BASELINE,
+  ...MINIMAL_CAPABILITIES,
   capture: { glance: { needsUser: true } },
   listenStart: false,
 };
 /** 连 glance 都没有：只能走「不看」 */
-const NO_CAMERA: DeviceCapabilities = { ...V1_BASELINE, capture: {} };
+const NO_CAMERA: DeviceCapabilities = { ...MINIMAL_CAPABILITIES, capture: {} };
 
 const greet = { kind: 'greet', awayMs: 12 * 60_000 } as const;
 const chatter = { kind: 'chatter', idleMs: 25 * 60_000 } as const;

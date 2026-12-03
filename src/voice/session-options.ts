@@ -35,13 +35,6 @@ export interface VoiceSessionOptions {
   /** 监听端口 */
   readonly port: number;
   /**
-   * v1 手机的型号提示（见 `src/devices/`）。
-   *
-   * v1 手机不在 `Hello` 里自报能力，这个入参给它补默认能力；空串 / 未知型号 = v1 基线。
-   * 判定核只读能力，不认型号字符串。
-   */
-  readonly device?: string;
-  /**
    * 监听地址。缺省 `127.0.0.1` —— 本地开发默认不暴露；
    * 上公网时由部署方显式给 `0.0.0.0`（或具体网卡地址）。
    */

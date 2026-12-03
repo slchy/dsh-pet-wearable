@@ -13,7 +13,6 @@ import {
   type DeviceCall,
   type DeviceCapabilities,
 } from './devices/primitives.ts';
-import { V1_BASELINE } from './devices/wire-v1.ts';
 import { DialogFsm, type DialogFsmContext, type DialogState, type TurnTicket } from './dialog-fsm.ts';
 import { isPreTurnCommit } from './kernel.ts';
 import type { KernelRuntime } from './kernel-runtime.ts';
@@ -88,7 +87,7 @@ export type CoreEffect =
     readonly asrCandidates?: readonly AsrCommitCandidate[];
   }
   /**
-   * 一个**设备操作**。判定核只说做什么，怎么说（v1 控制串 / v2 操作帧）
+   * 一个**设备操作**。判定核只说做什么，怎么下发（v2 `Call` 帧）
    * 由执行层决定。
    */
   | { readonly type: 'call'; readonly call: DeviceCall }
@@ -112,9 +111,10 @@ export interface SessionCoreOptions {
   /**
    * 设备能力：决定忽略哪些短语、「看清细节」能不能自动拍。
    *
-   * 缺省 {@link V1_BASELINE}。判定核只读能力，不认型号。
+   * **必填**：唯一的来源是 `Hello` 的自报（握手期已经拒绝说不清能力的连接），
+   * 判定核不该有一个「猜」的缺省值。
    */
-  readonly capabilities?: DeviceCapabilities;
+  readonly capabilities: DeviceCapabilities;
   /** 没人等图时的默认提问 */
   readonly imageQuestion: string;
   readonly log: (line: string) => void;
@@ -156,7 +156,7 @@ export class SessionCore {
 
   constructor(options: SessionCoreOptions) {
     this.options = options;
-    this.caps = options.capabilities ?? V1_BASELINE;
+    this.caps = options.capabilities;
     this.fsm = new DialogFsm(options.log, options.ticketContext, options.runtime);
   }
 
@@ -248,7 +248,7 @@ export class SessionCore {
         // 实测 deepseek-flash 不会稳定地按工具描述选 `take_photo_hq`（同一句话
         // 三次里两次挑了低清），所以「要不要高清」由**用户的话**决定。
         //
-        // 能不能自动拍由能力决定：设备没有 `detail` 意图（v1 基线）→ 照常开一轮交给 agent。
+        // 能不能自动拍由能力决定：设备没声明 `detail` 意图 → 照常开一轮交给 agent。
         const mode = captureMode(this.caps, 'detail');
         if (mode !== null && wantsHighRes(event.text)) {
           const shotTicket = this.fsm.beginAwaitShot();

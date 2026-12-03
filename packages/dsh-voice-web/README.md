@@ -100,7 +100,7 @@ DASHSCOPE_API_KEY=your_api_key_here
 | **安全上下文** | 浏览器必须通过 `https://` 或 `http://localhost` / `http://127.0.0.1` 访问，否则 `navigator.mediaDevices` 为 `undefined`。 |
 | **用户手势** | `AudioContext.resume()` 与 `getUserMedia()` 均在点击事件调用栈内触发，以满足 Safari / 移动端音频策略。 |
 | **宿主安全栅栏** | 非本机绑定拒绝无 TLS 暴露；跨域与坏 `Origin` 一律 `403`；非回环写操作默认失败关闭。 |
-| **打断语义** | 浏览器客户端遵循 v2 协议，监听 `Call {"op":"audio.stop"}` 清空播放队列（`Control: end_session` 用于礼貌收尾）。 |
+| **打断语义** | 浏览器客户端遵循 v2 协议，监听 `Call {"op":"audio.stop"}` 与 `Call {"op":"session.end"}` 清空播放队列（后者用于礼貌收尾）。 |
 
 ---
 

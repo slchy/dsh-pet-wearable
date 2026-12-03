@@ -35,7 +35,7 @@ import type { AnnounceItem, DialogOptions } from '../src/app/dialog.ts';
 import { DialogRuntime } from '../src/app/dialog.ts';
 import { asCommitSeq, asTurnNo } from '../src/causal.ts';
 import type { DeviceCall, DeviceCapabilities } from '../src/devices/primitives.ts';
-import { resolveDeviceLink } from '../src/devices/index.ts';
+import { mustLink } from './capabilities.ts';
 import type { EngineEvent, FastVoiceEngine, TurnInput } from '../src/engine-contract.ts';
 import type { LiveAudioLane } from '../src/engines/live-voice-engine.ts';
 import type { PipelinePlan } from '../src/pipeline-mode.ts';
@@ -566,7 +566,7 @@ test(
             if (outcome === 'dropped') recordDropped(announce);
           },
         }),
-        resolveDeviceLink({ proto: 2, deviceId: 'announce-wiring', capabilities: CAPS }),
+        mustLink({ proto: 2, deviceId: 'announce-wiring', capabilities: CAPS }),
         fakeService(),
       );
       // `dialog` 是 private；测试只拿生产链实际建出来的那一个实例，不另建一份。
@@ -627,7 +627,7 @@ test(
             ? { onAnnounceError: recordFailure }
             : {}),
         }),
-        resolveDeviceLink({ proto: 2, deviceId: 'announce-wiring-failure', capabilities: CAPS }),
+        mustLink({ proto: 2, deviceId: 'announce-wiring-failure', capabilities: CAPS }),
         fakeService(),
       );
       const dialog = (connection as unknown as { readonly dialog: DialogRuntime }).dialog;

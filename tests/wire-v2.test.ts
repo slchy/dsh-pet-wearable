@@ -1,5 +1,5 @@
 /**
- * v2 线协议：握手降级、事件解析、CaptureImage 分帧。
+ * v2 线协议：握手决策、事件解析、CaptureImage 分帧。
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -13,7 +13,6 @@ import {
   resolveDeviceLink,
   V2_PROTO,
   V2_WELCOME,
-  XIAOMI_V1_DEVICE,
 } from '../src/devices/index.ts';
 
 const FULL_CAPS = {
@@ -52,32 +51,28 @@ test('Welcome 只声明 proto 2', () => {
   assert.deepEqual(JSON.parse(V2_WELCOME), { proto: V2_PROTO });
 });
 
-test('resolveDeviceLink：v2 自报压过型号提示', () => {
-  const link = resolveDeviceLink(
-    { proto: 2, deviceId: 'rayneo-1', capabilities: FULL_CAPS },
-    'xiaomi-glasses',
-  );
-  assert.equal(link.proto, 2);
+test('resolveDeviceLink：自报能力就建链，标签用 deviceId', () => {
+  const link = resolveDeviceLink({ proto: 2, deviceId: 'rayneo-1', capabilities: FULL_CAPS });
+  assert.ok(link !== null);
   assert.equal(link.label, 'rayneo-1');
-  assert.equal(link.v1, null);
   assert.equal(link.capabilities.audioIn, 'pcm16');
 });
 
-test('resolveDeviceLink：没自报的老手机按型号走 v1，带垫片', () => {
-  const link = resolveDeviceLink(null, 'xiaomi-glasses');
-  assert.equal(link.proto, 1);
-  assert.equal(link.label, XIAOMI_V1_DEVICE.label);
-  assert.notEqual(link.v1, null);
+test('resolveDeviceLink：没发 Hello → null（调用方断开），不再按型号猜', () => {
+  assert.equal(resolveDeviceLink(null), null);
 });
 
-test('resolveDeviceLink：proto 2 但能力坏 → 降级 v1，不拒绝', () => {
-  const link = resolveDeviceLink({ proto: 2, capabilities: '坏的' }, 'xiaomi-glasses');
-  assert.equal(link.proto, 1);
-  assert.equal(link.label, XIAOMI_V1_DEVICE.label);
+test('resolveDeviceLink：proto 1 → null，没有 v1 兜底', () => {
+  assert.equal(resolveDeviceLink({ proto: 1, capabilities: FULL_CAPS }), null);
 });
 
-test('resolveDeviceLink：v2 没报 deviceId 也有个名字', () => {
-  assert.equal(resolveDeviceLink({ proto: 2, capabilities: FULL_CAPS }).label, 'v2-device');
+test('resolveDeviceLink：proto 2 但能力坏 → null，不降级', () => {
+  assert.equal(resolveDeviceLink({ proto: 2, capabilities: '坏的' }), null);
+  assert.equal(resolveDeviceLink({ proto: 2, capabilities: { audioIn: 'mp3' } }), null);
+});
+
+test('resolveDeviceLink：没报 deviceId 也有个名字', () => {
+  assert.equal(resolveDeviceLink({ proto: 2, capabilities: FULL_CAPS })?.label, 'v2-device');
 });
 
 // ------------------------------------------------------------------ 事件
@@ -140,6 +135,7 @@ test('CaptureImage：id + JPEG 分帧往返', () => {
 test('CaptureImage：坏帧返回 null，不抛', () => {
   assert.equal(parseV2CaptureImage(Buffer.alloc(0)), null);
   assert.equal(parseV2CaptureImage(Buffer.from([3, 0x61, 0x62])), null); // 声明 3 字节 id 但只给了 2
+  assert.equal(parseV2CaptureImage(Buffer.from([3, 0x61, 0x62, 0x63])), null); // 只有 id，没有 JPEG 载荷
 });
 
 test('encodeV2CaptureImage：空 id 与超长 id 都拒绝', () => {

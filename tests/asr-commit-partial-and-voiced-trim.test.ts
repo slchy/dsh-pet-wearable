@@ -14,7 +14,7 @@ import { test } from 'node:test';
 
 import { AudioSnapshotBuffer } from '../src/assembler/audio-snapshot.ts';
 import { asCommitSeq } from '../src/causal.ts';
-import { XIAOMI_GLASSES_CAPABILITIES } from '../src/devices/index.ts';
+import { GLASSES_CAPABILITIES } from '../src/devices/presets.ts';
 import { EVENTS } from '../src/events.ts';
 import { QwenRealtimeAsr, type RealtimeSocket } from '../src/qwen-realtime-asr.ts';
 import { SessionCore } from '../src/session-core.ts';
@@ -278,7 +278,7 @@ const CANDIDATE: AsrCommitCandidate = {
 
 function makeCore(): SessionCore {
   return new SessionCore({
-    capabilities: XIAOMI_GLASSES_CAPABILITIES,
+    capabilities: GLASSES_CAPABILITIES,
     imageQuestion: '这张图里有什么？',
     log: () => {},
   });

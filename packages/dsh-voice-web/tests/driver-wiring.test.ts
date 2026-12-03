@@ -408,7 +408,6 @@ test('公开类型仍从 driver.ts 导出', () => {
     tts: 'cosyvoice',
     agent: 'dsh',
     workDir: '',
-    device: '',
   };
   assert.equal(view.pipelineMode, 'starting');
   assert.equal(transition.phase.kind, 'stopped');

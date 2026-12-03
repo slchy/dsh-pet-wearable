@@ -39,7 +39,7 @@ import {
 import { BackgroundTaskBus, type BackgroundTaskLifecycleEvent } from '../src/background-task-bus.ts';
 import { InMemoryBackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
 import { asTurnGen, asTurnNo } from '../src/causal.ts';
-import { XIAOMI_GLASSES_CAPABILITIES } from '../src/devices/xiaomi.ts';
+import { GLASSES_CAPABILITIES } from '../src/devices/presets.ts';
 import { DialogFsm, type DialogState, type TurnTicket } from '../src/dialog-fsm.ts';
 import { DEFAULT_PET_PARAMS } from '../src/pet/brain/registry.ts';
 import { checkInvariants, type TimelineEvent } from '../src/pet/sim/timeline.ts';
@@ -1098,7 +1098,7 @@ function timelineEvent(
 function timelineA9Violations(events: readonly TimelineEvent[]): readonly string[] {
   return checkInvariants(events, {
     params: DEFAULT_PET_PARAMS,
-    caps: XIAOMI_GLASSES_CAPABILITIES,
+    caps: GLASSES_CAPABILITIES,
   })
     .filter((violation) => violation.rule === 'INV-A9')
     .map((violation) => violation.detail);

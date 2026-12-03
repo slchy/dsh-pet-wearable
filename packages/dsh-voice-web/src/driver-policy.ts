@@ -199,6 +199,4 @@ export interface VoiceWebConfig {
   agent: string
   /** dsh 的工作目录。`agent: 'dsh'` 时才有意义；留空用当前目录 */
   workDir: string
-  /** v1 手机的型号提示（见 `src/voice/devices/`）。浏览器自报 v2 能力，用不到它 */
-  device: string
 }

@@ -1,8 +1,8 @@
 /**
  * 假 **v2** 设备：验证「主动拍照（CaptureImage）」与「电量上报」两条链路。
  *
- * 和 `fake-phone.ts` 的区别：那个是 v1（只有 Audio/Image/Status 那几个老帧），
- * 这里说的是 v2 —— `Hello` 自报 `proto:2`，上行用 `Event`(7) 与 `CaptureImage`(8)。
+ * 和 `fake-phone.ts` 的分工：那个推真音频（整条链路，`--hq` 也会回图），
+ * 这个只走握手、电量与拍照 —— 不推音频，适合验证 `Call` / `CaptureImage`。
  *
  * 用法：
  *   node tools/fake-v2-device.ts --host <服务器地址> --port 63993 --tls \
@@ -64,9 +64,22 @@ const capabilities = {
 };
 
 let welcomed = false;
+let sessionEnded = false;
 let capturedId: string | null = null;
 let sentImage = false;
 let buffer = Buffer.alloc(0);
+
+/** 在途拍照定时器（按 id）：`session.end` / 断线时全部清掉，不再回图 */
+const captureTimers = new Map<string, ReturnType<typeof setTimeout>>();
+/** 已回图的拍照 id：保证同一 id 至多回复一次 */
+const settledCaptures = new Set<string>();
+
+function clearAllCaptureTimers(): void {
+  for (const timer of captureTimers.values()) {
+    clearTimeout(timer);
+  }
+  captureTimers.clear();
+}
 
 const sock: Socket = useTls
   ? tlsConnect({ host, port, rejectUnauthorized: false }, onConnect)
@@ -80,8 +93,9 @@ function onConnect(): void {
 }
 
 sock.on('data', (chunk: Buffer) => {
+  if (sessionEnded) return;
   buffer = Buffer.concat([buffer, chunk]);
-  while (buffer.length >= HEADER) {
+  while (!sessionEnded && buffer.length >= HEADER) {
     const type = buffer.readUInt8(0);
     const len = buffer.readUInt32LE(1);
     if (buffer.length < HEADER + len) break;
@@ -92,8 +106,13 @@ sock.on('data', (chunk: Buffer) => {
 });
 
 sock.on('error', (e: Error) => {
+  clearAllCaptureTimers();
   console.error(`连接出错：${e.message}`);
   process.exit(1);
+});
+
+sock.on('close', () => {
+  clearAllCaptureTimers();
 });
 
 function onFrame(type: number, payload: Buffer): void {
@@ -111,31 +130,57 @@ function onFrame(type: number, payload: Buffer): void {
   if (type === DOWN.Call) {
     let call: Record<string, unknown>;
     try {
-      call = JSON.parse(payload.toString('utf8')) as Record<string, unknown>;
+      const parsed: unknown = JSON.parse(payload.toString('utf8'));
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        console.log(`← Call（非对象 JSON）${payload.toString('utf8').slice(0, 80)}`);
+        return;
+      }
+      call = parsed as Record<string, unknown>;
     } catch {
       console.log(`← Call（解析失败）${payload.toString('utf8').slice(0, 80)}`);
       return;
     }
     console.log(`← Call ${JSON.stringify(call)}`);
+    if (call['op'] === 'session.end') {
+      console.log('← session.end：会话结束，清掉在途拍照并断开');
+      sessionEnded = true;
+      clearAllCaptureTimers();
+      sock.end();
+      return;
+    }
     if (call['op'] === 'capture') {
       const id = typeof call['id'] === 'string' ? call['id'] : '';
       if (id === '') {
         console.log('✗ capture 没带 id —— 回不了图');
         return;
       }
+      if (settledCaptures.has(id)) {
+        return;
+      }
       capturedId = id;
+      const existing = captureTimers.get(id);
+      if (existing !== undefined) {
+        clearTimeout(existing);
+      }
       // 模拟拍照耗时 400 ms
-      setTimeout(() => {
+      const timer = setTimeout(() => {
+        captureTimers.delete(id);
+        if (sessionEnded || settledCaptures.has(id) || sock.writableEnded || sock.destroyed) {
+          return;
+        }
+        settledCaptures.add(id);
         sock.write(captureImageFrame(id, JPEG));
         sentImage = true;
         console.log(`→ CaptureImage id=${id}  ${JPEG.length} 字节`);
       }, 400);
+      captureTimers.set(id, timer);
     }
     return;
   }
   if (type === DOWN.Audio) return; // 下行音频帧很多，不打印
   if (type === DOWN.Control) {
-    // 控制串是 UTF-8 文本：`stop` / `end_session` / `auth_required` / `take_photo` …
+    // v2 下 Control 只剩鉴权失败（`auth_required` / `auth_failed`）与调试控制串；
+    // 打断 / 收尾 / 拍照都走 `Call` 原语。
     console.log(`← Control ${JSON.stringify(payload.toString('utf8'))}`);
     return;
   }
@@ -147,6 +192,7 @@ setTimeout(() => {
   console.log(`Welcome      ${welcomed ? '收到' : '未收到'}`);
   console.log(`capture 请求 ${capturedId === null ? '未收到' : capturedId}`);
   console.log(`回图         ${sentImage ? '已发' : '未发'}`);
+  clearAllCaptureTimers();
   try { sock.destroy(); } catch { /* 已断 */ }
   process.exit(welcomed && sentImage ? 0 : 2);
 }, captureWaitMs);
