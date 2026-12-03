@@ -244,6 +244,11 @@ export interface LedgerV2OpenOptions {
   readonly autoCompact?: LedgerV2AutoCompactOptions;
 }
 
+export interface InMemoryLedgerV2Options {
+  readonly processEpoch?: string;
+  readonly now?: () => number;
+}
+
 export class LedgerSchemaMismatchError extends Error {
   readonly foundSchema: unknown;
 
@@ -257,12 +262,15 @@ export class LedgerSchemaMismatchError extends Error {
   }
 }
 
+export type LedgerV2CommittedListener = (events: readonly LedgerV2Event[]) => void;
+
 export interface BackgroundTaskLedgerV2 {
   readonly file: string;
   readonly processEpoch: string;
   readonly ledgerSeq: number;
   readonly outbox: AnnouncementOutbox;
 
+  subscribe(listener: LedgerV2CommittedListener): () => void;
   create(input: CreateTaskV2Input): AttemptRef;
   start(taskId: string, attemptId: string, atMs?: number): void;
   bindHandoff(taskId: string, attemptId: string, binding: PersistedHandoffBinding, atMs?: number): void;
@@ -362,6 +370,21 @@ function isMissingPath(error: unknown): boolean {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * 递归冻结事件批次。
+ *
+ * 订阅者拿到的是防御性拷贝，但嵌套对象/数组也必须只读：否则原地修改
+ * `payload` 仍会污染同一批次的其他订阅者，甚至通过共享引用污染账本视图。
+ */
+function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value;
+  Object.freeze(value);
+  for (const nested of Object.values(value as Record<string, unknown>)) {
+    deepFreeze(nested);
+  }
+  return value;
 }
 
 /** 类型校验用；允许空串（摘要/原因等展示文本可以是空）。 */
@@ -1933,22 +1956,36 @@ interface ResolvedLedgerIo {
   readonly renameSync: typeof renameSync;
 }
 
-export class FileBackgroundTaskLedgerV2 implements BackgroundTaskLedgerV2 {
+/** 仅供 `FileBackgroundTaskLedgerV2` 使用的内部构造项，不进入公开的 `InMemoryLedgerV2Options`。 */
+interface LedgerV2InternalOptions extends InMemoryLedgerV2Options {
+  /** 规范化后的 WAL 路径；内存账本固定为 `':memory:'`。 */
+  readonly file?: string;
+  /** 打开文件时已回放出的状态。 */
+  readonly replay?: ReplayResult;
+}
+
+export class InMemoryBackgroundTaskLedgerV2 implements BackgroundTaskLedgerV2 {
   readonly file: string;
   readonly processEpoch: string;
 
-  private readonly clock: () => number;
-  private readonly io: ResolvedLedgerIo;
-  private readonly lockOwner: LockOwner;
-  private readonly tasks: Map<string, PersistedBackgroundTaskV2>;
-  private readonly announcements: Map<string, PersistedAnnouncement>;
-  private readonly idempotencyIndex: Map<string, string>;
-  private readonly outboxImpl: AnnouncementOutbox;
-  private nextSeq: number;
-  private closed = false;
+  protected readonly clock: () => number;
+  protected readonly tasks: Map<string, PersistedBackgroundTaskV2>;
+  protected readonly announcements: Map<string, PersistedAnnouncement>;
+  protected readonly idempotencyIndex: Map<string, string>;
+  protected nextSeq: number;
+  protected closed = false;
   // 追加失败且无法确认文件已恢复到追加前长度时置位；此后所有写操作同步失败。
-  private readOnly = false;
+  protected readOnly = false;
 
+  private readonly outboxImpl: AnnouncementOutbox;
+  private readonly listeners = new Set<LedgerV2CommittedListener>();
+  private readonly pendingNotifications: Array<readonly LedgerV2Event[]> = [];
+  private drainingNotifications = false;
+
+  /**
+   * 下一条待写事件的序号（空账本为 1；每次提交 N 条事件后单调递增 N）。
+   * 内存账本与文件账本保持完全一致的口径。
+   */
   get ledgerSeq(): number {
     return this.nextSeq;
   }
@@ -1957,23 +1994,28 @@ export class FileBackgroundTaskLedgerV2 implements BackgroundTaskLedgerV2 {
     return this.outboxImpl;
   }
 
-  private constructor(
-    file: string,
-    processEpoch: string,
-    clock: () => number,
-    io: ResolvedLedgerIo,
-    lockOwner: LockOwner,
-    replay: ReplayResult,
-  ) {
-    this.file = file;
-    this.processEpoch = processEpoch;
-    this.clock = clock;
-    this.io = io;
-    this.lockOwner = lockOwner;
-    this.tasks = replay.tasks;
-    this.announcements = replay.announcements;
-    this.idempotencyIndex = replay.idempotency;
-    this.nextSeq = replay.nextSeq;
+  subscribe(listener: LedgerV2CommittedListener): () => void {
+    this.listeners.add(listener);
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      this.listeners.delete(listener);
+    };
+  }
+
+  constructor(options?: InMemoryLedgerV2Options) {
+    const seeded = options as LedgerV2InternalOptions | undefined;
+    this.file = seeded?.file ?? ':memory:';
+    this.processEpoch = options?.processEpoch === undefined
+      ? `epoch-${randomUUID()}`
+      : requireNonEmptyString(options.processEpoch, 'options.processEpoch');
+    this.clock = options?.now ?? (() => Date.now());
+    this.tasks = seeded?.replay?.tasks ?? new Map<string, PersistedBackgroundTaskV2>();
+    this.announcements = seeded?.replay?.announcements
+      ?? new Map<string, PersistedAnnouncement>();
+    this.idempotencyIndex = seeded?.replay?.idempotency ?? new Map<string, string>();
+    this.nextSeq = seeded?.replay?.nextSeq ?? 1;
     this.outboxImpl = {
       enqueue: (input) => this.enqueueAnnouncement(input),
       recordAttempt: (announceId, outcome, atMs) =>
@@ -1990,106 +2032,6 @@ export class FileBackgroundTaskLedgerV2 implements BackgroundTaskLedgerV2 {
       listPartialNotes: () => this.listPartialAnnouncements(),
       listAll: () => this.listAllAnnouncements(),
     };
-  }
-
-  static open(options: LedgerV2OpenOptions): FileBackgroundTaskLedgerV2 {
-    const file = canonicalizeLedgerPath(requireNonEmptyString(options.file, 'options.file'));
-    const processEpoch = options.processEpoch === undefined
-      ? `epoch-${randomUUID()}`
-      : requireNonEmptyString(options.processEpoch, 'options.processEpoch');
-    const clock = options.now ?? (() => Date.now());
-    const io: ResolvedLedgerIo = {
-      appendFileSync: options.io?.appendFileSync ?? appendFileSync,
-      truncateSync: options.io?.truncateSync ?? truncateSync,
-      statSync: options.io?.statSync ?? ((target: string) => statSync(target)),
-      writeTempSync: options.io?.writeTempSync ?? ((tempPath: string, data: string) => {
-        writeFileSync(tempPath, data, { encoding: 'utf8', flush: true });
-      }),
-      renameSync: options.io?.renameSync ?? renameSync,
-    };
-    const lockOwner = acquireLock(file, processEpoch);
-    try {
-      // 显式阈值在锁内校验：非法值同样走 catch 释放锁，而不是把锁泄漏给调用方。
-      const configured = options.autoCompact;
-      const autoCompactEnabled = configured?.enabled ?? true;
-      const configuredMaxBytes = configured?.maxBytes;
-      const autoCompactMaxBytes = configuredMaxBytes === undefined
-        ? 1_048_576
-        : requireNonNegativeInteger(configuredMaxBytes, 'options.autoCompact.maxBytes');
-      const configuredMaxEvents = configured?.maxEvents;
-      const autoCompactMaxEvents = configuredMaxEvents === undefined
-        ? 2_000
-        : requireNonNegativeInteger(configuredMaxEvents, 'options.autoCompact.maxEvents');
-      const configuredRetainCompletedTasks = configured?.retainCompletedTasks === undefined
-        ? undefined
-        : requireNonNegativeInteger(
-          configured.retainCompletedTasks,
-          'options.autoCompact.retainCompletedTasks',
-        );
-      const configuredRetainContinuableRefs = configured?.retainContinuableRefs === undefined
-        ? undefined
-        : requireNonNegativeInteger(
-          configured.retainContinuableRefs,
-          'options.autoCompact.retainContinuableRefs',
-        );
-      const configuredRetainTerminalAnnouncements = configured?.retainTerminalAnnouncements === undefined
-        ? undefined
-        : requireNonNegativeInteger(
-          configured.retainTerminalAnnouncements,
-          'options.autoCompact.retainTerminalAnnouncements',
-        );
-      const configuredAtMs = configured?.atMs === undefined
-        ? undefined
-        : requireFiniteNumber(configured.atMs, 'options.autoCompact.atMs');
-
-      const replay = replayLedger(file);
-      if (replay.truncateTo !== undefined) {
-        // 最后一条不完整行或尾部未完成事务只可能是崩溃留下的残片；截掉后新的追加从行边界开始。
-        io.truncateSync(file, replay.truncateTo);
-      }
-      const ledger = new FileBackgroundTaskLedgerV2(
-        file,
-        processEpoch,
-        clock,
-        io,
-        lockOwner,
-        replay,
-      );
-      if (
-        autoCompactEnabled !== false
-        && (
-          (autoCompactMaxEvents > 0 && replay.eventCount > autoCompactMaxEvents)
-          || (autoCompactMaxBytes > 0 && replay.fileBytes > autoCompactMaxBytes)
-        )
-      ) {
-        try {
-          ledger.compact({
-            ...(configuredRetainCompletedTasks === undefined
-              ? {}
-              : { retainCompletedTasks: configuredRetainCompletedTasks }),
-            ...(configuredRetainContinuableRefs === undefined
-              ? {}
-              : { retainContinuableRefs: configuredRetainContinuableRefs }),
-            ...(configuredRetainTerminalAnnouncements === undefined
-              ? {}
-              : { retainTerminalAnnouncements: configuredRetainTerminalAnnouncements }),
-            ...(configuredAtMs === undefined ? {} : { atMs: configuredAtMs }),
-          });
-        } catch (error) {
-          // 自动压缩失败不阻断 open：原 WAL 完整保留，内存仍是回放态，账本继续可写。
-          const detail = error instanceof Error ? error.message : String(error);
-          try {
-            options.log?.(`[ledger-v2] autoCompact failed: ${detail}`);
-          } catch {
-            // 日志回调自身失败同样不阻断 open。
-          }
-        }
-      }
-      return ledger;
-    } catch (error) {
-      releaseLock(file, lockOwner);
-      throw error;
-    }
   }
 
   create(input: CreateTaskV2Input): AttemptRef {
@@ -2541,9 +2483,8 @@ export class FileBackgroundTaskLedgerV2 implements BackgroundTaskLedgerV2 {
   }
 
   close(): void {
-    if (this.closed) return;
     this.closed = true;
-    releaseLock(this.file, this.lockOwner);
+    this.listeners.clear();
   }
 
   // -------------------------------------------------------------- Outbox
@@ -2720,12 +2661,12 @@ export class FileBackgroundTaskLedgerV2 implements BackgroundTaskLedgerV2 {
 
   // -------------------------------------------------------------- 写路径
 
-  private assertWritable(): void {
+  protected assertWritable(): void {
     if (this.closed) fail('ledger is closed');
     if (this.readOnly) fail('ledger is read-only after a failed append');
   }
 
-  private makeEvent<T extends LedgerV2EventType>(
+  protected makeEvent<T extends LedgerV2EventType>(
     type: T,
     payload: LedgerV2PayloadByType[T],
     fields: {
@@ -2747,10 +2688,11 @@ export class FileBackgroundTaskLedgerV2 implements BackgroundTaskLedgerV2 {
   }
 
   /**
-   * 单次 `appendFileSync(..., { flush: true })` 原子提交一批事件。
+   * 原子提交一批事件。
    *
-   * 先在只记录受影响 key 的 `LedgerOverlay` 上依次验证并折叠 delta；落盘失败时
-   * 内存视图一个 key 都没改过，只需按 `sizeBefore` 截断。绝不整表拷贝。
+   * 先在只记录受影响 key 的 `LedgerOverlay` 上依次验证并折叠 delta，再调用
+   * `persistBatch`（内存账本是空操作）；只有落盘成功后才提交内存视图与 `nextSeq`。
+   * 落盘失败时内存视图一个 key 都没改过，文件子类只需按 `sizeBefore` 截断。
    */
   private appendBatch(events: readonly LedgerV2Event[]): void {
     this.assertWritable();
@@ -2783,6 +2725,204 @@ export class FileBackgroundTaskLedgerV2 implements BackgroundTaskLedgerV2 {
       applyEvent(overlay, event);
     }
 
+    this.persistBatch(normalized);
+
+    for (const [taskId, task] of overlay.taskDeltas) {
+      if (task === undefined) this.tasks.delete(taskId);
+      else this.tasks.set(taskId, task);
+    }
+    for (const [announceId, announcement] of overlay.announceDeltas) {
+      if (announcement === undefined) this.announcements.delete(announceId);
+      else this.announcements.set(announceId, announcement);
+    }
+    for (const [key, announceId] of overlay.idempotencyDeltas) {
+      if (announceId === undefined) this.idempotencyIndex.delete(key);
+      else this.idempotencyIndex.set(key, announceId);
+    }
+    this.nextSeq += normalized.length;
+    this.notifyCommitted(normalized);
+  }
+
+  /**
+   * 提交后通知订阅者。
+   *
+   * 批次先做防御性拷贝并递归冻结；可重入写入排队后由最外层循环按 FIFO 排空，
+   * 保证同一批次对所有订阅者通知完成后才交付下一批，且不会递归爆栈。
+   */
+  private notifyCommitted(events: readonly LedgerV2Event[]): void {
+    if (this.listeners.size === 0 || events.length === 0) return;
+    const frozenBatch = deepFreeze(events.map((event) => structuredClone(event)));
+    this.pendingNotifications.push(frozenBatch);
+    if (this.drainingNotifications) return;
+    this.drainingNotifications = true;
+    try {
+      while (this.pendingNotifications.length > 0) {
+        const batch = this.pendingNotifications.shift()!;
+        const snapshot = [...this.listeners];
+        for (const listener of snapshot) {
+          if (!this.listeners.has(listener)) continue;
+          try {
+            listener(batch);
+          } catch {
+            // 单个订阅者异常必须隔离，不得回滚已提交状态或阻断其他订阅者。
+          }
+        }
+      }
+    } finally {
+      this.drainingNotifications = false;
+    }
+  }
+
+  /** 子类覆盖以落盘；内存账本零磁盘 I/O、零锁文件。 */
+  protected persistBatch(_normalized: readonly LedgerV2Event[]): void {}
+
+  private requireActive(taskId: string, attemptId: string): {
+    readonly task: PersistedBackgroundTaskV2;
+    readonly attempt: PersistedAttemptV2;
+  } {
+    const id = requireNonEmptyString(taskId, 'taskId');
+    const task = this.tasks.get(id);
+    if (task === undefined) fail(`unknown task ${id}`);
+    if (task.activeAttemptId !== attemptId) fail('attempt is not the active attempt');
+    const attempt = task.attempts.find((entry) => entry.attemptId === attemptId);
+    if (attempt === undefined) fail(`unknown attempt ${id}:${attemptId}`);
+    if (attempt.supersededBy !== undefined) fail('attempt is superseded');
+    return { task, attempt };
+  }
+}
+
+export class FileBackgroundTaskLedgerV2 extends InMemoryBackgroundTaskLedgerV2 {
+  private readonly io: ResolvedLedgerIo;
+  private readonly lockOwner: LockOwner;
+
+  private constructor(
+    file: string,
+    processEpoch: string,
+    clock: () => number,
+    io: ResolvedLedgerIo,
+    lockOwner: LockOwner,
+    replay: ReplayResult,
+  ) {
+    super({ file, processEpoch, now: clock, replay } as InMemoryLedgerV2Options);
+    this.io = io;
+    this.lockOwner = lockOwner;
+  }
+
+  static open(options: LedgerV2OpenOptions): FileBackgroundTaskLedgerV2 {
+    const file = canonicalizeLedgerPath(requireNonEmptyString(options.file, 'options.file'));
+    const processEpoch = options.processEpoch === undefined
+      ? `epoch-${randomUUID()}`
+      : requireNonEmptyString(options.processEpoch, 'options.processEpoch');
+    const clock = options.now ?? (() => Date.now());
+    const io: ResolvedLedgerIo = {
+      appendFileSync: options.io?.appendFileSync ?? appendFileSync,
+      truncateSync: options.io?.truncateSync ?? truncateSync,
+      statSync: options.io?.statSync ?? ((target: string) => statSync(target)),
+      writeTempSync: options.io?.writeTempSync ?? ((tempPath: string, data: string) => {
+        writeFileSync(tempPath, data, { encoding: 'utf8', flush: true });
+      }),
+      renameSync: options.io?.renameSync ?? renameSync,
+    };
+    const lockOwner = acquireLock(file, processEpoch);
+    try {
+      // 显式阈值在锁内校验：非法值同样走 catch 释放锁，而不是把锁泄漏给调用方。
+      const configured = options.autoCompact;
+      const autoCompactEnabled = configured?.enabled ?? true;
+      const configuredMaxBytes = configured?.maxBytes;
+      const autoCompactMaxBytes = configuredMaxBytes === undefined
+        ? 1_048_576
+        : requireNonNegativeInteger(configuredMaxBytes, 'options.autoCompact.maxBytes');
+      const configuredMaxEvents = configured?.maxEvents;
+      const autoCompactMaxEvents = configuredMaxEvents === undefined
+        ? 2_000
+        : requireNonNegativeInteger(configuredMaxEvents, 'options.autoCompact.maxEvents');
+      const configuredRetainCompletedTasks = configured?.retainCompletedTasks === undefined
+        ? undefined
+        : requireNonNegativeInteger(
+          configured.retainCompletedTasks,
+          'options.autoCompact.retainCompletedTasks',
+        );
+      const configuredRetainContinuableRefs = configured?.retainContinuableRefs === undefined
+        ? undefined
+        : requireNonNegativeInteger(
+          configured.retainContinuableRefs,
+          'options.autoCompact.retainContinuableRefs',
+        );
+      const configuredRetainTerminalAnnouncements = configured?.retainTerminalAnnouncements === undefined
+        ? undefined
+        : requireNonNegativeInteger(
+          configured.retainTerminalAnnouncements,
+          'options.autoCompact.retainTerminalAnnouncements',
+        );
+      const configuredAtMs = configured?.atMs === undefined
+        ? undefined
+        : requireFiniteNumber(configured.atMs, 'options.autoCompact.atMs');
+
+      const replay = replayLedger(file);
+      if (replay.truncateTo !== undefined) {
+        // 最后一条不完整行或尾部未完成事务只可能是崩溃留下的残片；截掉后新的追加从行边界开始。
+        io.truncateSync(file, replay.truncateTo);
+      }
+      const ledger = new FileBackgroundTaskLedgerV2(
+        file,
+        processEpoch,
+        clock,
+        io,
+        lockOwner,
+        replay,
+      );
+      if (
+        autoCompactEnabled !== false
+        && (
+          (autoCompactMaxEvents > 0 && replay.eventCount > autoCompactMaxEvents)
+          || (autoCompactMaxBytes > 0 && replay.fileBytes > autoCompactMaxBytes)
+        )
+      ) {
+        try {
+          ledger.compact({
+            ...(configuredRetainCompletedTasks === undefined
+              ? {}
+              : { retainCompletedTasks: configuredRetainCompletedTasks }),
+            ...(configuredRetainContinuableRefs === undefined
+              ? {}
+              : { retainContinuableRefs: configuredRetainContinuableRefs }),
+            ...(configuredRetainTerminalAnnouncements === undefined
+              ? {}
+              : { retainTerminalAnnouncements: configuredRetainTerminalAnnouncements }),
+            ...(configuredAtMs === undefined ? {} : { atMs: configuredAtMs }),
+          });
+        } catch (error) {
+          // 自动压缩失败不阻断 open：原 WAL 完整保留，内存仍是回放态，账本继续可写。
+          const detail = error instanceof Error ? error.message : String(error);
+          try {
+            options.log?.(`[ledger-v2] autoCompact failed: ${detail}`);
+          } catch {
+            // 日志回调自身失败同样不阻断 open。
+          }
+        }
+      }
+      return ledger;
+    } catch (error) {
+      releaseLock(file, lockOwner);
+      throw error;
+    }
+  }
+
+  override close(): void {
+    if (this.closed) return;
+    super.close();
+    releaseLock(this.file, this.lockOwner);
+  }
+
+  // -------------------------------------------------------------- 写路径
+
+  /**
+   * 单次 `appendFileSync(..., { flush: true })` 原子提交一批事件。
+   *
+   * 事件已通过 `validateEnvelope` 并在 `LedgerOverlay` 上折叠完毕；内存视图尚未提交，
+   * 因此落盘失败只需回滚文件长度，绝不污染状态机。
+   */
+  protected override persistBatch(normalized: readonly LedgerV2Event[]): void {
     const payload = normalized.map((event) => `${JSON.stringify(event)}\n`).join('');
     let sizeBefore: number | null = null;
     try {
@@ -2800,20 +2940,6 @@ export class FileBackgroundTaskLedgerV2 implements BackgroundTaskLedgerV2 {
       this.restoreAfterFailedAppend(sizeBefore);
       throw error;
     }
-
-    for (const [taskId, task] of overlay.taskDeltas) {
-      if (task === undefined) this.tasks.delete(taskId);
-      else this.tasks.set(taskId, task);
-    }
-    for (const [announceId, announcement] of overlay.announceDeltas) {
-      if (announcement === undefined) this.announcements.delete(announceId);
-      else this.announcements.set(announceId, announcement);
-    }
-    for (const [key, announceId] of overlay.idempotencyDeltas) {
-      if (announceId === undefined) this.idempotencyIndex.delete(key);
-      else this.idempotencyIndex.set(key, announceId);
-    }
-    this.nextSeq += normalized.length;
   }
 
   private restoreAfterFailedAppend(sizeBefore: number | null): void {
@@ -3023,20 +3149,6 @@ export class FileBackgroundTaskLedgerV2 implements BackgroundTaskLedgerV2 {
       announcementsBefore,
       announcementsAfter: this.announcements.size,
     };
-  }
-
-  private requireActive(taskId: string, attemptId: string): {
-    readonly task: PersistedBackgroundTaskV2;
-    readonly attempt: PersistedAttemptV2;
-  } {
-    const id = requireNonEmptyString(taskId, 'taskId');
-    const task = this.tasks.get(id);
-    if (task === undefined) fail(`unknown task ${id}`);
-    if (task.activeAttemptId !== attemptId) fail('attempt is not the active attempt');
-    const attempt = task.attempts.find((entry) => entry.attemptId === attemptId);
-    if (attempt === undefined) fail(`unknown attempt ${id}:${attemptId}`);
-    if (attempt.supersededBy !== undefined) fail('attempt is superseded');
-    return { task, attempt };
   }
 }
 

@@ -27,6 +27,8 @@ import {
 import type {
   BackgroundTaskLedgerV2,
   CreateTaskV2Input,
+  LedgerV2CommittedListener,
+  LedgerV2Event,
   PersistedAttemptV2,
   PersistedBackgroundTaskV2,
   PersistedExecutionResult,
@@ -234,12 +236,24 @@ function fakeLedger(): BackgroundTaskLedgerV2 {
     return announcement;
   }
   function unused(): never { throw new Error('unexpected ledger operation'); }
+  const listeners = new Set<LedgerV2CommittedListener>();
+  let seq = 1;
+  function emitCommitted(event: LedgerV2Event): void {
+    for (const listener of [...listeners]) {
+      if (!listeners.has(listener)) continue;
+      try { listener([event]); } catch { /* isolate */ }
+    }
+  }
 
   return {
     file: 'fixture-ledger.jsonl',
     processEpoch: 'fixture-process',
-    ledgerSeq: 0,
+    get ledgerSeq() { return seq; },
     outbox,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
     create(input: CreateTaskV2Input) {
       const index = tasks.size + 1;
       const taskId = `fixture-task-${index}`;
@@ -266,8 +280,19 @@ function fakeLedger(): BackgroundTaskLedgerV2 {
       patch(taskId, attemptId, { cancelRequested: true });
       return true;
     },
-    confirmCancelled(taskId, attemptId) {
+    confirmCancelled(taskId, attemptId, reason) {
       patch(taskId, attemptId, { state: 'cancelled', cancelRequested: false });
+      const eventSeq = seq;
+      seq += 1;
+      emitCommitted({
+        schema: 2,
+        ledgerSeq: eventSeq,
+        type: 'attempt.cancelled',
+        taskId,
+        attemptId,
+        processEpoch: 'fixture-process',
+        payload: { atMs: 0, ...(reason === undefined ? {} : { reason }) },
+      });
     },
     rejectCancel(taskId, attemptId): RejectCancelV2Outcome {
       const { attempt } = find(taskId, attemptId);
@@ -284,7 +309,20 @@ function fakeLedger(): BackgroundTaskLedgerV2 {
         ...(announcement === undefined ? {} : { announcement }),
       };
     },
-    markUnknown(taskId, attemptId) { patch(taskId, attemptId, { state: 'unknown' }); },
+    markUnknown(taskId, attemptId, reason) {
+      patch(taskId, attemptId, { state: 'unknown' });
+      const eventSeq = seq;
+      seq += 1;
+      emitCommitted({
+        schema: 2,
+        ledgerSeq: eventSeq,
+        type: 'attempt.unknown',
+        taskId,
+        attemptId,
+        processEpoch: 'fixture-process',
+        payload: { reason, atMs: 0 },
+      });
+    },
     recordResult(
       taskId: string,
       attemptId: string,
@@ -422,7 +460,7 @@ test('S23.5.3 / R3-H6 本地 runner 同步 abort 后才写确认，再发 cancel
   assert.equal(bus.cancelAll(REASON), true);
 
   assert.deepEqual(trace, [
-    ['request', ...key, REASON], 'abort', ['confirm', ...key, true, ['queued', 'running']],
+    ['request', ...key, REASON], 'abort', ['confirm', ...key, REASON, true, ['queued', 'running']],
   ]);
   assert.equal(handle.state(), 'cancelled');
   assert.deepEqual(lifecycle.map((event) => event.type), ['queued', 'running', 'cancelled']);
@@ -449,7 +487,7 @@ for (const markFails of [false, true]) {
 
     assert.equal(bus.cancelAll(REASON), false);
 
-    assert.deepEqual(confirm.mock.calls.map((call) => call.arguments), [[...key]]);
+    assert.deepEqual(confirm.mock.calls.map((call) => call.arguments), [[...key, REASON]]);
     assert.deepEqual({
       aborted: local.signal.aborted,
       marks: marks.mock.calls.map((call) => call.arguments.slice(0, 2)),
@@ -593,7 +631,7 @@ test('S23.5.7 确认中的匹配回调只暂存，重入取消跳过 cancelling 
   assert.deepEqual(record.mock.calls.map((call) => call.result), [{ outcome: 'deferred' }]);
   assert.deepEqual(request.mock.calls.map((call) => call.arguments), [[...key, REASON]],
     'cancelling 已有取消意图，重入时不应再次请求');
-  assert.deepEqual(confirmations.mock.calls.map((call) => call.arguments), [[...key]]);
+  assert.deepEqual(confirmations.mock.calls.map((call) => call.arguments), [[...key, REASON]]);
   assert.equal(cancelled, true);
   assert.equal(handle.state(), 'cancelled');
   assert.deepEqual(lifecycle.map((event) => event.type), ['queued', 'running', 'cancelled']);

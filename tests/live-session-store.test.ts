@@ -367,7 +367,10 @@ test('task.completed 的核实说法写回同一轮并立刻进入前台对话',
     taskId: 'bg-air',
     toolCallId: 'call_late',
   });
-  assert.equal(lateDelegate.state, spoken.state);
+  assert.equal(lateDelegate.state.tasks, spoken.state.tasks);
+  assert.equal(lateDelegate.state.turns, spoken.state.turns);
+  assert.equal(lateDelegate.state.lastSnapshot, spoken.state.lastSnapshot);
+  assert.equal(lateDelegate.state.sentToolCallIds.includes('call_late'), true);
   assert.equal(taskOf(lateDelegate.state, 'bg-air').state, 'completed');
   assert.equal(taskOf(lateDelegate.state, 'bg-air').toolCallId, 'call_air');
   assert.deepEqual(lateDelegate.effects.map((effect) => effect.type), ['send_tool_output']);
@@ -375,6 +378,16 @@ test('task.completed 的核实说法写回同一轮并立刻进入前台对话',
   assert.ok(lateTool !== undefined && lateTool.type === 'send_tool_output');
   assert.equal(lateTool.callId, 'call_late');
   assert.match(lateTool.output, /accepted_running/);
+  const duplicateLate = step(lateDelegate.state, {
+    type: 'turn.delegated',
+    turnNo: 4,
+    rawAsr: '空调二十六',
+    query: '把空调再调一次',
+    taskId: 'bg-air',
+    toolCallId: 'call_late',
+  });
+  assert.equal(duplicateLate.state, lateDelegate.state);
+  assert.deepEqual(duplicateLate.effects, []);
 });
 
 test('task.cancelled_all 之后迟到的 task.completed 被忽略', () => {

@@ -1,15 +1,13 @@
 /**
  * `BackgroundTaskBus` 异步等待的**策略**：默认不设硬上限、0 明确关闭，
- * 同 `asyncTargetId` 的任务按目标共享一次等待结算。
+ * 各 attempt 独立收 unknown，迟到回调按执行身份结算。
  *
  * 与 `background-async-lifecycle.test.ts` 的分工：
  * - 那边钉的是「显式正值超时」和「正常回调」的生命周期；
  * - 这里钉的是「不给上限就不许自己编一个」的默认值，以及同目标多条
- *   异步任务不能各自超时、各自墓碑、各自报失败。
+ *   异步任务各自进入 unknown 后，不能按目标或顺序猜测迟到结果归属。
  *
- * 时间只走真实的 `VirtualClock`；总线是生产那一份，不重写实现、不 mock
- * `clock.after`。当前实现把缺省/0 回落到 10 分钟，并且给每条任务各挂一个
- * 计时器，因此本文件应当是有效 RED。
+ * 时间只走 `VirtualClock`；总线是生产那一份，不重写实现、不 mock `clock.after`。
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -23,6 +21,7 @@ import {
   type BackgroundTaskRunner,
 } from '../src/background-task-bus.ts';
 import { VirtualClock } from '../src/pet/sim/clock.ts';
+import { InMemoryBackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
 import type { BackgroundTaskReport } from '../src/providers.ts';
 
 /** 对照用：显式给出的上限，不能落到生产默认值。 */
@@ -78,12 +77,14 @@ function holdRunner(): {
 
 function makeBus(
   clock: VirtualClock,
-  options: Omit<BackgroundTaskBusOptions, 'clock' | 'now'>,
+  options: Omit<BackgroundTaskBusOptions, 'clock' | 'now' | 'ledger'>,
 ): BackgroundTaskBus {
+  const now = () => clock.now();
   return new BackgroundTaskBus({
     ...options,
+    ledger: new InMemoryBackgroundTaskLedgerV2({ now }),
     clock,
-    now: () => clock.now(),
+    now,
   });
 }
 
@@ -122,7 +123,10 @@ function terminalEventsFor(
 ): BackgroundTaskLifecycleEvent[] {
   return events.filter((event) =>
     event.taskId === taskId
-    && (event.type === 'completed' || event.type === 'failed' || event.type === 'cancelled'));
+    && (event.type === 'completed'
+      || event.type === 'failed'
+      || event.type === 'cancelled'
+      || event.type === 'unknown'));
 }
 
 function failureReports(reports: readonly BackgroundTaskReport[]): BackgroundTaskReport[] {
@@ -223,7 +227,7 @@ test('默认配置不把长任务压成 10 分钟：无显式正值上限就不�
   assert.equal(clock.pending, 0);
 });
 
-test('对照：显式正值上限仍由 VirtualClock 驱动，到期只失败一次，迟到回调不复活', async () => {
+test('显式上限由 VirtualClock 驱动，到期记 unknown，严格匹配的迟到结果只播报一次', async () => {
   const clock = new VirtualClock();
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
@@ -251,26 +255,36 @@ test('对照：显式正值上限仍由 VirtualClock 驱动，到期只失败一
   assert.equal(clock.pending, 1);
 
   await advance(clock, 1);
-  assert.equal(task.state(), 'failed', '等待 dsh 回调超时按失败结算');
+  assert.equal(task.state(), 'unknown', '等待 dsh 回调超时按 unknown 结算');
   assert.equal(pendingAsyncCount(bus), 0, '到期必须离开等待集合');
   assert.equal(clock.pending, 0, '到期后计时器不能继续挂着');
   assert.equal(bus.activeCount(), 0);
-  assert.equal(terminalEventsFor(events, task.taskId).length, 1, '超时只结算一次');
-  assert.equal(failureReports(reports).length, 1);
-  assert.equal(reports.length, 1, '一次超时只汇报一次失败');
+  assert.deepEqual(terminalEventsFor(events, task.taskId).map((event) => event.type), ['unknown']);
+  assert.equal(failureReports(reports).length, 0, 'unknown 不得发失败报告');
+  assert.equal(reports.length, 0, '结果未知时不播报');
 
-  const settledState = task.state();
-  const settledReports = reports.length;
-  const settledTerminals = terminalEventsFor(events, task.taskId).length;
-  bus.ingestExternalAnnouncement('迟到的结果', undefined, '显式等三十秒', 'sub-explicit-timeout');
-  await flush();
-  assert.equal(task.state(), settledState, '迟到回调不得复活终态');
-  assert.equal(reports.length, settledReports, '迟到回调不得再汇报');
-  assert.equal(
-    terminalEventsFor(events, task.taskId).length,
-    settledTerminals,
-    '迟到回调不得二次结算',
+  const exactCallback = {
+    taskId: task.taskId,
+    attemptId: task.attemptId,
+    targetId: 'sub-explicit-timeout',
+    sourceKind: 'tool-jobs',
+    isProgress: false,
+  } as const;
+  bus.ingestExternalAnnouncement(
+    '迟到的结果', undefined, '显式等三十秒', 'sub-explicit-timeout', exactCallback,
   );
+  await flush();
+  assert.equal(task.state(), 'completed', '严格身份匹配的迟到结果应从 unknown 完成');
+  assert.deepEqual(terminalEventsFor(events, task.taskId).map((event) => event.type),
+    ['unknown', 'completed']);
+  assert.equal(failureReports(reports).length, 0);
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0]?.summary, '迟到的结果');
+  bus.ingestExternalAnnouncement(
+    '重复的迟到结果', undefined, '显式等三十秒', 'sub-explicit-timeout', exactCallback,
+  );
+  await flush();
+  assert.equal(reports.length, 1, '重复回调不得二次播报');
   assert.equal(pendingAsyncCount(bus), 0);
   assert.equal(held.calls.length, 1, '迟到回调不得重跑');
 });
@@ -350,45 +364,46 @@ async function assertSharedTargetExpiry(count: 2 | 3): Promise<void> {
   await advance(clock, ASYNC_TIMEOUT_MS);
 
   for (const handle of handles) {
-    assert.equal(handle.state(), 'failed', '全部到期后同目标任务都应离开 running');
+    assert.equal(handle.state(), 'unknown', '全部到期后同目标任务都应进入 unknown');
+    assert.ok(handle.attemptId);
   }
   assert.equal(
     failureReports(reports).length,
-    1,
-    '同目标全部到期只能汇报一次失败，不能一条任务报一次',
+    0,
+    'unknown 不能产生失败播报',
   );
-  assert.equal(reports.length, 1);
-  assert.equal(pendingAsyncCount(bus), 0, '目标级等待到期后不能残留挂起任务');
-  assert.equal(clock.pending, 0, '目标级等待到期后不能残留计时器');
+  assert.equal(reports.length, 0);
+  assert.equal(pendingAsyncCount(bus), 0, '超时后不能残留挂起任务');
+  assert.equal(clock.pending, 0, '超时后不能残留计时器');
   assert.equal(bus.activeCount(), 0);
   assert.equal(bus.hasActiveReportable(), false);
 
-  const states = handles.map((handle) => handle.state());
-  const reportCount = reports.length;
-  const terminalCounts = handles.map(
-    (handle) => terminalEventsFor(events, handle.taskId).length,
-  );
-  bus.ingestExternalAnnouncement('迟到的合并总结', undefined, '第1卷', targetId);
-  await flush();
-  assert.deepEqual(handles.map((handle) => handle.state()), states, '迟到回调不复活');
-  assert.equal(reports.length, reportCount, '迟到回调不再汇报');
-  assert.deepEqual(
-    handles.map((handle) => terminalEventsFor(events, handle.taskId).length),
-    terminalCounts,
-    '迟到回调不二次结算',
-  );
+  for (const [index, handle] of handles.entries()) {
+    bus.ingestExternalAnnouncement('迟到的合并总结', undefined, `第${index + 1}卷`, targetId, {
+      taskId: handle.taskId,
+      attemptId: handle.attemptId,
+      targetId,
+      sourceKind: 'tool-jobs',
+      isProgress: false,
+    });
+    await flush();
+    assert.equal(handle.state(), 'completed', '严格匹配的迟到回调应结算对应 unknown');
+  }
+  assert.equal(reports.length, count, '每个严格匹配的迟到结果只播报一次');
+  assert.equal(failureReports(reports).length, 0);
+  assert.equal(handles.filter((handle) => handle.state() === 'completed').length, count);
   assert.equal(pendingAsyncCount(bus), 0);
 }
 
-test('两条同 asyncTargetId 的任务共享目标级等待：全部到期只汇报一次失败', async () => {
+test('两条同 asyncTargetId 的 attempt 独立进入 unknown，严格迟到回调分别结算', async () => {
   await assertSharedTargetExpiry(2);
 });
 
-test('三条同 asyncTargetId 的任务共享目标级等待：全部到期只汇报一次失败', async () => {
+test('三条同 asyncTargetId 的 attempt 独立进入 unknown，严格迟到回调分别结算', async () => {
   await assertSharedTargetExpiry(3);
 });
 
-test('单个超时不得提前墓碑化仍有同伴运行的目标：全部到期前不按目标报失败', async () => {
+test('同一目标的等待期限独立：一条 unknown 不改变同伴状态', async () => {
   const clock = new VirtualClock();
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
@@ -418,51 +433,36 @@ test('单个超时不得提前墓碑化仍有同伴运行的目标：全部到�
   assert.equal(first.state(), 'running');
   assert.equal(second.state(), 'running');
 
-  // 到第一条自己的期限。若第二条仍在 running，目标就还没「全部到期」：
-  // 单个超时不得提前把目标记成已结算并报一次失败。
+  // 到第一条自己的期限时，第二条仍在等待。
   await advance(clock, ASYNC_TIMEOUT_MS / 2);
-  if (second.state() === 'running') {
-    assert.equal(
-      failureReports(reports).length,
-      0,
-      '还有同伴在跑时，单个超时不得提前墓碑化目标、提前汇报失败',
-    );
+  assert.equal(first.state(), 'unknown');
+  assert.equal(second.state(), 'running', '一条 attempt 超时不得改变同伴');
+  assert.equal(failureReports(reports).length, 0, 'unknown 不产生失败报告');
 
-    // 再等到第二条自己的期限：这时才允许按目标结算一次失败。
-    await advance(clock, ASYNC_TIMEOUT_MS / 2);
-    assert.equal(second.state(), 'failed');
-    assert.equal(failureReports(reports).length, 1, '全部到期只汇报一次失败');
-  } else {
-    // 另一种合法策略是目标级计时器把整组一起到期；那也不能只报半组。
-    assert.equal(first.state(), 'failed');
-    assert.equal(second.state(), 'failed');
-    assert.equal(failureReports(reports).length, 1);
-  }
+  await advance(clock, ASYNC_TIMEOUT_MS / 2);
+  assert.equal(second.state(), 'unknown');
+  assert.equal(first.state(), 'unknown');
+  assert.equal(failureReports(reports).length, 0);
+  assert.equal(reports.length, 0);
   assert.equal(pendingAsyncCount(bus), 0);
   assert.equal(clock.pending, 0);
   assert.equal(bus.activeCount(), 0);
 
-  const states = [first.state(), second.state()];
-  const reportCount = reports.length;
-  const terminalCounts = [
-    terminalEventsFor(events, first.taskId).length,
-    terminalEventsFor(events, second.taskId).length,
-  ];
-  bus.ingestExternalAnnouncement('迟到的合并总结', undefined, '卷一', targetId);
+  bus.ingestExternalAnnouncement('第二条迟到结果', undefined, '卷二', targetId, {
+    taskId: second.taskId,
+    attemptId: second.attemptId,
+    targetId,
+    sourceKind: 'tool-jobs',
+    isProgress: false,
+  });
   await flush();
-  assert.deepEqual([first.state(), second.state()], states, '迟到回调不复活');
-  assert.equal(reports.length, reportCount, '迟到回调不再汇报');
-  assert.deepEqual(
-    [
-      terminalEventsFor(events, first.taskId).length,
-      terminalEventsFor(events, second.taskId).length,
-    ],
-    terminalCounts,
-    '迟到回调不二次结算',
-  );
+  assert.equal(first.state(), 'unknown');
+  assert.equal(second.state(), 'completed');
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0]?.summary, '第二条迟到结果');
 });
 
-test('不同 asyncTargetId 各自计时：一个超时不连坐另一个，正常回调仍可完成', async () => {
+test('不同 asyncTargetId 独立等待：一个 unknown 不连坐另一个，迟到结果可严格结算', async () => {
   const clock = new VirtualClock();
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
@@ -490,25 +490,38 @@ test('不同 asyncTargetId 各自计时：一个超时不连坐另一个，正�
 
   // A 的上限在 30 s，B 在 40 s；现在只到 A 的期限。
   await advance(clock, 20_000);
-  assert.equal(a.state(), 'failed');
+  assert.equal(a.state(), 'unknown');
   assert.equal(b.state(), 'running', 'A 超时不得把 B 一起结算');
-  assert.equal(failureReports(reports).length, 1);
+  assert.equal(failureReports(reports).length, 0);
+  assert.equal(reports.length, 0, '结果未知时不播报');
   assert.equal(pendingAsyncCount(bus), 1);
   assert.equal(clock.pending, 1, 'B 的等待上限仍应挂着');
 
   bus.ingestExternalAnnouncement('B 的正常结果', undefined, '目标 B 的问题', 'sub-B');
   await flush();
   assert.equal(b.state(), 'completed', 'A 的目标墓碑不得挡住 B 的正常回调');
-  assert.equal(a.state(), 'failed');
-  assert.equal(reports.length, 2);
-  assert.equal(reports[1]?.summary, 'B 的正常结果');
+  assert.equal(a.state(), 'unknown');
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0]?.summary, 'B 的正常结果');
   assert.equal(clock.pending, 0);
 
-  // 再推进很久，A 的失败和 B 的完成都不能被二次结算或复活。
+  bus.ingestExternalAnnouncement('A 的迟到结果', undefined, '目标 A 的问题', 'sub-A', {
+    taskId: a.taskId,
+    attemptId: a.attemptId,
+    targetId: 'sub-A',
+    sourceKind: 'tool-jobs',
+    isProgress: false,
+  });
+  await flush();
+  assert.equal(a.state(), 'completed');
+  assert.equal(reports.length, 2);
+  assert.equal(reports[1]?.summary, 'A 的迟到结果');
+
+  // 再推进很久，两个已完成的结果都不能被二次结算。
   await advance(clock, ASYNC_TIMEOUT_MS * 3);
-  assert.equal(a.state(), 'failed');
+  assert.equal(a.state(), 'completed');
   assert.equal(b.state(), 'completed');
   assert.equal(reports.length, 2);
-  assert.equal(terminalEventsFor(events, a.taskId).length, 1);
+  assert.equal(terminalEventsFor(events, a.taskId).length, 2);
   assert.equal(terminalEventsFor(events, b.taskId).length, 1);
 });

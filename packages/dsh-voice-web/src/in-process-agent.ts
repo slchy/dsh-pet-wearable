@@ -858,7 +858,6 @@ export class InProcessDshAgent implements AgentProvider {
     this.recentSettledChildren.clear();
     this.voiceRpcIds.clear();
     this.nativeSettledHandler = null;
-    this.spontaneousSettlement.clear();
     this.liveSink = null;
     this.announcer = null;
     this.detachedSink = null;
@@ -2236,28 +2235,12 @@ export class InProcessDshAgent implements AgentProvider {
       this.log(`  自发    没有连接，存入待补播（积压 ${backlog} 条）`);
       return;
     }
-    // 重连桥接：离线阶段已由原生 settled 预结算并登记在本 agent 的条目，重连后自发轮
-    // 正文到达时先在此补入 Outbox（带真实 sourceRefs），再把已落盘的 announceId 交给在线播报口。
-    let outgoingMeta = meta;
-    if (this.ledger !== null && this.spontaneousSettlement.hasAwaitingSpeech()) {
-      const bridged = this.spontaneousSettlement.bridgeOnlineSpeech(this.ledger, {
-        speech: plainSpeech,
-        emotion,
-        meta,
-      });
-      if (bridged.kind === 'silent_consumed') return;
-      if (bridged.kind === 'enqueued') {
-        outgoingMeta = {
-          ...(meta ?? {}),
-          announceId: bridged.announcement.announceId,
-          sourceRefs: bridged.announcement.sourceRefs,
-        };
-      }
-    }
     this.log('  自发    后台跑完了 → 结果转成播报');
     try {
       // 完整透传：targetId / sourceKind / noticeId / isProgress / evidences / 信封字段。
-      this.announcer(payload, emotion, outgoingMeta);
+      // 离线阶段落盘的 Phase A 原生结算由在线总线 / Cascade 桥从共享账本直接推导，
+      // 无需 agent 侧预入队桥接。
+      this.announcer(payload, emotion, meta);
     } catch (error) {
       this.log(`  自发    ✗ 播报失败：${asError(error).message}`);
     }

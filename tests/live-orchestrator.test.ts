@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { InMemoryBackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
 import { asCommitSeq, asTurnGen, asTurnNo, type TurnGen, type TurnNo } from '../src/causal.ts';
 import type { AudioFrame, EngineEvent, TurnInput } from '../src/engine-contract.ts';
 import type { LiveAudioLane } from '../src/engines/live-voice-engine.ts';
@@ -461,7 +462,7 @@ test('omni tool_call 垫话后异步派单，轮次不等 dsh，完成后再交�
   assert.equal(report.query, call.text);
   assert.equal(report.summary, '明天晴');
   assert.equal(report.emotion, 'happy');
-  assert.equal(report.taskId.startsWith('bg-'), true);
+  assert.match(report.taskId, /^task-/u);
 });
 
 test('omni tool_call 零音频时排队用提示词让 omni 自己补一句，不调外部 TTS', async () => {
@@ -707,42 +708,65 @@ test('abortSpeculation 的另两个原因只丢弃 omni，不取消后台', asyn
   await settle();
 });
 
-test('dsh 自己的 setAnnouncer 经总线交给 taskReporter；没人接时才退回 announcer', async () => {
-  const dsh = fakeDsh();
-  const voice = scriptedTts();
-  const lane = fakeLane();
-  const host = orch(dsh.agent, voice.tts, lane);
-  const reports: BackgroundTaskReport[] = [];
-  const spoken: Array<{ speech: string; emotion: string | undefined }> = [];
-  host.setAnnouncer((speech, emotion) => {
-    spoken.push({ speech, emotion });
+test('dsh 自己的 setAnnouncer 经账本总线按移交目标归属；没人接时留在共享 Outbox', async () => {
+  const ledger = new InMemoryBackgroundTaskLedgerV2();
+  const dsh = fakeDsh({
+    text: '', speech: '', asyncDispatched: true, asyncTargetId: 'child-announcer-1',
   });
-
+  const voice = scriptedTts();
+  const host = orch(dsh.agent, voice.tts, null, { ledger });
+  const reports: BackgroundTaskReport[] = [];
+  const engine = host.toEngine();
   const push = dsh.announcer();
   assert.ok(push !== null, '构造时要把 announcer 接到 dsh 上');
-  push('子代理跑完了', 'happy');
+
+  await collect(engine.respond(
+    turnOf('查一下子代理任务', { no: 1 }),
+    new AbortController().signal,
+  ));
+  await settle();
+  const firstTask = ledger.list().find((task) => task.query === '查一下子代理任务');
+  assert.ok(firstTask !== undefined);
+  assert.match(firstTask.taskId, /^task-/u);
+  assert.equal(firstTask.attempts[0]?.binding?.asyncTargetId, 'child-announcer-1');
+
+  push('子代理跑完了', 'happy', { targetId: 'child-announcer-1' });
+  await settle();
   assert.equal(reports.length, 0);
-  assert.equal(spoken.length, 1);
-  assert.equal(spoken[0]?.speech, '子代理跑完了');
-  assert.equal(spoken[0]?.emotion, 'happy');
+  const unclaimed = ledger.outbox.listPending();
+  assert.equal(unclaimed.length, 1, '没人接的汇报仍留在账本共享 Outbox');
+  assert.deepEqual(unclaimed[0]?.sourceRefs, [{ taskId: firstTask.taskId, attemptId: firstTask.activeAttemptId }]);
+  assert.equal(unclaimed[0]?.payload.speech, '子代理跑完了');
 
   host.setTaskReporter((report) => {
     reports.push(report);
   });
-  push('[得意]闹钟设好了', 'proud');
-  assert.equal(spoken.length, 1);
+  dsh.setResult({
+    text: '', speech: '', asyncDispatched: true, asyncTargetId: 'child-announcer-2',
+  });
+  await collect(engine.respond(
+    turnOf('查一下闹钟任务', { no: 2 }),
+    new AbortController().signal,
+  ));
+  await settle();
+  push('[得意]闹钟设好了', 'proud', { targetId: 'child-announcer-2' });
+  await settle();
   assert.equal(reports.length, 1);
   const report = must(reports[0], '外部播报');
-  assert.equal(report.source, 'dsh_background');
+  assert.equal(report.source, 'tool_call');
   assert.equal(report.summary, '闹钟设好了');
   assert.equal(report.emotion, 'proud');
-  assert.equal(report.query, '');
+  assert.equal(report.query, '查一下闹钟任务');
+  assert.ok(report.announceId !== undefined);
+  assert.equal(ledger.outbox.recordAttempt(report.announceId, { kind: 'spoken' }).status, 'delivered');
 });
 
-test('speakBackgroundReport 按车道状态返回 defer / fallback / spoken，并且只回注一次', async () => {
-  const dsh = fakeDsh({ text: '端口是 8080', speech: '端口是 8080' });
+test('speakBackgroundReport 状态由单槽快照与 Outbox 结算，不重复播报', async () => {
+  const dsh = fakeDsh({
+    text: '', speech: '', asyncDispatched: true, asyncTargetId: 'background-report-target',
+  });
   const voice = scriptedTts();
-  const lane = fakeLane();
+  const lane = ssotLane();
   const host = orch(dsh.agent, voice.tts, lane);
   const reports: BackgroundTaskReport[] = [];
   host.setTaskReporter((report) => {
@@ -798,8 +822,10 @@ test('speakBackgroundReport 按车道状态返回 defer / fallback / spoken，�
   assert.equal(spoken, 'spoken');
   assert.equal(must(lane.speaks[0], '提示').prompt, prompt);
   assert.equal(lane.speaks[0]?.taskId, 'task-1');
-  host.noteFallbackAnnounceSpoken({ speech: '明天晴', taskId: 'task-1', query: '天气' }, false);
-  assert.equal(lane.injects.length, 0, 'omni 已经说完的，不再 spoken 回注第二遍');
+  const spokenItem = { speech: '明天晴', taskId: 'task-1', query: '天气' };
+  host.noteFallbackAnnounceSpoken(spokenItem, false);
+  assert.match(lastSnapshot(lane), /明天晴/u, '已播结论通过单槽快照更新');
+  assert.equal(host.shouldSkipBackgroundReport(spokenItem), true, 'Outbox 终态阻止重复播报');
 
   const dropped = await host.speakBackgroundReport(
     { speech: '没声', taskId: 'task-drop', query: '电量' },
@@ -807,34 +833,31 @@ test('speakBackgroundReport 按车道状态返回 defer / fallback / spoken，�
   );
   assert.equal(dropped, 'fallback');
   host.noteFallbackAnnounceSpoken({ speech: '没声', taskId: 'task-drop', query: '电量' }, false);
-  assert.equal(lane.injects.length, 1, 'fallback 还没标记注入，要按 spoken 回注');
-  assert.deepEqual(lane.injects[0], { user: '电量', said: '没声', kind: 'spoken' });
+  assert.match(lastSnapshot(lane), /没声/u, 'fallback 结算也更新单槽快照');
 
+  host.attachAudioLane(null);
+  await collect(host.toEngine().respond(
+    turnOf('查一下刚才的任务', { no: 3 }),
+    new AbortController().signal,
+  ));
+  await settle();
+  host.attachAudioLane(lane);
   const pushed = dsh.announcer();
   assert.ok(pushed !== null);
-  pushed('跑完了');
+  pushed('跑完了', undefined, { targetId: 'background-report-target' });
   await settle();
   assert.equal(reports.length, 1);
   const pending = must(reports[0], '待说的汇报');
+  assert.ok(pending.announceId !== undefined);
+  assert.ok(host.outbox.listPending().some((item) => item.announceId === pending.announceId), '外部结论仍以 pending 保存在共享 Outbox');
+  assert.equal(host.shouldSkipBackgroundReport(pending), false, 'pending Outbox 项仍可投递');
 
   const next = await collect(host.toEngine().respond(turnOf('跑完没'), new AbortController().signal));
   assert.equal(doneOf(next).fullText, '嗯，在的。');
-  assert.equal(lane.injects.length, 2);
-  assert.deepEqual(lane.injects[1], {
-    user: pending.query,
-    said: pending.summary,
-    kind: 'unspoken',
-  });
 
   await collect(host.toEngine().respond(turnOf('再说一遍'), new AbortController().signal));
-  assert.equal(lane.injects.length, 2, '同一个 taskId 只按 unspoken 回注一次');
-
-  host.noteFallbackAnnounceSpoken({ speech: '另一件', query: '日程' }, false);
-  assert.equal(lane.injects.length, 3);
-  assert.equal(lane.injects[2]?.kind, 'spoken');
-  assert.equal(lane.injects[2]?.user, '日程');
+  assert.ok(host.outbox.listPending().some((item) => item.announceId === pending.announceId), '后续轮次不重放或丢弃 Outbox pending');
   host.noteFallbackAnnounceSpoken({ speech: '被打断', query: '日程', taskId: 'cut' }, true);
-  assert.equal(lane.injects.length, 3);
 
   host.cancelBackgroundSpeech();
   assert.equal(lane.backgroundCancels, 1);
@@ -997,11 +1020,11 @@ test('换上新车道才清除去重；同一条车道的 turn 去重还在', as
   assert.equal(dsh.calls.length, 2, '新连接的 turn=1 不能被旧会话已完成的任务吞掉');
 });
 
-test('换车道丢掉上一连接还没注入的汇报，已注入的 taskId 也不再粘着', async () => {
-  const dsh = fakeDsh();
+test('换车道不把外部待播报告投影到新连接，Outbox 状态保持 pending', async () => {
+  const targetId = 'lane-replacement-target';
+  const dsh = fakeDsh({ text: '', speech: '', asyncDispatched: true, asyncTargetId: targetId });
   const voice = scriptedTts();
-  const laneA = fakeLane();
-  const host = orch(dsh.agent, voice.tts, laneA);
+  const host = orch(dsh.agent, voice.tts, null);
   const reports: BackgroundTaskReport[] = [];
   host.setTaskReporter((report) => {
     reports.push(report);
@@ -1009,24 +1032,29 @@ test('换车道丢掉上一连接还没注入的汇报，已注入的 taskId 也
 
   const push = dsh.announcer();
   assert.ok(push !== null);
-  push('上一连接的结论');
-  host.noteFallbackAnnounceSpoken({ speech: '旧结论', taskId: 'sticky', query: '旧问题' }, false);
-  assert.equal(laneA.injects.length, 1);
-
+  await collect(host.toEngine().respond(
+    turnOf('查一下上一连接的任务', { no: 1 }),
+    new AbortController().signal,
+  ));
+  await settle();
+  const laneA = ssotLane();
   host.attachAudioLane(laneA);
-  host.noteFallbackAnnounceSpoken({ speech: '旧结论', taskId: 'sticky', query: '旧问题' }, false);
-  assert.equal(laneA.injects.length, 1, '同一条车道不能把已注入标记清掉');
+  push('上一连接的结论', undefined, { targetId });
+  await settle();
+  assert.equal(reports.length, 1);
+  const pending = must(reports[0], '上一代待播汇报');
+  assert.match(pending.taskId, /^task-/u);
+  assert.equal(host.shouldSkipBackgroundReport(pending), false);
+  assert.equal(laneA.snapshots.some((snapshot) => snapshot.includes('上一连接的结论')), false);
 
-  const laneB = fakeLane();
+  const laneB = ssotLane();
   host.attachAudioLane(laneB);
+  assert.deepEqual(laneB.snapshots, [''], '新连接只收到当前代际的空快照');
   const events = await collect(host.toEngine().respond(turnOf('在吗'), new AbortController().signal));
   assert.equal(doneOf(events).fullText, '嗯，在的。');
-  assert.equal(laneB.injects.length, 0, '新车道不回注上一连接还堆着的汇报');
   assert.equal(reports.length, 1);
-
-  host.noteFallbackAnnounceSpoken({ speech: '旧结论', taskId: 'sticky', query: '旧问题' }, false);
-  assert.equal(laneB.injects.length, 1, '换车道清掉兼容去重后，同一 taskId 可以再注');
-  assert.equal(laneB.injects[0]?.kind, 'spoken');
+  assert.equal(laneB.snapshots.some((snapshot) => snapshot.includes('上一连接的结论')), false);
+  assert.equal(host.shouldSkipBackgroundReport(pending), false, '换车道不改写 Outbox pending 状态');
 });
 
 test('后台注记带上最近四轮前台对话，打断标在米馍句尾', async () => {
@@ -2431,7 +2459,8 @@ test('asyncDispatched 异步移交：任务保持 running，第二条并发派�
   await settle();
   assert.equal(dsh.calls.length, 1);
   assert.equal(reports.length, 0, '异步移交不能立刻当完成汇报');
-  assert.match(lastSnapshot(lane), /任务 bg-1/);
+  const firstTaskId = /任务 (task-[^\s|]+)/u.exec(lastSnapshot(lane))?.[1];
+  assert.ok(firstTaskId !== undefined, '快照应显示账本分配的首个任务 ID');
   assert.match(lastSnapshot(lane), /状态=running（未执行完）/);
 
   // 第二条并发派单，不等第一条的回调；宿主给出另一个显式目标。
@@ -2442,7 +2471,14 @@ test('asyncDispatched 异步移交：任务保持 running，第二条并发派�
   ));
   await settle();
   assert.equal(dsh.calls.length, 2, '第一条还在等回调，第二条应已派出去');
-  assert.match(lastSnapshot(lane), /任务 bg-2/);
+  const taskIds = [...lastSnapshot(lane).matchAll(/任务 (task-[^\s|]+)/gu)].map((match) => {
+    const taskId = match[1];
+    assert.ok(taskId !== undefined);
+    return taskId;
+  });
+  assert.equal(taskIds.length, 2);
+  const secondTaskId = taskIds.find((taskId) => taskId !== firstTaskId);
+  assert.ok(secondTaskId !== undefined, '第二条并发任务应有独立账本 ID');
   assert.equal(reports.length, 0);
 
   // dsh 自己的回调轮把第一条结论送回来：显式 targetId 才唯一结算 bg-1。
@@ -2454,21 +2490,23 @@ test('asyncDispatched 异步移交：任务保持 running，第二条并发派�
 
   assert.equal(reports.length, 1, '回调只结算一次，不得双播');
   const report = must(reports[0], '异步回调');
-  assert.equal(report.taskId, 'bg-1', '结算要落回原任务，不能新建 dsh_background');
+  assert.equal(report.taskId, firstTaskId, '结算要落回原任务，不能新建 dsh_background');
   assert.equal(report.query, '查一下北之战');
   assert.equal(report.verbatim, answer);
-  assert.match(lastSnapshot(lane), /任务 bg-1/);
+  assert.match(lastSnapshot(lane), new RegExp(`任务 ${firstTaskId} \\|`));
   assert.match(lastSnapshot(lane), /状态=completed/);
   assert.match(lastSnapshot(lane), new RegExp(answer));
   assert.doesNotMatch(lastSnapshot(lane), /任务 bg-1[^\n]*状态=running/);
   assert.match(
     lastSnapshot(lane),
-    /任务 bg-2 \| 轮次 2 \| 查询：查一下英伟达新闻 \| 状态=running（未执行完）/,
+    new RegExp(`任务 ${secondTaskId} \\| 轮次 2 \\| 查询：查一下英伟达新闻 \\| 状态=running（未执行完）`),
   );
 });
 
-test('异步移交待回调时「取消任务」停掉 bg-1，不播失败汇报', async () => {
-  const dsh = fakeDsh({ text: '', speech: '', asyncDispatched: true });
+test('异步移交待回调时「取消任务」按账本状态机取消任务，不播失败汇报', async () => {
+  const ledger = new InMemoryBackgroundTaskLedgerV2();
+  const targetId = 'child-cancel';
+  const dsh = fakeDsh({ text: '', speech: '', asyncDispatched: true, asyncTargetId: targetId });
   const voice = scriptedTts();
   const lane = ssotLane({
     answer: () => answerWithIds([PCM], '我查查。', {
@@ -2477,7 +2515,7 @@ test('异步移交待回调时「取消任务」停掉 bg-1，不播失败汇报
     }),
   });
   const reports: BackgroundTaskReport[] = [];
-  const host = orch(dsh.agent, voice.tts, lane);
+  const host = orch(dsh.agent, voice.tts, lane, { ledger });
   host.setTaskReporter((report) => {
     reports.push(report);
   });
@@ -2490,6 +2528,9 @@ test('异步移交待回调时「取消任务」停掉 bg-1，不播失败汇报
   await settle();
   assert.equal(dsh.calls.length, 1);
   assert.equal(dsh.cancelCount(), 0);
+  const taskId = /任务 (task-[^\s|]+)/u.exec(lastSnapshot(lane))?.[1];
+  assert.ok(taskId !== undefined);
+  assert.equal(ledger.get(taskId)?.attempts[0]?.state, 'running');
   assert.match(lastSnapshot(lane), /状态=running（未执行完）/);
 
   const events = await collect(engine.respond(
@@ -2499,14 +2540,16 @@ test('异步移交待回调时「取消任务」停掉 bg-1，不播失败汇报
 
   assert.equal(dsh.cancelCount(), 1, '取消必须真的传给 dsh');
   assert.equal(reports.length, 0, '取消不播失败汇报');
-  assert.match(lastSnapshot(lane), /任务 bg-1/);
+  assert.match(lastSnapshot(lane), new RegExp(`任务 ${taskId} \\|`));
   assert.match(lastSnapshot(lane), /状态=cancelled/);
+  assert.equal(ledger.get(taskId)?.attempts[0]?.state, 'cancelled', '确认取消后账本尝试退出 running');
   assert.equal(host.cancelBackgroundTasks(), false);
   assert.equal(lane.speaks.at(-1)?.kind, 'ack');
   assert.equal(doneOf(events).speech, '好，我查查。');
 });
 
-test('同一 asyncTargetId 的 3 条委派在一次带 targetId 的回调里合并结算，快照不留 running', async () => {
+test('同一 asyncTargetId 的多条委派拒绝 target-only 猜测，逐条带任务信封结算', async () => {
+  const ledger = new InMemoryBackgroundTaskLedgerV2();
   const dsh = fakeDsh({
     text: '',
     speech: '',
@@ -2525,7 +2568,7 @@ test('同一 asyncTargetId 的 3 条委派在一次带 targetId 的回调里合�
     },
   });
   const reports: BackgroundTaskReport[] = [];
-  const host = orch(dsh.agent, voice.tts, lane);
+  const host = orch(dsh.agent, voice.tts, lane, { ledger });
   host.setTaskReporter((report) => {
     reports.push(report);
   });
@@ -2541,21 +2584,40 @@ test('同一 asyncTargetId 的 3 条委派在一次带 targetId 的回调里合�
   assert.equal(dsh.calls.length, 3, '三条委派都应交给 dsh');
   assert.equal(reports.length, 0, '异步移交期间不得提前播报');
   assert.equal((lastSnapshot(lane).match(/状态=running/g) ?? []).length, 3);
+  const taskIds = [...lastSnapshot(lane).matchAll(/任务 (task-[^\s|]+)/gu)].map((match) => {
+    const taskId = match[1];
+    assert.ok(taskId !== undefined);
+    return taskId;
+  });
+  assert.equal(taskIds.length, 3);
+  assert.equal(new Set(taskIds).size, 3);
 
   const push = dsh.announcer();
   assert.ok(push !== null, '构造时要把 announcer 接到 dsh 上');
   push('三卷都读完了', 'happy', { targetId: 'sub-1' });
   await settle();
+  assert.equal(reports.length, 0, '同一个目标对应多条 running attempt 时不能猜归属');
+  assert.equal((lastSnapshot(lane).match(/状态=running/g) ?? []).length, 3);
+  assert.equal(ledger.outbox.listPending().length, 0, '含糊回调不得写入公告 Outbox');
 
-  assert.equal(reports.length, 1, '一次回调只触发一次 taskReporter');
-  const report = must(reports[0], '合并回调');
-  assert.equal(report.query, '查卷一；查卷二；查卷三');
-  assert.equal(report.summary, '三卷都读完了');
-  assert.equal(report.emotion, 'happy');
+  for (const taskId of taskIds) {
+    const task = ledger.get(taskId);
+    assert.ok(task !== undefined);
+    push('三卷都读完了', 'happy', {
+      targetId: 'sub-1',
+      taskId,
+      attemptId: task.activeAttemptId,
+    });
+    await settle();
+  }
+
+  assert.equal(reports.length, 3, '三个带身份的回调各结算一次');
+  assert.deepEqual(reports.map((report) => report.taskId).sort(), [...taskIds].sort());
+  assert.deepEqual(reports.map((report) => report.query).sort(), ['查卷一', '查卷二', '查卷三'].sort());
+  assert.ok(reports.every((report) => report.summary === '三卷都读完了' && report.emotion === 'happy'));
 
   const snapshot = lastSnapshot(lane);
-  assert.doesNotMatch(snapshot, /状态=running/, '合并结算后不得残留 running');
-  // 兄弟任务由 primary 的合并查询一次代表，静默结算后不再单列。
-  assert.match(snapshot, /任务 bg-1 \| 轮次 1 \| 查询：查卷一；查卷二；查卷三 \| 状态=completed/);
+  assert.doesNotMatch(snapshot, /状态=running/, '逐条结算后不得残留 running');
+  assert.equal((snapshot.match(/状态=completed/g) ?? []).length, 3);
   assert.equal(dsh.calls.length, 3, '结算不得再派新任务');
 });

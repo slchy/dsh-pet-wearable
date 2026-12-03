@@ -23,24 +23,23 @@ import {
 } from '../background-task-bus.ts';
 import {
   classifyInterruptProgress,
-  InMemoryAnnouncementOutbox,
   type AnnouncementOutbox,
   type AnnouncementPayload,
   type DeliveryAttemptOutcome,
   type PersistedAnnouncement,
 } from '../announcement-outbox.ts';
-import type { BackgroundTaskLedgerV2, PersistedAttemptV2 } from '../background-task-ledger-v2.ts';
 import {
-  findNativeSettledCandidates,
-  isUniqueChildTargetInLedger,
-} from '../ledger-spontaneous-bridge.ts';
-import type { HostCancelledEvent } from '../session/types.ts';
+  InMemoryBackgroundTaskLedgerV2,
+  type BackgroundTaskLedgerV2,
+  type LedgerV2Event,
+  type PersistedAttemptV2,
+} from '../background-task-ledger-v2.ts';
 import { readAttemptRef, sameAttemptRef, type AttemptRef } from '../task-identity.ts';
 import { TTS_CHARS_PER_SEC } from '../interrupted-tail.ts';
 import { pcm16DurationMs } from '../pcm.ts';
 import type { AudioFrame, EngineEvent, FastVoiceEngine, TurnInput } from '../engine-contract.ts';
 import { EVENTS } from '../events.ts';
-import type { Epoch, TicketCoordinate } from '../causal.ts';
+import type { TicketCoordinate } from '../causal.ts';
 import { streamLiveAnswer, type LiveAudioLane } from '../engines/live-voice-engine.ts';
 import { createAbortGate } from '../engines/stream-utils.ts';
 import type { TurnTicket } from '../kernel.ts';
@@ -69,7 +68,6 @@ import {
   hasPendingBackendQuestion,
   hasVerifiedContextFor,
   initialLiveSessionState,
-  listUnspokenReports,
   projectDshRecentDialog,
   projectLastAnsweredLane,
   projectVerifiedAsrTerms,
@@ -176,8 +174,8 @@ export interface LiveOrchestratorOptions {
   /** 已确认的静态/记忆热词文本，用于在派发时刻冻结精转 `asrContext`。 */
   readonly refineHotwords?: string;
   /**
-   * ADR-0006 持久账本端口（Schema v2）。给了才让总线生成/透传 attempt 身份，
-   * 并由账本内统一的 Outbox 结算投递；不给时用内存 Outbox。
+   * ADR-0006 持久账本端口（Schema v2）。不传时由本层构造进程内账本，
+   * 投递 Outbox 永远与账本同源。
    */
   readonly ledger?: BackgroundTaskLedgerV2;
   /** 统一播报 Outbox（Slice 2）。 */
@@ -574,48 +572,37 @@ export class LiveOrchestrator implements AgentProvider {
   /** 已确认热词。派发时刻与已核实实体一起冻结成 `asrContext`。 */
   private readonly refineHotwords: string;
   private readonly bus: BackgroundTaskBus;
-  /** ADR-0006 账本（Schema v2）；没有它时投递仍进内存 Outbox。 */
-  private readonly ledger: BackgroundTaskLedgerV2 | null;
+  /** ADR-0006 账本（Schema v2）。永不为 `null`，未注入时用进程内实现。 */
+  private readonly ledger: BackgroundTaskLedgerV2;
   /** 统一播报投递域；Live 的所有播报结算唯一真相源。 */
   private readonly announcementOutbox: AnnouncementOutbox;
   /** 无 ID/任务 ID/来源引用的汇报：按条目对象记住已创建的 Outbox 条目。 */
   private readonly unkeyedAnnouncements = new WeakMap<object, string>();
   /** 取消造成 0 字节且没有 Outbox 条目时，只允许无账补排一次。 */
   private readonly unbackedCancelRetries = new WeakMap<object, number>();
-  /** 显式重试入口的状态机；没有账本时不存在（`retryBackgroundTask` 也不暴露）。 */
-  private readonly retrier: BackgroundTaskRetrier | null;
+  /** 显式重试入口的状态机；账本必填，所以始终存在。 */
+  private readonly retrier: BackgroundTaskRetrier;
+  /** R4.3：账本已提交事件的退订句柄；`dispose()` 必须调用。 */
+  private readonly unsubscribeLedger: () => void;
   private state: LiveSessionState = initialLiveSessionState();
 
   /**
-   * 外部效果各自的提交账本。
+   * 外部 `taskReporter` / `announcer` 回调失败后的待补投表。
    *
-   * `reduceLiveSession` 只给出「期望外部变成什么」（desired）；这里分开记
-   * 「已经确认送达」与「失败待补投」。单项失败只记自己那一类，下一批 effect
-   * 不会被它挡住，也不整批重放；换代际时整本清掉，旧连接的失败值不会泄进新车道。
+   * 这类回调不由 reducer 产生，仍可能同步抛错：首次失败留在这里，下一次外部
+   * 意图补投一次，成功后删除；换车道时整本清掉，旧连接的失败值不会泄进新车道。
    */
-  private confirmedSnapshot: string | null = null;
-  private pendingSnapshot: { readonly snapshot: string; readonly epoch: Epoch } | null = null;
-  private readonly confirmedCallIds = new Set<string>();
-  private readonly pendingToolOutputs = new Map<string, string>();
-  private readonly confirmedDeleteIds = new Set<string>();
-  private readonly pendingDeleteIds = new Set<string>();
   private readonly pendingReports = new Map<string, BackgroundTaskReport>();
-  /** 补投过程中可能同步触发新的 apply（announcer → 总线），防止递归重放。 */
-  private flushingPending = false;
 
   private audioLane: LiveAudioLane | null = null;
-  /** 仅用于无 `updateDynamicContext` 的兼容旧车道，避免每轮重复 `injectAnswer(..., 'unspoken')`；不参与投递结算。 */
-  private readonly legacyUnspokenPushed = new WeakMap<LiveAudioLane, Set<string>>();
   private taskReporter: ((report: BackgroundTaskReport) => void) | null = null;
   private announcer: AgentAnnouncer | null = null;
   /** 同步兜底那一次 `inner.reply` 还在等。插话只取消这一次，不取消后台总线。 */
   private foregroundActive = false;
   /** 正在等的那一次兜底的票据。对不上的 `cancelTurn` 直接丢掉。 */
   private activeForegroundTicket: TurnTicket | null = null;
-  /** 正在执行 `fallbackDsh`（`askForeground` → `adoptDispatched`）的未结计数，用于暂存早到原生取消。 */
-  private externalHandoffPending = 0;
-  /** `dispose()` 之后所有异步恢复点都停在这里，不再派单、不再开口。 */
-  private disposed = false;
+  /** 会话级中止源：`dispose()` 时与每轮/执行的 signal 合并，唤醒所有挂起的等待。 */
+  private readonly disposeController = new AbortController();
 
   constructor(options: LiveOrchestratorOptions) {
     this.inner = options.inner;
@@ -628,18 +615,22 @@ export class LiveOrchestrator implements AgentProvider {
     this.refineAsr = options.refineAsr ?? null;
     this.onAsrRefined = options.onAsrRefined;
     this.refineHotwords = (options.refineHotwords ?? '').trim();
-    this.ledger = options.ledger ?? null;
-    this.announcementOutbox = options.outbox
-      ?? options.ledger?.outbox
-      ?? new InMemoryAnnouncementOutbox();
+    this.ledger = options.ledger ?? new InMemoryBackgroundTaskLedgerV2({ now: this.now });
+    // 严禁 Outbox 脑裂：外部注入的投递域必须就是账本里的那一份。
+    if (options.outbox !== undefined && options.outbox !== this.ledger.outbox) {
+      throw new Error('LiveOrchestrator outbox must match ledger.outbox');
+    }
+    this.announcementOutbox = this.ledger.outbox;
     this.bus = new BackgroundTaskBus({
       now: this.now,
       log: this.log,
       outbox: this.announcementOutbox,
-      hasPendingExternalHandoff: () => this.externalHandoffPending > 0,
-      ...(options.ledger === undefined ? {} : { ledger: options.ledger }),
+      ledger: this.ledger,
       runner: {
         execute: async (req) => {
+          // R3.3 / S15.3：后台执行只跟随总线给的中止信号，不并 `dispose()`。
+          // 已接受的后台任务在精转与 `inner.reply` 期间不该被前台释放误杀。
+          const execSignal = req.signal;
           let query = req.query;
           let note = req.note;
           // 精转跑在总线工人里：不占前台 Omni 的应声，dsh 拿到的却是整句高精度转写。
@@ -650,15 +641,15 @@ export class LiveOrchestrator implements AgentProvider {
               req.utterancePcm,
               req.note,
               req.asrContext,
-              req.signal,
+              execSignal,
             );
-            if (req.signal.aborted || this.disposed) {
+            if (execSignal.aborted) {
               return { text: '', speech: '' };
             }
             query = refined.query;
             note = refined.note;
           }
-          if (req.signal.aborted || this.disposed) {
+          if (execSignal.aborted) {
             return { text: '', speech: '' };
           }
           // S5：钟点注记取**执行时刻**（精转之后），排队任务不会拿到派发时的旧时间。
@@ -721,55 +712,34 @@ export class LiveOrchestrator implements AgentProvider {
         });
       },
     });
-    this.retrier = options.ledger === undefined
-      ? null
-      : new BackgroundTaskRetrier({
-          ledger: options.ledger,
-          inner: options.inner,
-          log: this.log,
-          isDisposed: () => this.disposed,
-          // 续作分支没有总线派单；把新 attempt 同步投影进前台，回调结果才能
-          // 按新 attemptId 命中 Live 当前投影并正常播出。
-          onRetryStarted: (info) => {
-            if (this.disposed) return;
-            this.apply({
-              type: 'task.lifecycle',
-              taskId: info.taskId,
-              status: 'queued',
-              attemptId: info.attemptId,
-              source: info.source,
-              query: info.query,
-              silent: info.silent,
-            });
-            this.apply({
-              type: 'task.lifecycle',
-              taskId: info.taskId,
-              status: 'running',
-              attemptId: info.attemptId,
-              source: info.source,
-              query: info.query,
-              silent: info.silent,
-            });
-          },
-          dispatch: (input) => this.dispatchRetry(input),
-        });
+    this.retrier = new BackgroundTaskRetrier({
+      ledger: this.ledger,
+      inner: options.inner,
+      log: this.log,
+      isDisposed: () => this.state.disposed,
+      dispatch: (input) => this.dispatchRetry(input),
+    });
+    // R4.3：只订阅已提交事件。续作重试与宿主原生取消的投影都由账本事件驱动，
+    // 不再依赖 retrier 回调或编排器里的本地取消副本。
+    this.unsubscribeLedger = this.ledger.subscribe((events) => {
+      this.onLedgerEvents(events);
+    });
     // S16.2：宿主原生 settled 到达时立即落执行账（enqueue: false），
     // 自发轮正文随后由 announce 回调走 Phase B 入 Outbox。必须等 `this.bus`
     // 构造完成后再注册，避免回调早到碰到未初始化字段。
-    if (this.ledger !== null) {
-      this.inner.setNativeSettledHandler?.((event) => {
-        this.bus.settleNativeExecution(event);
-      });
-      // S3b：宿主原生取消/中止即时闭环账本与本地任务相位（含续作分支），不等待冷启动恢复。
-      this.inner.setNativeCancelledHandler?.((event) => {
-        this.onNativeCancelled(event);
-      });
-    }
+    this.inner.setNativeSettledHandler?.((event) => {
+      this.bus.settleNativeExecution(event);
+    });
+    // S3b：宿主原生取消/中止即时闭环账本与本地任务相位（含续作分支），不等待冷启动恢复。
+    this.inner.setNativeCancelledHandler?.((event) => {
+      if (this.state.disposed) return;
+      this.bus.cancelNativeExecution(event);
+    });
     // dsh 自己的后台作业不另开嗓子：收进同一条总线，再由空窗交给 omni。
     this.inner.setAnnouncer?.((speech, emotion, meta) => {
-      // legacy 路径刻意不摘宿主出口（见 dispose），迟到回调会走到这里：
+      // dispose() 会摘掉宿主出口，但已经排到这里的迟到回调仍会进来：
       // 已释放的总线本身就是吸收态，这里再挡一道，不写队列也不回报。
-      if (this.disposed) return;
+      if (this.state.disposed) return;
       // meta 必须整份穿透：taskId/attemptId/childId 是严格回调归属的唯一凭据，
       // 只留 targetId 会让恢复后的回调全部退化成「无身份，仅审计」。
       this.bus.ingestExternalAnnouncement(speech, emotion, undefined, meta?.targetId, meta);
@@ -785,8 +755,8 @@ export class LiveOrchestrator implements AgentProvider {
    * 的条目交给重连补播队列，投影不得提前收成 `dropped`。
    */
   seedRecoveredTasks(): number {
+    if (this.state.disposed) return 0;
     const ledger = this.ledger;
-    if (ledger === null || this.disposed) return 0;
     let announcements: readonly PersistedAnnouncement[] = [];
     try {
       announcements = this.announcementOutbox.listAll();
@@ -828,7 +798,7 @@ export class LiveOrchestrator implements AgentProvider {
     return this.inner.name;
   }
 
-  /** 与本编排器共享的统一播报 Outbox（账本自带优先）。 */
+  /** 与本编排器账本共享的统一播报 Outbox。 */
   get outbox(): AnnouncementOutbox {
     return this.announcementOutbox;
   }
@@ -838,20 +808,17 @@ export class LiveOrchestrator implements AgentProvider {
   }
 
   /**
-   * 显式重试入口（ADR-0005 §8「重试」、S18）。只在构造时给了账本才存在；
-   * 无账本时为 `undefined`，与旧协议完全一致。恢复/超时/断线等自动路径
-   * 绝不调用这个方法。
+   * 显式重试入口（ADR-0005 §8「重试」、S18）。账本必填，所以总是可用。
+   * 恢复/超时/断线等自动路径绝不调用这个方法。
    */
   get retryBackgroundTask():
-  ((taskId: string, reason?: string) => Promise<BackgroundRetryOutcome>) | undefined {
-    const retrier = this.retrier;
-    if (retrier === null) return undefined;
-    return (taskId: string, reason?: string) => retrier.retry(taskId, reason);
+  (taskId: string, reason?: string) => Promise<BackgroundRetryOutcome> {
+    return (taskId: string, reason?: string) => this.retrier.retry(taskId, reason);
   }
 
   /** 新执行分支：把已 start 的 attempt 接进总线，由同一条工人执行器派给 dsh。 */
   private async dispatchRetry(input: BackgroundRetryDispatchInput): Promise<BackgroundRetryOutcome> {
-    if (this.disposed) {
+    if (this.state.disposed) {
       return {
         outcome: 'unknown',
         taskId: input.taskId,
@@ -909,24 +876,26 @@ export class LiveOrchestrator implements AgentProvider {
    * 不靠连接级缓存重新猜哪条已经播过。
    */
   attachAudioLane(lane: FastLaneAudioLane | null, expected?: FastLaneAudioLane | null): void {
+    if (this.state.disposed) return;
     if (expected !== undefined && this.audioLane !== expected) return;
     const next = lane as LiveAudioLane | null;
     const replaced = next !== null && next !== this.audioLane;
     this.audioLane = next;
     if (!replaced) return;
     this.bus.resetSession();
-    // 第一次挂车道、且此前没有任何外部投递时，新会话本来就是空的，不必额外
-    // 发一条空快照。真正换代际（epoch 已越过第一代），或挂上来之前已经有过
-    // 投递（例如断线期间只更新了本地状态），当前 desired 必须在新车道重投一次。
-    const mustSync = this.state.epoch > 1
-      || this.confirmedSnapshot !== null
-      || this.pendingSnapshot !== null;
-    // 旧连接上的工具回执 / 删项 / 汇报 / 失败快照都到不了新连接：
-    // 失败值只能留在旧代际，不能借补投泄进新车道。
-    this.resetEffectCommit();
+    const prevEpoch = this.state.epoch;
+    const prevSnapshot = this.state.lastSnapshot;
+    // 旧连接上的汇报失败值只能留在旧代际，不能借补投泄进新车道。
+    this.pendingReports.clear();
     // 换车道不是丢弃：`lane.replaced` 不再改动任何 `pending` 投递。
     this.apply({ type: 'lane.replaced' });
-    if (mustSync) this.syncDesiredSnapshot();
+    // `lane.replaced` 自己产生的快照变更已经走了 `sendSnapshot`；只有它没变
+    // （例如两边都空），但此前已经有过连接代际或本地已有投递时，才把当前
+    // desired 一次性对齐给新连接。绝不重复发两次空快照，也绝不泄漏旧代际值。
+    const snapshotChanged = this.state.lastSnapshot !== prevSnapshot;
+    if (!snapshotChanged && (prevEpoch >= 1 || this.state.lastSnapshot !== '')) {
+      this.syncDesiredSnapshot();
+    }
   }
 
   /** 纯健康事实，不做路由。宿主用来决定要不要预开一条用不上的合成。 */
@@ -953,7 +922,7 @@ export class LiveOrchestrator implements AgentProvider {
    * 而且票据必须对上正在等的那一次。
    */
   cancelTurn(ticket?: TurnTicket): void {
-    if (this.disposed) return;
+    if (this.state.disposed) return;
     // 宠物负票不是前台轮：即使 `foregroundActive === false`（宠物 compose 的
     // abort 发生在用户开口之前），也必须原票交给 inner 摘掉队列里那一张。
     // 正票语义原样保留：只取消当前前台轮，轮末之后不再透传。
@@ -978,7 +947,7 @@ export class LiveOrchestrator implements AgentProvider {
    * `内核中止(barge_in)` 都认。其它字符串不动车道。
    */
   dropPrefetch(why: 'barge_in' | 'delegated' | 'superseded' | string): void {
-    if (this.disposed) return;
+    if (this.state.disposed) return;
     const reason = dropReason(why);
     if (reason === null) return;
     this.abortLane(reason);
@@ -1140,7 +1109,7 @@ export class LiveOrchestrator implements AgentProvider {
       readonly totalMs?: number;
     }>,
   ): Promise<'spoken' | 'defer' | 'fallback'> {
-    if (this.disposed) return 'defer';
+    if (this.state.disposed) return 'defer';
     // 纵深防御：`DialogRuntime` 出队前也会查一次，但别的调用方（bench、宠物环）
     // 可能直接把同一条汇报递进来。命中就 0 字节、不入队、不走 TTS。
     if (this.shouldSkipBackgroundReport(item)) {
@@ -1221,7 +1190,7 @@ export class LiveOrchestrator implements AgentProvider {
     if (res.spokenBytes === 0 && !interrupted) {
       // 0 字节且未被打断是播放失败，不是「已说完」；保持 pending 让调度器重试。
       auditOutcome('fallback_zero_bytes', 0, false, false);
-      return this.disposed ? 'defer' : 'fallback';
+      return this.state.disposed ? 'defer' : 'fallback';
     }
 
     if (interrupted) {
@@ -1332,17 +1301,10 @@ export class LiveOrchestrator implements AgentProvider {
 
   /**
    * 后台结论已经由某一侧念完（或被打断）。
-   * 真车道靠单槽快照，不再 `injectAnswer`。
-   * 旧假车道没有 `updateDynamicContext` 时，没被打断且确实产生了新结算，才回注一次。
+   * 真车道靠单槽快照，结算后由 reducer 投影出新的动态上下文。
    */
   noteFallbackAnnounceSpoken(item: FallbackItem, interrupted: boolean): void {
-    const settled = this.settleAnnounceOutcome(
-      item,
-      interrupted ? 'interrupted' : 'spoken',
-    );
-    if (this.laneUsesSnapshot()) return;
-    if (interrupted || !settled) return;
-    this.audioLane?.injectAnswer?.(item.query ?? '后台任务', item.speech, 'spoken');
+    this.settleAnnounceOutcome(item, interrupted ? 'interrupted' : 'spoken');
   }
 
   /**
@@ -1354,7 +1316,7 @@ export class LiveOrchestrator implements AgentProvider {
    * dropped 覆盖。
    */
   settleAnnounceDropped(item: DeliveryIdentity & { readonly query?: string; readonly speech: string }): void {
-    if (this.disposed) return;
+    if (this.state.disposed) return;
     this.settleAnnounceOutcome(item, 'dropped');
   }
 
@@ -1362,13 +1324,13 @@ export class LiveOrchestrator implements AgentProvider {
    * 所有播报出口的统一结算口：先写 Outbox（`recordAttempt`），再同步投影与
    * 部分投递注记。Outbox 已是终结态时只补投影，不重复追加 attempt。
    *
-   * @returns 是否产生了新的投递/投影结算（供旧车道判断要不要回注一次）。
+   * @returns 是否产生了新的投递/投影结算。
    */
   settleAnnounceOutcome(
     item: DeliveryIdentity & { readonly query?: string; readonly speech: string },
     outcome: 'spoken' | 'interrupted' | 'dropped',
   ): boolean {
-    if (this.disposed) return false;
+    if (this.state.disposed) return false;
     const announcement = this.ensureAnnouncement(item);
     let current = announcement;
     let changed = false;
@@ -1519,7 +1481,7 @@ export class LiveOrchestrator implements AgentProvider {
 
   /** 把 Outbox 的部分投递注记刷新进前台单槽。内容没变时 reducer 保持 seq 不动。 */
   private syncPartialNotes(): void {
-    if (this.disposed) return;
+    if (this.state.disposed) return;
     let notes: Array<{
       readonly announceId: string;
       readonly sourceRefs: readonly AttemptRef[];
@@ -1556,7 +1518,7 @@ export class LiveOrchestrator implements AgentProvider {
     item: { readonly announceId?: string; readonly taskId?: string; readonly attemptId?: string; readonly speech: string },
     error: unknown,
   ): void {
-    if (this.disposed) return;
+    if (this.state.disposed) return;
     const key = item.announceId ?? item.taskId;
     const which = key === undefined ? '' : ` ${key}`;
     this.writeLog(`  播报    失败${which}：${describeError(error)}（保持待播，等待重试）`);
@@ -1566,25 +1528,29 @@ export class LiveOrchestrator implements AgentProvider {
     this.audioLane?.cancelBackgroundSpeech?.();
   }
 
+  /**
+   * 前台路径（本轮回复、兜底、播报等）的取消信号：与 `dispose()` 合并，
+   * 释放时立刻中止。后台总线工人**不并**这一路：已接受的任务只跟随总线
+   * 自己的中止信号（R3.3 / S15.3），不被 `dispose()` 误杀。
+   */
+  private bindDisposeSignal(signal: AbortSignal): AbortSignal {
+    return AbortSignal.any([this.disposeController.signal, signal]);
+  }
+
   dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
+    if (this.state.disposed) return;
+    this.apply({ type: 'session.disposed' });
+    this.disposeController.abort('disposed');
     this.foregroundActive = false;
     this.activeForegroundTicket = null;
-    // 宿主槽是进程级的：带账本时，dispose 后迟到的回调必须断在总线之外，不能把
+    // 宿主槽是进程级的：dispose 后迟到的回调必须断在总线之外，不能把
     // 结果或播报再写进已关闭的账本/连接（ADR-0006 的持久回调语义与资源释放）。
-    //
-    // 没有账本的 legacy 路径保持原 dispose 行为，不摘宿主出口：宿主（以及既有
-    // fake）可能把 announcer 变成 null 当成错误，而规格要求无账本时现有协议不变。
-    // 迟到播报由本层的 disposed 守卫与吸收态总线一起消化，不写 AnnounceStore、不回报；
-    // 总线自己的 dispose 已经吸收在途工人。
-    if (this.ledger !== null) {
-      this.inner.setAnnouncer?.(null);
-      this.inner.setNativeSettledHandler?.(null);
-      this.inner.setNativeCancelledHandler?.(null);
-    }
+    this.inner.setAnnouncer?.(null);
+    this.inner.setNativeSettledHandler?.(null);
+    this.inner.setNativeCancelledHandler?.(null);
+    this.unsubscribeLedger();
     this.bus.dispose();
-    this.resetEffectCommit();
+    this.pendingReports.clear();
   }
 
   /**
@@ -1608,13 +1574,24 @@ export class LiveOrchestrator implements AgentProvider {
   private runEffect(effect: LiveSessionEffect): void {
     switch (effect.type) {
       case 'send_tool_output':
-        this.commitToolOutput(effect.callId, effect.output);
+        try {
+          this.audioLane?.sendFunctionCallOutput?.(effect.callId, effect.output);
+        } catch (error) {
+          this.writeLog(`  工具    回执投递失败 ${effect.callId}（${describeError(error)}）`);
+        }
         return;
-      case 'delete_omni_items':
-        if (effect.itemIds.length > 0) this.commitDelete(effect.itemIds);
+      case 'delete_omni_items': {
+        const fresh = effect.itemIds.filter((id) => id !== '');
+        if (fresh.length === 0) return;
+        try {
+          this.audioLane?.deleteItems?.(fresh);
+        } catch (error) {
+          this.writeLog(`  删除    失败（${describeError(error)}）`);
+        }
         return;
+      }
       case 'sync_omni_snapshot':
-        this.commitSnapshot(effect.snapshot);
+        this.sendSnapshot(effect.snapshot);
         return;
       case 'emit_ui_asr_replace':
         // 纠偏字幕已经附在 deliver_report 上，交给 taskReporter，这里不再单发。
@@ -1681,118 +1658,27 @@ export class LiveOrchestrator implements AgentProvider {
     this.syncPartialNotes();
   }
 
-  /** 一次补投尝试：只补失败的那几类，已经成功的同值不再发。 */
-  private flushPendingEffects(): void {
-    if (this.disposed || this.flushingPending) return;
-    this.flushingPending = true;
-    try {
-      const snapshot = this.pendingSnapshot;
-      if (snapshot !== null) {
-        if (snapshot.epoch !== this.state.epoch) {
-          // 上一代际的失败值已经不可达；新车道由 `lane.replaced` 自己对齐。
-          this.pendingSnapshot = null;
-        } else {
-          this.commitSnapshot(snapshot.snapshot);
-        }
-      }
-      for (const [callId, output] of [...this.pendingToolOutputs]) {
-        this.commitToolOutput(callId, output);
-      }
-      if (this.pendingDeleteIds.size > 0) {
-        this.commitDelete([...this.pendingDeleteIds]);
-      }
-      for (const report of [...this.pendingReports.values()]) {
-        this.commitReport(report);
-      }
-    } finally {
-      this.flushingPending = false;
+  /**
+   * 一次汇报补投尝试：`taskReporter` / `announcer` 是外部回调，仍可能同步抛错。
+   * 只补待投表里的项，成功后 `commitReport` 自己删除，不会重复。
+   */
+  private flushPendingReports(): void {
+    if (this.state.disposed || this.pendingReports.size === 0) return;
+    for (const report of [...this.pendingReports.values()]) {
+      this.commitReport(report);
     }
   }
 
   /**
-   * 快照的提交边界：`reduceLiveSession` 已经把它记成 desired（`lastSnapshot`），
-   * 只有车道真的收下才算「确认送达」。失败只留这一份最新值，下一次外部意图
-   * （用户开口 / 后台生命周期）补投一次；同值已经送达的直接跳过。
+   * 单槽快照的唯一发送边界。同步抛错只写日志吞掉：同一批的 `deliver_report`
+   * 或其它 effect 必须继续执行；这里绝不重放、绝不阻塞。
    */
-  private commitSnapshot(snapshot: string): void {
-    if (this.disposed) return;
-    if (snapshot === this.confirmedSnapshot) {
-      this.pendingSnapshot = null;
-      return;
-    }
-    const lane = this.audioLane;
-    if (lane === null || typeof lane.updateDynamicContext !== 'function') {
-      // 旧假车道没有控制面：没有可失败的投递；真车道挂上来时按代际重投。
-      this.confirmedSnapshot = snapshot;
-      this.pendingSnapshot = null;
-      return;
-    }
+  private sendSnapshot(snapshot: string): void {
+    if (this.state.disposed) return;
     try {
-      lane.updateDynamicContext(snapshot);
-      this.confirmedSnapshot = snapshot;
-      this.pendingSnapshot = null;
+      this.audioLane?.updateDynamicContext?.(snapshot);
     } catch (error) {
-      this.pendingSnapshot = { snapshot, epoch: this.state.epoch };
-      this.writeLog(`  快照    投递失败（${describeError(error)}），留待下一次意图补投`);
-    }
-  }
-
-  /**
-   * 工具回执按 `callId` 去重：同一个 callId 只成功一次，失败不记账。
-   * 换 callId 照发；失败的那条留在待补投表里，同批其它 effect 继续跑。
-   */
-  private commitToolOutput(callId: string, output: string): void {
-    if (this.disposed) return;
-    if (this.confirmedCallIds.has(callId)) {
-      this.pendingToolOutputs.delete(callId);
-      return;
-    }
-    const lane = this.audioLane;
-    if (lane === null || typeof lane.sendFunctionCallOutput !== 'function') {
-      this.confirmedCallIds.add(callId);
-      this.pendingToolOutputs.delete(callId);
-      return;
-    }
-    try {
-      lane.sendFunctionCallOutput(callId, output);
-      this.confirmedCallIds.add(callId);
-      this.pendingToolOutputs.delete(callId);
-    } catch (error) {
-      this.pendingToolOutputs.set(callId, output);
-      this.writeLog(`  工具    回执投递失败 ${callId}（${describeError(error)}），留待下一次意图补投`);
-    }
-  }
-
-  /** 删项失败不能永久记成已清空：同一批 id 留在待补投里，成功后才记账。 */
-  private commitDelete(itemIds: readonly string[]): void {
-    if (this.disposed) return;
-    const fresh: string[] = [];
-    for (const id of itemIds) {
-      if (id === '') continue;
-      if (this.confirmedDeleteIds.has(id)) {
-        this.pendingDeleteIds.delete(id);
-        continue;
-      }
-      fresh.push(id);
-    }
-    if (fresh.length === 0) return;
-    const lane = this.audioLane;
-    if (lane === null || typeof lane.deleteItems !== 'function') {
-      for (const id of fresh) {
-        this.confirmedDeleteIds.add(id);
-        this.pendingDeleteIds.delete(id);
-      }
-      return;
-    }
-    try {
-      lane.deleteItems(fresh);
-      for (const id of fresh) {
-        this.confirmedDeleteIds.add(id);
-        this.pendingDeleteIds.delete(id);
-      }
-    } catch (error) {
-      for (const id of fresh) this.pendingDeleteIds.add(id);
-      this.writeLog(`  删除    失败（${describeError(error)}），留待下一次意图补投`);
+      this.writeLog(`  快照    投递失败（${describeError(error)}）`);
     }
   }
 
@@ -1818,7 +1704,7 @@ export class LiveOrchestrator implements AgentProvider {
 
   /** 汇报投递失败留在待补投里；成功一次后同 taskId 不再重复。 */
   private commitReport(report: BackgroundTaskReport): void {
-    if (this.disposed) return;
+    if (this.state.disposed) return;
     const key = report.announceId ?? report.taskId;
     const pending = this.pendingReports.get(key) ?? report;
     try {
@@ -1830,26 +1716,13 @@ export class LiveOrchestrator implements AgentProvider {
     }
   }
 
-  private resetEffectCommit(): void {
-    this.confirmedSnapshot = null;
-    this.pendingSnapshot = null;
-    this.confirmedCallIds.clear();
-    this.pendingToolOutputs.clear();
-    this.confirmedDeleteIds.clear();
-    this.pendingDeleteIds.clear();
-    this.pendingReports.clear();
-  }
-
   /**
-   * 新车道没有旧连接的控制面上下文：把当前 desired 快照重投一次。
-   * 文本和旧车道最后确认的一样也要发 —— 收下的是**另一条连接**。
+   * 新车道没有旧连接的控制面上下文：把当前代际的 desired 快照对齐一次。
+   * 文本和旧车道最后发的一样也要发 —— 收下的是**另一条连接**。
    */
   private syncDesiredSnapshot(): void {
-    if (this.disposed) return;
-    const lane = this.audioLane;
-    if (lane === null || typeof lane.updateDynamicContext !== 'function') return;
-    if (this.state.lastSnapshot === this.confirmedSnapshot) return;
-    this.commitSnapshot(this.state.lastSnapshot);
+    if (this.state.disposed) return;
+    this.sendSnapshot(this.state.lastSnapshot);
   }
 
   private reportForDelivery(
@@ -1873,83 +1746,85 @@ export class LiveOrchestrator implements AgentProvider {
     return { ...effect.report, ...patch };
   }
 
-  private onNativeCancelled(event: HostCancelledEvent): void {
-    if (this.disposed || this.ledger === null) return;
-    if (this.bus.cancelNativeExecution(event)) return;
-    // 续作分支（`BackgroundTaskRetrier.continueExisting`）不在 `this.bus` 本地任务表里，
-    // 仅在账本与 `this.state.tasks` 中投影；若账本唯一命中且对应前台活跃 attempt，即时闭环。
-    const targetId = typeof event.targetId === 'string' ? event.targetId.trim() : '';
-    if (targetId === '') return;
-    let matches: ReturnType<typeof findNativeSettledCandidates>;
-    try {
-      matches = findNativeSettledCandidates(this.ledger, { targetId, kind: event.kind });
-    } catch (error) {
-      this.writeLog(
-        `  后台    原生取消读取账本失败 ${targetId}（${event.kind}）：${describeError(error)}`,
-      );
-      return;
-    }
-    const candidates = matches.filter((candidate) => {
-      const projected = this.state.tasks[candidate.task.taskId];
-      return projected !== undefined && projected.attemptId === candidate.attemptId;
-    });
-    if (candidates.length !== 1) return;
-    const candidate = candidates[0]!;
-    const persisted = candidate.task;
-    const attemptId = candidate.attemptId;
-    const attempt = persisted.attempts.find((entry) => entry.attemptId === attemptId);
-    if (attempt === undefined || !isUniqueChildTargetInLedger(this.ledger, attempt)) return;
-    const reason = typeof event.reason === 'string' && event.reason.trim() !== ''
-      ? event.reason.trim()
-      : 'host_cancelled';
-    try {
-      if (!this.ledger.requestCancel(persisted.taskId, attemptId, reason)) return;
-    } catch (error) {
-      this.writeLog(
-        `  后台    续作原生取消请求失败 ${persisted.taskId}:${attemptId}：${describeError(error)}`,
-      );
-      return;
-    }
-    try {
-      this.ledger.confirmCancelled(persisted.taskId, attemptId, reason);
-    } catch (error) {
-      this.writeLog(
-        `  后台    续作原生取消确认失败 ${persisted.taskId}:${attemptId}：${describeError(error)}`,
-      );
+  /**
+   * R4.3：把已提交的 attempt 事件投影进 `LiveSessionStore`。
+   *
+   * 只读账本、只发 `task.lifecycle`，不写账、不派单、不续作。`attempt.started`
+   * 只在同一 `attemptId` 已被投影（`retry_started` 或总线的 `queued`）时推进
+   * `running`，避免抢在带 `turnNo` 的 `queued` 之前建一份无 `turnNo` 投影。
+   */
+  private onLedgerEvents(events: readonly LedgerV2Event[]): void {
+    if (this.state.disposed) return;
+    for (const event of events) {
+      if (
+        event.type !== 'attempt.retry_started'
+        && event.type !== 'attempt.started'
+        && event.type !== 'attempt.unknown'
+        && event.type !== 'attempt.cancelled'
+      ) {
+        continue;
+      }
+      if (event.taskId === undefined || event.attemptId === undefined) continue;
+      let persisted: ReturnType<BackgroundTaskLedgerV2['get']>;
       try {
-        this.ledger.markUnknown(persisted.taskId, attemptId, 'cancel_confirm_failed');
+        persisted = this.ledger.get(event.taskId);
+      } catch {
+        continue;
+      }
+      if (persisted === undefined) continue;
+      if (event.type === 'attempt.retry_started') {
         this.apply({
           type: 'task.lifecycle',
-          taskId: persisted.taskId,
-          status: 'unknown',
-          attemptId,
+          taskId: event.taskId,
+          attemptId: event.attemptId,
+          status: 'queued',
           source: persisted.source,
           query: persisted.query,
           silent: persisted.silent,
         });
-      } catch (markErr) {
-        this.writeLog(
-          `  后台    续作原生取消确认失败后 markUnknown 失败 ${persisted.taskId}:${attemptId}：${describeError(markErr)}`,
-        );
+        continue;
       }
-      return;
+      if (event.type === 'attempt.started') {
+        if (this.state.tasks[event.taskId]?.attemptId !== event.attemptId) continue;
+        this.apply({
+          type: 'task.lifecycle',
+          taskId: event.taskId,
+          attemptId: event.attemptId,
+          status: 'running',
+          source: persisted.source,
+          query: persisted.query,
+          silent: persisted.silent,
+        });
+        continue;
+      }
+      if (event.type === 'attempt.unknown') {
+        this.apply({
+          type: 'task.lifecycle',
+          taskId: event.taskId,
+          attemptId: event.attemptId,
+          status: 'unknown',
+          source: persisted.source,
+          query: persisted.query,
+          silent: persisted.silent,
+        });
+        continue;
+      }
+      this.apply({
+        type: 'task.lifecycle',
+        taskId: event.taskId,
+        attemptId: event.attemptId,
+        status: 'cancelled',
+        source: persisted.source,
+        query: persisted.query,
+        silent: persisted.silent,
+      });
     }
-    this.writeLog(`  后台    续作原生取消 ${persisted.taskId}:${attemptId}（${reason}）`);
-    this.apply({
-      type: 'task.lifecycle',
-      taskId: persisted.taskId,
-      status: 'cancelled',
-      attemptId,
-      source: persisted.source,
-      query: persisted.query,
-      silent: persisted.silent,
-    });
   }
 
   private onBusLifecycle(ev: BackgroundTaskLifecycleEvent): void {
-    // 后台生命周期也是一个新的外部意图：先补投上一批失败的 effect，
+    // 后台生命周期也是一个新的外部意图：先补投上一批失败的汇报，
     // 再处理这一条（补投自身失败不会挡住下面的状态推进）。
-    this.flushPendingEffects();
+    this.flushPendingReports();
     const identity = {
       ...(ev.attemptId === undefined ? {} : { attemptId: ev.attemptId }),
     };
@@ -2035,13 +1910,13 @@ export class LiveOrchestrator implements AgentProvider {
 
   /**
    * S16.2：Live 没有公开的生命周期重放入口，因此以账本当前 activeAttemptId
-   * 作为「这次 queued 是否属于新 attempt」的判据。无身份 / 无账本保持旧行为。
+   * 作为「这次 queued 是否属于新 attempt」的判据。无身份保持旧行为。
    */
   private queuedMatchesLedgerActiveAttempt(
     ev: Extract<BackgroundTaskLifecycleEvent, { type: 'queued' }>,
   ): boolean {
     const ledger = this.ledger;
-    if (ledger === null || ev.attemptId === undefined) return true;
+    if (ev.attemptId === undefined) return true;
     let persisted: ReturnType<BackgroundTaskLedgerV2['get']> = undefined;
     try {
       persisted = ledger.get(ev.taskId);
@@ -2070,20 +1945,14 @@ export class LiveOrchestrator implements AgentProvider {
     this.announcer?.(report.summary, report.emotion);
   }
 
-  private laneUsesSnapshot(): boolean {
-    return typeof this.audioLane?.updateDynamicContext === 'function';
-  }
-
   private cancelReportable(): boolean {
     const cancelled = this.bus.cancelAll('user_cancel');
     const hostBusy = this.inner.hasActiveBackgroundWork?.() === true;
     const pending = this.hasPendingAnnouncements();
     if (!cancelled && !hostBusy && !pending) return false;
-    // 总线未实际取消任务（例如仅有待播条目、或带账本时任务未能确认取消）时，
-    // 禁止把带账本的活跃/unknown 投影一刀切标成 cancelled。
-    if (cancelled || (hostBusy && this.ledger === null)) {
-      this.apply({ type: 'task.cancelled_all' });
-    }
+    // 不再补一条 `task.cancelled_all`：`bus.cancelAll` 已对每条在账本确认取消的
+    // 任务精确发送逐条 cancelled 生命周期；一刀切会把同批中被账本拒绝取消的
+    // 其他任务误标为 cancelled。
     let dismissed: readonly PersistedAnnouncement[] = [];
     try {
       dismissed = this.announcementOutbox.dismissPending('user_cancel');
@@ -2118,24 +1987,6 @@ export class LiveOrchestrator implements AgentProvider {
     }
   }
 
-  /** 用户先开口。真车道的未播结论已在单槽里；旧假车道才把每条补进下一轮一次。 */
-  private flushUnspoken(): void {
-    const lane = this.audioLane;
-    if (lane === null || this.laneUsesSnapshot()) return;
-    if (typeof lane.injectAnswer !== 'function') return;
-    let pushed = this.legacyUnspokenPushed.get(lane);
-    if (pushed === undefined) {
-      pushed = new Set<string>();
-      this.legacyUnspokenPushed.set(lane, pushed);
-    }
-    for (const task of listUnspokenReports(this.state)) {
-      const key = `${task.taskId}\u0000${task.attemptId ?? ''}\u0000${task.summary ?? ''}`;
-      if (pushed.has(key)) continue;
-      pushed.add(key);
-      lane.injectAnswer(task.query, task.summary ?? '', 'unspoken');
-    }
-  }
-
   /** 总线拒绝（队列满/已释放）或句柄已取消：这一笔不能写进 Live 账本。 */
   private isRejectedHandle(handle: BackgroundTaskHandle): boolean {
     return handle.accepted === false || handle.state() === 'cancelled';
@@ -2143,8 +1994,12 @@ export class LiveOrchestrator implements AgentProvider {
 
   /** 工具调用被拒也要闭环：回明确的 busy 回执，等 Omni 自己决定怎么跟用户说。 */
   private rejectToolCallOutput(callId: string | null | undefined): void {
-    if (typeof callId !== 'string' || callId === '') return;
-    this.commitToolOutput(callId, BUSY_TOOL_OUTPUT);
+    if (this.state.disposed || typeof callId !== 'string' || callId === '') return;
+    try {
+      this.audioLane?.sendFunctionCallOutput?.(callId, BUSY_TOOL_OUTPUT);
+    } catch (error) {
+      this.writeLog(`  工具    回执投递失败 ${callId}（${describeError(error)}）`);
+    }
   }
 
   /**
@@ -2316,12 +2171,12 @@ export class LiveOrchestrator implements AgentProvider {
     note: string | undefined,
     turn: TurnContext | undefined,
   ): Promise<AgentReplyView> {
-    if (this.disposed) return { text: '', speech: '' };
+    if (this.state.disposed) return { text: '', speech: '' };
     this.foregroundActive = true;
     this.activeForegroundTicket = turn?.ticket ?? null;
     try {
       const reply = await this.inner.reply(text, image, note, turn);
-      if (this.disposed) return { text: '', speech: '' };
+      if (this.state.disposed) return { text: '', speech: '' };
       return reply;
     } finally {
       this.foregroundActive = false;
@@ -2341,7 +2196,7 @@ export class LiveOrchestrator implements AgentProvider {
     kind: 'ack' | 'announce',
     query?: string,
   ): AsyncGenerator<EngineEvent, { readonly spokenBytes: number; readonly spokenText: string }> {
-    if (signal.aborted || this.disposed || prompt.trim() === '') {
+    if (signal.aborted || prompt.trim() === '') {
       return { spokenBytes: 0, spokenText: '' };
     }
     const lane = this.audioLane;
@@ -2363,13 +2218,13 @@ export class LiveOrchestrator implements AgentProvider {
     let said = 0;
     try {
       for (;;) {
-        if (signal.aborted || this.disposed) {
+        if (signal.aborted) {
           answer.interrupt?.();
           return { spokenBytes, spokenText: answer.transcript() };
         }
         const step = iter.next();
         const winner = await Promise.race([step, gate.done]);
-        if (winner === undefined || signal.aborted || this.disposed) {
+        if (winner === undefined || signal.aborted) {
           answer.interrupt?.();
           void Promise.resolve(step).catch(() => {});
           void Promise.resolve(iter.return?.()).catch(() => {});
@@ -2395,7 +2250,7 @@ export class LiveOrchestrator implements AgentProvider {
       gate.cancel();
     }
     const finalText = answer.transcript();
-    if (finalText.length > said && !signal.aborted && !this.disposed) {
+    if (finalText.length > said && !signal.aborted) {
       yield { type: 'text', delta: finalText.slice(said) };
     }
     return { spokenBytes, spokenText: finalText };
@@ -2410,7 +2265,7 @@ export class LiveOrchestrator implements AgentProvider {
     yield meta;
     const prompt = buildLiveAckPrompt(kind, turn.text);
     const res = yield* this.speakViaOmni(prompt, signal, 'ack', turn.text);
-    if (signal.aborted || this.disposed) return;
+    if (signal.aborted) return;
     const said = res.spokenText.trim();
     this.remember(turn, said, 'live');
     yield { type: 'done', fullText: said, speech: said };
@@ -2421,7 +2276,7 @@ export class LiveOrchestrator implements AgentProvider {
     signal: AbortSignal,
     meta: MetaEvent,
   ): AsyncGenerator<EngineEvent> {
-    if (signal.aborted || this.disposed) return;
+    if (signal.aborted) return;
     // 进入兜底时就把上下文冻住：同步 dsh 期间用户可能又开口，后台不该跟着漂。
     const asrContext = this.freezeAsrContext(turn.text);
     const noteWithCandidates = appendPreCommitCandidates(turn.note, turn.asrCandidates);
@@ -2432,12 +2287,12 @@ export class LiveOrchestrator implements AgentProvider {
       asrContext,
       signal,
     );
-    if (signal.aborted || this.disposed) return;
+    if (signal.aborted) return;
     // S5：只在钟点请求上补宿主本地时间；非钟点保持既有 note（含 undefined）原样。
     const note = isClockTimeRequest(refined.query) || isClockTimeRequest(turn.text)
       ? appendHostClockNote(refined.note, formatHostClockNote(this.now()))
       : refined.note;
-    this.externalHandoffPending += 1;
+    const handoffToken = this.bus.beginExternalHandoff();
     let reply: AgentReplyView;
     try {
       reply = await this.askForeground(
@@ -2446,7 +2301,7 @@ export class LiveOrchestrator implements AgentProvider {
         note,
         turnContext(turn),
       );
-      if (signal.aborted || this.disposed) return;
+      if (signal.aborted) return;
       // S15.2：异步移交先于 yield meta 同步登记进总线/账本，避免生成器挂起期间
       // 宿主回调早到而找不到绑定的 attempt。
       if (reply.asyncDispatched === true) {
@@ -2459,6 +2314,7 @@ export class LiveOrchestrator implements AgentProvider {
             ...(refined.note === undefined ? {} : { note: refined.note }),
           },
           {
+            handoffToken,
             ...(reply.asyncTargetId === undefined ? {} : { asyncTargetId: reply.asyncTargetId }),
             ...(reply.asyncChildId === undefined ? {} : { asyncChildId: reply.asyncChildId }),
             ...(reply.asyncParentSessionId === undefined
@@ -2472,8 +2328,7 @@ export class LiveOrchestrator implements AgentProvider {
         );
       }
     } finally {
-      this.externalHandoffPending = Math.max(0, this.externalHandoffPending - 1);
-      this.bus.clearStagedNativeCancellationsIfIdle();
+      this.bus.endExternalHandoff(handoffToken);
     }
     // dsh 也是文本 LLM：首 token 延迟是真的，照实透出（`llm.first` / `turn.report`）。
     // omni 直出那条没有这个相位，所以只在这一条兜底路径上补。
@@ -2487,7 +2342,7 @@ export class LiveOrchestrator implements AgentProvider {
         'ack',
         turn.text,
       );
-      if (signal.aborted || this.disposed) return;
+      if (signal.aborted) return;
       const said = ack.spokenText.trim();
       this.remember(turn, said, 'live');
       yield { type: 'done', fullText: said, speech: said };
@@ -2498,7 +2353,7 @@ export class LiveOrchestrator implements AgentProvider {
       const prompt = buildLiveReportPrompt({ query: turn.text, summary: reply.speech });
       yield* this.speakViaOmni(prompt, signal, 'announce', turn.text);
     }
-    if (signal.aborted || this.disposed) return;
+    if (signal.aborted) return;
     this.remember(turn, reply.speech, 'dsh');
     yield { type: 'done', fullText: reply.text, speech: reply.speech };
   }
@@ -2546,7 +2401,7 @@ export class LiveOrchestrator implements AgentProvider {
     let supplemented = false;
     let linkedTaskId: string | undefined;
     for await (const ev of source) {
-      if (signal.aborted || this.disposed) break;
+      if (signal.aborted) break;
       if (ev.type === 'audio') {
         // 真服务上 function_call 比首块音频早约 150 ms。到这里还没标 delegate，
         // 就是准备把未核实的话播出去。一字节都不交出去。
@@ -2566,7 +2421,7 @@ export class LiveOrchestrator implements AgentProvider {
             dispatched: early !== null,
           });
           await Promise.resolve();
-          if (signal.aborted || this.disposed) return;
+          if (signal.aborted) return;
           if (early === null) {
             this.writeLog('  直播    守卫轮补派被队列拒绝，不发声也不写账本');
             yield { type: 'done', fullText: '' };
@@ -2579,7 +2434,7 @@ export class LiveOrchestrator implements AgentProvider {
             'ack',
             turn.text,
           );
-          if (signal.aborted || this.disposed) return;
+          if (signal.aborted) return;
           const said = ack.spokenText.trim();
           this.remember(turn, said, 'live', this.recordedExtra(null, early.taskId));
           yield { type: 'done', fullText: said, speech: said };
@@ -2614,10 +2469,14 @@ export class LiveOrchestrator implements AgentProvider {
           && this.state.tasks[handle.taskId] === undefined
         ) {
           if (toolCallId !== null && toolCallId !== '') {
-            this.commitToolOutput(
-              toolCallId,
-              JSON.stringify({ status: 'already_finished', taskId: handle.taskId }),
-            );
+            try {
+              this.audioLane?.sendFunctionCallOutput?.(
+                toolCallId,
+                JSON.stringify({ status: 'already_finished', taskId: handle.taskId }),
+              );
+            } catch (error) {
+              this.writeLog(`  工具    回执投递失败 ${toolCallId}（${describeError(error)}）`);
+            }
           }
           continue;
         }
@@ -2636,7 +2495,7 @@ export class LiveOrchestrator implements AgentProvider {
         });
         yield ev;
         yield { type: 'meta', path: 'omni', delegate: ev.reason, nonBlocking: true };
-        if (audioBytes === 0 && !signal.aborted && !this.disposed) {
+        if (audioBytes === 0 && !signal.aborted) {
           this.writeLog('  直播    omni 转交但没有音频，排队用提示词让 omni 自己补一句');
           const ack = yield* this.speakViaOmni(
             buildLiveAckPrompt('delegate', query),
@@ -2654,11 +2513,11 @@ export class LiveOrchestrator implements AgentProvider {
         // 补派必须赶在 remember 之前入队：工人晚一个微任务开跑，注记在 dispatch 时已经封好。
         // 有音频却没 delegate 的，已经在首块之前 return 了。这里留下的是 0 音频边界。
         let preferAck = false;
-        if (guardBackground && !sawDelegate && !signal.aborted && !this.disposed) {
+        if (guardBackground && !sawDelegate && !signal.aborted) {
           const early = this.dispatchEarly(turn, answer?.assistantItemIds?.() ?? []);
           supplemented = true;
           await Promise.resolve();
-          if (signal.aborted || this.disposed) break;
+          if (signal.aborted) break;
           if (early === null) {
             this.writeLog('  直播    守卫轮补派被队列拒绝，拦截未核实文案且不发已交办元数据');
             yield { type: 'done', fullText: '', speech: '' };
@@ -2666,7 +2525,7 @@ export class LiveOrchestrator implements AgentProvider {
           } else {
             linkedTaskId = early.taskId;
             yield { type: 'meta', path: 'omni', delegate: 'task', nonBlocking: true };
-            if (audioBytes === 0 && !signal.aborted && !this.disposed) {
+            if (audioBytes === 0 && !signal.aborted) {
               const ack = yield* this.speakViaOmni(
                 buildLiveAckPrompt('delegate', turn.text),
                 signal,
@@ -2676,13 +2535,13 @@ export class LiveOrchestrator implements AgentProvider {
               audioBytes += ack.spokenBytes;
               ackText = ack.spokenText.trim();
               preferAck = true;
-              if (signal.aborted || this.disposed) break;
+              if (signal.aborted) break;
             }
           }
         }
         // 同一轮严格互斥：要么在首块音频前走守卫轮丢弃前台直答并派后台，
         // 要么由前台直接回答；不再在直答放完后再事后补派 dsh 造成双答。
-        if (signal.aborted || this.disposed) break;
+        if (signal.aborted) break;
         // 守卫轮零音频未调工具：只要走过 ack 回执，就只能播回执文本。
         // 即便回执一个字都没产出，也绝不能回落到 Omni 未核实的 origSaid，
         // 或把原 ev 透出去 —— 那等于把刚拦下的未核实话原样放行。
@@ -2699,7 +2558,7 @@ export class LiveOrchestrator implements AgentProvider {
     }
     // 守卫轮：Omni 自己发了 delegate 就走上面的 tool_call，主查询仍是用户原话。
     // 整段结束仍没有，才用原话补一笔 early_rule。中止或已释放不再派。
-    if (guardBackground && !sawDelegate && !supplemented && !signal.aborted && !this.disposed) {
+    if (guardBackground && !sawDelegate && !supplemented && !signal.aborted) {
       this.dispatchEarly(turn, answer?.assistantItemIds?.() ?? []);
     }
   }
@@ -2740,12 +2599,12 @@ export class LiveOrchestrator implements AgentProvider {
   }
 
   private async *respond(turn: TurnInput, signal: AbortSignal): AsyncGenerator<EngineEvent> {
-    if (this.disposed || signal.aborted) return;
-    // 用户开口是一个新的外部意图：上一次失败的快照 / 回执 / 删项 / 汇报在这里补投。
-    // 补投只认各自失败的那一类，不会重放已经成功的项。
-    this.flushPendingEffects();
-    this.flushUnspoken();
-    if (this.disposed || signal.aborted) return;
+    const turnSignal = this.bindDisposeSignal(signal);
+    if (this.state.disposed || turnSignal.aborted) return;
+    // 用户开口是一个新的外部意图：上一次失败的汇报在这里补投。
+    // 补投只认失败过的那一类，不会重放已经成功的项。
+    this.flushPendingReports();
+    if (this.state.disposed || turnSignal.aborted) return;
 
     const lane = this.audioLane;
     const subject = extractQuestionSubject(turn.text);
@@ -2802,7 +2661,7 @@ export class LiveOrchestrator implements AgentProvider {
         this.cancelReportable();
         this.audioLane?.discard?.();
         this.writeLog('  直播    用户取消后台任务');
-        yield* this.speakAck(turn, signal, 'cancel', { type: 'meta', path: 'omni' });
+        yield* this.speakAck(turn, turnSignal, 'cancel', { type: 'meta', path: 'omni' });
         return;
       case 'photo_delegate': {
         this.audioLane?.discard?.();
@@ -2819,7 +2678,7 @@ export class LiveOrchestrator implements AgentProvider {
           yield { type: 'done', fullText: '' };
           return;
         }
-        yield* this.speakAck(turn, signal, 'photo', {
+        yield* this.speakAck(turn, turnSignal, 'photo', {
           type: 'meta',
           path: 'omni',
           delegate: 'task',
@@ -2837,7 +2696,7 @@ export class LiveOrchestrator implements AgentProvider {
           return;
         }
         this.writeLog('  直播    钟点问题交给后台，排队让 omni 简短应一声');
-        yield* this.speakAck(turn, signal, 'clock', {
+        yield* this.speakAck(turn, turnSignal, 'clock', {
           type: 'meta',
           path: 'omni',
           delegate: 'task',
@@ -2849,23 +2708,23 @@ export class LiveOrchestrator implements AgentProvider {
         if (turn.hasImage && turn.image !== undefined) {
           this.audioLane?.discard?.();
           this.writeLog('  直播    识图时 omni 不可用，同步交给 dsh');
-          yield* this.fallbackDsh(turn, signal, { type: 'meta', path: 'dsh', delegate: 'task' });
+          yield* this.fallbackDsh(turn, turnSignal, { type: 'meta', path: 'dsh', delegate: 'task' });
           return;
         }
         if (isClockTimeRequest(turn.text)) {
           this.writeLog('  直播    问时间时 omni 不可用，同步交给 dsh');
         }
-        yield* this.fallbackDsh(turn, signal, { type: 'meta', path: 'dsh' });
+        yield* this.fallbackDsh(turn, turnSignal, { type: 'meta', path: 'dsh' });
         return;
       case 'confirm_asr': {
         // 没有候选就按直答走：路由只是在有分歧时才可能给出这个分支。
         if (divergence === undefined) {
-          yield* this.playOmni(turn, signal, false);
+          yield* this.playOmni(turn, turnSignal, false);
           return;
         }
         if (!this.photoCanHandOff()) {
           this.writeLog('  直播    听岔分歧但车道不可用，降级同步交给 dsh 并带双候选');
-          yield* this.fallbackDsh(turn, signal, { type: 'meta', path: 'dsh' });
+          yield* this.fallbackDsh(turn, turnSignal, { type: 'meta', path: 'dsh' });
           return;
         }
         // 推测直答一个字都不能放：先丢掉在途音频，再让 Omni 用自己的嗓子问哥。
@@ -2873,13 +2732,13 @@ export class LiveOrchestrator implements AgentProvider {
         this.writeLog('  直播    同 commitSeq 分歧，丢弃推测直答并让 Omni 向哥确认');
         yield { type: 'meta', path: 'omni' };
         const prompt = buildAsrConfirmPrompt(divergence.finalSentence, divergence.preCommitPartial);
-        const confirm = yield* this.speakViaOmni(prompt, signal, 'ack', turn.text);
-        if (signal.aborted || this.disposed) return;
+        const confirm = yield* this.speakViaOmni(prompt, turnSignal, 'ack', turn.text);
+        if (turnSignal.aborted) return;
         // 账本记定稿：绝不静默把 `turn.text` 换成未经验证的 partial。
         const said = confirm.spokenText.trim();
         if (said === '' && confirm.spokenBytes === 0) {
           this.writeLog('  直播    Omni 确认未出声，降级同步交给 dsh 并带双候选');
-          yield* this.fallbackDsh(turn, signal, { type: 'meta', path: 'dsh' });
+          yield* this.fallbackDsh(turn, turnSignal, { type: 'meta', path: 'dsh' });
           return;
         }
         this.remember(turn, said, 'live');
@@ -2888,7 +2747,7 @@ export class LiveOrchestrator implements AgentProvider {
       }
       case 'live_with_bg_guard':
       case 'live_direct':
-        yield* this.playOmni(turn, signal, decision === 'live_with_bg_guard');
+        yield* this.playOmni(turn, turnSignal, decision === 'live_with_bg_guard');
         return;
       default: {
         const unreachable: never = decision;
@@ -2912,14 +2771,14 @@ export class LiveOrchestrator implements AgentProvider {
       yield* this.playLive(turn, signal, guardBackground);
       return;
     }
-    if (lane === null || signal.aborted || this.disposed) {
-      if (!signal.aborted && !this.disposed) {
+    if (lane === null || signal.aborted) {
+      if (!signal.aborted) {
         yield* this.fallbackDsh(turn, signal, { type: 'meta', path: 'dsh' });
       }
       return;
     }
     const answered = lane.answerFromText?.(turn.text) ?? null;
-    if (signal.aborted || this.disposed) return;
+    if (signal.aborted) return;
     if (answered !== null) {
       this.writeLog('  直播    没有封段，改按文本让 omni 答');
       yield* this.playTextAnswer(turn, signal, answered, guardBackground);

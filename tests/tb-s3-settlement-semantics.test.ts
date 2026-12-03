@@ -11,10 +11,11 @@ import {
 } from '../src/background-task-ledger-v2.ts';
 import {
   LedgerSpontaneousSettlement,
+  findAwaitingSpeechCandidates,
   findNativeSettledCandidates,
+  isAttemptAwaitingSpeech,
   isUniqueChildTargetInLedger,
   settleNativeCandidateToLedger,
-  type BridgeOnlineSpeechOutcome,
   type NativeSettledCandidate,
   type SpontaneousSpeechInput,
 } from '../src/ledger-spontaneous-bridge.ts';
@@ -35,6 +36,7 @@ import type {
   BackgroundTaskReport,
   FastLaneAudioLane,
 } from '../src/providers.ts';
+import { BackgroundTaskBus } from '../src/background-task-bus.ts';
 import type { HostSettledEvent } from '../src/session/types.ts';
 
 type PersistedAttempt = PersistedBackgroundTaskV2['attempts'][number];
@@ -626,7 +628,7 @@ test('TB-H1.1 LiveOrchestrator closes native settlement, Phase B speech, and spo
   }
 });
 
-test('TB-H1.2 bridgeOnlineSpeech returns a discriminated outcome for enqueued, silent, and unmatched settlements', (t) => {
+test('TB-H1.2 shared ledger derives online Phase B settlement from offline Phase A', (t) => {
   const ledger = openLedger(t);
   const bridge = new LedgerSpontaneousSettlement();
 
@@ -645,41 +647,6 @@ test('TB-H1.2 bridgeOnlineSpeech returns a discriminated outcome for enqueued, s
     ),
     true,
   );
-
-  const classifyOutcome = (outcome: BridgeOnlineSpeechOutcome): BridgeOnlineSpeechOutcome['kind'] => {
-    switch (outcome.kind) {
-      case 'enqueued':
-        return 'enqueued';
-      case 'silent_consumed':
-        return 'silent_consumed';
-      case 'unmatched':
-        return 'unmatched';
-      default: {
-        const neverOutcome: never = outcome;
-        return neverOutcome;
-      }
-    }
-  };
-
-  const activeResult: BridgeOnlineSpeechOutcome = bridge.bridgeOnlineSpeech(
-    ledger,
-    speechInput({
-      targetId: 'job-bridge-active',
-      status: 'completed',
-      noticeId: 'notice-bridge-active',
-      speech: '北京晴，最高二十五度',
-    }),
-  );
-
-  assert.equal(classifyOutcome(activeResult), 'enqueued');
-  if (activeResult.kind !== 'enqueued') {
-    assert.fail('expected enqueued outcome');
-  }
-  assert.deepEqual(activeResult.announcement.sourceRefs, [
-    { taskId: active.taskId, attemptId: active.attemptId },
-  ]);
-  assert.equal(ledger.outbox.listPending().length, 1);
-
   const silent = createRunningBoundTask(ledger, {
     query: '静默记忆写入',
     targetId: 'job-bridge-silent',
@@ -697,45 +664,70 @@ test('TB-H1.2 bridgeOnlineSpeech returns a discriminated outcome for enqueued, s
     true,
   );
 
-  const silentResult: BridgeOnlineSpeechOutcome = bridge.bridgeOnlineSpeech(
+  const reports: BackgroundTaskReport[] = [];
+  const logs: string[] = [];
+  const bus = new BackgroundTaskBus({
     ledger,
-    speechInput({
-      targetId: 'job-bridge-silent',
-      status: 'completed',
-      noticeId: 'notice-bridge-silent',
-      speech: '静默记忆已更新',
-    }),
+    runner: { async execute() { assert.fail('Phase B must not run a task'); } },
+    onReport: (report) => { reports.push(report); },
+    log: (line) => { logs.push(line); },
+  });
+  t.after(() => bus.dispose());
+
+  assert.deepEqual(
+    findAwaitingSpeechCandidates(ledger, { includeSilent: true })
+      .map(({ taskId, attemptId }) => ({ taskId, attemptId })),
+    [active, silent],
   );
 
-  assert.equal(classifyOutcome(silentResult), 'silent_consumed');
-  assert.deepEqual(silentResult, { kind: 'silent_consumed' });
-  assert.equal(bridge.hasAwaitingSpeech(), false);
+  bus.ingestExternalAnnouncement(
+    '北京晴，最高二十五度',
+    undefined,
+    undefined,
+    'job-bridge-active',
+    { targetId: 'job-bridge-active', status: 'completed', noticeId: 'notice-bridge-active' },
+  );
   assert.equal(ledger.outbox.listPending().length, 1);
+  assert.deepEqual(ledger.outbox.listPending()[0]?.sourceRefs, [
+    { taskId: active.taskId, attemptId: active.attemptId },
+  ]);
+  assert.equal(reports.length, 1);
+  assert.deepEqual(reports[0]?.sourceRefs, [
+    { taskId: active.taskId, attemptId: active.attemptId },
+  ]);
+  assert.equal(isAttemptAwaitingSpeech(ledger, active), false);
+
+  bus.ingestExternalAnnouncement(
+    '静默记忆已更新',
+    undefined,
+    undefined,
+    'job-bridge-silent',
+    { targetId: 'job-bridge-silent', status: 'completed', noticeId: 'notice-bridge-silent' },
+  );
+  assert.ok(logs.some((line) => line.includes(`静默原生结算 ${silent.taskId}:${silent.attemptId}`)));
+  assert.equal(ledger.outbox.listPending().length, 1);
+  assert.equal(reports.length, 1);
   assert.equal(getAttempt(ledger.get(silent.taskId), silent.attemptId).state, 'completed');
+  assert.equal(isAttemptAwaitingSpeech(ledger, silent), false);
 
-  const unmatchedResult: BridgeOnlineSpeechOutcome = bridge.bridgeOnlineSpeech(
-    ledger,
-    speechInput({
-      targetId: 'job-bridge-missing',
-      status: 'completed',
-      noticeId: 'notice-bridge-missing',
-      speech: '没有匹配任务',
-    }),
+  bus.ingestExternalAnnouncement(
+    '没有匹配任务',
+    undefined,
+    undefined,
+    'job-bridge-missing',
+    { targetId: 'job-bridge-missing', status: 'completed', noticeId: 'notice-bridge-missing' },
   );
-
-  assert.equal(classifyOutcome(unmatchedResult), 'unmatched');
-  assert.deepEqual(unmatchedResult, { kind: 'unmatched' });
+  assert.ok(logs.some((line) => line.includes('无信封回调目标 job-bridge-missing')));
   assert.equal(ledger.outbox.listPending().length, 1);
+  assert.equal(reports.length, 1);
 
   const source = readFileSync(
     new URL('../src/ledger-spontaneous-bridge.ts', import.meta.url),
     'utf8',
   );
-  assert.match(source, /bridgeOnlineSpeech[\s\S]{0,400}:\s*BridgeOnlineSpeechOutcome/);
-  assert.doesNotMatch(
-    source,
-    /bridgeOnlineSpeech[\s\S]{0,400}:\s*PersistedAnnouncement\s*\|\s*['"]silent['"]\s*\|\s*null/,
-  );
+  assert.match(source, /export function findAwaitingSpeechCandidates\s*\(/);
+  assert.match(source, /export function isAttemptAwaitingSpeech\s*\(/);
+  assert.doesNotMatch(source, /\b(?:bridgeOnlineSpeech|hasAwaitingSpeech)\b/);
 });
 
 test('TB-M1 retry matching settles unique non-terminal attempts and rejects ambiguous targets', (t) => {

@@ -37,6 +37,7 @@ import {
   type AnnouncePhase,
 } from '../src/app/announce-scheduler.ts';
 import { BackgroundTaskBus, type BackgroundTaskLifecycleEvent } from '../src/background-task-bus.ts';
+import { InMemoryBackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
 import { asTurnGen, asTurnNo } from '../src/causal.ts';
 import { XIAOMI_GLASSES_CAPABILITIES } from '../src/devices/xiaomi.ts';
 import { DialogFsm, type DialogState, type TurnTicket } from '../src/dialog-fsm.ts';
@@ -1023,12 +1024,13 @@ for (const path of a9Visited.values()) {
  * 清理纪律：execute 的 Promise 必须在 finally 里 resolve，再 dispose —— 否则
  * 工人循环等着一份永远不会来的结果，进程挂住。
  */
-async function verifyBackgroundTaskBus(): Promise<void> {
+async function verifyBackgroundTaskBus(): Promise<string> {
   type RunnerResult = { text: string; speech?: string; emotion?: string };
   const releaser: { done?: (result: RunnerResult) => void } = {};
   const lifecycle: BackgroundTaskLifecycleEvent[] = [];
 
   const bus = new BackgroundTaskBus({
+    ledger: new InMemoryBackgroundTaskLedgerV2(),
     runner: {
       execute: () => new Promise<RunnerResult>((resolve) => {
         releaser.done = resolve;
@@ -1040,8 +1042,10 @@ async function verifyBackgroundTaskBus(): Promise<void> {
     log: () => {},
   });
 
+  let taskId = '';
   try {
     const handle = bus.dispatch({ query: A9_TASK_QUERY, source: 'tool_call' });
+    taskId = handle.taskId;
     // 让工人循环把任务从队列取走（queueMicrotask → drain → execute）。
     for (let i = 0; i < 8; i += 1) await Promise.resolve();
 
@@ -1075,9 +1079,10 @@ async function verifyBackgroundTaskBus(): Promise<void> {
     for (let i = 0; i < 8; i += 1) await Promise.resolve();
     bus.dispose();
   }
+  return taskId;
 }
 
-await verifyBackgroundTaskBus();
+const verifiedTaskId = await verifyBackgroundTaskBus();
 
 // ------------------------------------------------------------------ 时间线 INV-A9 检查器自检
 
@@ -1104,9 +1109,9 @@ const announceEnd = timelineEvent(2_000, 'announce', 'end', { text: '后台汇�
 const announceClear = timelineEvent(1_500, 'announce', 'clear');
 const announceDrop = timelineEvent(3_500, 'announce', 'drop');
 const systemClose = timelineEvent(3_000, 'system', 'close');
-const bgDispatch = timelineEvent(500, 'bg', 'dispatch', { taskId: 'bg-1' });
-const bgCancelNoFlag = timelineEvent(1_200, 'bg', 'cancel', { taskId: 'bg-1' });
-const bgCancelExplicit = timelineEvent(1_200, 'bg', 'cancel', { taskId: 'bg-1', explicitCancel: true });
+const bgDispatch = timelineEvent(500, 'bg', 'dispatch', { taskId: verifiedTaskId });
+const bgCancelNoFlag = timelineEvent(1_200, 'bg', 'cancel', { taskId: verifiedTaskId });
+const bgCancelExplicit = timelineEvent(1_200, 'bg', 'cancel', { taskId: verifiedTaskId, explicitCancel: true });
 const explicitUserFinal = timelineEvent(1_200, 'user', 'final', { text: A9_CANCEL_TEXT, explicitCancel: true });
 /** 测试让位闸门用的状态标记：不是 `announce/start`，绝不能被当成未完成播报。 */
 const announcePendingOnly = timelineEvent(800, 'pet.in', 'announce', { pending: true });

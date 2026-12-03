@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { BackgroundTaskBus, type BackgroundTaskLifecycleEvent } from '../../background-task-bus.ts';
-import { FileBackgroundTaskLedgerV2 } from '../../background-task-ledger-v2.ts';
+import { FileBackgroundTaskLedgerV2, InMemoryBackgroundTaskLedgerV2 } from '../../background-task-ledger-v2.ts';
 import { asCommitSeq, asTurnNo } from '../../causal.ts';
 import { XIAOMI_GLASSES_CAPABILITIES } from '../../devices/xiaomi.ts';
 import type { LiveAudioLane } from '../../engines/live-voice-engine.ts';
@@ -171,13 +171,18 @@ export const DIALOG_SCENARIOS: readonly DialogScenario[] = [
       type RunnerReply = { text: string; speech?: string; emotion?: string };
 
       /** 可挂起的 fake runner：任务 1 在 100 ms 后完成，任务 2 一直挂到清理。 */
+      let executedCount = 0;
       const bus = new BackgroundTaskBus({
+        ledger: new InMemoryBackgroundTaskLedgerV2(),
         runner: {
-          execute: (req) => new Promise<RunnerReply>((resolve) => {
+          execute: () => new Promise<RunnerReply>((resolve) => {
             const finish = (text: string): void => {
               resolve({ text, speech: text, emotion: 'calm' });
             };
-            if (req.taskId === 'bg-1') {
+            // 账本生成的 taskId 是 `task-<uuid>`，按执行顺序区分两条任务。
+            const index = executedCount;
+            executedCount += 1;
+            if (index === 0) {
               releasers.task1 = () => { finish(announceText); };
               // 完成时前台还在播第一轮：汇报只能排队，绝不能抢话。
               sim.clock.after(100, () => { releasers.task1?.(); });

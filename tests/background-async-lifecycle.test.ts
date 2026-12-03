@@ -1,9 +1,7 @@
 /**
  * `BackgroundTaskBus` 异步移交等待集合的生命周期。
  *
- * 现行实现只有 `maxQueue`，没有等待上限：`asyncPending` 里的任务如果永远等不到
- * dsh 回调，就会一直保持 `running`。本文件把最小契约钉在行为上（当前实现因此是
- * 有效 RED）：
+ * 本文件把异步移交等待的最小契约钉在行为上：
  *
  * - 总线接受可注入的 `clock` 与显式 `asyncTimeoutMs`，等待上限只走这个时钟；
  * - 到期后任务离开 `running` / `asyncPending`，且只结算一次；
@@ -21,6 +19,7 @@ import {
   type BackgroundTaskLifecycleEvent,
   type BackgroundTaskRunner,
 } from '../src/background-task-bus.ts';
+import { InMemoryBackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
 import type { BackgroundTaskReport } from '../src/providers.ts';
 
 /** 测试里显式给出的等待上限，不用生产默认值，也不依赖墙钟。 */
@@ -160,24 +159,24 @@ function holdRunner(): {
   return { runner, calls, pending };
 }
 
-interface BusWithAsyncClock extends Omit<BackgroundTaskBusOptions, 'clock' | 'asyncTimeoutMs'> {
+interface BusWithAsyncClock extends Omit<BackgroundTaskBusOptions, 'clock' | 'asyncTimeoutMs' | 'ledger'> {
   readonly clock: Clock;
   readonly asyncTimeoutMs: number;
 }
 
 /**
- * 现行 `BackgroundTaskBusOptions` 还没有这两个字段；用一次显式转换让测试先定义
- * 最小契约。实现落地后可以把这里收窄成真实类型，测试行为不用改。
+ * 内存账本和总线使用同一个虚拟时钟，测试不把墙钟带进被测路径。
  */
 function makeBus(options: BusWithAsyncClock): BackgroundTaskBus {
   const { clock, asyncTimeoutMs, now, ...rest } = options;
+  const logicalNow = now ?? (() => clock.now());
   return new BackgroundTaskBus({
     ...rest,
-    // 日志时间也走同一个手工时钟，避免任何墙钟进入被测路径。
-    now: now ?? (() => clock.now()),
+    ledger: new InMemoryBackgroundTaskLedgerV2({ now: logicalNow }),
+    now: logicalNow,
     clock,
     asyncTimeoutMs,
-  } as unknown as BackgroundTaskBusOptions);
+  });
 }
 
 /** 已移交、等待 dsh 回调的任务数。R3 S23.4 删除了 `asyncPending` 集合，等待集合改为从单一登记表按 handed_off 相位派生（Main 裁定 2026-11-30，断言不变）。 */
@@ -191,7 +190,10 @@ function terminalEventsFor(
 ): BackgroundTaskLifecycleEvent[] {
   return events.filter((event) =>
     event.taskId === taskId
-    && (event.type === 'completed' || event.type === 'failed' || event.type === 'cancelled'));
+    && (event.type === 'completed'
+      || event.type === 'failed'
+      || event.type === 'cancelled'
+      || event.type === 'unknown'));
 }
 
 test('asyncPending 的等待上限由注入时钟驱动：到期离开等待集合，只结算一次', async () => {
@@ -231,14 +233,10 @@ test('asyncPending 的等待上限由注入时钟驱动：到期离开等待集�
   clock.advance(1);
   await settle();
 
-  assert.notEqual(task.state(), 'running', '到期后必须离开 running');
+  assert.equal(task.state(), 'unknown', '到期后必须按账本状态离开 running');
   const terminal = terminalEventsFor(events, task.taskId);
   assert.equal(terminal.length, 1, '超时只能结算一次');
-  assert.notEqual(terminal[0]?.type, 'completed', '没有结果的等待不能记成 completed');
-  assert.ok(
-    task.state() === 'failed' || task.state() === 'cancelled',
-    `超时终态必须是 failed/cancelled，实际 ${task.state()}`,
-  );
+  assert.equal(terminal[0]?.type, 'unknown', '超时必须发 unknown 生命周期');
   assert.deepEqual(
     clock.afterDelays,
     [ASYNC_TIMEOUT_MS],
@@ -250,26 +248,32 @@ test('asyncPending 的等待上限由注入时钟驱动：到期离开等待集�
   assert.equal(clock.pending, 0, '触发过的一次性等待上限不能继续挂着');
   assert.equal(held.calls.length, 1, '超时不得自动重试');
 
-  const settledState = task.state();
-  const reportsBeforeLate = reports.filter((report) => report.taskId === task.taskId).length;
-  assert.ok(reportsBeforeLate <= 1, '一次结算最多产生一条该任务的汇报');
+  assert.equal(reports.filter((report) => report.taskId === task.taskId).length, 0,
+    '超时结果未知，不得播失败报告');
 
   // 多推几次时钟不能产生第二次结算。
   clock.advance(ASYNC_TIMEOUT_MS * 2);
   await settle();
-  assert.equal(task.state(), settledState);
+  assert.equal(task.state(), 'unknown');
   assert.equal(terminalEventsFor(events, task.taskId).length, 1);
 
-  // 迟到的 dsh 回调不能复活终态，也不能再结算这条任务。
-  bus.ingestExternalAnnouncement('迟到的慢任务结果', undefined, '查一下慢任务', 'sub-slow');
+  // 严格匹配的迟到回调可以从 unknown 结算并播报一次。
+  bus.ingestExternalAnnouncement('迟到的慢任务结果', undefined, '查一下慢任务', 'sub-slow', {
+    taskId: task.taskId,
+    attemptId: task.attemptId,
+    targetId: 'sub-slow',
+    sourceKind: 'tool-jobs',
+    isProgress: false,
+  });
   await settle();
-  assert.equal(task.state(), settledState, '迟到回调不得复活终态');
-  assert.equal(pendingAsyncCount(bus), 0, '迟到回调不得重新挂回等待集合');
-  assert.equal(terminalEventsFor(events, task.taskId).length, 1, '迟到回调不得二次结算');
+  assert.equal(task.state(), 'completed', '严格匹配的迟到回调必须结算 unknown');
+  assert.equal(pendingAsyncCount(bus), 0);
+  assert.deepEqual(terminalEventsFor(events, task.taskId).map((event) => event.type),
+    ['unknown', 'completed']);
   assert.equal(
     reports.filter((report) => report.taskId === task.taskId).length,
-    reportsBeforeLate,
-    '迟到回调不得重复汇报同一条任务',
+    1,
+    '严格匹配的迟到结果只播报一次',
   );
   assert.equal(held.calls.length, 1, '迟到回调不得触发重跑');
 });

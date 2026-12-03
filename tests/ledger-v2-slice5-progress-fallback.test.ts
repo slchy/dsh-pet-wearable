@@ -11,7 +11,10 @@ import {
   BackgroundTaskBus,
   type AdoptedAsyncHandoff,
 } from '../src/background-task-bus.ts';
-import { FileBackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
+import {
+  FileBackgroundTaskLedgerV2,
+  InMemoryBackgroundTaskLedgerV2,
+} from '../src/background-task-ledger-v2.ts';
 import { asCommitSeq, asTurnNo } from '../src/causal.ts';
 import { LiveOrchestrator } from '../src/pipelines/live-orchestrator.ts';
 import type {
@@ -431,25 +434,36 @@ test('S15.1 adoptDispatched fail-closes missing targets and refuses writes after
   assert.equal(disposedLedger.list().length, 0);
 
   // Without a ledger, adoptDispatched enters handed_off and settles by targetId.
-  const noLedgerReports: BackgroundTaskReport[] = [];
-  const noLedgerBus = new BackgroundTaskBus({
+  const memoryLedger = new InMemoryBackgroundTaskLedgerV2();
+  const memoryReports: BackgroundTaskReport[] = [];
+  const memoryBus = new BackgroundTaskBus({
+    ledger: memoryLedger,
     runner: { execute: async () => ({ text: '' }) },
-    onReport: (report) => noLedgerReports.push(report),
+    onReport: (report) => memoryReports.push(report),
   });
-  t.after(() => noLedgerBus.dispose());
-  const adoptedLegacy = noLedgerBus.adoptDispatched(
-    { query: 'no ledger job', source: 'tool_call', turnNo: 3 },
+  t.after(() => memoryBus.dispose());
+  const adoptedMemory = memoryBus.adoptDispatched(
+    { query: 'memory ledger job', source: 'tool_call', turnNo: 3 },
     { asyncTargetId: 'job-legacy-1', asyncKind: 'job' },
   );
-  assert.notEqual(adoptedLegacy.accepted, false);
-  assert.equal(adoptedLegacy.state(), 'running');
-  noLedgerBus.ingestExternalAnnouncement('无账本作业完成', 'happy', undefined, 'job-legacy-1', {
+  assert.notEqual(adoptedMemory.accepted, false);
+  assert.equal(adoptedMemory.state(), 'running');
+  memoryBus.ingestExternalAnnouncement('作业进度', 'happy', undefined, 'job-legacy-1', {
+    targetId: 'job-legacy-1',
+    sourceKind: 'tool-jobs',
+    isProgress: true,
+  });
+  assert.equal(adoptedMemory.state(), 'running', '内存账本也不得把进度当终局');
+  assert.equal(memoryLedger.get(adoptedMemory.taskId)?.attempts[0]?.state, 'running');
+  assert.equal(memoryReports.length, 0);
+  memoryBus.ingestExternalAnnouncement('内存账本作业完成', 'happy', undefined, 'job-legacy-1', {
     targetId: 'job-legacy-1',
     sourceKind: 'tool-jobs',
     isProgress: false,
   });
-  assert.equal(adoptedLegacy.state(), 'completed');
-  assert.equal(noLedgerReports.length, 1);
+  assert.equal(adoptedMemory.state(), 'completed');
+  assert.equal(memoryLedger.get(adoptedMemory.taskId)?.attempts[0]?.state, 'completed');
+  assert.equal(memoryReports.length, 1);
 
   // If ledger.start throws, adoptDispatched leaves no ghost local task or queued lifecycle event.
   const startFailLedger = await createLedger(t);

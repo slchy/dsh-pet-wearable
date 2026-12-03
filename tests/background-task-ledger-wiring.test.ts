@@ -39,8 +39,10 @@ import {
 } from '../src/background-task-bus.ts';
 import {
   FileBackgroundTaskLedgerV2,
+  InMemoryBackgroundTaskLedgerV2,
   type BackgroundTaskLedgerV2,
   type CreateTaskV2Input,
+  type LedgerV2CommittedListener,
   type LedgerV2Event,
   type PersistedAttemptV2,
   type PersistedBackgroundTaskV2,
@@ -218,12 +220,24 @@ function ledgerPort(overrides: Partial<BackgroundTaskLedgerV2>): BackgroundTaskL
     const index = tasks.size + 1;
     return { taskId: `fixture-task-${index}`, attemptId: `fixture-attempt-${index}` };
   }
+  const listeners = new Set<LedgerV2CommittedListener>();
+  let seq = 1;
+  function emitCommitted(event: LedgerV2Event): void {
+    for (const listener of [...listeners]) {
+      if (!listeners.has(listener)) continue;
+      try { listener([event]); } catch { /* isolate */ }
+    }
+  }
 
   return {
     file: 'fixture-ledger.jsonl',
     processEpoch: 'fixture-process',
-    ledgerSeq: 0,
+    get ledgerSeq() { return seq; },
     outbox,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
     create(input) {
       const key = (overrides.create ?? defaultCreate)(input);
       tasks.set(key.taskId, {
@@ -280,6 +294,17 @@ function ledgerPort(overrides: Partial<BackgroundTaskLedgerV2>): BackgroundTaskL
         options,
       );
       patch(taskId, attemptId, { state: 'unknown' });
+      const eventSeq = seq;
+      seq += 1;
+      emitCommitted({
+        schema: 2,
+        ledgerSeq: eventSeq,
+        type: 'attempt.unknown',
+        taskId,
+        attemptId,
+        processEpoch: 'fixture-process',
+        payload: { reason, atMs: 0 },
+      });
     },
     requestCancel(taskId, attemptId, reason) {
       const accepted = (overrides.requestCancel ?? ((
@@ -293,9 +318,24 @@ function ledgerPort(overrides: Partial<BackgroundTaskLedgerV2>): BackgroundTaskL
       if (accepted) patch(taskId, attemptId, { cancelRequested: true });
       return accepted;
     },
-    confirmCancelled(taskId, attemptId) {
-      (overrides.confirmCancelled ?? ((_taskId: string, _attemptId: string) => {}))(taskId, attemptId);
+    confirmCancelled(taskId, attemptId, reason) {
+      (overrides.confirmCancelled ?? ((_taskId: string, _attemptId: string, _reason?: string) => {}))(
+        taskId,
+        attemptId,
+        reason,
+      );
       patch(taskId, attemptId, { state: 'cancelled', cancelRequested: false });
+      const eventSeq = seq;
+      seq += 1;
+      emitCommitted({
+        schema: 2,
+        ledgerSeq: eventSeq,
+        type: 'attempt.cancelled',
+        taskId,
+        attemptId,
+        processEpoch: 'fixture-process',
+        payload: { atMs: 0, ...(reason === undefined ? {} : { reason }) },
+      });
     },
     rejectCancel(taskId, attemptId): RejectCancelV2Outcome {
       const { attempt } = find(taskId, attemptId);
@@ -583,11 +623,12 @@ test('bus cancellation requests precede each confirmation even when the aggregat
   assert.deepEqual(reports, []);
 });
 
-test('legacy bus still upgrades, hands off and settles by target, using Outbox only for delivery identity', async (t) => {
+test('memory-ledger bus upgrades, hands off and settles by target with one execution identity', async (t) => {
   const events: BackgroundTaskLifecycleEvent[] = [];
   const requests: RunnerRequest[] = [];
   const reports: BackgroundTaskReport[] = [];
   const bus = new BackgroundTaskBus({
+    ledger: new InMemoryBackgroundTaskLedgerV2(),
     runner: {
       async execute(req: RunnerRequest) {
         requests.push(req);
@@ -607,21 +648,23 @@ test('legacy bus still upgrades, hands off and settles by target, using Outbox o
   assert.equal(first.state(), 'running');
   assert.equal(requests.length, 1);
   assert.equal(requests[0]?.query, QUERY);
-  assert.equal(requests[0]?.note, '原注记');
-  assert.equal(requests[0]?.attemptId, undefined);
+  assert.ok(requests[0]?.note?.startsWith('原注记\n\n'));
+  assert.ok(requests[0]?.note?.includes(`taskId=${first.taskId}`));
+  assert.ok(requests[0]?.note?.includes(`attemptId=${first.attemptId}`));
+  assert.ok(requests[0]?.attemptId);
   assert.deepEqual([first, second].map((value) => identity(value).slice(0, 2)), [
-    [first.taskId, undefined], [first.taskId, undefined],
+    [first.taskId, first.attemptId], [first.taskId, first.attemptId],
   ]);
   bus.ingestExternalAnnouncement('[原意: 查天气]\n明天晴', 'happy', undefined, CHILD);
   assert.equal(first.state(), 'completed');
   assert.deepEqual(events.map((event) => [event.type, event.taskId, event.attemptId]),
-    ['queued', 'upgraded', 'running', 'completed'].map((type) => [type, first.taskId, undefined]));
+    ['queued', 'upgraded', 'running', 'completed'].map((type) => [type, first.taskId, first.attemptId]));
   assert.equal(reports.length, 1);
   const report = reports[0];
   assert.ok(report);
-  assert.deepEqual([report.taskId, report.attemptId], [first.taskId, undefined]);
-  assert.ok(report.announceId, '无账本时也必须由统一 Outbox 生成独立投递身份');
-  assert.deepEqual(report.sourceRefs, []);
+  assert.deepEqual([report.taskId, report.attemptId], [first.taskId, first.attemptId]);
+  assert.ok(report.announceId, '内存账本也必须由统一 Outbox 生成独立投递身份');
+  assert.deepEqual(report.sourceRefs, [{ taskId: first.taskId, attemptId: first.attemptId }]);
   assert.equal(report.canonicalUser, '查天气');
   assert.equal(report.summary, '明天晴');
   assert.equal(bus.cancelAll(), false);
@@ -1523,7 +1566,7 @@ test('main recovers history and projects the active attempt before listening wit
 //      VoiceAgent strips the result envelope and FrontedAgent preserves its AnnounceMeta
 // S9 → bus writes create/start/result before their observers and keeps one execution identity
 //      first Live dispatch gives the host an envelope and binds the handoff before routing the result
-//      legacy bus still upgrades, hands off and settles by target, using Outbox only for delivery identity
+//      memory-ledger bus upgrades, hands off and settles by target with one execution identity
 // S10 → Live retry resets the terminal projection and ignores old lifecycle, result and delivery
 //       old delivery plays first and cannot suppress a new delivery for the same task
 //       announce failure retains pending and clear drops only the selected delivery identity

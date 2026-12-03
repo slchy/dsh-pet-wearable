@@ -19,6 +19,7 @@ import {
 } from '../src/background-task-bus.ts';
 import {
   FileBackgroundTaskLedgerV2,
+  InMemoryBackgroundTaskLedgerV2,
   type BackgroundTaskLedgerV2,
 } from '../src/background-task-ledger-v2.ts';
 import { DialogFsm } from '../src/dialog-fsm.ts';
@@ -219,8 +220,9 @@ test('S22 background-report interruption grading uses media time for paraphrases
 
   for (const scenario of scenarios) {
     await t.test(scenario.name, async () => {
-      const outbox = new InMemoryAnnouncementOutbox();
-      const orch = new LiveOrchestrator({ inner: stubAgent(), outbox, log: () => {} });
+      const ledger = new InMemoryBackgroundTaskLedgerV2();
+      const outbox = ledger.outbox;
+      const orch = new LiveOrchestrator({ inner: stubAgent(), ledger, outbox, log: () => {} });
       orch.attachAudioLane(makeReadyLiveLane());
       try {
         const entry = outbox.enqueue({

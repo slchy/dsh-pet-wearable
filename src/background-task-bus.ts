@@ -11,14 +11,14 @@
  * `tool_call` 能合成一次调用，而不是打成两轮。
  */
 import { cleanForSpeech } from './agent.ts';
-import {
-  InMemoryAnnouncementOutbox,
-  type AnnouncementOutbox,
-  type PersistedAnnouncement,
+import type {
+  AnnouncementOutbox,
+  PersistedAnnouncement,
 } from './announcement-outbox.ts';
 import { SystemClock, type Cancel, type Clock } from './app/clock.ts';
 import type {
   BackgroundTaskLedgerV2,
+  LedgerV2Event,
   PersistedAttemptV2,
   PersistedExecutionResult,
   PersistedHandoffBinding,
@@ -34,20 +34,27 @@ import {
 import { asEpoch, nextEpoch, type Epoch } from './causal.ts';
 import { asEmotion, DEFAULT_EMOTION, parseEmotion } from './emotion.ts';
 import {
-  AwaitingSpeechRegistry,
   buildBatchIdempotencyKey,
   enqueueWithConflictScope,
-  findNativeSettledCandidates,
-  isAwaitingAttemptLive,
+  findAwaitingSpeechCandidates,
+  findNativeCancelledCandidates,
+  isAttemptAwaitingSpeech,
+  isUniqueChildTargetForCancel,
   isUniqueChildTargetInLedger,
   recordResultWithConflictScope,
   resolveEvidenceStatus,
   settleNativeCandidateToLedger,
+  type AwaitingSpeechCandidate,
 } from './ledger-spontaneous-bridge.ts';
 import { parseTaskResultEnvelope } from './task-envelope.ts';
 import type { HostCancelledEvent, HostSettledEvent, HostSettledStatus } from './session/types.ts';
-import { attemptRefKey } from './task-identity.ts';
 import type { AttemptRef, TaskExecutionState } from './task-identity.ts';
+import {
+  describeUnboundHostEvent,
+  UNBOUND_HOST_EVENT_INBOX_CAPACITY,
+  UnboundHostEventInbox,
+  type UnboundHostEvent,
+} from './unbound-host-event-inbox.ts';
 import type {
   AgentImage,
   AgentProvider,
@@ -61,17 +68,6 @@ import type {
 const SUMMARY_LIMIT = 160;
 const DEFAULT_MAX_QUEUE = 16;
 const DEFAULT_MAX_ASYNC_PENDING = 32;
-/**
- * 记住多少个已超时/取消的异步目标，用来丢掉迟到回调。
- *
- * 注意：这里没有「等待上限的默认值」。缺省不设硬上限，长任务一直 `running`
- * 等 dsh 真实回调；只有显式有限正值才挂计时器（见 `BackgroundTaskBusOptions`）。
- */
-const MAX_EXPIRED_ASYNC_TARGETS = 256;
-/** 原生 settled 已落账、等待自发轮正文的登记表上限。 */
-const NATIVE_SETTLED_AWAITING_SPEECH_CAPACITY = 256;
-/** 早于 handoff 落盘到达的宿主原生取消事件暂存上限。 */
-const PENDING_NATIVE_CANCELLED_CAPACITY = 64;
 const FAILURE_SUMMARY = '刚才那个任务没跑成，稍后可以再让我试一次。';
 
 const VERBATIM_TAG = /[\[【]\s*VERBATIM\s*[\]】]/;
@@ -196,7 +192,7 @@ export interface BackgroundTaskRequest {
 
 export interface BackgroundTaskHandle {
   readonly taskId: string;
-  /** 带 ledger 时的执行身份；legacy 无 ledger 不伪造。 */
+  /** 被接受的句柄必带真实账本 `attemptId`；只有死句柄没有。 */
   readonly attemptId?: string;
   readonly turnNo?: number;
   readonly source: BackgroundTaskSource;
@@ -214,6 +210,8 @@ export interface AdoptedAsyncHandoff {
   readonly asyncParentSessionId?: string;
   readonly asyncDshSessionId?: string;
   readonly asyncKind?: 'job' | 'continuable_subagent';
+  /** 与 `beginExternalHandoff()` 配对的令牌，确保重叠外部移交乱序完成时各自按起始序号隔离。 */
+  readonly handoffToken?: number;
 }
 
 export interface BackgroundTaskRunner {
@@ -223,7 +221,7 @@ export interface BackgroundTaskRunner {
    */
   execute(req: {
     readonly taskId: string;
-    /** 带 ledger 时的尝试身份；legacy 执行器看不到这个键。 */
+    /** 执行尝试身份；已接受的派发必带。 */
     readonly attemptId?: string;
     readonly query: string;
     readonly image?: AgentImage;
@@ -342,10 +340,11 @@ export interface BackgroundTaskBusOptions {
   readonly runner: BackgroundTaskRunner;
   readonly onReport: (report: BackgroundTaskReport) => void;
   /**
-   * ADR-0006 持久账本端口（Schema v2，唯一持久化真相）。
+   * ADR-0006 持久账本端口（Schema v2，唯一持久化真相）。必填：
+   * 总线不再有「无账本」双路径，内存账本与持久账本语义完全一致。
    */
-  readonly ledger?: BackgroundTaskLedgerV2;
-  /** 统一播报 Outbox（可选；挂 ledger 时默认使用 ledger.outbox）。 */
+  readonly ledger: BackgroundTaskLedgerV2;
+  /** 统一播报 Outbox（可选；缺省使用 `ledger.outbox`）。 */
   readonly outbox?: AnnouncementOutbox;
   /** 状态迁移通知。抛错只记日志，不影响入队、执行和播报。 */
   readonly onLifecycle?: (event: BackgroundTaskLifecycleEvent) => void;
@@ -368,12 +367,10 @@ export interface BackgroundTaskBusOptions {
   readonly maxQueue?: number;
   /** 未决异步移交任务上限（默认 32）；超限时淘汰并超时结算最早的一条。 */
   readonly maxAsyncPending?: number;
-  /** 外部（如 `fallbackDsh`）是否正有在途同步调用等待 `adoptDispatched` 移交。 */
-  readonly hasPendingExternalHandoff?: () => boolean;
 }
 
 interface TaskRecord {
-  /** 账本两项（taskId / attemptId）或 legacy 的 taskId；身份是必填字段。 */
+  /** 账本执行身份（taskId + attemptId），两项都必填。 */
   readonly identity: TaskIdentity;
   /** 恒等于 `identity.taskId`，保留给日志和按轮查询。 */
   readonly taskId: string;
@@ -392,6 +389,11 @@ interface TaskRecord {
   phase: BusTaskPhase;
   controller: AbortController | null;
   /**
+   * 本条任务开跑时收件箱的入箱序号下界。排队期间别的轮次留下的目标事件
+   * （`settled` / `cancelled` / 无信封公告）不能被后启动的任务吞掉。
+   */
+  startedUnboundSeq: number;
+  /**
    * 显式重试的账本尝试已经由重试入口 `start` 过；工人起跑时不得再写一次
    * `attempt.started`。普通 `dispatch` 没有这个标记，仍在工人里落 `start`。
    */
@@ -401,23 +403,8 @@ interface TaskRecord {
    * 但工人循环必须跳过它，否则会在同一个永远起不来的任务上死循环。
    */
   startFailed?: boolean;
-  /**
-   * runner 返回之前早到的第一份回调（S15.1 / R2-H6）。
-   *
-   * 只在 running_local 存在；handoff 落盘后立即复核，离开该相位时清除。
-   */
-  pendingCallback?: StagedCallback;
   /** 等待 dsh 回调的一次性上限；只在 handed_off 或取消待确认时保留。 */
   asyncTimer?: Cancel;
-}
-
-/** 见 `TaskRecord.pendingCallback`。只留路由与正文，不做二次解析。 */
-interface StagedCallback {
-  readonly rawText: string;
-  readonly emotion?: string;
-  readonly query?: string;
-  readonly targetId?: string;
-  readonly meta?: AnnounceMeta;
 }
 
 interface Spoken {
@@ -448,37 +435,21 @@ function isSilentRequest(req: BackgroundTaskRequest): boolean {
  * 本地登记表的键。
  *
  * Schema v2 里一个 task 只有一条 active attempt（重试会 supersede 旧 attempt），
- * 所以 taskId 就是唯一键；legacy 本来也只有 taskId。
+ * 所以 taskId 就是唯一键。
  */
 function taskKeyOf(task: TaskRecord): string {
   return task.taskId;
 }
 
-/** 本层使用的执行身份：v2 账本只有 taskId + attemptId，legacy 只有 taskId。 */
-type TaskIdentity =
-  | { readonly kind: 'ledger'; readonly taskId: string; readonly attemptId: string }
-  | { readonly kind: 'legacy'; readonly taskId: string };
-
-type LedgerTaskIdentity = Extract<TaskIdentity, { readonly kind: 'ledger' }>;
-
-function ledgerIdentityOf(task: TaskRecord): LedgerTaskIdentity | undefined {
-  return task.identity.kind === 'ledger' ? task.identity : undefined;
+/** 本层使用的执行身份：v2 账本只有 taskId + attemptId，两项都必填。 */
+interface TaskIdentity {
+  readonly taskId: string;
+  readonly attemptId: string;
 }
 
-function attemptIdOf(task: TaskRecord): string | undefined {
-  return task.identity.kind === 'ledger' ? task.identity.attemptId : undefined;
-}
-
-/**
- * 已经移交（或取消待确认的已移交）目标。`null` 表示「移交了但没有宿主目标」，
- * 与 legacy 的「没有这个字段」区分开。
- */
-function asyncTargetOf(task: TaskRecord): string | undefined {
-  if (task.phase.kind === 'handed_off') return task.phase.asyncTargetId ?? undefined;
-  if (task.phase.kind === 'cancelling' && task.phase.prior.kind === 'handed_off') {
-    return task.phase.prior.asyncTargetId ?? undefined;
-  }
-  return undefined;
+/** 当前任务的执行尝试身份（恒为非空字符串）。 */
+function attemptIdOf(task: TaskRecord): string {
+  return task.identity.attemptId;
 }
 
 function phaseHasLocalExecution(phase: BusTaskPhase): boolean {
@@ -492,18 +463,17 @@ function phaseHasHandoff(phase: BusTaskPhase): boolean {
 }
 
 /** 从账本返回的 `(taskId, attemptId)` 构造本地身份；畸形即抛。 */
-function makeLedgerIdentity(taskId: string, attemptId: string): LedgerTaskIdentity {
+function makeLedgerIdentity(taskId: string, attemptId: string): TaskIdentity {
   if (taskId === '' || attemptId === '') {
     throw new Error(`非法账本身份 ${taskId}:${attemptId}`);
   }
-  return { kind: 'ledger', taskId, attemptId };
+  return { taskId, attemptId };
 }
 
 function lifecycleIdentityFields(identity: TaskIdentity): {
   readonly taskId: string;
-  readonly attemptId?: string;
+  readonly attemptId: string;
 } {
-  if (identity.kind === 'legacy') return { taskId: identity.taskId };
   return { taskId: identity.taskId, attemptId: identity.attemptId };
 }
 
@@ -548,34 +518,16 @@ interface TerminalEvidences {
 
 interface BatchMatch {
   readonly targetId: string;
-  /** running 匹配时仍有本地记录；原生预结算只留账本与待播登记表。 */
+  /** running 匹配时仍有本地记录；原生 Phase A 预结算只落账本。 */
   readonly task?: TaskRecord;
   readonly taskId: string;
   readonly attemptId: string;
   readonly status: HostSettledStatus;
   readonly native: boolean;
-  readonly nativeKey?: string;
   readonly queryText: string;
   readonly source: BackgroundTaskSource;
   readonly silent: boolean;
   readonly turnNo?: number;
-}
-
-/** 原生 settled 已落执行账、等待自发轮正文入 Outbox 的条目（有界登记）。 */
-interface NativeSettledAwaitingSpeech {
-  readonly taskId: string;
-  readonly attemptId: string;
-  readonly targetId: string;
-  readonly kind: 'job' | 'continuable_subagent';
-  readonly childId?: string;
-  readonly status: HostSettledStatus;
-  readonly silent: boolean;
-  readonly query: string;
-}
-
-interface NativeSettledMatch {
-  readonly key: string;
-  readonly entry: NativeSettledAwaitingSpeech;
 }
 
 /** 收集终局 evidence；全都有非空 noticeId 时按排序去重拼稳定幂等键。 */
@@ -643,11 +595,7 @@ function readAsyncKind(result: unknown): 'job' | 'continuable_subagent' | undefi
   return value === 'job' || value === 'continuable_subagent' ? value : undefined;
 }
 
-/** 同目标的多条任务合并成一条播报时，查询按派发顺序去重后用 `；` 连起来。 */
-function combineQueries(tasks: readonly TaskRecord[]): string {
-  return combineQueryTexts(tasks.map((task) => task.query));
-}
-
+/** 合批播报时，查询按派发顺序去重后用 `；` 连起来。 */
 function combineQueryTexts(queries: readonly string[]): string {
   const seen = new Set<string>();
   const parts: string[] = [];
@@ -691,7 +639,8 @@ function speakable(text: string, speech: string | undefined, emotionHint: string
 export class BackgroundTaskBus {
   private readonly runner: BackgroundTaskRunner;
   private readonly onReport: (report: BackgroundTaskReport) => void;
-  private readonly ledger: BackgroundTaskLedgerV2 | undefined;
+  private readonly ledger: BackgroundTaskLedgerV2;
+  private readonly unsubscribeLedger: () => void;
   private readonly outboxImpl: AnnouncementOutbox;
   private readonly onLifecycle: ((event: BackgroundTaskLifecycleEvent) => void) | undefined;
   private readonly clock: Clock;
@@ -702,7 +651,21 @@ export class BackgroundTaskBus {
   private readonly maxAsyncPending: number;
   /** 只有显式有限正值才挂计时器；`undefined` = 不设硬上限。 */
   private readonly asyncTimeoutMs: number | undefined;
-  private readonly hasPendingExternalHandoff: (() => boolean) | undefined;
+  /**
+   * 统一未绑定宿主事件收件箱：早于 `bindHandoff` 落盘到达的 `settled` /
+   * `cancelled` / 无信封公告先收在这里，绑定成功后按到达顺序重放。
+   */
+  private readonly unboundInbox: UnboundHostEventInbox;
+  /**
+   * 外部（`fallbackDsh`）在途同步调用令牌 → 起始收件箱序号表。
+   *
+   * 重叠轮次可能乱序完成，不能用 LIFO 栈：每次 `beginExternalHandoff()` 发放独立令牌，
+   * 仅认同自己开始之后入箱的目标事件，乱序结束时精确摘除自身。
+   */
+  private readonly externalHandoffs = new Map<number, number>();
+  private nextExternalHandoffToken = 1;
+  /** 重放已取出条目期间禁止把被拒绝事件再次暂存回箱。 */
+  private replayingUnbound = false;
 
   /**
    * 工人循环相位。三个平级布尔收成这一份，避免「已释放但仍在排空」。
@@ -719,32 +682,6 @@ export class BackgroundTaskBus {
    * 按 phase/silent/turnNo/epoch 派生，不再维护第二套调度集合。
    */
   private readonly tasks = new Map<string, TaskRecord>();
-  /**
-   * 已超时/取消的异步目标 id。迟到回调通常还带着目标 id，命中就直接丢掉，
-   * 不复活终态、不再造一条 `dsh_background` 汇报。
-   *
-   * 有界：只为迟到回调留一小段记忆，满了淘汰最早的一条；`resetSession` /
-   * `dispose` 会清空。
-   */
-  private readonly expiredAsyncTargets = new Set<string>();
-  /**
-   * 原生 settled（`job/settled` / `subagent.finished`）已把执行账落成终态、
-   * 但自发轮正文还没到的 attempt。Phase B 只消费这里登记过的条目入 Outbox；
-   * 不在表里的旧终态 attempt 继续严格拒绝，绝不二次入队。
-   *
-   * 有界 256：满了淘汰最早一条并记审计，避免长会话泄漏。
-   */
-  private readonly nativeSettledAwaitingSpeech =
-    new AwaitingSpeechRegistry<NativeSettledAwaitingSpeech>({
-      capacity: NATIVE_SETTLED_AWAITING_SPEECH_CAPACITY,
-      onEvict: (oldest) => {
-        this.writeLog(`  后台    原生结算待播登记容量淘汰 ${oldest}，仅审计`);
-      },
-    });
-  /** 离线阶段由宿主 agent 预入队的 announceId 去重集合（重连桥接，防二次投递）。 */
-  private readonly deliveredPreEnqueued = new Set<string>();
-  /** 早于 `bindHandoff` 落盘到达的宿主原生取消事件暂存表（仅当存在 `running_local` 时接收）。 */
-  private readonly pendingNativeCancelled = new Map<string, HostCancelledEvent>();
   /** 每次 `resetSession()` 加一。去重只认当前这一代。 */
   private sessionEpoch: Epoch = asEpoch(0);
 
@@ -753,14 +690,33 @@ export class BackgroundTaskBus {
     this.onReport = options.onReport;
     this.onLifecycle = options.onLifecycle;
     this.ledger = options.ledger;
-    // 挂账本时投递域与执行域共用同一条 WAL；没有账本（Web 非持久化 / 单测）
-    // 也必须走同一个 Outbox 接口，不能各自再留一份内存播报队列。
-    this.outboxImpl = options.outbox
-      ?? options.ledger?.outbox
-      ?? new InMemoryAnnouncementOutbox();
+    // 投递域与执行域共用同一条 WAL：显式 outbox 必须就是账本那一条，
+    // 否则总线会向一个账本不认识的 Outbox 写公告，重放/去重直接脑裂。
+    if (options.outbox !== undefined && options.outbox !== options.ledger.outbox) {
+      throw new Error('BackgroundTaskBus outbox must match ledger.outbox');
+    }
+    this.outboxImpl = options.ledger.outbox;
     this.clock = options.clock ?? new SystemClock();
     this.now = options.now ?? (() => Date.now());
     this.log = options.log ?? (() => {});
+    this.unboundInbox = new UnboundHostEventInbox({
+      capacity: UNBOUND_HOST_EVENT_INBOX_CAPACITY,
+      onEvict: (event) => {
+        this.writeLog(
+          `  后台    未绑定事件容量淘汰 ${describeUnboundHostEvent(event)}，仅审计`,
+        );
+      },
+      onDrop: (event, reason) => {
+        this.writeLog(
+          `  后台    未绑定事件丢弃 ${describeUnboundHostEvent(event)}（${reason}）`,
+        );
+      },
+      onDuplicate: (event) => {
+        this.writeLog(
+          `  后台    未绑定事件重复 ${describeUnboundHostEvent(event)}，仅审计`,
+        );
+      },
+    });
     const requested = options.maxQueue;
     this.maxQueue = requested !== undefined && requested > 0 ? requested : DEFAULT_MAX_QUEUE;
     const requestedAsyncPending = options.maxAsyncPending;
@@ -775,10 +731,12 @@ export class BackgroundTaskBus {
       && requestedAsyncTimeout > 0
       ? requestedAsyncTimeout
       : undefined;
-    this.hasPendingExternalHandoff = options.hasPendingExternalHandoff;
+    this.unsubscribeLedger = this.ledger.subscribe((events) => {
+      this.onLedgerEvents(events);
+    });
   }
 
-  /** 统一播报结算汇点；与账本共用同一个实例（挂账本时）。 */
+  /** 统一播报结算汇点；与账本共用同一个实例。 */
   get outbox(): AnnouncementOutbox {
     return this.outboxImpl;
   }
@@ -841,7 +799,6 @@ export class BackgroundTaskBus {
   ): BackgroundTaskHandle {
     if (this.cycle === 'disposed') return this.deadHandle(req);
     const ledger = this.ledger;
-    if (ledger === undefined) return this.deadHandle(req);
     let persisted: ReturnType<BackgroundTaskLedgerV2['get']> = undefined;
     try {
       persisted = ledger.get(key.taskId);
@@ -862,7 +819,7 @@ export class BackgroundTaskBus {
       return this.deadHandle(req);
     }
     const silent = persisted.silent;
-    let identity: LedgerTaskIdentity;
+    let identity: TaskIdentity;
     try {
       identity = makeLedgerIdentity(key.taskId, key.attemptId);
     } catch {
@@ -883,6 +840,7 @@ export class BackgroundTaskBus {
       phase: { kind: 'queued' },
       controller: null,
       ledgerStarted: true,
+      startedUnboundSeq: this.unboundInbox.currentSeq(),
     };
     this.tasks.set(taskKeyOf(task), task);
     this.writeLog(`  后台    重试派发 ${task.taskId}:${identity.attemptId} ${task.source}`);
@@ -893,22 +851,30 @@ export class BackgroundTaskBus {
 
   /**
    * 宿主原生终局事件（`job/settled` / `subagent.finished`）到达时即时落执行终态
-   * （`enqueue: false`），并登记待 Phase B 自发轮正文入队 Outbox。
+   * （`enqueue: false`）；Phase B 自发轮正文到达时由共享账本直接推导待播候选。
    */
   settleNativeExecution(event: HostSettledEvent): boolean {
     if (this.cycle === 'disposed') return false;
     const ledger = this.ledger;
-    if (ledger === undefined) return false;
     const targetId = typeof event.targetId === 'string' ? event.targetId.trim() : '';
     if (targetId === '') return false;
     const outcome = settleNativeCandidateToLedger(ledger, event, {
       filterCandidate: (candidate) => {
         const local = this.findTaskByIdentity(candidate.task.taskId, candidate.attemptId);
-        // 归属只在本地 handed_off 投影上推进；账本里的其他执行不归这条总线管。
-        return local !== undefined && local.phase.kind === 'handed_off';
+        if (local !== undefined) return local.phase.kind === 'handed_off';
+        // 续作重试不在本地任务表里，但仍属本进程账本的活跃 delegated 尝试。
+        return candidate.task.attempts.length > 1;
       },
     });
     if (outcome.kind === 'no_match') {
+      if (outcome.matchCount === 0 && !this.replayingUnbound && this.hasInFlightTurn()) {
+        if (this.unboundInbox.stage({ type: 'settled', event })) {
+          this.writeLog(
+            `  后台    原生结算早于 handoff 到达，暂存 settled:${targetId}（${event.kind}）`,
+          );
+        }
+        return false;
+      }
       this.writeLog(
         `  后台    原生结算目标 ${targetId}（${event.kind}）对应 ${outcome.matchCount} 条执行，仅审计`,
       );
@@ -939,12 +905,29 @@ export class BackgroundTaskBus {
     const summary = outcome.summary;
     const task = this.findTaskByIdentity(persisted.taskId, attemptId);
     if (task === undefined) {
+      // 总线外的续作重试没有本地投影，但账本已经落盘：仍要发生命周期，
+      // 宿主才不会只看到账本变了、收不到任何状态。
+      const lifecycleBase = {
+        taskId: persisted.taskId,
+        attemptId,
+        source: persisted.source,
+        query: persisted.query,
+        silent: persisted.silent,
+      };
+      if (event.status === 'failed') {
+        this.emitLifecycle({
+          type: 'failed',
+          ...lifecycleBase,
+          error: summary,
+        });
+      } else {
+        this.emitLifecycle({ type: 'completed', ...lifecycleBase });
+      }
       this.writeLog(
-        `  后台    原生结算无法推进本地相位 ${persisted.taskId}:${attemptId}，仅审计`,
+        `  后台    原生结算（总线外续作重试）${persisted.taskId}:${attemptId} → ${event.status}（等待自发轮正文播报）`,
       );
-      return false;
+      return true;
     }
-    const bindingChildId = outcome.bindingChildId;
     this.clearAsyncTimer(task);
     const applied = this.applyPhase(
       task,
@@ -966,19 +949,6 @@ export class BackgroundTaskBus {
         this.emitLifecycle({ type: 'completed', ...this.taskLifecycle(task) });
       }
     }
-    this.nativeSettledAwaitingSpeech.remember(
-      attemptRefKey({ taskId: persisted.taskId, attemptId }),
-      {
-        taskId: persisted.taskId,
-        attemptId,
-        targetId,
-        kind: event.kind,
-        ...(bindingChildId === undefined ? {} : { childId: bindingChildId }),
-        status: event.status,
-        silent: persisted.silent,
-        query: persisted.query,
-      },
-    );
     this.writeLog(
       `  后台    原生结算 ${persisted.taskId}:${attemptId} → ${event.status}（等待自发轮正文播报）`,
     );
@@ -989,49 +959,47 @@ export class BackgroundTaskBus {
    * 宿主原生取消/中止事件到达时即时闭环账本与本地任务相位。
    *
    * 只处理「本进程代次、未取代、活跃 delegated 尝试」里能被 `(targetId, kind)`
-   * 唯一命中的那一条，且本地投影必须还在可取消的活动相位。已终态、无匹配、
-   * 多匹配、外会话目标一律幂等返回 `false`，不报错。
+   * 唯一命中的那一条：本地可取消投影（handed_off / cancelling / unknown），
+   * 或同账本总线外续作重试（本地无该 attempt 且账本里已有多个 attempt）。
+   * 已终态、无匹配、多匹配、外会话目标一律幂等返回 `false`，不报错。
    */
   cancelNativeExecution(event: HostCancelledEvent): boolean {
     if (this.cycle === 'disposed') return false;
     const ledger = this.ledger;
-    if (ledger === undefined) return false;
     const targetId = typeof event.targetId === 'string' ? event.targetId.trim() : '';
     if (targetId === '') return false;
-    let matches: ReturnType<typeof findNativeSettledCandidates> = [];
+    let matches: ReturnType<typeof findNativeCancelledCandidates> = [];
     try {
-      matches = findNativeSettledCandidates(ledger, { targetId, kind: event.kind });
+      matches = findNativeCancelledCandidates(ledger, { targetId, kind: event.kind });
     } catch (err) {
       this.writeLog(
         `  后台    原生取消读取账本失败 ${targetId}（${event.kind}）：${errorText(err)}`,
       );
       return false;
     }
-    // 账本候选还要有对应的本地非终态投影；别的进程/别条总线上的执行不归这里管。
+    // 两类候选：本地仍有可取消投影的任务，或同账本总线外续作重试
+    // （本地无该 attempt，但账本里已有多个 attempt）。别的进程/别条总线不归这里管。
     const candidates = matches.filter((candidate) => {
       const local = this.findTaskByIdentity(candidate.task.taskId, candidate.attemptId);
-      return local !== undefined
-        && (local.phase.kind === 'handed_off'
+      if (local !== undefined) {
+        return local.phase.kind === 'handed_off'
           || local.phase.kind === 'cancelling'
-          || local.phase.kind === 'unknown');
+          || local.phase.kind === 'unknown';
+      }
+      return candidate.task.attempts.length > 1;
     });
     if (candidates.length !== 1) {
       if (
         matches.length === 0
         && candidates.length === 0
-        && (this.hasRunningLocalTasks() || this.hasPendingExternalHandoff?.() === true)
+        && !this.replayingUnbound
+        && this.hasInFlightTurn()
       ) {
-        const stagedKey = `${event.kind}\u0000${targetId}`;
-        this.pendingNativeCancelled.delete(stagedKey);
-        this.pendingNativeCancelled.set(stagedKey, event);
-        while (this.pendingNativeCancelled.size > PENDING_NATIVE_CANCELLED_CAPACITY) {
-          const oldest = this.pendingNativeCancelled.keys().next().value;
-          if (oldest === undefined) break;
-          this.pendingNativeCancelled.delete(oldest);
+        if (this.unboundInbox.stage({ type: 'cancelled', event })) {
+          this.writeLog(
+            `  后台    原生取消早于 handoff 到达，暂存 cancelled:${targetId}（${event.kind}）`,
+          );
         }
-        this.writeLog(
-          `  后台    原生取消早于 handoff 到达，暂存 ${targetId}（${event.kind}）`,
-        );
         return false;
       }
       this.writeLog(
@@ -1043,7 +1011,6 @@ export class BackgroundTaskBus {
     const persisted = candidate.task;
     const attemptId = candidate.attemptId;
     const task = this.findTaskByIdentity(persisted.taskId, attemptId);
-    if (task === undefined) return false;
     const attempt = persisted.attempts.find((entry) => entry.attemptId === attemptId);
     if (attempt === undefined) {
       this.writeLog(
@@ -1051,7 +1018,7 @@ export class BackgroundTaskBus {
       );
       return false;
     }
-    if (!isUniqueChildTargetInLedger(ledger, attempt)) {
+    if (!isUniqueChildTargetForCancel(ledger, attempt)) {
       this.writeLog(
         `  后台    原生取消目标 ${targetId} 的 child/target 在账本中不唯一，仅审计`,
       );
@@ -1073,7 +1040,7 @@ export class BackgroundTaskBus {
       );
       return false;
     }
-    if (task.phase.kind !== 'cancelling') {
+    if (task !== undefined && task.phase.kind !== 'cancelling') {
       this.advance(task, { type: 'cancel_requested' });
     }
     try {
@@ -1082,31 +1049,59 @@ export class BackgroundTaskBus {
       this.writeLog(
         `  后台    原生取消确认写入失败 ${persisted.taskId}:${attemptId}：${errorText(err)}`,
       );
-      if (this.tryRecordUnknown(
-        task,
-        attemptId,
-        'cancel_confirm_failed',
-        '  后台    原生取消确认失败后 markUnknown 失败',
-      )) {
-        this.finishUnknown(task, 'cancel_confirm_failed');
+      if (task !== undefined) {
+        return this.recordUnknown(
+          task,
+          attemptId,
+          'cancel_confirm_failed',
+          '  后台    原生取消确认失败后 markUnknown 失败',
+        );
       }
-      return false;
+      try {
+        ledger.markUnknown(persisted.taskId, attemptId, 'cancel_confirm_failed');
+        return true;
+      } catch (markErr) {
+        this.writeLog(
+          `  后台    原生取消确认失败后 markUnknown 失败 ${persisted.taskId}:${attemptId}：${errorText(markErr)}`,
+        );
+        return false;
+      }
     }
-    // 账本已经是 cancelled，下面只做本地资源/相位收尾，不再接受迟到回调。
-    this.clearAsyncTimer(task);
-    this.rememberExpiredTarget(task);
-    this.advance(task, { type: 'cancel_confirmed' });
-    this.dropTurn(task);
+    // 本地任务由已提交的 attempt.cancelled 经 onLedgerEvents 同步收尾；
+    // 总线外续作由 LiveOrchestrator 的账本订阅同步收尾，这里不再手工改相位。
     this.writeLog(`  后台    原生取消 ${persisted.taskId}:${attemptId}（${reason}）`);
-    this.emitLifecycle({ type: 'cancelled', ...this.taskLifecycle(task), reason });
     return true;
   }
 
-  /** 当总线无本地在跑任务且外部无待移交同步轮时，清空残留的早到原生取消暂存。 */
-  clearStagedNativeCancellationsIfIdle(): void {
-    if (!this.hasRunningLocalTasks() && this.hasPendingExternalHandoff?.() !== true) {
-      this.pendingNativeCancelled.clear();
+  /** 标记外部同步调用（`fallbackDsh`）开始，返回令牌供配对的 `adoptDispatched` / `endExternalHandoff` 使用。 */
+  beginExternalHandoff(): number {
+    if (this.cycle === 'disposed') return 0;
+    const token = this.nextExternalHandoffToken;
+    this.nextExternalHandoffToken += 1;
+    this.externalHandoffs.set(token, this.unboundInbox.currentSeq());
+    return token;
+  }
+
+  /** 标记外部同步调用结束；在途轮次归零时清空收件箱。 */
+  endExternalHandoff(token?: number): void {
+    if (token !== undefined) {
+      this.externalHandoffs.delete(token);
+    } else if (this.externalHandoffs.size > 0) {
+      let lastKey: number | undefined;
+      for (const key of this.externalHandoffs.keys()) lastKey = key;
+      if (lastKey !== undefined) this.externalHandoffs.delete(lastKey);
     }
+    this.clearUnboundInboxIfIdle();
+  }
+
+  /** 是否有在途轮次：本进程存在 `running_local` 任务，或外部同步调用尚未返回。 */
+  private hasInFlightTurn(): boolean {
+    return this.hasRunningLocalTasks() || this.externalHandoffs.size > 0;
+  }
+
+  /** 在途轮次归零时整箱清空；常规清空不逐条记 `onDrop`。 */
+  private clearUnboundInboxIfIdle(): void {
+    if (!this.hasInFlightTurn()) this.unboundInbox.clear();
   }
 
   /**
@@ -1131,16 +1126,14 @@ export class BackgroundTaskBus {
     }
     const ledger = this.ledger;
     const attemptId = attemptIdOf(task);
-    if (ledger !== undefined && attemptId !== undefined) {
-      // 先落 `attempt.started` 再登记本地并派发 queued/running：失败时不留本地幽灵任务或悬空 queued 投影。
-      try {
-        ledger.start(task.taskId, attemptId);
-      } catch (err) {
-        this.writeLog(
-          `  后台    外部移交账本 start 失败 ${task.taskId}：${errorText(err)}`,
-        );
-        return this.deadHandle(req);
-      }
+    // 先落 `attempt.started` 再登记本地并派发 queued/running：失败时不留本地幽灵任务或悬空 queued 投影。
+    try {
+      ledger.start(task.taskId, attemptId);
+    } catch (err) {
+      this.writeLog(
+        `  后台    外部移交账本 start 失败 ${task.taskId}：${errorText(err)}`,
+      );
+      return this.deadHandle(req);
     }
     this.tasks.set(taskKeyOf(task), task);
     this.writeLog(
@@ -1150,65 +1143,75 @@ export class BackgroundTaskBus {
     this.advance(task, { type: 'start' });
     this.emitLifecycle({ type: 'running', ...this.taskLifecycle(task) });
 
-    let adoptedKind: 'job' | 'continuable_subagent' | undefined;
     const asyncTargetId = handoff.asyncTargetId?.trim() || undefined;
-    if (ledger !== undefined && attemptId !== undefined) {
-      if (asyncTargetId === undefined) {
-        // fail-closed：外部说已移交，却没有宿主目标可绑定；账本收 unknown，
-        // 本地也离开 running，绝不进入一个永远等不到回调的 handed_off。
-        // 账本写失败时本地投影必须停在原相位（S25）。
-        const reason = '外部异步移交缺少宿主目标';
-        if (this.tryRecordUnknown(
-          task,
-          attemptId,
-          reason,
-          '  后台    外部移交缺少目标后账本 unknown 写入失败',
-        ) && this.advance(task, { type: 'mark_unknown' })) {
-          this.writeLog(`  后台    外部移交缺少目标 ${task.taskId}：结果未知`);
-          this.emitLifecycle({ type: 'unknown', ...this.taskLifecycle(task), reason });
-        }
-        return this.toHandle(task, false);
-      }
-
-      const asyncChildId = handoff.asyncChildId?.trim() || undefined;
-      // 显式 kind 优先；否则有非空 childId 才按可续作子代理，其余都是 job。
-      const kind = handoff.asyncKind
-        ?? (asyncChildId !== undefined ? 'continuable_subagent' : 'job');
-      adoptedKind = kind;
-      // 可续作场景 childId 必须落盘；childId 缺省时回退到 target。
-      const childId = asyncChildId
-        ?? (kind === 'continuable_subagent' ? asyncTargetId : undefined);
-      const parentSessionId = handoff.asyncParentSessionId?.trim() || undefined;
-      const dshSessionId = handoff.asyncDshSessionId?.trim() || undefined;
-      try {
-        ledger.bindHandoff(task.taskId, attemptId, {
-          kind,
-          asyncTargetId,
-          delegated: true,
-          ...(childId === undefined ? {} : { childId }),
-          ...(parentSessionId === undefined ? {} : { parentSessionId }),
-          ...(dshSessionId === undefined ? {} : { dshSessionId }),
-        });
-      } catch (err) {
+    if (asyncTargetId === undefined) {
+      // fail-closed：外部说已移交，却没有宿主目标可绑定；账本收 unknown，
+      // 本地也离开 running，绝不进入一个永远等不到回调的 handed_off。
+      // 账本写失败时本地投影必须停在原相位（S25）。
+      const reason = '外部异步移交缺少宿主目标';
+      const dropped = this.unboundInbox.dropFor(
+        { taskId: task.taskId, attemptId },
+        'missing_async_target',
+      );
+      if (dropped > 0) {
         this.writeLog(
-          `  后台    外部移交账本 handoff 写入失败 ${task.taskId}:${attemptId}：${errorText(err)}`,
+          `  后台    外部移交缺少目标，丢弃暂存 ${task.taskId}:${attemptId} ${dropped} 条`,
         );
-        const reason = '外部异步移交目标落盘失败';
-        if (this.tryRecordUnknown(
-          task,
-          attemptId,
-          reason,
-          '  后台    外部移交 handoff 失败后账本 unknown 写入失败',
-        ) && this.advance(task, { type: 'mark_unknown' })) {
-          this.writeLog(`  后台    外部移交 handoff 失败 ${task.taskId}：结果未知`);
-          this.emitLifecycle({ type: 'unknown', ...this.taskLifecycle(task), reason });
-        }
-        return this.toHandle(task, false);
       }
+      this.recordUnknown(
+        task,
+        attemptId,
+        reason,
+        '  后台    外部移交缺少目标后账本 unknown 写入失败',
+      );
+      this.clearUnboundInboxIfIdle();
+      return this.toHandle(task, false);
     }
 
-    // 同目标被重新派单时清掉旧墓碑，避免新任务自身的真实回调被旧墓碑误杀。
-    if (asyncTargetId !== undefined) this.expiredAsyncTargets.delete(asyncTargetId);
+    const asyncChildId = handoff.asyncChildId?.trim() || undefined;
+    // 显式 kind 优先；否则有非空 childId 才按可续作子代理，其余都是 job。
+    const kind = handoff.asyncKind
+      ?? (asyncChildId !== undefined ? 'continuable_subagent' : 'job');
+    // 可续作场景 childId 必须落盘；childId 缺省时回退到 target。
+    const childId = asyncChildId
+      ?? (kind === 'continuable_subagent' ? asyncTargetId : undefined);
+    const parentSessionId = handoff.asyncParentSessionId?.trim() || undefined;
+    const dshSessionId = handoff.asyncDshSessionId?.trim() || undefined;
+    try {
+      ledger.bindHandoff(task.taskId, attemptId, {
+        kind,
+        asyncTargetId,
+        delegated: true,
+        ...(childId === undefined ? {} : { childId }),
+        ...(parentSessionId === undefined ? {} : { parentSessionId }),
+        ...(dshSessionId === undefined ? {} : { dshSessionId }),
+      });
+    } catch (err) {
+      this.writeLog(
+        `  后台    外部移交账本 handoff 写入失败 ${task.taskId}:${attemptId}：${errorText(err)}`,
+      );
+      const dropped = this.unboundInbox.dropFor({
+        taskId: task.taskId,
+        attemptId,
+        kind,
+        targetId: asyncTargetId,
+      }, 'handoff_persist_failed');
+      if (dropped > 0) {
+        this.writeLog(
+          `  后台    外部移交 handoff 落盘失败，丢弃暂存 ${task.taskId}:${attemptId} ${dropped} 条`,
+        );
+      }
+      const reason = '外部异步移交目标落盘失败';
+      this.recordUnknown(
+        task,
+        attemptId,
+        reason,
+        '  后台    外部移交 handoff 失败后账本 unknown 写入失败',
+      );
+      this.clearUnboundInboxIfIdle();
+      return this.toHandle(task, false);
+    }
+
     // 与 runner 异步移交同一套待决容量：超出时淘汰最早的已移交任务。
     while (this.handedOffCount() >= this.maxAsyncPending) {
       const oldest = this.firstHandedOff();
@@ -1218,22 +1221,28 @@ export class BackgroundTaskBus {
       );
       this.expireAsync(oldest);
     }
-    if (!this.advance(task, { type: 'handoff', asyncTargetId: asyncTargetId ?? null })) {
+    if (!this.advance(task, { type: 'handoff', asyncTargetId })) {
       this.writeLog(`  后台    外部移交相位推进失败 ${task.taskId}`);
       return this.toHandle(task, false);
     }
     // 一次性上限，不轮询、不重试；正常回调/取消会把它清掉。
     this.armAsyncTimeout(task);
     this.writeLog(`  后台    外部移交 ${task.taskId}（等待 dsh 后台回调）`);
-    if (adoptedKind !== undefined && asyncTargetId !== undefined) {
-      const stagedCancelKey = `${adoptedKind}\u0000${asyncTargetId}`;
-      const stagedCancel = this.pendingNativeCancelled.get(stagedCancelKey);
-      if (stagedCancel !== undefined) {
-        this.pendingNativeCancelled.delete(stagedCancelKey);
-        this.writeLog(`  后台    重放暂存原生取消 ${asyncTargetId}（外部移交已落盘）`);
-        this.cancelNativeExecution(stagedCancel);
-      }
-    }
+    // 落盘成功后按绑定精确取出早到事件，清掉与本轮无关的残留，再按到达顺序重放。
+    const afterSeq = handoff.handoffToken !== undefined
+      ? this.externalHandoffs.get(handoff.handoffToken)
+      : (this.externalHandoffs.size > 0
+          ? Math.min(...this.externalHandoffs.values())
+          : undefined);
+    const drained = this.unboundInbox.drainFor({
+      taskId: task.taskId,
+      attemptId,
+      kind,
+      targetId: asyncTargetId,
+      ...(afterSeq === undefined ? {} : { afterSeq }),
+    });
+    this.clearUnboundInboxIfIdle();
+    this.replayUnboundEvents(drained);
     return this.toHandle(task, false);
   }
 
@@ -1242,9 +1251,9 @@ export class BackgroundTaskBus {
    * 只把正文收成和 `dispatch` 一样的汇报。
    *
    * `targetId` 是回调轮带回来的目标 id（`subagent` 的 `senderSessionId` 或 `jobId`）：
-   * 同一次回调可能对应多条挂起任务（同一个可续写子代理被 `send_message` 连续唤醒），
-   * 带 id 时按 id 精确归并结算；不带 id 时只在「未绑定目标的挂起任务恰好一条」时
-   * 结算那一条，绝不按查询重合度或 FIFO 猜人。
+   * 同一次回调可能对应多条挂起任务（同一个可续写子代理被 `send_message` 连续唤醒）。
+   * 身份只认信封 / meta 里的 `(taskId, attemptId)` 加严格 `(targetId, childId)` 匹配；
+   * 缺身份时只审计，绝不按查询重合度或 FIFO 猜人。
    */
   ingestExternalAnnouncement(
     rawText: string,
@@ -1255,9 +1264,7 @@ export class BackgroundTaskBus {
   ): void {
     if (this.cycle === 'disposed') {
       // S15.3 / R2-H8：dispose 之后到达的回调只审计，不写账、不汇报。
-      if (this.ledger !== undefined) {
-        this.writeLog('  后台    已释放，回调仅审计（不写账、不汇报）');
-      }
+      this.writeLog('  后台    已释放，回调仅审计（不写账、不汇报）');
       return;
     }
     if (typeof rawText !== 'string' || rawText.trim() === '') {
@@ -1269,69 +1276,13 @@ export class BackgroundTaskBus {
       this.writeLog('  后台    中间进度回调不结算任何运行中任务，仅审计');
       return;
     }
-    if (this.ledger !== undefined) {
-      this.ingestLedgerAnnouncement(rawText, emotion, query, targetId, meta);
-      return;
-    }
-    // dsh 派发后的 `[ASYNC]` 回执不是结论，绝不能当成一次播报
-    if (isAsyncDispatchTag(rawText)) {
-      this.writeLog('  后台    异步移交标记，忽略');
-      return;
-    }
-    const spoken = speakable(rawText, undefined, emotion);
-    if (spoken.clean.trim() === '') {
-      this.writeLog('  后台    外部播报为空，忽略');
-      return;
-    }
-    const normalizedTarget = typeof targetId === 'string' ? targetId.trim() : '';
-    if (normalizedTarget !== '') {
-      if (this.settleByTarget(normalizedTarget, spoken)) return;
-      // 目标已经因超时/取消结算过：回调迟到时不能再走「未知来源公告」那条路。
-      if (this.expiredAsyncTargets.has(normalizedTarget)) {
-        this.writeLog(`  后台    迟到回调 ${normalizedTarget} 已结算，忽略`);
-        return;
-      }
-    }
-    // 无 targetId 才允许认领「唯一未绑定目标」的挂起任务；显式 target 走精确匹配，
-    // 匹配失败时不得回头拿一条未绑定的任务顶包。
-    if (normalizedTarget === '' && this.hasHandedOffTasks()) {
-      const task = this.takeMatchingAsyncPending();
-      if (task !== undefined && this.advance(task, { type: 'complete' })) {
-        this.dropTurn(task);
-        const announcement = this.enqueueLegacyAnnouncement(task.query, spoken);
-        const report = this.toReport(
-          task.taskId,
-          task.source,
-          task.query,
-          spoken,
-          task.turnNo,
-          attemptIdOf(task),
-          announcement,
-        );
-        this.writeLog(`  后台    异步回调完成 ${task.taskId} → ${preview(report.summary)}`);
-        this.emitLifecycle({ type: 'completed', ...this.taskLifecycle(task), report });
-        this.deliver(report);
-        return;
-      }
-    }
-    const taskId = this.allocateId();
-    this.writeLog(`  后台    外部播报 ${taskId} → ${preview(spoken.clean)}`);
-    const announcement = this.enqueueLegacyAnnouncement(query ?? '', spoken);
-    this.deliver(this.toReport(
-      taskId,
-      'dsh_background',
-      query ?? '',
-      spoken,
-      undefined,
-      undefined,
-      announcement,
-    ));
+    this.ingestLedgerAnnouncement(rawText, emotion, query, targetId, meta);
   }
 
   /**
    * ADR-0005 严格回调。只有 task/attempt/target（continuable 还要求 child）全部
    * 与账本中的当前活动 attempt 匹配，才允许原子写结果；其余只写审计日志。
-   * 恢复路径不认没有 attempt 身份的回调，也不走 legacy 的 target FIFO。
+   * 恢复路径不认没有 attempt 身份的回调，也不按 target FIFO 猜人。
    */
   private ingestLedgerAnnouncement(
     rawText: string,
@@ -1341,7 +1292,6 @@ export class BackgroundTaskBus {
     meta: AnnounceMeta | undefined,
   ): void {
     const ledger = this.ledger;
-    if (ledger === undefined) return;
     // S7.2：早到暂存后的重放同样不能把中间进度当终局结算。
     if (isProgressOnlyAnnouncement(meta)) {
       this.writeLog('  后台    中间进度回调不结算任何账本尝试，仅审计');
@@ -1355,12 +1305,6 @@ export class BackgroundTaskBus {
     const body = envelope?.body ?? rawText;
     if (isAsyncDispatchTag(body)) {
       this.writeLog('  后台    异步移交标记，忽略');
-      return;
-    }
-    // 重连桥接：离线阶段已由宿主原生预结算并由 agent 补入 Outbox 的 pending 公告，
-    // 这里核验真实 Outbox 条目与终态 sourceRefs 后直接投递一次，不重算也不二次入队。
-    const preAnnounceId = typeof meta?.announceId === 'string' ? meta.announceId.trim() : '';
-    if (preAnnounceId !== '' && this.tryDeliverPreEnqueuedAnnouncement(preAnnounceId, body, emotion, query)) {
       return;
     }
     const terminal = collectTerminalEvidences(meta);
@@ -1410,13 +1354,11 @@ export class BackgroundTaskBus {
       this.writeLog(`  后台    回调属于已取代尝试 ${taskId}:${attemptId}，仅审计`);
       return;
     }
-    const nativeKey = attemptRefKey({ taskId, attemptId });
-    const nativeEntry = attempt.state === 'completed' || attempt.state === 'failed'
-      ? this.nativeSettledAwaitingSpeech.get(nativeKey)
-      : undefined;
+    const awaitingNative = (attempt.state === 'completed' || attempt.state === 'failed')
+      && isAttemptAwaitingSpeech(ledger, { taskId, attemptId }, { includeSilent: true });
     if (attempt.state !== 'running'
       && attempt.state !== 'unknown'
-      && nativeEntry === undefined) {
+      && !awaitingNative) {
       this.writeLog(`  后台    回调尝试状态 ${attempt.state} 不接受结果，仅审计`);
       return;
     }
@@ -1425,23 +1367,24 @@ export class BackgroundTaskBus {
     const binding = attempt.binding;
     if (binding === undefined) {
       // S15.1 / R2-H6：回调可能早于 runner 返回与 bindHandoff 落盘。只有本进程
-      // 里 `execute` 还没返回的那条 attempt 才暂存；每 attempt 至多一份。
+      // 里 `execute` 还没返回的那条 attempt 才暂存；同身份首份胜出。
       const local = this.findLocalAttempt(taskId, attemptId);
       if (local !== undefined
         && local.phase.kind === 'running_local'
         && local.controller !== null) {
-        if (local.pendingCallback !== undefined) {
-          this.writeLog(`  后台    重复早到回调 ${taskId}:${attemptId}，仅审计`);
-          return;
-        }
-        local.pendingCallback = {
+        const stagedEvent: UnboundHostEvent = {
+          type: 'announcement',
+          taskId,
+          attemptId,
+          ...(targetId === undefined ? {} : { targetId }),
           rawText,
           ...(emotion === undefined ? {} : { emotion }),
           ...(query === undefined ? {} : { query }),
-          ...(targetId === undefined ? {} : { targetId }),
           ...(meta === undefined ? {} : { meta }),
         };
-        this.writeLog(`  后台    早到回调暂存 ${taskId}:${attemptId}（等 handoff 落盘后复核）`);
+        if (this.unboundInbox.stage(stagedEvent)) {
+          this.writeLog(`  后台    早到回调暂存 ${taskId}:${attemptId}（等 handoff 落盘后复核）`);
+        }
         return;
       }
       this.writeLog(`  后台    回调缺少持久 handoff ${taskId}:${attemptId}，仅审计`);
@@ -1473,12 +1416,18 @@ export class BackgroundTaskBus {
       this.writeLog('  后台    外部播报为空，忽略');
       return;
     }
-    if (nativeEntry !== undefined) {
-      if (nativeEntry.targetId !== binding.asyncTargetId) {
+    if (awaitingNative) {
+      const candidate = findAwaitingSpeechCandidates(ledger, { includeSilent: true })
+        .find((entry) => entry.taskId === taskId && entry.attemptId === attemptId);
+      if (candidate === undefined) {
+        this.writeLog(`  后台    回调缺少待播候选 ${taskId}:${attemptId}，仅审计`);
+        return;
+      }
+      if (candidate.targetId !== binding.asyncTargetId) {
         this.writeLog(`  后台    回调 target 不匹配 ${taskId}:${attemptId}，仅审计`);
         return;
       }
-      this.settleNativeAwaitingSpeech(nativeKey, nativeEntry, spoken, query, meta);
+      this.settleNativeAwaitingSpeech(candidate, spoken, query, meta);
       return;
     }
     const status = resolveEvidenceStatus(meta, callbackTarget);
@@ -1570,7 +1519,7 @@ export class BackgroundTaskBus {
   }
 
   /**
-   * S15.5 / R2-M4：带 ledger 时的受限兼容路径。
+   * S15.5 / R2-M4：账本受限兼容路径。
    *
    * 只有当前进程派发、无恢复记录、未重试、且同一 child/target 在账本里只有
    * 一个 attempt 的挂起任务，才允许按显式宿主目标结算。缺目标时只审计，
@@ -1584,7 +1533,6 @@ export class BackgroundTaskBus {
     meta: AnnounceMeta | undefined,
   ): void {
     const ledger = this.ledger;
-    if (ledger === undefined) return;
     if (isProgressOnlyAnnouncement(meta)) {
       this.writeLog('  后台    中间进度回调不结算任何账本尝试，仅审计');
       return;
@@ -1601,7 +1549,6 @@ export class BackgroundTaskBus {
     }
     const candidates = this.handedOffTasks().filter((task) => {
       const taskAttemptId = attemptIdOf(task);
-      if (taskAttemptId === undefined) return false;
       const persisted = ledger.get(task.taskId);
       const entry = persisted?.attempts.find(
         (attempt) => attempt.attemptId === taskAttemptId,
@@ -1609,27 +1556,65 @@ export class BackgroundTaskBus {
       if (entry?.binding?.asyncTargetId !== normalizedTarget) return false;
       return this.isCompatibleLedgerTask(task);
     });
-    const natives = this.nativeSettledForTarget(normalizedTarget);
-    if (candidates.length + natives.length !== 1) {
+    const extraRunning = this.countLedgerRunningForTarget(
+      normalizedTarget,
+      new Set(candidates.map((task) => task.taskId)),
+    );
+    // 优先匹配非静默待播候选：已终态的静默任务绝不进入 Outbox，因此不能干扰
+    // 同一 target 被后续非静默任务复用时的归属唯一性；仅当既无运行中又无非静默
+    // 候选时，才按静默 Phase A 吸收。
+    const audibleNatives = findAwaitingSpeechCandidates(ledger, {
+      targetId: normalizedTarget,
+    });
+    const totalAudible = candidates.length + extraRunning + audibleNatives.length;
+    if (totalAudible === 0) {
+      const silentNatives = findAwaitingSpeechCandidates(ledger, {
+        targetId: normalizedTarget,
+        includeSilent: true,
+      });
+      if (silentNatives.length === 1) {
+        this.settleNativeAwaitingSpeech(silentNatives[0]!, spoken, query, meta);
+        return;
+      }
+      if (silentNatives.length > 1) {
+        this.writeLog(`  后台    静默原生结算 ${normalizedTarget}（不播报）`);
+        return;
+      }
+      // 早于 bindHandoff 落盘到达的无信封回调：在途轮次内先按目标暂存，绑定后重放。
+      if (!this.replayingUnbound && this.hasInFlightTurn()) {
+        const stagedEvent: UnboundHostEvent = {
+          type: 'announcement',
+          targetId: normalizedTarget,
+          rawText: body,
+          ...(emotion === undefined ? {} : { emotion }),
+          ...(query === undefined ? {} : { query }),
+          ...(meta === undefined ? {} : { meta }),
+        };
+        if (this.unboundInbox.stage(stagedEvent)) {
+          this.writeLog(
+            `  后台    无信封回调早于 handoff 到达，暂存 announcement:${normalizedTarget}`,
+          );
+        }
+        return;
+      }
+    }
+    if (totalAudible !== 1) {
       this.writeLog(
-        `  后台    无信封回调目标 ${normalizedTarget} 对应 ${candidates.length} 条运行中与 ${natives.length} 条原生预结算，仅审计（不猜测）`,
+        `  后台    无信封回调目标 ${normalizedTarget} 对应 ${candidates.length} 条运行中、${extraRunning} 条账本运行中与 ${audibleNatives.length} 条原生预结算，仅审计（不猜测）`,
       );
       return;
     }
-    if (natives.length === 1) {
-      // Phase B：原生 settled 已把 attempt 落成终态、本地相位也离开了 handed_off。
-      // 只认本进程登记过、且同目标无冲突运行中尝试的唯一一条；重复通知已消费即拒绝。
-      const native = natives[0];
-      if (native === undefined) return;
-      this.settleNativeAwaitingSpeech(native.key, native.entry, spoken, query, meta);
+    if (audibleNatives.length === 1) {
+      // Phase B：原生 Phase A 已把 attempt 落成终态，直接由共享账本推导唯一候选。
+      this.settleNativeAwaitingSpeech(audibleNatives[0]!, spoken, query, meta);
       return;
     }
     const target = candidates[0];
-    const targetAttemptId = target === undefined ? undefined : attemptIdOf(target);
-    if (target === undefined || targetAttemptId === undefined) {
+    if (target === undefined) {
       this.writeLog('  后台    无信封回调无法唯一归属，仅审计');
       return;
     }
+    const targetAttemptId = attemptIdOf(target);
     const persisted = ledger.get(target.taskId);
     const attempt = persisted?.attempts.find((entry) => entry.attemptId === targetAttemptId);
     if (persisted === undefined || attempt === undefined) {
@@ -1710,7 +1695,6 @@ export class BackgroundTaskBus {
   private isCompatibleLedgerTask(task: TaskRecord): boolean {
     const ledger = this.ledger;
     const taskAttemptId = attemptIdOf(task);
-    if (ledger === undefined || taskAttemptId === undefined) return false;
     const persisted = ledger.get(task.taskId);
     if (persisted === undefined || persisted.activeAttemptId !== taskAttemptId) return false;
     if (persisted.attempts.length !== 1) return false;
@@ -1722,11 +1706,38 @@ export class BackgroundTaskBus {
   }
 
   /**
+   * 当前 epoch 里同目标、已委派且仍 running 的账本任务数（排除已知本地候选）。
+   *
+   * 用于把「外部直接写进共享账本的同目标运行中任务」也算进归属歧义：只要还有
+   * 一条这样的执行，Phase B 就不得在多个候选里挑一个播报。
+   */
+  private countLedgerRunningForTarget(
+    targetId: string,
+    excludeTaskIds: ReadonlySet<string>,
+  ): number {
+    let count = 0;
+    for (const task of this.ledger.list()) {
+      if (excludeTaskIds.has(task.taskId)) continue;
+      const active = task.attempts.find(
+        (entry) => entry.attemptId === task.activeAttemptId,
+      );
+      if (active === undefined) continue;
+      if (active.processEpoch !== this.ledger.processEpoch) continue;
+      if (active.state !== 'running') continue;
+      if (active.supersededBy !== undefined) continue;
+      const binding = active.binding;
+      if (binding === undefined || binding.delegated !== true) continue;
+      if (binding.asyncTargetId === targetId) count += 1;
+    }
+    return count;
+  }
+
+  /**
    * S7.3 / S16.3：同一自发轮的多条终局 evidences 按 targetId 确定性合批结算。
    *
-   * 每个 targetId 先找唯一 running 匹配；没有 running 时再找本进程原生 settled
-   * 预结算、等正文的唯一登记。running 结果逐条 `recordResult(..., { enqueue: false })`，
-   * 原生条目不再写账；最后只产出一条带全部 sourceRefs 的 N:1 公告并只播报一次。
+   * 每个 targetId 先找唯一 running 匹配；没有 running 时再找账本里已完成 Phase A、
+   * 等正文的唯一候选。running 结果逐条 `recordResult(..., { enqueue: false })`，
+   * 原生候选不再写账；最后只产出一条带全部 sourceRefs 的 N:1 公告并只播报一次。
    */
   private settleLedgerEvidenceBatch(
     body: string,
@@ -1735,19 +1746,18 @@ export class BackgroundTaskBus {
     terminal: TerminalEvidences,
   ): void {
     const ledger = this.ledger;
-    if (ledger === undefined) return;
     const spoken = speakable(body, undefined, emotion);
     if (spoken.clean.trim() === '') {
       this.writeLog('  后台    外部播报为空，忽略');
       return;
     }
     const matches: BatchMatch[] = [];
+    let silentSkipped = 0;
     const seenTasks = new Set<string>();
     for (const targetId of terminal.targetIds) {
       const status = terminal.statuses.get(targetId) ?? 'completed';
       const running = this.handedOffTasks().filter((task) => {
         const taskAttemptId = attemptIdOf(task);
-        if (taskAttemptId === undefined) return false;
         const persisted = ledger.get(task.taskId);
         const entry = persisted?.attempts.find(
           (attempt) => attempt.attemptId === taskAttemptId,
@@ -1755,10 +1765,26 @@ export class BackgroundTaskBus {
         if (entry?.binding?.asyncTargetId !== targetId) return false;
         return this.isCompatibleLedgerTask(task);
       });
-      const natives = this.nativeSettledForTarget(targetId);
-      if (running.length + natives.length > 1) {
+      const extraRunning = this.countLedgerRunningForTarget(
+        targetId,
+        new Set(running.map((task) => task.taskId)),
+      );
+      // 优先查非静默待播候选，避免旧静默任务在目标复用时制造伪歧义；
+      // 仅当该目标既无运行中又无非静默候选时，允许跳过纯静默 Phase A 兄弟。
+      const natives = findAwaitingSpeechCandidates(ledger, { targetId });
+      if (extraRunning === 0 && running.length === 0 && natives.length === 0) {
+        const silentNatives = findAwaitingSpeechCandidates(ledger, {
+          targetId,
+          includeSilent: true,
+        });
+        if (silentNatives.length > 0) {
+          silentSkipped += 1;
+          continue;
+        }
+      }
+      if (extraRunning > 0 || running.length + extraRunning + natives.length !== 1) {
         this.writeLog(
-          `  后台    合批回调目标 ${targetId} 对应 ${running.length} 条运行中与 ${natives.length} 条原生预结算，仅审计（不猜测）`,
+          `  后台    合批回调目标 ${targetId} 对应 ${running.length} 条运行中、${extraRunning} 条账本运行中与 ${natives.length} 条原生预结算，仅审计（不猜测）`,
         );
         return;
       }
@@ -1766,10 +1792,6 @@ export class BackgroundTaskBus {
         const task = running[0];
         if (task === undefined) return;
         const attemptId = attemptIdOf(task);
-        if (attemptId === undefined) {
-          this.writeLog(`  后台    合批回调目标 ${targetId} 缺少账本尝试，仅审计`);
-          return;
-        }
         if (seenTasks.has(task.taskId)) {
           this.writeLog(`  后台    合批回调多个目标指向同一个任务 ${task.taskId}，仅审计`);
           return;
@@ -1804,34 +1826,34 @@ export class BackgroundTaskBus {
         continue;
       }
       const native = natives[0];
-      if (native === undefined) {
-        this.writeLog(`  后台    合批回调目标 ${targetId} 没有可结算执行，仅审计（不猜测）`);
-        continue;
-      }
-      if (seenTasks.has(native.entry.taskId)) {
+      if (native === undefined) return;
+      if (seenTasks.has(native.taskId)) {
         this.writeLog(
-          `  后台    合批回调多个目标指向同一个任务 ${native.entry.taskId}，仅审计`,
+          `  后台    合批回调多个目标指向同一个任务 ${native.taskId}，仅审计`,
         );
-        continue;
+        return;
       }
-      seenTasks.add(native.entry.taskId);
-      const local = this.findTaskByIdentity(native.entry.taskId, native.entry.attemptId);
+      seenTasks.add(native.taskId);
+      const local = this.findTaskByIdentity(native.taskId, native.attemptId);
       matches.push({
         targetId,
         ...(local === undefined ? {} : { task: local }),
-        taskId: native.entry.taskId,
-        attemptId: native.entry.attemptId,
-        status: native.entry.status,
+        taskId: native.taskId,
+        attemptId: native.attemptId,
+        status: native.status,
         native: true,
-        nativeKey: native.key,
-        queryText: local?.query ?? native.entry.query,
-        source: local?.source ?? 'dsh_background',
-        silent: native.entry.silent,
+        queryText: local?.query ?? native.query,
+        source: local?.source ?? native.task.source,
+        silent: native.silent,
         ...(local?.turnNo === undefined ? {} : { turnNo: local.turnNo }),
       });
     }
-    if (matches.length < 2) {
+    if (matches.length + silentSkipped < 2) {
       this.writeLog('  后台    合批回调终局目标不足两条，仅审计');
+      return;
+    }
+    if (matches.length === 0) {
+      this.writeLog('  后台    合批回调全部为静默原生结算，不播报');
       return;
     }
     const summary = spoken.verbatim
@@ -1879,9 +1901,6 @@ export class BackgroundTaskBus {
     const settled = matches.filter((match) =>
       !match.silent && (match.native || recorded.includes(match)));
     if (settled.length === 0) {
-      for (const match of matches) {
-        if (match.nativeKey !== undefined) this.nativeSettledAwaitingSpeech.delete(match.nativeKey);
-      }
       this.completeBatchLocally(recorded, 'batch_all_silent', summary);
       return;
     }
@@ -1911,10 +1930,6 @@ export class BackgroundTaskBus {
       return;
     }
     if (announcement === undefined) return;
-    // 入队成功才消费原生待播登记：失败时留给后续重试，绝不吞掉真实正文。
-    for (const match of matches) {
-      if (match.nativeKey !== undefined) this.nativeSettledAwaitingSpeech.delete(match.nativeKey);
-    }
     const primary = settled[0];
     if (primary === undefined) return;
     const batchQuery = combinedQuery === '' ? primary.queryText : combinedQuery;
@@ -1994,8 +2009,7 @@ export class BackgroundTaskBus {
 
   private findLocalAttempt(taskId: string, attemptId: string): TaskRecord | undefined {
     for (const task of this.tasks.values()) {
-      const identity = ledgerIdentityOf(task);
-      if (identity === undefined) continue;
+      const identity = task.identity;
       if (identity.taskId !== taskId || identity.attemptId !== attemptId) continue;
       const state = lifecycleStateOf(task.phase);
       if (state === 'running' || state === 'unknown') return task;
@@ -2006,52 +2020,33 @@ export class BackgroundTaskBus {
   /** 按执行身份找本地记录（含已由原生 settled 推进的终态投影）。 */
   private findTaskByIdentity(taskId: string, attemptId: string): TaskRecord | undefined {
     const direct = this.tasks.get(taskId);
-    if (direct !== undefined) {
-      const directIdentity = ledgerIdentityOf(direct);
-      if (directIdentity !== undefined
-        && directIdentity.taskId === taskId
-        && directIdentity.attemptId === attemptId) {
-        return direct;
-      }
+    if (direct !== undefined
+      && direct.identity.taskId === taskId
+      && direct.identity.attemptId === attemptId) {
+      return direct;
     }
     for (const task of this.tasks.values()) {
-      const identity = ledgerIdentityOf(task);
-      if (identity === undefined) continue;
+      const identity = task.identity;
       if (identity.taskId === taskId && identity.attemptId === attemptId) return task;
     }
     return undefined;
   }
 
-  /** 按宿主目标找唯一可信的原生预结算条目。 */
-  private nativeSettledForTarget(targetId: string): NativeSettledMatch[] {
-    const ledger = this.ledger;
-    if (ledger === undefined) return [];
-    const result: NativeSettledMatch[] = [];
-    for (const [key, entry] of this.nativeSettledAwaitingSpeech) {
-      if (entry.targetId !== targetId) continue;
-      if (!isAwaitingAttemptLive(ledger, entry)) continue;
-      result.push({ key, entry });
-    }
-    return result;
-  }
-
   /**
-   * S16.3：Phase B 正文到达时，消费原生预结算登记并只做 Outbox 入队 + 播报。
+   * S16.3：Phase B 正文到达时，直接由账本候选只做 Outbox 入队 + 播报。
    *
-   * 这里绝不再次 `recordResult`；重复通知因登记已消费走拒绝分支。
+   * 这里绝不再次 `recordResult`；重复通知因 Outbox 已含该 `sourceRef` 不再产生候选。
+   * 入队抛错时 Outbox 没有该 sourceRef，账本推导仍为待播，后续可重试。
    */
   private settleNativeAwaitingSpeech(
-    key: string,
-    entry: NativeSettledAwaitingSpeech,
+    entry: AwaitingSpeechCandidate,
     spoken: Spoken,
     query: string | undefined,
     meta: AnnounceMeta | undefined,
   ): boolean {
     const ledger = this.ledger;
-    if (ledger === undefined) return false;
     const local = this.findTaskByIdentity(entry.taskId, entry.attemptId);
     if (entry.silent) {
-      this.nativeSettledAwaitingSpeech.delete(key);
       this.writeLog(`  后台    静默原生结算 ${entry.taskId}:${entry.attemptId}（不播报）`);
       return true;
     }
@@ -2078,11 +2073,9 @@ export class BackgroundTaskBus {
       );
       return false;
     }
-    // 入队成功后再消费登记：瞬态写盘失败时保留待播登记，允许后续重试。
-    this.nativeSettledAwaitingSpeech.delete(key);
     const report = this.toReport(
       entry.taskId,
-      local?.source ?? 'dsh_background',
+      local?.source ?? entry.task.source,
       resultQuery,
       spoken,
       local?.turnNo,
@@ -2099,151 +2092,64 @@ export class BackgroundTaskBus {
     return true;
   }
 
-  /**
-   * 离线原生预结算 + 重连后正文到达：宿主 agent 已按真实 sourceRefs 写入 Outbox，
-   * 总线核验条目仍在 pending 且全部 sourceRefs 指向已终态活动 attempt 后直接播报一次。
-   */
-  private tryDeliverPreEnqueuedAnnouncement(
-    announceId: string,
-    body: string,
-    emotion: string | undefined,
-    query: string | undefined,
-  ): boolean {
-    const ledger = this.ledger;
-    if (ledger === undefined || this.deliveredPreEnqueued.has(announceId)) return false;
-    let existing: PersistedAnnouncement | undefined;
-    try {
-      existing = ledger.outbox.get(announceId);
-    } catch {
-      return false;
-    }
-    if (existing === undefined || existing.status !== 'pending' || existing.sourceRefs.length === 0) {
-      return false;
-    }
-    let primaryTask: ReturnType<BackgroundTaskLedgerV2['get']> = undefined;
-    for (const ref of existing.sourceRefs) {
-      const task = ledger.get(ref.taskId);
-      const attempt = task?.attempts.find((entry) => entry.attemptId === ref.attemptId);
-      if (
-        task === undefined
-        || attempt === undefined
-        || task.activeAttemptId !== ref.attemptId
-        || attempt.supersededBy !== undefined
-        || (attempt.state !== 'completed' && attempt.state !== 'failed')
-      ) {
-        return false;
-      }
-      if (primaryTask === undefined) primaryTask = task;
-    }
-    const primaryRef = existing.sourceRefs[0];
-    if (primaryTask === undefined || primaryRef === undefined) return false;
-    const spoken = speakable(body, existing.payload.speech, emotion ?? existing.payload.emotion);
-    if (spoken.clean.trim() === '') return false;
-    if (this.deliveredPreEnqueued.size >= MAX_EXPIRED_ASYNC_TARGETS) {
-      const oldest = this.deliveredPreEnqueued.values().next().value;
-      if (oldest !== undefined) this.deliveredPreEnqueued.delete(oldest);
-    }
-    this.deliveredPreEnqueued.add(announceId);
-    const local = this.findTaskByIdentity(primaryRef.taskId, primaryRef.attemptId);
-    const resultQuery = query !== undefined && query !== ''
-      ? query
-      : (existing.payload.query ?? primaryTask.query);
-    const report = this.toReport(
-      primaryRef.taskId,
-      local?.source ?? primaryTask.source,
-      resultQuery,
-      spoken,
-      local?.turnNo,
-      primaryRef.attemptId,
-      {
-        announceId: existing.announceId,
-        sourceRefs: existing.sourceRefs,
-      },
-    );
-    this.writeLog(
-      `  后台    重连桥接已入队公告 ${existing.announceId}（${existing.sourceRefs.length} 条）→ ${preview(report.summary)}`,
-    );
-    this.deliver(report);
-    return true;
-  }
-
   /** 原生 settled 已由账本确认终态，本地相位按同一次事件推进。 */
   private applyPhase(task: TaskRecord, event: BusTaskEvent): boolean {
     return this.advance(task, event);
   }
 
-  /**
-   * 按目标 id 归并结算。
-   *
-   * 同一个可续写子代理被 `send_message` 连续唤醒时，语音侧为每卷各排了一条任务；
-   * dsh 只回调一次、带回合并后的总结。这里把同目标的任务一次结清：第一条正常播报
-   * （`query` 合并成 `'卷一；卷二；卷三'`），其余只发 `completed` 生命周期、
-   * 不重复出声，消除幽灵 `running`。
-   *
-   * @returns true = 这次回调属于这个目标，调用方不要再走普通外部播报。
-   */
-  private settleByTarget(targetId: string, spoken: Spoken): boolean {
-    const matched = this.takeHandedOffByTarget(targetId);
-    if (matched.length === 0) return false;
-    const running = matched.filter((task) => task.phase.kind === 'handed_off');
-    const primary = running[0];
-    if (primary === undefined) return true;
-    const combinedQuery = combineQueries(running);
-    if (!this.advance(primary, { type: 'complete' })) return true;
-    this.dropTurn(primary);
-    const announcement = this.enqueueLegacyAnnouncement(combinedQuery, spoken);
-    const report = this.toReport(
-      primary.taskId,
-      primary.source,
-      combinedQuery,
-      spoken,
-      primary.turnNo,
-      attemptIdOf(primary),
-      announcement,
+  /** 丢弃某条执行尝试的收件箱条目（只匹配信封身份，不碰按目标暂存的条目）。 */
+  private dropUnboundForAttempt(task: TaskRecord, reason: string): void {
+    const attemptId = attemptIdOf(task);
+    const dropped = this.unboundInbox.dropFor(
+      { taskId: task.taskId, attemptId },
+      reason,
     );
-    this.writeLog(
-      `  后台    异步回调完成 ${primary.taskId}（同目标 ${running.length} 条） → ${preview(report.summary)}`,
-    );
-    this.emitLifecycle({ type: 'completed', ...this.taskLifecycle(primary), query: combinedQuery, report });
-    this.deliver(report);
-    for (const sibling of running.slice(1)) {
-      if (!this.advance(sibling, { type: 'complete' })) continue;
-      this.dropTurn(sibling);
-      this.emitLifecycle({ type: 'completed', ...this.taskLifecycle(sibling) });
+    if (dropped > 0) {
+      this.writeLog(
+        `  后台    未绑定事件丢弃 ${task.taskId}:${attemptId} ${dropped} 条（${reason}）`,
+      );
     }
-    return true;
-  }
-
-  /** 按创建顺序取出所有绑到同一个目标的已移交任务，并清掉它们的等待上限。 */
-  private takeHandedOffByTarget(targetId: string): TaskRecord[] {
-    const matched = this.handedOffTasks().filter((task) => asyncTargetOf(task) === targetId);
-    for (const task of matched) this.clearAsyncTimer(task);
-    return matched;
   }
 
   /**
-   * 无 targetId 的 legacy 回调只在「未绑定目标的挂起任务恰好一条」时认领。
+   * 绑定落盘后重放早到事件：先 `settled` / `cancelled`（保持相对到达顺序），
+   * 再 `announcement`，各组内部维持 FIFO。
    *
-   * 多条（或零条）一律不猜：调用方会把这条外部通知当成独立的
-   * `dsh_background` 公告发出，所有挂起任务继续留在 `running`。
+   * 早到的无信封公告若抢在原生结算前面重放，会因还没有可匹配的执行身份被丢弃；
+   * 先把终局事件放前面，公告才有机会按已落盘的绑定重放。
+   *
+   * 每步都重新检查释放：重放中可能触发 `dispose()`，后续条目不得再动账本。
    */
-  private takeMatchingAsyncPending(): TaskRecord | undefined {
-    const candidates = this.handedOffTasks().filter(
-      (task) => task.phase.kind === 'handed_off' && task.phase.asyncTargetId === null,
-    );
-    if (candidates.length !== 1) return undefined;
-    const only = candidates[0];
-    if (only === undefined) return undefined;
-    this.clearAsyncTimer(only);
-    return only;
-  }
-
-  /** 丢弃早到暂存并审计；只在失败、离开 running 或释放时调用。 */
-  private dropPendingCallback(task: TaskRecord, reason: string): void {
-    const staged = task.pendingCallback;
-    if (staged === undefined) return;
-    task.pendingCallback = undefined;
-    this.writeLog(`  后台    早到回调丢弃 ${task.taskId}:${attemptIdOf(task) ?? '-'}（${reason}）`);
+  private replayUnboundEvents(events: readonly UnboundHostEvent[]): void {
+    const previous = this.replayingUnbound;
+    this.replayingUnbound = true;
+    // filter 保持原数组相对顺序，等价于稳定的两段分组。
+    const ordered = [
+      ...events.filter((item) => item.type !== 'announcement'),
+      ...events.filter((item) => item.type === 'announcement'),
+    ];
+    try {
+      for (const item of ordered) {
+        if (this.isDisposed()) break;
+        if (item.type === 'settled') {
+          this.settleNativeExecution(item.event);
+          continue;
+        }
+        if (item.type === 'cancelled') {
+          this.cancelNativeExecution(item.event);
+          continue;
+        }
+        this.ingestExternalAnnouncement(
+          item.rawText,
+          item.emotion,
+          item.query,
+          item.targetId,
+          item.meta,
+        );
+      }
+    } finally {
+      this.replayingUnbound = previous;
+    }
   }
 
   /**
@@ -2256,19 +2162,20 @@ export class BackgroundTaskBus {
     announcement: PersistedAnnouncement | undefined,
     reason: string,
   ): void {
-    const attemptId = attemptIdOf(task) ?? result.attemptId;
+    const attemptId = attemptIdOf(task);
     const spoken: Spoken = {
       clean: result.verbatim ?? result.speech ?? result.summary,
       emotion: result.emotion === undefined ? DEFAULT_EMOTION : asEmotion(result.emotion),
       verbatim: result.verbatim !== undefined,
       ...(result.canonicalUser === undefined ? {} : { canonicalUser: result.canonicalUser }),
     };
-    this.dropPendingCallback(task, reason);
+    this.dropUnboundForAttempt(task, reason);
     const terminalEvent: BusTaskEvent = result.status === 'completed'
       ? { type: 'complete' }
       : { type: 'fail' };
     if (!this.advance(task, terminalEvent)) return;
     this.dropTurn(task);
+    this.clearUnboundInboxIfIdle();
     const report = task.silent
       ? undefined
       : this.toReport(
@@ -2335,13 +2242,6 @@ export class BackgroundTaskBus {
     return result;
   }
 
-  private hasHandedOffTasks(): boolean {
-    for (const task of this.tasks.values()) {
-      if (task.phase.kind === 'handed_off') return true;
-    }
-    return false;
-  }
-
   private handedOffCount(): number {
     let n = 0;
     for (const task of this.tasks.values()) {
@@ -2375,21 +2275,11 @@ export class BackgroundTaskBus {
    * 设备重连、对话轮次从 1 重新编号时调用。可重复调用。
    *
    * 已完成的 `turnNo` 若一直留在登记表里，新会话的第 1–N 轮会被当成重复任务丢掉。
-   * 只清索引并推进代际：在跑的和还在排队的继续跑，不取消，也不释放总线。
+   * 只推进代际：在跑的和还在排队的继续跑，不取消，也不释放总线。
+   * 账本未 prune 的任务不得被会话换代从投影中删掉。
    */
   resetSession(): void {
-    // 轮次去重只认当前代际：清掉旧 completed 记录，unknown 只用于迟到回调的
-    // 本地投影，也不再跨会话保留。在跑/排队/已移交的任务原样继续。
-    // 挂账本时账本未 prune 的任务不得被会话换代从投影里删掉。
-    if (this.ledger === undefined) {
-      for (const task of [...this.tasks.values()]) {
-        if (task.phase.kind === 'completed' || task.phase.kind === 'unknown') {
-          this.tasks.delete(taskKeyOf(task));
-        }
-      }
-    }
-    this.expiredAsyncTargets.clear();
-    this.pendingNativeCancelled.clear();
+    this.clearUnboundInboxIfIdle();
     this.sessionEpoch = nextEpoch(this.sessionEpoch);
   }
 
@@ -2397,26 +2287,18 @@ export class BackgroundTaskBus {
    * 连接断开时调用。幂等。
    *
    * 只停「还往这条连接上送汇报」。在途的 dsh 轮次不在这里 `cancelRunning`：
-   * 作业可能还会自己跑完，结果留给离线补播。legacy 路径的信号仍然 abort，
-   * 迟到的 resolution 不会再变成这条连接的汇报；带账本时连 abort / 取消写入
-   * 都不做（dispose 不是用户取消，见 S15.3），持久状态原样留给下次启动。
+   * 作业可能还会自己跑完，结果留给离线补播。dispose 不是用户取消（S15.3），
+   * 所以不 abort、不向账本写取消，持久状态原样留给下次启动。
    */
   dispose(): void {
     if (!this.moveCycle('disposed')) return;
-    if (this.ledger === undefined) {
-      // legacy 行为保持不变：本地结算 + 按需取消底层轮次（cancelRunner=false）。
-      this.stopTasks('dispose', true, false);
-      this.tasks.clear();
-    } else {
-      // S15.3 / R2-H8：带账本时 dispose 不是用户取消。不 requestCancel /
-      // confirmCancelled / rejectCancel，不写结果，也不 abort 在途执行；
-      // 账本里的 attempt 保持原状态（running 由下次启动收为 unknown）。
-      this.abandonTasksForDispose();
-    }
-    this.expiredAsyncTargets.clear();
-    this.nativeSettledAwaitingSpeech.clear();
-    this.deliveredPreEnqueued.clear();
-    this.pendingNativeCancelled.clear();
+    this.unsubscribeLedger();
+    // S15.3 / R2-H8：dispose 不是用户取消。不 requestCancel /
+    // confirmCancelled / rejectCancel，不写结果，也不 abort 在途执行；
+    // 账本里的 attempt 保持原状态（running 由下次启动收为 unknown）。
+    this.abandonTasksForDispose();
+    this.externalHandoffs.clear();
+    this.unboundInbox.clear('dispose');
     this.writeLog('  后台    已释放');
   }
 
@@ -2427,16 +2309,17 @@ export class BackgroundTaskBus {
   private abandonTasksForDispose(): void {
     for (const task of this.tasks.values()) {
       this.clearAsyncTimer(task);
-      this.dropPendingCallback(task, 'dispose');
+      this.dropUnboundForAttempt(task, 'dispose');
       task.controller = null;
     }
     this.tasks.clear();
   }
 
   private deadHandle(req: BackgroundTaskRequest): BackgroundTaskHandle {
+    this.seq += 1;
     const silent = isSilentRequest(req);
     return {
-      taskId: this.allocateId(),
+      taskId: `rejected-${this.seq}`,
       turnNo: req.turnNo,
       source: req.source,
       silent,
@@ -2448,17 +2331,12 @@ export class BackgroundTaskBus {
 
   private create(req: BackgroundTaskRequest): TaskRecord {
     const silent = isSilentRequest(req);
-    const created = this.ledger?.create({
+    const created = this.ledger.create({
       query: req.query,
       source: req.source,
       silent,
     });
-    if (this.ledger !== undefined && created === undefined) {
-      throw new Error('账本 create 未返回任务身份');
-    }
-    const identity: TaskIdentity = created === undefined
-      ? { kind: 'legacy', taskId: this.allocateId() }
-      : makeLedgerIdentity(created.taskId, created.attemptId);
+    const identity = makeLedgerIdentity(created.taskId, created.attemptId);
     return {
       identity,
       taskId: identity.taskId,
@@ -2473,6 +2351,7 @@ export class BackgroundTaskBus {
       epoch: this.sessionEpoch,
       phase: { kind: 'queued' },
       controller: null,
+      startedUnboundSeq: this.unboundInbox.currentSeq(),
     };
   }
 
@@ -2480,7 +2359,7 @@ export class BackgroundTaskBus {
     const identity = lifecycleIdentityFields(task.identity);
     return {
       taskId: identity.taskId,
-      ...(identity.attemptId === undefined ? {} : { attemptId: identity.attemptId }),
+      attemptId: identity.attemptId,
       turnNo: task.turnNo,
       source: task.source,
       silent: task.silent,
@@ -2529,18 +2408,6 @@ export class BackgroundTaskBus {
     if (this.tasks.get(key) === task) this.tasks.delete(key);
   }
 
-  /**
-   * 正常完成的记录只有在「非静默且有轮次」时才需要留到下一次同轮去重；
-   * 其余 completed 立即退出登记表。
-   */
-  private pruneCompleted(task: TaskRecord): void {
-    if (task.phase.kind !== 'completed') return;
-    // 挂账本时账本是唯一真相：账本未 prune 的任务，内存投影不得单方面删除。
-    if (this.ledger !== undefined) return;
-    if (!task.silent && task.turnNo !== undefined) return;
-    this.deleteTask(task);
-  }
-
   /** 唯一的状态迁移入口：纯函数判定，接受后才改相位并同步资源字段。 */
   private advance(task: TaskRecord, event: BusTaskEvent): boolean {
     const prior = task.phase;
@@ -2554,21 +2421,20 @@ export class BackgroundTaskBus {
   /**
    * 资源字段跟着相位走（S23.4）：
    * - controller 只在 running_local / cancelling{prior:running_local}；
-   * - pendingCallback 只在 running_local；
+   * - 收件箱里的信封条目只在 running_local 有效，转入 handed_off 时保留待重放；
    * - asyncTimer 只在 handed_off / cancelling{prior:handed_off}。
    */
   private afterPhaseChange(task: TaskRecord, prior: BusTaskPhase): void {
     const next = task.phase;
-    if (prior.kind === 'running_local' && next.kind !== 'running_local') {
-      this.dropPendingCallback(task, 'left_running_local');
+    if (
+      prior.kind === 'running_local'
+      && next.kind !== 'running_local'
+      && next.kind !== 'handed_off'
+    ) {
+      this.dropUnboundForAttempt(task, 'left_running_local');
     }
     if (!phaseHasLocalExecution(next)) task.controller = null;
     if (!phaseHasHandoff(next)) this.clearAsyncTimer(task);
-  }
-
-  private allocateId(): string {
-    this.seq += 1;
-    return `bg-${this.seq}`;
   }
 
   private queuedCount(): number {
@@ -2659,7 +2525,7 @@ export class BackgroundTaskBus {
     // 起跑失败时绝不执行 runner，也不把内存投影推到 failed/running —— 账本仍
     // 停在 queued，本地就保持 queued，并标记 startFailed 让工人循环跳过它。
     // 显式重试的 attempt 已由重试入口 `start` 过，这里不能重复写。
-    if (this.ledger !== undefined && attemptId !== undefined && task.ledgerStarted !== true) {
+    if (task.ledgerStarted !== true) {
       try {
         this.ledger.start(task.taskId, attemptId);
       } catch (err) {
@@ -2668,13 +2534,15 @@ export class BackgroundTaskBus {
       }
     }
     if (!this.advance(task, { type: 'start' })) return;
+    // 排队期间别的轮次可能又往收件箱里塞了目标事件；本条任务只认启动之后的新事件。
+    task.startedUnboundSeq = this.unboundInbox.currentSeq();
     const controller = new AbortController();
     task.controller = controller;
     this.emitLifecycle({ type: 'running', ...this.taskLifecycle(task) });
     try {
       const result = await this.runner.execute({
         taskId: task.taskId,
-        ...(attemptId === undefined ? {} : { attemptId }),
+        attemptId,
         query: task.query,
         image: task.image,
         note: this.runnerNote(task),
@@ -2697,7 +2565,7 @@ export class BackgroundTaskBus {
       this.finishOk(task, result);
     } catch (err) {
       // 宿主侧取消不算失败：不播「刚才那个任务没跑成」。
-      if (isAbortError(err)) this.finishCancelled(task, 'host_aborted');
+      if (isAbortError(err)) this.cancelAbortedLocal(task, 'host_aborted');
       else this.finishErr(task, err);
     } finally {
       task.controller = null;
@@ -2721,7 +2589,7 @@ export class BackgroundTaskBus {
     // 若账本里确实已不是 queued，按账本状态收敛，绝不伪造 running 或报告。
     let state: string | undefined;
     try {
-      const persisted = this.ledger?.get(task.taskId);
+      const persisted = this.ledger.get(task.taskId);
       state = persisted?.attempts.find(
         (entry) => entry.attemptId === attemptIdOf(task),
       )?.state;
@@ -2730,7 +2598,7 @@ export class BackgroundTaskBus {
     }
     if (state === 'running') {
       try {
-        this.ledger?.markUnknown(task.taskId, attemptIdOf(task) ?? '', 'start_failed_after_running');
+        this.ledger.markUnknown(task.taskId, attemptIdOf(task), 'start_failed_after_running');
       } catch (markErr) {
         this.writeLog(
           `  后台    start 失败后账本 unknown 写入失败 ${task.taskId}：${errorText(markErr)}`,
@@ -2773,119 +2641,129 @@ export class BackgroundTaskBus {
     asyncKind?: 'job' | 'continuable_subagent',
   ): void {
     if (this.isDisposed() || task.phase.kind !== 'running_local') {
-      this.dropPendingCallback(task, 'left_running_before_handoff');
+      this.dropUnboundForAttempt(task, 'left_running_before_handoff');
+      this.clearUnboundInboxIfIdle();
       return;
     }
     task.controller = null;
     const attemptId = attemptIdOf(task);
     const target = asyncTargetId?.trim() ?? '';
-    // R5 G3：挂账本却缺少非空目标时，绝不能进入 handed_off 死等。账本先收
+    // R5 G3：缺少非空目标时，绝不能进入 handed_off 死等。账本先收
     // unknown，本地投影再跟着离开 running；不发 running 之外的假终态、不写 outbox。
-    if (this.ledger !== undefined && attemptId !== undefined && target === '') {
+    if (target === '') {
       this.clearAsyncTimer(task);
-      this.dropPendingCallback(task, 'missing_async_target');
-      // 账本 unknown 写失败时保留 running 投影（S25），不再单方面 finishUnknown。
-      if (this.tryRecordUnknown(
+      this.dropUnboundForAttempt(task, 'missing_async_target');
+      // 账本 unknown 写失败时保留 running 投影（S25）；写成功由已提交
+      // attempt.unknown 经 onLedgerEvents 同步推进本地相位。
+      this.recordUnknown(
         task,
         attemptId,
         'missing_async_target',
         '  后台    缺少异步目标后账本 unknown 写入失败',
-      )) {
-        this.finishUnknown(task, 'missing_async_target');
-      }
+      );
+      this.clearUnboundInboxIfIdle();
       return;
-    }
-    if (target !== '') {
-      // 同目标被重新派单时清掉旧墓碑，避免新任务自身的真实回调在结算后被旧墓碑误杀。
-      this.expiredAsyncTargets.delete(target);
     }
     // 先持久化 handoff 目标，再把异步任务交给回调路由。bind 失败时宁可不收，
     // 也不能让一个没有 durable 目标的 attempt 被迟到回调自动结算。
-    let boundKind: 'job' | 'continuable_subagent' | undefined;
-    if (this.ledger !== undefined && attemptId !== undefined && target !== '') {
-      const kind = asyncKind
-        ?? (asyncChildId !== undefined && asyncChildId === target
-          ? 'continuable_subagent'
-          : 'job');
-      boundKind = kind;
-      try {
-        this.ledger.bindHandoff(task.taskId, attemptId, {
-          kind,
-          asyncTargetId: target,
-          delegated: true,
-          ...(kind === 'continuable_subagent' && asyncChildId !== undefined
-            ? { childId: asyncChildId }
-            : {}),
-          ...(asyncParentSessionId === undefined
-            ? {}
-            : { parentSessionId: asyncParentSessionId }),
-          // S15.6：首次派发的可续作 handoff 必须同时落父会话与本轮 dsh 主会话，
-          // `canContinue` 才成立；缺一项就不能伪造。
-          ...(asyncDshSessionId === undefined
-            ? {}
-            : { dshSessionId: asyncDshSessionId }),
-        });
-      } catch (err) {
-        this.writeLog(`  后台    账本 handoff 写入失败 ${task.taskId}：${errorText(err)}`);
-        this.dropPendingCallback(task, 'handoff_persist_failed');
-        // S15.4 / R2-M3：markUnknown 成功时本地任务必须同步离开 running；
-        // 失败时也绝不伪造本地 unknown 投影（S25），只留审计。
-        if (this.tryRecordUnknown(
-          task,
-          attemptId,
-          'handoff_persist_failed',
-          '  后台    handoff 失败后账本 unknown 写入失败',
-        )) {
-          this.finishUnknown(task, 'handoff_persist_failed');
-        }
-        if (!this.hasRunningLocalTasks()) this.clearStagedNativeCancellationsIfIdle();
-        return;
+    const kind = asyncKind
+      ?? (asyncChildId !== undefined && asyncChildId === target
+        ? 'continuable_subagent'
+        : 'job');
+    try {
+      this.ledger.bindHandoff(task.taskId, attemptId, {
+        kind,
+        asyncTargetId: target,
+        delegated: true,
+        ...(kind === 'continuable_subagent' && asyncChildId !== undefined
+          ? { childId: asyncChildId }
+          : {}),
+        ...(asyncParentSessionId === undefined
+          ? {}
+          : { parentSessionId: asyncParentSessionId }),
+        // S15.6：首次派发的可续作 handoff 必须同时落父会话与本轮 dsh 主会话，
+        // `canContinue` 才成立；缺一项就不能伪造。
+        ...(asyncDshSessionId === undefined
+          ? {}
+          : { dshSessionId: asyncDshSessionId }),
+      });
+    } catch (err) {
+      this.writeLog(`  后台    账本 handoff 写入失败 ${task.taskId}：${errorText(err)}`);
+      const dropped = this.unboundInbox.dropFor({
+        taskId: task.taskId,
+        attemptId,
+        kind,
+        targetId: target,
+      }, 'handoff_persist_failed');
+      if (dropped > 0) {
+        this.writeLog(
+          `  后台    handoff 落盘失败，丢弃暂存 ${task.taskId}:${attemptId} ${dropped} 条`,
+        );
       }
-    }
-    const stagedCancelKey = boundKind === undefined || target === ''
-      ? undefined
-      : `${boundKind}\u0000${target}`;
-    const stagedCancel = stagedCancelKey === undefined
-      ? undefined
-      : this.pendingNativeCancelled.get(stagedCancelKey);
-    if (stagedCancel !== undefined && stagedCancelKey !== undefined) {
-      this.pendingNativeCancelled.delete(stagedCancelKey);
-      this.dropPendingCallback(task, 'staged_native_cancelled');
-      if (this.advance(task, { type: 'handoff', asyncTargetId: target })) {
-        this.writeLog(`  后台    重放暂存原生取消 ${target}（handoff 已落盘）`);
-        this.cancelNativeExecution(stagedCancel);
-      }
-      if (!this.hasRunningLocalTasks()) this.clearStagedNativeCancellationsIfIdle();
+      // S15.4 / R2-M3：markUnknown 成功时本地任务由已提交事件同步离开 running；
+      // 失败时也绝不伪造本地 unknown 投影（S25），只留审计。
+      this.recordUnknown(
+        task,
+        attemptId,
+        'handoff_persist_failed',
+        '  后台    handoff 失败后账本 unknown 写入失败',
+      );
+      this.clearUnboundInboxIfIdle();
       return;
     }
-    // S15.1：bind 落盘后按 S6 全判据复核早到回调；匹配才 recordResult 再汇报。
-    if (task.pendingCallback !== undefined && !task.silent) {
-      const staged = task.pendingCallback;
-      task.pendingCallback = undefined;
-      this.ingestLedgerAnnouncement(
-        staged.rawText,
-        staged.emotion,
-        staged.query,
-        staged.targetId,
-        staged.meta,
-      );
-      if (this.isDisposed() || task.phase.kind !== 'running_local') return;
-    }
     // 静默记忆写入不需要等外部播报回调结算，也不得占用播报任务的回调配对槽。
+    // 若在 handoff 落盘前已到达原生取消或原生终局结算（含失败），须按到达顺序重放真实终态。
     if (task.silent) {
-      this.dropPendingCallback(task, 'silent_handoff');
-      if (this.ledger !== undefined && attemptId !== undefined) {
-        const outcome = this.recordLedgerResult(task, 'completed', {
-          clean: '',
-          emotion: DEFAULT_EMOTION,
-          verbatim: false,
-        });
-        if (outcome.outcome !== 'recorded') return;
+      const drained = this.unboundInbox.drainFor({
+        taskId: task.taskId,
+        attemptId,
+        kind,
+        targetId: target,
+        afterSeq: task.startedUnboundSeq,
+      });
+      const nativeTerminal = drained.find(
+        (item): item is
+          | { readonly type: 'cancelled'; readonly event: HostCancelledEvent }
+          | { readonly type: 'settled'; readonly event: HostSettledEvent } =>
+          item.type === 'cancelled' || item.type === 'settled',
+      );
+      for (const item of drained) {
+        if (item.type !== 'announcement') continue;
+        this.writeLog(
+          `  后台    静默移交丢弃暂存 ${describeUnboundHostEvent(item)}（silent_handoff）`,
+        );
       }
-      if (!this.advance(task, { type: 'complete' })) return;
+      if (nativeTerminal !== undefined) {
+        if (this.advance(task, { type: 'handoff', asyncTargetId: target })) {
+          // 静默分支没有播报结算可依赖：先挂上限，重放失败/被拒也受超时保护；
+          // 重放若成功结算或取消，对应处理器会清掉计时器。
+          this.armAsyncTimeout(task);
+          this.clearUnboundInboxIfIdle();
+          this.replayUnboundEvents(
+            drained.filter((item) => item.type !== 'announcement'),
+          );
+          return;
+        }
+        this.clearUnboundInboxIfIdle();
+        return;
+      }
+      const outcome = this.recordLedgerResult(task, 'completed', {
+        clean: '',
+        emotion: DEFAULT_EMOTION,
+        verbatim: false,
+      });
+      if (outcome.outcome !== 'recorded') {
+        this.clearUnboundInboxIfIdle();
+        return;
+      }
+      if (!this.advance(task, { type: 'complete' })) {
+        this.clearUnboundInboxIfIdle();
+        return;
+      }
       this.dropTurn(task);
       this.writeLog(`  后台    静默异步移交完成 ${task.taskId}`);
       this.emitLifecycle({ type: 'completed', ...this.taskLifecycle(task) });
+      this.clearUnboundInboxIfIdle();
       return;
     }
     // 防无限堆积：按容量淘汰最早的已移交任务。
@@ -2898,17 +2776,28 @@ export class BackgroundTaskBus {
       this.expireAsync(oldest);
     }
     if (this.isDisposed() || task.phase.kind !== 'running_local') {
-      this.dropPendingCallback(task, 'left_running_during_handoff');
+      this.dropUnboundForAttempt(task, 'left_running_during_handoff');
+      this.clearUnboundInboxIfIdle();
       return;
     }
-    if (!this.advance(task, { type: 'handoff', asyncTargetId: target === '' ? null : target })) {
-      this.dropPendingCallback(task, 'handoff_transition_rejected');
+    if (!this.advance(task, { type: 'handoff', asyncTargetId: target })) {
+      this.dropUnboundForAttempt(task, 'handoff_transition_rejected');
+      this.clearUnboundInboxIfIdle();
       return;
     }
     // 一次性上限，不轮询、不重试；正常回调/取消会把它清掉。
     this.armAsyncTimeout(task);
     this.writeLog(`  后台    异步移交 ${task.taskId}（等待 dsh 后台回调）`);
-    if (!this.hasRunningLocalTasks()) this.clearStagedNativeCancellationsIfIdle();
+    // 落盘成功后按绑定取出早到事件，清掉与本轮无关的残留，再按到达顺序重放。
+    const drained = this.unboundInbox.drainFor({
+      taskId: task.taskId,
+      attemptId,
+      kind,
+      targetId: target,
+      afterSeq: task.startedUnboundSeq,
+    });
+    this.clearUnboundInboxIfIdle();
+    this.replayUnboundEvents(drained);
   }
 
   private hasRunningLocalTasks(): boolean {
@@ -2968,75 +2857,33 @@ export class BackgroundTaskBus {
   }
 
   /**
-   * 等待上限到期：先离开已移交相位，再按有没有账本分别收尾。
+   * 等待上限到期：账本尝试收 `unknown`，本地投影也发 `unknown` 生命周期。
    *
-   * - 带账本：账本尝试收 `unknown`，本地投影也发 `unknown` 生命周期，不发
-   *   `FAILURE_SUMMARY`、不记墓碑；严格匹配的迟到回调仍可结算终态并播报。
-   * - 无账本（legacy）：保持原行为，按失败结算一次。
-   *
-   * legacy 同目标多条任务各按自己的期限结算（各自离开 `running`、各发一次
-   * `failed` 生命周期），但**目标级失败汇报只发一次**：还有同目标同伴在
-   * 已移交相位等回调时，这条既不发 `FAILURE_SUMMARY`，也不把目标记进
-   * 墓碑 —— 否则仍在等的同伴会被提前挡住。
-   *
-   * 最后一条到期时目标已无 running/pending 同伴，才记墓碑并汇报一次。
-   * 迟到的 dsh 回调会在 `ingestExternalAnnouncement` 入口被丢掉，不会复活
-   * 终态、二次汇报或重跑。
+   * 绝不发 `failed` 生命周期或 `FAILURE_SUMMARY` —— 持久状态是 unknown，用户
+   * 不能听到「失败」这种未确认的事实。严格匹配的迟到回调仍可从 `unknown`
+   * 结算终态并播报一次。
    */
   private expireAsync(task: TaskRecord): void {
     if (this.cycle === 'disposed' || task.phase.kind !== 'handed_off') return;
     this.clearAsyncTimer(task);
     const timeoutMs = this.asyncTimeoutMs ?? 0;
-    const error = new Error(`等待 dsh 后台回调超时（${timeoutMs} ms）`);
-    // 带账本：超时/断线只说明本地等待结束，账本尝试收为 unknown。对外不得
-    // 发 `failed` 生命周期或 FAILURE_SUMMARY —— 持久状态是 unknown，用户不能
-    // 听到「失败」这种未确认的事实。
-    const ledger = this.ledger;
+    const reason = `等待 dsh 后台回调超时（${timeoutMs} ms）`;
     const attemptId = attemptIdOf(task);
-    if (ledger !== undefined && attemptId !== undefined) {
-      try {
-        ledger.markUnknown(task.taskId, attemptId, error.message);
-      } catch (err) {
-        // 账本拒绝/写失败时不能伪造 unknown 投影；但容量淘汰等移除路径
-        // 必须清掉计时器与暂存，不能留下一条永远等不到回调的计时器（S15.4）。
-        this.writeLog(
-          `  后台    账本 unknown 写入失败 ${task.taskId}:${attemptId}：${errorText(err)}`,
-        );
-        this.dropPendingCallback(task, 'unknown_write_failed');
-        // 等价旧实现从等待集合摘掉：本地不再把它当等待中的任务，账本原样保留。
-        this.deleteTask(task);
-        return;
-      }
-      // 不记目标墓碑：unknown 仍接受严格匹配的迟到回调，由账本结算终态。
-      this.finishUnknown(task, error.message);
+    try {
+      this.ledger.markUnknown(task.taskId, attemptId, reason);
+    } catch (err) {
+      // 账本拒绝/写失败时不能伪造 unknown 投影；但容量淘汰等移除路径
+      // 必须清掉计时器与暂存，不能留下一条永远等不到回调的计时器（S15.4）。
+      this.writeLog(
+        `  后台    账本 unknown 写入失败 ${task.taskId}:${attemptId}：${errorText(err)}`,
+      );
+      this.dropUnboundForAttempt(task, 'unknown_write_failed');
+      // 本地不再把它当等待中的任务，账本原样保留。
+      this.deleteTask(task);
+      this.clearUnboundInboxIfIdle();
       return;
     }
-    // 无账本的旧调用：行为保持不变（failed + 失败汇报 + 目标墓碑）。
-    const target = asyncTargetOf(task);
-    if (target !== undefined && this.hasRunningAsyncPeer(target, task)) {
-      this.finishErr(task, error, { report: false, writeLedger: false });
-      return;
-    }
-    this.rememberExpiredTarget(task);
-    this.finishErr(task, error, { writeLedger: false });
-  }
-
-  /** 同一目标是否还有别的已移交任务在等回调。 */
-  private hasRunningAsyncPeer(targetId: string, except?: TaskRecord): boolean {
-    return this.handedOffTasks().some(
-      (task) => task !== except && asyncTargetOf(task) === targetId,
-    );
-  }
-
-  /** 目标 id 进有界墓碑；没有目标 id 的等待本来就无法和迟到回调对号。 */
-  private rememberExpiredTarget(task: TaskRecord): void {
-    const target = asyncTargetOf(task);
-    if (target === undefined) return;
-    this.expiredAsyncTargets.delete(target);
-    this.expiredAsyncTargets.add(target);
-    if (this.expiredAsyncTargets.size <= MAX_EXPIRED_ASYNC_TARGETS) return;
-    const oldest = this.expiredAsyncTargets.values().next().value;
-    if (oldest !== undefined) this.expiredAsyncTargets.delete(oldest);
+    // 本地相位与生命周期由已提交的 attempt.unknown 经 onLedgerEvents 同步驱动。
   }
 
   /**
@@ -3047,61 +2894,58 @@ export class BackgroundTaskBus {
    * report 的独立 `announceId` / `sourceRefs` 只能从这里取。
    */
   private recordLedgerResult(
-  task: TaskRecord,
-  status: 'completed' | 'failed',
-  spoken?: Spoken,
-  error?: string,
-): LedgerWriteOutcome {
-  const ledger = this.ledger;
-  const attemptId = attemptIdOf(task);
-  if (ledger === undefined || attemptId === undefined) {
-    return { outcome: 'recorded' };
+    task: TaskRecord,
+    status: 'completed' | 'failed',
+    spoken?: Spoken,
+    error?: string,
+  ): LedgerWriteOutcome {
+    const ledger = this.ledger;
+    const attemptId = attemptIdOf(task);
+    const summary = status === 'failed'
+      ? FAILURE_SUMMARY
+      : spoken === undefined
+        ? ''
+        : spoken.verbatim
+          ? clipSummary(spoken.clean, SUMMARY_LIMIT)
+          : spoken.clean;
+    const hasSpeech = status === 'completed'
+      ? spoken !== undefined && spoken.clean.trim() !== ''
+      : error !== undefined && error.trim() !== '';
+    const value: PersistedExecutionResult = {
+      attemptId,
+      status,
+      summary,
+      ...(status === 'completed' && spoken !== undefined && spoken.verbatim && hasSpeech
+        ? { verbatim: spoken.clean }
+        : {}),
+      ...(status === 'completed' && hasSpeech && spoken !== undefined
+        ? { speech: spoken.clean }
+        : {}),
+      ...(spoken === undefined ? {} : { emotion: spoken.emotion }),
+      ...(spoken?.canonicalUser === undefined ? {} : { canonicalUser: spoken.canonicalUser }),
+      ...(task.query === '' ? {} : { query: task.query }),
+      ...(status === 'failed' && hasSpeech && error !== undefined ? { speech: error } : {}),
+    };
+    try {
+      // 静默任务或非静默完成但没有任何可朗读正文时不能入队（静默任务不播报，
+      // Outbox payload 也要求非空 speech）；结果仍要落账，显式关闭自动入队。
+      const outcome = (task.silent || (status === 'completed' && !hasSpeech))
+        ? ledger.recordResult(task.taskId, attemptId, value, { enqueue: false })
+        : ledger.recordResult(task.taskId, attemptId, value);
+      if (outcome.outcome === 'deferred') return { outcome: 'deferred' };
+      return outcome.announcement === undefined
+        ? { outcome: 'recorded' }
+        : { outcome: 'recorded', announcement: outcome.announcement };
+    } catch (err) {
+      this.writeLog(`  后台    账本结果写入失败 ${task.taskId}：${errorText(err)}`);
+      return { outcome: 'failed' };
+    }
   }
-  const summary = status === 'failed'
-    ? FAILURE_SUMMARY
-    : spoken === undefined
-      ? ''
-      : spoken.verbatim
-        ? clipSummary(spoken.clean, SUMMARY_LIMIT)
-        : spoken.clean;
-  const hasSpeech = status === 'completed'
-    ? spoken !== undefined && spoken.clean.trim() !== ''
-    : error !== undefined && error.trim() !== '';
-  const value: PersistedExecutionResult = {
-    attemptId,
-    status,
-    summary,
-    ...(status === 'completed' && spoken !== undefined && spoken.verbatim && hasSpeech
-      ? { verbatim: spoken.clean }
-      : {}),
-    ...(status === 'completed' && hasSpeech && spoken !== undefined
-      ? { speech: spoken.clean }
-      : {}),
-    ...(spoken === undefined ? {} : { emotion: spoken.emotion }),
-    ...(spoken?.canonicalUser === undefined ? {} : { canonicalUser: spoken.canonicalUser }),
-    ...(task.query === '' ? {} : { query: task.query }),
-    ...(status === 'failed' && hasSpeech && error !== undefined ? { speech: error } : {}),
-  };
-  try {
-    // 静默任务或非静默完成但没有任何可朗读正文时不能入队（静默任务不播报，
-    // Outbox payload 也要求非空 speech）；结果仍要落账，显式关闭自动入队。
-    const outcome = (task.silent || (status === 'completed' && !hasSpeech))
-      ? ledger.recordResult(task.taskId, attemptId, value, { enqueue: false })
-      : ledger.recordResult(task.taskId, attemptId, value);
-    if (outcome.outcome === 'deferred') return { outcome: 'deferred' };
-    return outcome.announcement === undefined
-      ? { outcome: 'recorded' }
-      : { outcome: 'recorded', announcement: outcome.announcement };
-  } catch (err) {
-    this.writeLog(`  后台    账本结果写入失败 ${task.taskId}：${errorText(err)}`);
-    return { outcome: 'failed' };
-  }
-}
 
-private finishOk(task: TaskRecord, result: unknown): void {
+  private finishOk(task: TaskRecord, result: unknown): void {
     if (task.phase.kind !== 'running_local' || this.isDisposed()) return;
     // runner 返回同步结果说明没有异步移交：早到回调不再属于这条 attempt。
-    this.dropPendingCallback(task, 'runner_completed_without_handoff');
+    this.dropUnboundForAttempt(task, 'runner_completed_without_handoff');
     const raw = readResult(result);
     const spoken = speakable(raw.text, raw.speech, raw.emotion);
     if (task.phase.kind !== 'running_local' || this.isDisposed()) return;
@@ -3109,21 +2953,15 @@ private finishOk(task: TaskRecord, result: unknown): void {
     // 取消待决时只写 deferred，调用方不得播报，任务也保持 running。
     const attemptId = attemptIdOf(task);
     const hasSpeakable = spoken.clean.trim() !== '';
-    let announcement: ReportAnnouncement | undefined;
-    if (this.ledger !== undefined && attemptId !== undefined) {
-      const outcome = this.recordLedgerResult(task, 'completed', spoken);
-      if (outcome.outcome === 'deferred') {
-        this.writeLog(`  后台    结果暂存 ${task.taskId}（取消待决，不播报）`);
-        return;
-      }
-      if (outcome.outcome === 'failed') return;
-      announcement = outcome.announcement;
-    } else if (!task.silent && hasSpeakable) {
-      announcement = this.enqueueLegacyAnnouncement(task.query, spoken);
+    const outcome = this.recordLedgerResult(task, 'completed', spoken);
+    if (outcome.outcome === 'deferred') {
+      this.writeLog(`  后台    结果暂存 ${task.taskId}（取消待决，不播报）`);
+      return;
     }
+    if (outcome.outcome === 'failed') return;
+    const announcement = outcome.announcement;
     if (!this.advance(task, { type: 'complete' })) return;
-    if (!this.hasRunningLocalTasks()) this.clearStagedNativeCancellationsIfIdle();
-    this.pruneCompleted(task);
+    this.clearUnboundInboxIfIdle();
     const report = task.silent || !hasSpeakable
       ? undefined
       : this.toReport(
@@ -3151,47 +2989,94 @@ private finishOk(task: TaskRecord, result: unknown): void {
   }
 
   /**
-   * 上游因宿主侧取消收尾：记 `cancelled`、摘掉同轮索引，**不发失败汇报**。
-   * 用户自己按了停止，再说「刚才那个任务没跑成」是噪音。
+   * 本进程 `runner.execute` 抛出 `AbortError` 时的账本收敛：若已由用户取消/外部
+   * 事件离开 `running_local` 则幂等忽略；否则先落账本 `requestCancel` +
+   * `confirmCancelled`，由已提交 `attempt.cancelled`（或确认失败回落的
+   * `attempt.unknown`）驱动本地相位收尾。
+   */
+  private cancelAbortedLocal(task: TaskRecord, reason: string): void {
+    if (this.cycle === 'disposed' || task.phase.kind !== 'running_local') return;
+    const attemptId = attemptIdOf(task);
+    try {
+      if (!this.ledger.requestCancel(task.taskId, attemptId, reason)) return;
+    } catch (err) {
+      this.writeLog(`  后台    宿主中止取消请求失败 ${task.taskId}：${errorText(err)}`);
+      return;
+    }
+    this.advance(task, { type: 'cancel_requested' });
+    try {
+      this.ledger.confirmCancelled(task.taskId, attemptId, reason);
+    } catch (err) {
+      this.writeLog(`  后台    宿主中止取消确认失败 ${task.taskId}：${errorText(err)}`);
+      this.recordUnknown(
+        task,
+        attemptId,
+        'cancel_confirm_failed',
+        '  后台    宿主中止确认失败后 markUnknown 失败',
+      );
+    }
+  }
+
+  /**
+   * 已提交 `attempt.cancelled` 的本地收尾：迁移相位、释放计时器/收件箱/轮次映射，
+   * 并发 `cancelled` 生命周期。**不发失败汇报**（用户自己按了停止）。
    */
   private finishCancelled(task: TaskRecord, reason: string): void {
-    if (task.phase.kind !== 'running_local' || this.cycle === 'disposed') return;
-    this.dropPendingCallback(task, `cancelled_${reason}`);
-    const attemptId = attemptIdOf(task);
-    if (this.ledger !== undefined && attemptId !== undefined) {
-      try {
-        if (!this.ledger.requestCancel(task.taskId, attemptId, reason)) {
-          this.writeLog(`  后台    账本拒绝取消 ${task.taskId}（可能已有结果）`);
-          return;
-        }
-        this.advance(task, { type: 'cancel_requested' });
-        task.controller?.abort(reason);
-        this.ledger.confirmCancelled(task.taskId, attemptId);
-      } catch (err) {
-        this.writeLog(`  后台    账本取消确认失败 ${task.taskId}：${errorText(err)}`);
-        // S25：只有账本 unknown 写成功才允许本地离开 running。
-        if (this.tryRecordUnknown(
-          task,
-          attemptId,
-          'cancel_confirm_failed',
-          '  后台    账本取消确认失败后 markUnknown 失败',
-        )) {
-          this.finishUnknown(task, 'cancel_confirm_failed');
-        }
+    if (this.cycle === 'disposed') return;
+    switch (task.phase.kind) {
+      case 'queued':
+        if (!this.advance(task, { type: 'cancel_queued' })) return;
+        break;
+      case 'cancelling':
+        if (!this.advance(task, { type: 'cancel_confirmed' })) return;
+        break;
+      case 'running_local':
+      case 'handed_off':
+      case 'unknown':
+        if (!this.advance(task, { type: 'cancel_requested' })) return;
+        if (!this.advance(task, { type: 'cancel_confirmed' })) return;
+        break;
+      default:
         return;
-      }
-    } else {
-      this.advance(task, { type: 'cancel_requested' });
     }
-    if (!this.advance(task, { type: 'cancel_confirmed' })) return;
-    this.clearStagedNativeCancellationsIfIdle();
+    this.clearAsyncTimer(task);
+    this.dropUnboundForAttempt(task, reason);
     this.dropTurn(task);
-    this.writeLog(`  后台    取消 ${task.taskId}（${reason}）`);
+    this.clearUnboundInboxIfIdle();
     this.emitLifecycle({ type: 'cancelled', ...this.taskLifecycle(task), reason });
   }
 
   /**
-   * 带账本的等待超时：本地投影离开 `running` 释放槽位，但只写 `unknown`
+   * 账本已提交事件的唯一总线投影入口。
+   *
+   * 只在 `persistBatch` 与内存视图提交后收到事件；这里绝不回写账本，
+   * 避免把订阅回调变成第二套写路径。
+   */
+  private onLedgerEvents(events: readonly LedgerV2Event[]): void {
+    if (this.cycle === 'disposed') return;
+    for (const event of events) {
+      if (event.type === 'attempt.unknown') {
+        if (event.taskId === undefined || event.attemptId === undefined) continue;
+        const task = this.findTaskByIdentity(event.taskId, event.attemptId);
+        if (task !== undefined) {
+          this.finishUnknown(task, (event.payload as { readonly reason: string }).reason);
+        }
+        continue;
+      }
+      if (event.type !== 'attempt.cancelled') continue;
+      if (event.taskId === undefined || event.attemptId === undefined) continue;
+      const task = this.findTaskByIdentity(event.taskId, event.attemptId);
+      if (task !== undefined) {
+        this.finishCancelled(
+          task,
+          (event.payload as { readonly reason: string }).reason ?? 'cancelled',
+        );
+      }
+    }
+  }
+
+  /**
+   * 等待超时/归属不明：本地投影离开 `running` 释放槽位，但只写 `unknown`
    * 生命周期，不发失败汇报、不播报。严格匹配的迟到回调会从 `unknown` 直接
    * 结算为终态并正常播报。
    */
@@ -3204,30 +3089,27 @@ private finishOk(task: TaskRecord, result: unknown): void {
     ) {
       return;
     }
-    this.dropPendingCallback(task, `unknown_${reason}`);
+    this.dropUnboundForAttempt(task, `unknown_${reason}`);
     this.clearAsyncTimer(task);
     if (!this.advance(task, { type: 'mark_unknown' })) return;
-    this.clearStagedNativeCancellationsIfIdle();
-    // unknown 不是终态，但仍要为严格匹配的迟到回调保留本地投影；有界淘汰
-    // 最早的一条，账本才是 durable 事实。
-    this.trimUnknownTasks();
-    this.writeLog(`  后台    等待超时 ${task.taskId}：结果未知（账本 unknown，不按失败汇报）`);
+    this.clearUnboundInboxIfIdle();
+    // unknown 不是终态，仍需为严格匹配的迟到回调保留本地投影；账本才是 durable 事实。
+    this.writeLog(`  后台    结果未知 ${task.taskId}（账本 unknown，不按失败汇报）`);
     this.emitLifecycle({ type: 'unknown', ...this.taskLifecycle(task), reason });
   }
 
   /**
-   * S25：所有 `markUnknown` 写失败位点的统一入口。
+   * S25：记录账本 `unknown` 的唯一入口。
    *
-   * 只有账本确实记下 unknown 时才返回 `true`；调用方**仅在此返回值下**才允许推进
-   * 本地内存投影或发 `unknown` 生命周期，绝不能让内存投影跑到账本前面。
+   * 只负责写账本；本地相位与生命周期由已提交 `attempt.unknown` 经
+   * `onLedgerEvents` 同步驱动。写失败时返回 `false`，本地投影保持不动。
    */
-  private tryRecordUnknown(
+  private recordUnknown(
     task: TaskRecord,
     attemptId: string,
     reason: string,
     failureLogPrefix: string,
   ): boolean {
-    if (this.ledger === undefined) return false;
     try {
       this.ledger.markUnknown(task.taskId, attemptId, reason);
       return true;
@@ -3237,60 +3119,22 @@ private finishOk(task: TaskRecord, result: unknown): void {
     }
   }
 
-  /** unknown 本地投影只留最近 maxAsyncPending 条；挂账本时不删（账本未 prune）。 */
-  private trimUnknownTasks(): void {
-    if (this.ledger !== undefined) return;
-    let count = 0;
-    const unknown: TaskRecord[] = [];
-    for (const task of this.tasks.values()) {
-      if (task.phase.kind === 'unknown') {
-        count += 1;
-        unknown.push(task);
-      }
-    }
-    for (let i = 0; i < count - this.maxAsyncPending; i += 1) {
-      const task = unknown[i];
-      if (task !== undefined) this.deleteTask(task);
-    }
-  }
-
-  private finishErr(
-    task: TaskRecord,
-    err: unknown,
-    options?: { readonly report?: boolean; readonly writeLedger?: boolean },
-  ): void {
+  private finishErr(task: TaskRecord, err: unknown): void {
     if (this.cycle === 'disposed') return;
     if (task.phase.kind !== 'running_local' && task.phase.kind !== 'handed_off') return;
     const error = errorText(err);
-    this.dropPendingCallback(task, 'runner_failed');
-    const attemptId = attemptIdOf(task);
-    let announcement: ReportAnnouncement | undefined;
-    if (options?.writeLedger !== false && this.ledger !== undefined && attemptId !== undefined) {
-      const outcome = this.recordLedgerResult(task, 'failed', undefined, error);
-      if (outcome.outcome === 'deferred') {
-        this.writeLog(`  后台    失败暂存 ${task.taskId}（取消待决，不播报）`);
-        return;
-      }
-      if (outcome.outcome === 'failed') return;
-      announcement = outcome.announcement;
-    } else if (
-      options?.report !== false
-      && !task.silent
-      && this.ledger === undefined
-    ) {
-      announcement = this.enqueueLegacyAnnouncement(task.query, {
-        clean: FAILURE_SUMMARY,
-        emotion: DEFAULT_EMOTION,
-        verbatim: false,
-      });
+    this.dropUnboundForAttempt(task, 'runner_failed');
+    const outcome = this.recordLedgerResult(task, 'failed', undefined, error);
+    if (outcome.outcome === 'deferred') {
+      this.writeLog(`  后台    失败暂存 ${task.taskId}（取消待决，不播报）`);
+      return;
     }
+    if (outcome.outcome === 'failed') return;
+    const announcement = outcome.announcement;
     if (!this.advance(task, { type: 'fail' })) return;
-    this.clearStagedNativeCancellationsIfIdle();
+    this.clearUnboundInboxIfIdle();
     this.dropTurn(task);
-    // 同目标还有同伴时，任务照常离开 running，但目标级失败汇报留到最后一条。
-    const report = task.silent || options?.report === false
-      ? undefined
-      : this.failureReport(task, announcement);
+    const report = task.silent ? undefined : this.failureReport(task, announcement);
     if (task.silent) {
       this.writeLog(`  后台    静默失败 ${task.taskId}：${error}（不播报）`);
     } else {
@@ -3350,7 +3194,7 @@ private finishOk(task: TaskRecord, result: unknown): void {
       query: task.query,
       summary: FAILURE_SUMMARY,
     }, task.turnNo, undefined, {
-      ...(attemptIdOf(task) === undefined ? {} : { attemptId: attemptIdOf(task) }),
+      attemptId: attemptIdOf(task),
       ...(announcement?.announceId === undefined
         ? {}
         : { announceId: announcement.announceId }),
@@ -3358,37 +3202,6 @@ private finishOk(task: TaskRecord, result: unknown): void {
         ? {}
         : { sourceRefs: announcement.sourceRefs }),
     });
-  }
-
-  /**
-   * 无台账（legacy / Web 非持久化）时，汇报身份由统一 Outbox 生成一条独立
-   * announcement；report 的 `announceId` / `sourceRefs` 直接取它的返回值。
-   */
-  private enqueueLegacyAnnouncement(
-    query: string,
-    spoken: Spoken,
-  ): ReportAnnouncement | undefined {
-    if (spoken.clean.trim() === '') return undefined;
-    const summary = spoken.verbatim ? clipSummary(spoken.clean, SUMMARY_LIMIT) : spoken.clean;
-    try {
-      const announcement = this.outbox.enqueue({
-        sourceRefs: [],
-        payload: {
-          speech: spoken.clean,
-          summary,
-          ...(spoken.verbatim ? { verbatim: spoken.clean } : {}),
-          ...(spoken.emotion === '' ? {} : { emotion: spoken.emotion }),
-          ...(query === '' ? {} : { query }),
-        },
-      });
-      return {
-        announceId: announcement.announceId,
-        sourceRefs: announcement.sourceRefs,
-      };
-    } catch (err) {
-      this.writeLog(`  后台    播报入队失败：${errorText(err)}`);
-      return undefined;
-    }
   }
 
   /**
@@ -3430,14 +3243,14 @@ private finishOk(task: TaskRecord, result: unknown): void {
   }
 
   /**
-   * 带 ledger 的首次派发必须在注记里给 child 一份可原样回报的信封。
-   * taskId/attemptId 是创建后才知道的，所以只能在 runner 真正开跑时拼。
+   * 首次派发必须在注记里给 child 一份可原样回报的信封；静默任务只保留调用方
+   * 自身的注记，不要求向主会话回报。taskId/attemptId 是创建后才知道的，
+   * 所以只能在 runner 真正开跑时拼。
    */
   private runnerNote(task: TaskRecord): string | undefined {
     const note = task.note;
+    if (task.silent) return note;
     const attemptId = attemptIdOf(task);
-    // S15.5 / R2-M4：无 ledger 时缺省注记保持 `undefined`，不能变成空串。
-    if (this.ledger === undefined || attemptId === undefined) return note;
     const envelope = [
       '【TASK_RESULT】',
       `taskId=${task.taskId}`,
@@ -3464,7 +3277,7 @@ private finishOk(task: TaskRecord, result: unknown): void {
     const identity = lifecycleIdentityFields(task.identity);
     const base = {
       taskId: identity.taskId,
-      ...(identity.attemptId === undefined ? {} : { attemptId: identity.attemptId }),
+      attemptId: identity.attemptId,
       source: task.source,
       query: task.query,
       silent: task.silent,
@@ -3490,12 +3303,6 @@ private finishOk(task: TaskRecord, result: unknown): void {
     }
   }
 
-  /** @returns 这次实际取消掉的「要播报」任务数。静默任务不算。 */
-  private stopTasks(reason: string, includeSilent: boolean, cancelRunner: boolean): number {
-    if (this.ledger === undefined) return this.stopTasksLegacy(reason, includeSilent, cancelRunner);
-    return this.stopTasksWithLedger(reason, includeSilent, cancelRunner);
-  }
-
   /**
    * ADR-0005 取消（S15.2 / R2-H7）：
    *
@@ -3505,10 +3312,11 @@ private finishOk(task: TaskRecord, result: unknown): void {
    * 3. 已移交 / unknown：先落盘取消请求，再调用
    *    `runner.cancelRunning`。同步正常返回 = 接受 → 逐项 confirm；同步抛错 =
    *    明确拒绝 → `rejectCancel`，它返回的 result/announcement 按正常结果路径汇报。
+   *
+   * @returns 这次实际取消掉的「要播报」任务数。静默任务不算。
    */
-  private stopTasksWithLedger(reason: string, includeSilent: boolean, cancelRunner: boolean): number {
+  private stopTasks(reason: string, includeSilent: boolean, cancelRunner: boolean): number {
     const ledger = this.ledger;
-    if (ledger === undefined) return 0;
     const all = [...this.tasks.values()];
     const visibleQueued = all.filter((task) => task.phase.kind === 'queued' && !task.silent);
     const queuedSilent = includeSilent
@@ -3526,11 +3334,7 @@ private finishOk(task: TaskRecord, result: unknown): void {
 
     const accepted = new Set<TaskRecord>();
     for (const task of candidates) {
-      const identity = ledgerIdentityOf(task);
-      if (identity === undefined) {
-        accepted.add(task);
-        continue;
-      }
+      const identity = task.identity;
       try {
         if (ledger.requestCancel(task.taskId, identity.attemptId, reason) === true) {
           accepted.add(task);
@@ -3544,26 +3348,19 @@ private finishOk(task: TaskRecord, result: unknown): void {
     }
 
     let reportableCancelled = 0;
-    const markCancelled = (task: TaskRecord): void => {
-      this.dropTurn(task);
-      this.emitLifecycle({ type: 'cancelled', ...this.taskLifecycle(task), reason });
-      if (!task.silent) reportableCancelled += 1;
-    };
 
-    // 排队中：先落账本确认，再迁移本地相位并发 lifecycle（S23.5.2）。
+    // 排队中：账本确认提交后由 onLedgerEvents 同步推进相位并回收资源（S23.5.2 / R4.2）。
     for (const task of [...visibleQueued, ...queuedSilent]) {
       if (!accepted.has(task) || task.phase.kind !== 'queued') continue;
-      const identity = ledgerIdentityOf(task);
-      if (identity !== undefined) {
-        try {
-          ledger.confirmCancelled(task.taskId, identity.attemptId);
-        } catch (err) {
-          this.writeLog(`  后台    账本取消确认失败 ${task.taskId}：${errorText(err)}`);
-          continue;
-        }
+      const identity = task.identity;
+      try {
+        ledger.confirmCancelled(task.taskId, identity.attemptId, reason);
+      } catch (err) {
+        this.writeLog(`  后台    账本取消确认失败 ${task.taskId}：${errorText(err)}`);
+        continue;
       }
-      if (!this.advance(task, { type: 'cancel_queued' })) continue;
-      markCancelled(task);
+      if (lifecycleStateOf(task.phase) !== 'cancelled') continue;
+      if (!task.silent) reportableCancelled += 1;
     }
 
     // 本进程 running：S23.5.3 要求先同步 abort（逐项确认），再写 confirm，
@@ -3573,25 +3370,21 @@ private finishOk(task: TaskRecord, result: unknown): void {
       if (!accepted.has(task) || task.phase.kind !== 'running_local') continue;
       if (!this.advance(task, { type: 'cancel_requested' })) continue;
       task.controller?.abort(reason);
-      const identity = ledgerIdentityOf(task);
-      if (identity !== undefined) {
-        try {
-          ledger.confirmCancelled(task.taskId, identity.attemptId);
-        } catch (err) {
-          this.writeLog(`  后台    账本取消确认失败 ${task.taskId}：${errorText(err)}`);
-          if (this.tryRecordUnknown(
-            task,
-            identity.attemptId,
-            'cancel_confirm_failed',
-            '  后台    确认失败后 markUnknown 失败',
-          )) {
-            this.finishUnknown(task, 'cancel_confirm_failed');
-          }
-          continue;
-        }
+      const identity = task.identity;
+      try {
+        ledger.confirmCancelled(task.taskId, identity.attemptId, reason);
+      } catch (err) {
+        this.writeLog(`  后台    账本取消确认失败 ${task.taskId}：${errorText(err)}`);
+        this.recordUnknown(
+          task,
+          identity.attemptId,
+          'cancel_confirm_failed',
+          '  后台    确认失败后 markUnknown 失败',
+        );
+        continue;
       }
-      if (!this.advance(task, { type: 'cancel_confirmed' })) continue;
-      markCancelled(task);
+      if (lifecycleStateOf(task.phase) !== 'cancelled') continue;
+      if (!task.silent) reportableCancelled += 1;
       liveAborted = true;
     }
 
@@ -3618,26 +3411,21 @@ private finishOk(task: TaskRecord, result: unknown): void {
         if (!refused) {
           for (const task of handedAccepted) {
             if (task.phase.kind !== 'cancelling') continue;
-            const identity = ledgerIdentityOf(task);
-            if (identity !== undefined) {
-              try {
-                ledger.confirmCancelled(task.taskId, identity.attemptId);
-              } catch (err) {
-                this.writeLog(`  后台    账本取消确认失败 ${task.taskId}：${errorText(err)}`);
-                if (this.tryRecordUnknown(
-                  task,
-                  identity.attemptId,
-                  'cancel_confirm_failed',
-                  '  后台    确认失败后 markUnknown 失败',
-                )) {
-                  this.finishUnknown(task, 'cancel_confirm_failed');
-                }
-                continue;
-              }
+            const identity = task.identity;
+            try {
+              ledger.confirmCancelled(task.taskId, identity.attemptId, reason);
+            } catch (err) {
+              this.writeLog(`  后台    账本取消确认失败 ${task.taskId}：${errorText(err)}`);
+              this.recordUnknown(
+                task,
+                identity.attemptId,
+                'cancel_confirm_failed',
+                '  后台    确认失败后 markUnknown 失败',
+              );
+              continue;
             }
-            this.rememberExpiredTarget(task);
-            if (!this.advance(task, { type: 'cancel_confirmed' })) continue;
-            markCancelled(task);
+            if (lifecycleStateOf(task.phase) !== 'cancelled') continue;
+            if (!task.silent) reportableCancelled += 1;
           }
         } else {
           this.writeLog(`  后台    底层明确拒绝取消：${errorText(refusal)}`);
@@ -3658,7 +3446,7 @@ private finishOk(task: TaskRecord, result: unknown): void {
       }
     }
 
-    this.clearStagedNativeCancellationsIfIdle();
+    this.clearUnboundInboxIfIdle();
     return reportableCancelled;
   }
 
@@ -3671,11 +3459,7 @@ private finishOk(task: TaskRecord, result: unknown): void {
   private rejectHostCancellation(task: TaskRecord, code: string): void {
     if (task.phase.kind !== 'cancelling') return;
     const ledger = this.ledger;
-    const identity = ledgerIdentityOf(task);
-    if (ledger === undefined || identity === undefined) {
-      this.advance(task, { type: 'cancel_rejected' });
-      return;
-    }
+    const identity = task.identity;
     let rejected: ReturnType<BackgroundTaskLedgerV2['rejectCancel']> | undefined;
     try {
       rejected = ledger.rejectCancel(task.taskId, identity.attemptId, code);
@@ -3693,58 +3477,6 @@ private finishOk(task: TaskRecord, result: unknown): void {
     this.writeLog(
       `  后台    底层拒绝取消且无暂存结果 ${task.taskId}:${identity.attemptId}，继续等待回调`,
     );
-  }
-
-  private stopTasksLegacy(reason: string, includeSilent: boolean, cancelRunner: boolean): number {
-    const all = [...this.tasks.values()];
-    let reportableCancelled = 0;
-
-    for (const task of all) {
-      if (task.phase.kind !== 'queued') continue;
-      if (task.silent && !includeSilent) continue;
-      if (!this.advance(task, { type: 'cancel_queued' })) continue;
-      this.dropTurn(task);
-      this.emitLifecycle({ type: 'cancelled', ...this.taskLifecycle(task), reason });
-      if (!task.silent) reportableCancelled += 1;
-    }
-
-    let cancelledLive = false;
-    for (const task of all) {
-      if (task.phase.kind !== 'running_local') continue;
-      if (task.silent && !includeSilent) continue;
-      if (!this.advance(task, { type: 'cancel_requested' })) continue;
-      task.controller?.abort(reason);
-      if (!this.advance(task, { type: 'cancel_confirmed' })) continue;
-      this.dropTurn(task);
-      this.emitLifecycle({ type: 'cancelled', ...this.taskLifecycle(task), reason });
-      if (!task.silent) reportableCancelled += 1;
-      cancelledLive = true;
-    }
-
-    let cancelledPending = 0;
-    for (const task of all) {
-      if (task.phase.kind !== 'handed_off') continue;
-      if (task.silent && !includeSilent) continue;
-      if (!this.advance(task, { type: 'cancel_requested' })) continue;
-      this.rememberExpiredTarget(task);
-      if (!this.advance(task, { type: 'cancel_confirmed' })) continue;
-      this.dropTurn(task);
-      this.emitLifecycle({ type: 'cancelled', ...this.taskLifecycle(task), reason });
-      cancelledPending += 1;
-      if (!task.silent) reportableCancelled += 1;
-    }
-
-    // 只有真取消了底层活才叫 `cancelRunning`；空取消不打扰 dsh。
-    if (!cancelledLive && cancelledPending === 0) return reportableCancelled;
-    if (cancelRunner) {
-      try {
-        this.runner.cancelRunning?.(reason);
-      } catch (err) {
-        this.writeLog(`  后台    取消底层任务失败：${errorText(err)}`);
-      }
-    }
-    this.clearStagedNativeCancellationsIfIdle();
-    return reportableCancelled;
   }
 
   private writeLog(line: string): void {

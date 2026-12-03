@@ -545,7 +545,7 @@ test('S17.5 Cascade dispose 保留执行与取消待确认状态，并吸收迟�
   assert.deepEqual(f.ledger.outbox.listAll(), []);
 });
 
-test('S18.1 Live 与 Cascade 只在有账本时开放重试，并拒绝非法前置状态', async (t) => {
+test('S18.1 Live 默认创建内存账本开放重试，Cascade 无账本时不开放重试', async (t) => {
   const f = await fixture(t);
   const queued = f.ledger.create({ taskId: 'queued', query: QUERY, source: 'early_rule', silent: false });
   const running = seedRunning(f.ledger, 'running', CHILD_HANDOFF);
@@ -554,7 +554,10 @@ test('S18.1 Live 与 Cascade 只在有账本时开放重试，并拒绝非法前
   f.ledger.markUnknown(cancelling.taskId, cancelling.attemptId, 'fixture process lost');
   const before = f.bytes();
 
-  for (const mode of ['live', ...CASCADE_MODES] as const) {
+  const liveWithoutInjectedLedger = f.streamingFrom('live', scriptedDsh(), false);
+  assert.equal(typeof retryCapability(liveWithoutInjectedLedger.agent), 'function');
+  assert.equal((await retry(liveWithoutInjectedLedger.agent, 'missing')).outcome, 'rejected');
+  for (const mode of CASCADE_MODES) {
     assert.equal(retryCapability(f.streamingFrom(mode, scriptedDsh(), false).agent), undefined);
   }
   for (const mode of ['live', ...CASCADE_MODES] as const) {

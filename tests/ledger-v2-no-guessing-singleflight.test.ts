@@ -13,7 +13,10 @@ import type {
   BackgroundTaskLifecycleEvent,
   BackgroundTaskRunner,
 } from '../src/background-task-bus.ts';
-import { FileBackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
+import {
+  FileBackgroundTaskLedgerV2,
+  InMemoryBackgroundTaskLedgerV2,
+} from '../src/background-task-ledger-v2.ts';
 import type { LedgerV2Event, LedgerV2EventType } from '../src/background-task-ledger-v2.ts';
 import type { AgentProvider } from '../src/providers.ts';
 import { DshSession } from '../src/session.ts';
@@ -88,7 +91,7 @@ function deferred<T>(): Deferred<T> {
 
 function createBus(
   handoff: (request: ExecutionRequest) => ExecutionReply,
-  options: Pick<BackgroundTaskBusOptions, 'ledger' | 'asyncTimeoutMs'> = {},
+  options: Partial<Pick<BackgroundTaskBusOptions, 'ledger' | 'asyncTimeoutMs'>> = {},
 ) {
   const lifecycle: BackgroundTaskLifecycleEvent[] = [];
   const reports: TaskReport[] = [];
@@ -96,6 +99,7 @@ function createBus(
 
   const bus = new BackgroundTaskBus({
     ...options,
+    ledger: options.ledger ?? new InMemoryBackgroundTaskLedgerV2(),
     runner: {
       async execute(request) {
         executions.get(request.query)?.resolve(request);
@@ -199,10 +203,15 @@ test('S8.1 ledger announcements require an explicit target and deduplicate notic
   assert.equal(readEvents(readFileSync(file), 'attempt.result').length, 1);
 });
 
-test('S8.1 legacy announcements settle a sole untargeted handoff and leave multiple handoffs running', { timeout: 5_000 }, async (t) => {
-  const untargetedHandoff = () => ({ text: '[ASYNC]', asyncDispatched: true });
-  const multiple = createBus(untargetedHandoff);
-  const single = createBus(untargetedHandoff);
+test('S15.5 unbound announcements require an explicit unique target and task identities settle exactly', { timeout: 5_000 }, async (t) => {
+  const sharedHandoff = () => ({
+    text: '[ASYNC]', asyncDispatched: true, asyncKind: 'job' as const, asyncTargetId: 'shared-job',
+  });
+  const multiple = createBus(sharedHandoff);
+  const single = createBus((request) => ({
+    text: '[ASYNC]', asyncDispatched: true, asyncKind: 'job',
+    asyncTargetId: request.query === secondQuery ? 'single-job' : 'other-job',
+  }));
   t.after(() => {
     multiple.bus.dispose();
     single.bus.dispose();
@@ -216,18 +225,36 @@ test('S8.1 legacy announcements settle a sole untargeted handoff and leave multi
 
   assert.equal(multiple.stateOf(first.taskId), 'running');
   assert.equal(multiple.stateOf(second.taskId), 'running');
+  assert.equal(multiple.reports.length, 0, '缺少 targetId 的公告只审计');
+
+  multiple.bus.ingestExternalAnnouncement(secondQuery, undefined, undefined, 'shared-job');
+  await setImmediate();
+  assert.deepEqual([multiple.stateOf(first.taskId), multiple.stateOf(second.taskId)], ['running', 'running']);
+  assert.equal(multiple.reports.length, 0, '重复目标不唯一时只审计');
+
+  multiple.bus.ingestExternalAnnouncement('第二条严格匹配结果', undefined, undefined, 'shared-job', {
+    taskId: second.taskId,
+    attemptId: second.attemptId,
+    targetId: 'shared-job',
+  });
+  await setImmediate();
+  assert.equal(multiple.stateOf(first.taskId), 'running');
+  assert.equal(multiple.stateOf(second.taskId), 'completed');
+  assert.deepEqual(multiple.reports.map(({ taskId, attemptId }) => [taskId, attemptId]), [
+    [second.taskId, second.attemptId],
+  ]);
+  multiple.bus.ingestExternalAnnouncement('重复结果不得二次播报', undefined, undefined, 'shared-job', {
+    taskId: second.taskId,
+    attemptId: second.attemptId,
+    targetId: 'shared-job',
+  });
+  await setImmediate();
   assert.equal(multiple.reports.length, 1);
-  const standalone = multiple.reports[0];
-  assert.ok(standalone);
-  assert.equal(standalone.source, 'dsh_background');
-  assert.equal(standalone.summary, secondQuery);
-  assert.notEqual(standalone.taskId, first.taskId);
-  assert.notEqual(standalone.taskId, second.taskId);
 
   const only = await single.dispatch(secondQuery);
   assert.equal(single.stateOf(only.taskId), 'running');
 
-  single.bus.ingestExternalAnnouncement(secondQuery);
+  single.bus.ingestExternalAnnouncement(secondQuery, undefined, undefined, 'single-job');
   await setImmediate();
 
   assert.equal(single.stateOf(only.taskId), 'completed');

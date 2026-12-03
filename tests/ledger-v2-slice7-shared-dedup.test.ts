@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 
+import { BackgroundTaskBus } from '../src/background-task-bus.ts';
 import { FileBackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
 import {
   extractBackgroundJobIdsFromNotice,
@@ -12,13 +13,15 @@ import {
 import {
   buildBatchIdempotencyKey,
   extractTerminalEvidences,
+  findAwaitingSpeechCandidates,
   findNativeSettledCandidates,
+  isAttemptAwaitingSpeech,
   isUniqueChildTargetInLedger,
   LedgerSpontaneousSettlement,
   resolveEvidenceStatus,
   validateEnvelopeBinding,
 } from '../src/ledger-spontaneous-bridge.ts';
-import type { AnnounceMeta } from '../src/providers.ts';
+import type { AnnounceMeta, BackgroundTaskReport } from '../src/providers.ts';
 import { TurnRouter } from '../src/session/turn-router.ts';
 import {
   classifySessionFrame,
@@ -503,7 +506,7 @@ test('S26.2 records offline settlement, enqueues one speech, and ignores duplica
     bridge.recordNativeSettled(ledger, settledEvent('offline-target', 'completed')),
     true,
   );
-  assert.equal(bridge.hasAwaitingSpeech(), true);
+  assert.equal(isAttemptAwaitingSpeech(ledger, task), true);
   assert.equal(enqueue.calls(), 0);
 
   const input = speechInput('The background job completed.', [
@@ -516,7 +519,7 @@ test('S26.2 records offline settlement, enqueues one speech, and ignores duplica
     { taskId: task.taskId, attemptId: task.attemptId },
   ]);
   assert.equal(enqueue.inputs[0]?.idempotencyKey, 'notice-offline-1');
-  assert.equal(bridge.hasAwaitingSpeech(), false);
+  assert.equal(isAttemptAwaitingSpeech(ledger, task), false);
 
   bridge.settleOfflineSpeech(ledger, input);
   assert.equal(enqueue.calls(), 1);
@@ -525,7 +528,7 @@ test('S26.2 records offline settlement, enqueues one speech, and ignores duplica
 
 test('S26.2 retains awaiting speech when outbox enqueue fails and succeeds on retry', async (t) => {
   const ledger = await openLedger(t);
-  createRunningTask(ledger, 'retry-target');
+  const task = createRunningTask(ledger, 'retry-target');
   const bridge = new LedgerSpontaneousSettlement();
 
   bridge.recordNativeSettled(ledger, settledEvent('retry-target', 'failed'));
@@ -551,11 +554,11 @@ test('S26.2 retains awaiting speech when outbox enqueue fails and succeeds on re
 
     bridge.settleOfflineSpeech(ledger, input);
     assert.equal(calls, 1);
-    assert.equal(bridge.hasAwaitingSpeech(), true);
+    assert.equal(isAttemptAwaitingSpeech(ledger, task), true);
     assert.equal(ledger.outbox.listPending().length, 0);
 
     bridge.settleOfflineSpeech(ledger, input);
-    assert.equal(bridge.hasAwaitingSpeech(), false);
+    assert.equal(isAttemptAwaitingSpeech(ledger, task), false);
     assert.equal(calls, 2);
     assert.equal(ledger.outbox.listPending().length, 1);
   } finally {
@@ -563,93 +566,85 @@ test('S26.2 retains awaiting speech when outbox enqueue fails and succeeds on re
   }
 });
 
-test('S26.2 bridges online speech to the persisted announcement and handles silent tasks', async (t) => {
+test('S26.2 settles unwrapped and enveloped online speech from offline ledger entries', async (t) => {
   const ledger = await openLedger(t);
-  const task = createRunningTask(ledger, 'online-target');
   const bridge = new LedgerSpontaneousSettlement();
-  const enqueue = trackEnqueues(ledger);
-
-  bridge.recordNativeSettled(ledger, settledEvent('online-target', 'completed'));
-
-  const result = bridge.bridgeOnlineSpeech(
-    ledger,
-    speechInput('The background job completed.', [
-      { targetId: 'online-target', status: 'completed', noticeId: 'notice-online-1' },
-    ]),
-  );
-
-  assert.equal(result.kind, 'enqueued');
-  if (result.kind !== 'enqueued') {
-    assert.fail('expected enqueued bridge outcome');
-  }
-  assert.deepEqual(result.announcement.sourceRefs, [
-    { taskId: task.taskId, attemptId: task.attemptId },
-  ]);
-  assert.equal(enqueue.calls(), 1);
-  assert.equal(bridge.hasAwaitingSpeech(), false);
-
+  const task = createRunningTask(ledger, 'online-target');
   const silentTask = createRunningTask(ledger, 'silent-target', { silent: true });
-  bridge.recordNativeSettled(ledger, settledEvent('silent-target', 'completed'));
-
-  const silentResult = bridge.bridgeOnlineSpeech(
-    ledger,
-    speechInput('The silent background job completed.', [
-      { targetId: 'silent-target', status: 'completed', noticeId: 'notice-silent-1' },
-    ]),
-  );
-
-  assert.deepEqual(silentResult, { kind: 'silent_consumed' });
-  assert.equal(enqueue.calls(), 1);
-  assert.notEqual(silentTask.taskId, task.taskId);
-
-  // Path 1: explicit taskId/attemptId/childId envelope reconnect bridge (normal + silent).
   const envTask = createRunningTask(ledger, 'online-env-child', {
     kind: 'continuable_subagent',
     childId: 'online-env-child',
   });
-  assert.equal(
-    bridge.recordNativeSettled(ledger, settledEvent('online-env-child', 'failed', 'continuable_subagent')),
-    true,
-  );
-  const envBridged = bridge.bridgeOnlineSpeech(ledger, {
-    speech: 'Envelope bridged failure',
-    meta: {
-      taskId: envTask.taskId,
-      attemptId: envTask.attemptId,
-      targetId: 'online-env-child',
-      childId: 'online-env-child',
-      noticeId: 'notice-online-env-1',
-    },
-  });
-  assert.equal(envBridged.kind, 'enqueued');
-  if (envBridged.kind !== 'enqueued') {
-    assert.fail('expected enqueued envelope bridge outcome');
-  }
-  assert.deepEqual(envBridged.announcement.sourceRefs, [
-    { taskId: envTask.taskId, attemptId: envTask.attemptId },
-  ]);
-  assert.equal(enqueue.calls(), 2);
-
   const envSilentTask = createRunningTask(ledger, 'online-env-silent', {
     kind: 'job',
     silent: true,
   });
+  assert.equal(bridge.recordNativeSettled(ledger, settledEvent('online-target', 'completed')), true);
+  assert.equal(bridge.recordNativeSettled(ledger, settledEvent('silent-target', 'completed')), true);
   assert.equal(
-    bridge.recordNativeSettled(ledger, settledEvent('online-env-silent', 'completed', 'job')),
+    bridge.recordNativeSettled(ledger, settledEvent('online-env-child', 'failed', 'continuable_subagent')),
     true,
   );
-  const envSilentResult = bridge.bridgeOnlineSpeech(ledger, {
-    speech: 'Envelope silent bridged',
-    meta: {
-      taskId: envSilentTask.taskId,
-      attemptId: envSilentTask.attemptId,
-      targetId: 'online-env-silent',
-      noticeId: 'notice-online-env-silent',
-    },
+  assert.equal(
+    bridge.recordNativeSettled(ledger, settledEvent('online-env-silent', 'completed')),
+    true,
+  );
+  assert.equal(ledger.outbox.listAll().length, 0);
+  assert.equal(findAwaitingSpeechCandidates(ledger, { includeSilent: true }).length, 4);
+
+  const reports: BackgroundTaskReport[] = [];
+  const logs: string[] = [];
+  const enqueue = trackEnqueues(ledger);
+  const bus = new BackgroundTaskBus({
+    ledger,
+    runner: { async execute() { assert.fail('Phase B must not run a task'); } },
+    onReport: (report) => { reports.push(report); },
+    log: (line) => { logs.push(line); },
   });
-  assert.deepEqual(envSilentResult, { kind: 'silent_consumed' });
+  t.after(() => {
+    bus.dispose();
+    enqueue.restore();
+  });
+
+  const text = 'The background job completed.';
+  const meta = evidenceMeta([
+    { targetId: 'online-target', status: 'completed', noticeId: 'notice-online-1' },
+  ]);
+  bus.ingestExternalAnnouncement(text, undefined, undefined, undefined, meta);
+  bus.ingestExternalAnnouncement(text, undefined, undefined, undefined, meta);
+  assert.equal(enqueue.calls(), 1);
+  assert.deepEqual(ledger.outbox.listAll().map((entry) => entry.sourceRefs), [[task]]);
+  assert.deepEqual(reports.map((report) => report.sourceRefs), [[task]]);
+  assert.equal(isAttemptAwaitingSpeech(ledger, task), false);
+
+  bus.ingestExternalAnnouncement('The silent background job completed.', undefined, undefined, undefined, evidenceMeta([
+    { targetId: 'silent-target', status: 'completed', noticeId: 'notice-silent-1' },
+  ]));
+  assert.ok(logs.some((line) => line.includes(`静默原生结算 ${silentTask.taskId}:${silentTask.attemptId}`)));
+  assert.equal(enqueue.calls(), 1);
+  assert.equal(reports.length, 1);
+
+  bus.ingestExternalAnnouncement([
+    '【TASK_RESULT】',
+    `taskId=${envTask.taskId}`,
+    `attemptId=${envTask.attemptId}`,
+    'childId=online-env-child',
+    'body=The subagent failed.',
+  ].join('\n'), undefined, undefined, 'online-env-child', { noticeId: 'notice-online-env-1' });
   assert.equal(enqueue.calls(), 2);
-  enqueue.restore();
+  assert.equal(isAttemptAwaitingSpeech(ledger, envTask), false);
+
+  bus.ingestExternalAnnouncement([
+    '【TASK_RESULT】',
+    `taskId=${envSilentTask.taskId}`,
+    `attemptId=${envSilentTask.attemptId}`,
+    'childId=online-env-silent',
+    'body=The silent job completed.',
+  ].join('\n'), undefined, undefined, 'online-env-silent', { noticeId: 'notice-online-env-silent' });
+  assert.ok(logs.some((line) => line.includes(`静默原生结算 ${envSilentTask.taskId}:${envSilentTask.attemptId}`)));
+  assert.equal(enqueue.calls(), 2);
+  assert.deepEqual(ledger.outbox.listAll().map((entry) => entry.sourceRefs), [[task], [envTask]]);
+  assert.deepEqual(reports.map((report) => report.sourceRefs), [[task], [envTask]]);
 });
 
 test('S26.2 settles running single-target, running N:1 batch, and explicit envelope offline without prior native pre-settlement', async (t) => {
@@ -755,7 +750,7 @@ test('S26.2 emits one N:1 batch with all source refs and a sorted batch key', as
     { taskId: second.taskId, attemptId: second.attemptId },
   ]);
   assert.equal(enqueue.inputs[0]?.idempotencyKey, 'notice-batch-a|notice-batch-b');
-  assert.equal(bridge.hasAwaitingSpeech(), false);
+  assert.equal(findAwaitingSpeechCandidates(ledger).length, 0);
   enqueue.restore();
 });
 

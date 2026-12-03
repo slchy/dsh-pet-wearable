@@ -19,6 +19,9 @@ import {
   InMemoryAnnouncementOutbox,
   type AnnouncementOutbox,
 } from '../src/announcement-outbox.ts';
+import { InMemoryBackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
+import { asCommitSeq, asTurnNo } from '../src/causal.ts';
+import type { EngineEvent, TurnInput } from '../src/engine-contract.ts';
 import { newActivityState, type ActivityState } from '../src/keepalive.ts';
 import {
   assemblePipelinePlan,
@@ -32,7 +35,13 @@ import {
   type AuditSink,
   type AssembledStreamingPipeline,
 } from '../src/main.ts';
-import { silentTts, type AgentProvider } from '../src/providers.ts';
+import {
+  silentTts,
+  type AgentAnnouncer,
+  type AgentProvider,
+  type AgentReplyView,
+  type AnnounceMeta,
+} from '../src/providers.ts';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const MAIN_TS = fileURLToPath(new URL('../src/main.ts', import.meta.url));
@@ -311,14 +320,17 @@ test('VOICE_PIPELINE=invalid 在 dsh 流式装配上直接失败，不藏进用�
 
 function scriptedDsh(onReply?: () => void): {
   readonly agent: AgentProvider;
-  announce(speech: string, emotion?: string): void;
+  announce(speech: string, emotion?: string, meta?: AnnounceMeta): void;
+  announcer(): AgentAnnouncer | null;
+  setReply(view: AgentReplyView): void;
 } {
-  let announcer: ((speech: string, emotion?: string) => void) | null = null;
+  let announcer: AgentAnnouncer | null = null;
+  let replyView: AgentReplyView | undefined;
   const agent: AgentProvider = {
     name: 'dsh',
     reply: async (text) => {
       onReply?.();
-      return { text, speech: text };
+      return replyView ?? { text, speech: text };
     },
     setAnnouncer(cb) {
       announcer = cb;
@@ -326,12 +338,14 @@ function scriptedDsh(onReply?: () => void): {
   };
   return {
     agent,
-    announce(speech, emotion) {
+    announce(speech, emotion, meta) {
       if (announcer === null) {
         throw new Error('dsh 的 announcer 没有挂上');
       }
-      announcer(speech, emotion);
+      announcer(speech, emotion, meta);
     },
+    announcer() { return announcer; },
+    setReply(view) { replyView = view; },
   };
 }
 
@@ -341,6 +355,7 @@ function streamingFrom(
     readonly activity?: ActivityState;
     /** 统一播报 Outbox（Slice 2 唯一播报状态源）。 */
     readonly outbox?: AnnouncementOutbox | null;
+    readonly ledger?: InMemoryBackgroundTaskLedgerV2;
     readonly dsh?: ReturnType<typeof scriptedDsh>;
     readonly log?: (line: string) => void;
     readonly onReply?: () => void;
@@ -371,6 +386,7 @@ function streamingFrom(
     audit: () => {},
     speculate: false,
     ...(outbox === null ? {} : { outbox }),
+    ...(hooks?.ledger === undefined ? {} : { ledger: hooks.ledger }),
     log: hooks?.log ?? ((line) => { lines.push(line); }),
     ...(hooks?.memorySummary === undefined ? {} : { memorySummary: hooks.memorySummary }),
     ...(hooks?.clockContext === undefined ? {} : { clockContext: hooks.clockContext }),
@@ -378,6 +394,31 @@ function streamingFrom(
     ...(hooks?.asrLanguage === undefined ? {} : { asrLanguage: hooks.asrLanguage }),
   };
   return { dsh, activity, assembled: assembleStreamingAgent(deps), lines };
+}
+
+async function runEngineTurn(
+  engine: NonNullable<AssembledStreamingPipeline['engine']>,
+  text: string,
+  no: number,
+): Promise<EngineEvent[]> {
+  const turn: TurnInput = {
+    no: asTurnNo(no),
+    baseCommitSeq: asCommitSeq(0),
+    startedAtMs: 0,
+    hasImage: false,
+    text,
+  };
+  const events: EngineEvent[] = [];
+  for await (const event of engine.respond(turn, new AbortController().signal)) {
+    events.push(event);
+  }
+  return events;
+}
+
+async function settleCallbacks(rounds = 4): Promise<void> {
+  for (let i = 0; i < rounds; i += 1) {
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
+  }
 }
 
 async function withEnv(
@@ -441,16 +482,19 @@ test('assembleStreamingAgent：live 全量出声，trackActivity 透传车道和
       assert.ok(activity.last > 0);
 
       let cancelled = 0;
-      let injected = 0;
-      assembled.agent.attachAudioLane?.({
+      const snapshots: string[] = [];
+      const fallbackLane: Parameters<NonNullable<AgentProvider['attachAudioLane']>>[0] & {
+        updateDynamicContext(snapshot: string): void;
+      } = {
         willServe: () => true,
         claim: () => null,
         discard: () => {},
         canSpeakBackground: () => false,
         speakFromText: () => null,
+        updateDynamicContext: (snapshot) => { snapshots.push(snapshot); },
         cancelBackgroundSpeech: () => { cancelled += 1; },
-        injectAnswer: () => { injected += 1; },
-      });
+      };
+      assembled.agent.attachAudioLane?.(fallbackLane);
       assert.equal(assembled.agent.willServeAudio?.('在吗'), true);
       assert.equal(typeof assembled.agent.setTaskReporter, 'function');
       assert.equal(typeof assembled.agent.cancelBackgroundTasks, 'function');
@@ -463,9 +507,11 @@ test('assembleStreamingAgent：live 全量出声，trackActivity 透传车道和
       assert.equal(verdict, 'defer');
       assembled.cancelAnnounce?.();
       assert.equal(cancelled, 1);
+      const beforeSpoken = snapshots.length;
       assembled.onFallbackAnnounceSpoken?.({ speech: '到了', taskId: 't1', attemptId: 'a1' }, false);
       assembled.onFallbackAnnounceSpoken?.({ speech: '到了', taskId: 't1', attemptId: 'a1' }, false);
-      assert.equal(injected, 1, '同一条后台汇报只回注一次');
+      assert.equal(snapshots.length, beforeSpoken + 1, '同一条播报只同步一次快照');
+      assert.match(snapshots.at(-1) ?? '', /到了/u);
     } finally {
       assembled.dispose();
       assert.doesNotThrow(() => { assembled.dispose(); });
@@ -474,20 +520,37 @@ test('assembleStreamingAgent：live 全量出声，trackActivity 透传车道和
 });
 
 test('assembleStreamingAgent：live 没人接汇报时留在共享 outbox，接上后按 spoken 结算', async () => {
-  const outbox = new InMemoryAnnouncementOutbox();
+  const ledger = new InMemoryBackgroundTaskLedgerV2();
+  const outbox = ledger.outbox;
   const { dsh, assembled } = streamingFrom({
     VOICE_PIPELINE: 'live',
     DASHSCOPE_API_KEY: 'sk-omni',
-  }, { outbox, log: () => {} });
+  }, { ledger, log: () => {} });
   try {
-    assert.strictEqual(assembled.outbox, outbox, '装配必须复用注入的同一个 Outbox');
+    assert.strictEqual(assembled.outbox, ledger.outbox, 'Live 装配必须复用账本自己的 Outbox');
+    const agentOutbox = (assembled.agent as AgentProvider & { readonly outbox?: AnnouncementOutbox }).outbox;
+    assert.strictEqual(agentOutbox, ledger.outbox, '编排器与装配层必须共享同一 Outbox');
+    assert.ok(assembled.engine);
 
-    dsh.announce('查好了', 'happy');
+    dsh.setReply({
+      text: '', speech: '', asyncDispatched: true, asyncTargetId: 'wiring-target-1',
+    });
+    await runEngineTurn(assembled.engine, '查第一个后台任务', 1);
+    await settleCallbacks();
+    dsh.announce('查好了', 'happy', { targetId: 'wiring-target-1' });
+    await settleCallbacks();
     const queued = outbox.listPending();
-    assert.equal(queued.length, 1, '还没有连接时，dsh 的后台播报要直接进 Outbox');
+    assert.equal(queued.length, 1, '没有 reporter 时真实任务结论留在共享 Outbox');
     assert.equal(queued[0]?.payload.speech, '查好了');
     assert.equal(queued[0]?.payload.emotion, 'happy');
-    assert.deepEqual(queued[0]?.sourceRefs, [], '0 源独立播报同样享受去重、断连保留与结算');
+    const firstTaskId = queued[0]?.sourceRefs[0]?.taskId;
+    assert.ok(firstTaskId !== undefined && /^task-/.test(firstTaskId));
+    const firstTask = ledger.get(firstTaskId);
+    assert.ok(firstTask !== undefined);
+    assert.equal(
+      firstTask.attempts.find((attempt) => attempt.attemptId === firstTask.activeAttemptId)?.state,
+      'completed',
+    );
 
     const caught: Array<{ readonly announceId?: string; readonly summary: string }> = [];
     assembled.agent.setTaskReporter?.((report) => {
@@ -496,8 +559,14 @@ test('assembleStreamingAgent：live 没人接汇报时留在共享 outbox，接�
         summary: report.summary,
       });
     });
-    dsh.announce('别存');
-    assert.deepEqual(caught.map((report) => report.summary), ['别存']);
+    dsh.setReply({
+      text: '', speech: '', asyncDispatched: true, asyncTargetId: 'wiring-target-2',
+    });
+    await runEngineTurn(assembled.engine, '查第二个后台任务', 2);
+    await settleCallbacks();
+    dsh.announce('第二个结果', 'happy', { targetId: 'wiring-target-2' });
+    await settleCallbacks();
+    assert.deepEqual(caught.map((report) => report.summary), ['第二个结果']);
     const deliveredAnnounceId = caught[0]?.announceId;
     if (deliveredAnnounceId === undefined) {
       assert.fail('交给连接的汇报必须带独立 announceId');
@@ -508,7 +577,13 @@ test('assembleStreamingAgent：live 没人接汇报时留在共享 outbox，接�
     assert.equal(outbox.get(deliveredAnnounceId)?.status, 'delivered');
 
     assembled.agent.setTaskReporter?.(null);
-    dsh.announce('快递到了', 'surprised');
+    dsh.setReply({
+      text: '', speech: '', asyncDispatched: true, asyncTargetId: 'wiring-target-3',
+    });
+    await runEngineTurn(assembled.engine, '查第三个后台任务', 3);
+    await settleCallbacks();
+    dsh.announce('快递到了', 'surprised', { targetId: 'wiring-target-3' });
+    await settleCallbacks();
     assert.deepEqual(
       outbox.listPending().map((announcement) => ({
         text: announcement.payload.speech,
@@ -518,17 +593,24 @@ test('assembleStreamingAgent：live 没人接汇报时留在共享 outbox，接�
         { text: '查好了', emotion: 'happy' },
         { text: '快递到了', emotion: 'surprised' },
       ],
-      '已由 reporter 结算的那条不再出现在待播里，没人接的仍保持 pending',
+      '已播的条目不再 pending，拆掉 reporter 后新任务仍留待播',
     );
 
     const allBeforeDispose = outbox.listAll().length;
+    const lateAnnounce = dsh.announcer();
+    assert.ok(lateAnnounce);
     assert.doesNotThrow(() => { assembled.dispose(); });
     assert.doesNotThrow(() => { assembled.dispose(); });
-    assert.doesNotThrow(() => { dsh.announce('释放后忽略'); });
+    assert.doesNotThrow(() => { lateAnnounce('释放后忽略', undefined, { targetId: 'wiring-target-3' }); });
     assert.equal(outbox.listAll().length, allBeforeDispose, 'dispose 之后总线不再把播报写进 Outbox');
-    assert.equal(outbox.listPending().length, 2, '断连不是用户放弃，待播条目天然保持 pending');
+    assert.deepEqual(
+      outbox.listPending().map((announcement) => announcement.sourceRefs[0]?.taskId).sort(),
+      [firstTaskId, ledger.list().find((task) => task.query === '查第三个后台任务')?.taskId].sort(),
+      'dispose 保留既有 pending，迟到回调不得新增条目',
+    );
   } finally {
     assembled.dispose();
+    ledger.close();
   }
 });
 

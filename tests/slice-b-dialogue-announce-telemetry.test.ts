@@ -4,7 +4,7 @@ import { setImmediate } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 
 import { VoiceAgent, looksLikeUnbackedPromise } from '../src/agent.ts';
-import { InMemoryAnnouncementOutbox } from '../src/announcement-outbox.ts';
+import { InMemoryBackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
 import { asCommitSeq, asTurnGen, asTurnNo } from '../src/causal.ts';
 import type { EngineEvent, FastVoiceEngine, TurnInput } from '../src/engine-contract.ts';
 import type { LiveAudioLane } from '../src/engines/live-voice-engine.ts';
@@ -272,11 +272,12 @@ test('S1/S5 Live 待播追问只守卫实质补参，并记录决策和拦截', 
       await setImmediate();
       assert.deepEqual(dsh.calls, [ORDER_QUERY]);
       assert.equal(reports.length, 1);
-      assert.equal(reports[0]?.taskId, 'bg-1');
+      const taskId = reports[0]?.taskId;
+      assert.ok(taskId !== undefined && /^task-/.test(taskId), '后台汇报必须使用账本任务 ID');
       assert.equal(reports[0]?.summary, ORDER_QUESTION);
       assert.match(snapshots.at(-1) ?? '', /状态=completed[^\n]*尚未播报[^\n]*请提供一下订单号。/u);
       if (alreadySpoken) {
-        host.noteFallbackAnnounceSpoken({ taskId: 'bg-1', speech: ORDER_QUESTION, query: ORDER_QUERY }, false);
+        host.noteFallbackAnnounceSpoken({ taskId, speech: ORDER_QUESTION, query: ORDER_QUERY }, false);
         assert.match(snapshots.at(-1) ?? '', /状态=completed[^\n]*已口头告知/u);
       }
       const priorLaneEvents = audit.dataFor(EVENTS.agentLane).length;
@@ -342,7 +343,8 @@ function announcementFixture(
   cancelled: boolean | undefined,
   audit?: LiveOrchestratorOptions['audit'],
 ) {
-  const outbox = new InMemoryAnnouncementOutbox();
+  const ledger = new InMemoryBackgroundTaskLedgerV2();
+  const outbox = ledger.outbox;
   const row = outbox.enqueue({
     atMs: 0,
     payload: { speech: PLAIN_COMPLETION },
@@ -351,7 +353,7 @@ function announcementFixture(
   });
   const item = { speech: row.payload.speech, announceId: row.announceId, taskId: 'bg-1', attemptId: 'attempt-1' };
   let queued = 0;
-  const host = new LiveOrchestrator({ inner: backend('').agent, outbox, audit });
+  const host = new LiveOrchestrator({ inner: backend('').agent, ledger, outbox, audit });
   t.after(() => host.dispose());
   host.attachAudioLane(liveLane({
     enqueueSpeech: (_prompt, meta) => {
@@ -497,9 +499,10 @@ test('S4 持久账本启动与关闭均通过统一日志记录', async (t) => {
   const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
   const startup = main.slice(main.indexOf('let taskLedger:'), main.indexOf('const outbox: AnnouncementOutbox'));
   const code = startup.replace(/\/\*[\s\S]*?\*\/|^[ \t]*\/\/[^\n]*/gm, '');
+  assert.match(code, /\blet\s+taskLedger\s*:\s*BackgroundTaskLedgerV2\s*;/u);
   assert.match(code, /process\.env\[['"]MIAI_TASK_LEDGER_FILE['"]\]/u);
   await t.test('打开并恢复后写一行带真实账本数据的启动摘要', () => {
-    const opening = /\bconst\s+(\w+)\s*=\s*FileBackgroundTaskLedgerV2\.open\(/u.exec(code);
+    const opening = /\b(?:const\s+)?(\w+)\s*=\s*FileBackgroundTaskLedgerV2\.open\(/u.exec(code);
     assert.ok(opening?.[1]);
     const opened = opening[1];
     const recovered = new RegExp(`\\bconst\\s+(\\w+)\\s*=\\s*${opened}\\.markRecoveredUnknown\\(\\s*${opened}\\.processEpoch\\s*\\)`, 'u').exec(code.slice(opening.index));
@@ -531,7 +534,7 @@ test('S4 持久账本启动与关闭均通过统一日志记录', async (t) => {
     }
   });
   await t.test('显式关闭时写账本关闭说明', () => {
-    assert.match(code, /(?:\belse\s*\{|\bif\s*\([^\n]*ledgerFile\s*===\s*['"]{2}\s*\)\s*\{)\s*log\s*\(\s*[`'"]账本[^\n]*已关闭[^\n]*MIAI_TASK_LEDGER_FILE=""[^\n]*进程内播报队列/u);
+    assert.match(code, /\belse\s*\{\s*taskLedger\s*=\s*new\s+InMemoryBackgroundTaskLedgerV2\s*\(\s*\)\s*;\s*log\s*\(\s*`账本\s+内存模式（MIAI_TASK_LEDGER_FILE=""，不写盘、不拿锁，epoch=\$\{taskLedger\.processEpoch\}）`\s*\)\s*;/u);
   });
   await t.test('账本启停段不绕过日志出口或读取墙钟', () => {
     assert.doesNotMatch(code, /\b(?:console\s*\.\s*log|Date\s*\.\s*now)\s*\(/u);

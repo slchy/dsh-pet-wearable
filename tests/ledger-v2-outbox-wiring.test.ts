@@ -11,6 +11,8 @@ import {
 } from '../src/announcement-outbox.ts';
 import {
   FileBackgroundTaskLedgerV2,
+  InMemoryBackgroundTaskLedgerV2,
+  type BackgroundTaskLedgerV2,
   parseTaskResultEnvelope as parseLedgerTaskResultEnvelope,
 } from '../src/background-task-ledger-v2.ts';
 import { AnnounceScheduler } from '../src/app/announce-scheduler.ts';
@@ -139,7 +141,7 @@ test('S4.2 task result envelope parsers accept multiline bodies and reject malfo
   }
 });
 
-test('S4.4/S5.1 streaming assembly shares the persistent ledger outbox and supplies an in-memory outbox without a ledger', () => {
+test('S4.4/S5.1 streaming assembly shares the persistent ledger outbox and supplies an in-memory outbox without a ledger', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'ledger-v2-assembly-'));
   let ledger: FileBackgroundTaskLedgerV2 | undefined;
 
@@ -182,11 +184,59 @@ test('S4.4/S5.1 streaming assembly shares the persistent ledger outbox and suppl
     });
     assert.equal(withLedger.outbox, ledger.outbox);
 
+    const liveAnnouncers: Array<((speech: string, emotion?: string, meta?: { targetId?: string }) => void) | null> = [];
+    const liveNoLedgerAgent: AgentProvider = {
+      name: 'live-default-dsh',
+      reply: async () => ({
+        text: '[ASYNC]',
+        speech: '',
+        path: 'dsh',
+        asyncDispatched: true,
+        asyncTargetId: 'job-default-live',
+      }),
+      setAnnouncer: (fn) => { liveAnnouncers.push(fn); },
+    };
     const liveNoLedger = assembleStreamingAgent({
       ...baseDeps,
+      dshAgent: liveNoLedgerAgent,
       plan: livePlan,
     });
-    assert.ok(liveNoLedger.outbox instanceof InMemoryAnnouncementOutbox);
+    const liveAgentOutbox = (
+      liveNoLedger.agent as AgentProvider & { readonly outbox?: AnnouncementOutbox }
+    ).outbox;
+    assert.strictEqual(liveNoLedger.outbox, liveAgentOutbox);
+    assert.ok(liveNoLedger.engine, 'live assembly must provide an engine');
+    for await (const _ev of liveNoLedger.engine.respond(
+      {
+        no: asTurnNo(1),
+        baseCommitSeq: asCommitSeq(1),
+        text: '帮我查一下默认账本任务',
+        startedAtMs: 0,
+        hasImage: false,
+      },
+      new AbortController().signal,
+    )) {
+      // drain fallbackDsh turn so the async task is adopted into the default ledger
+    }
+    const announcer = liveAnnouncers.at(-1);
+    assert.equal(typeof announcer, 'function');
+    announcer?.('默认账本任务已完成', '开心', { targetId: 'job-default-live' });
+    const pendingFromExecution = liveNoLedger.outbox.listPending();
+    assert.equal(pendingFromExecution.length, 1);
+    assert.equal(pendingFromExecution[0]?.payload.speech, '默认账本任务已完成');
+    assert.equal(pendingFromExecution[0]?.sourceRefs.length, 1);
+    const liveAnnouncement = pendingFromExecution[0]!;
+    assert.equal(liveNoLedger.outbox.recordAttempt(liveAnnouncement.announceId, { kind: 'spoken' }).status, 'delivered');
+
+    assert.throws(
+      () => assembleStreamingAgent({
+        ...baseDeps,
+        plan: livePlan,
+        ledger,
+        outbox: new InMemoryAnnouncementOutbox(),
+      }),
+      /outbox must match ledger\.outbox/,
+    );
 
     const cascadeWithLedger = assembleStreamingAgent({
       ...baseDeps,
@@ -279,8 +329,9 @@ test('S5.1/S5.3 scheduler deduplicates strictly by announceId (allowing 1:N for 
 });
 
 test('S5.4 LiveOrchestrator grades interrupted background speech: early keeps pending/defers, substantial or retry exhaustion marks partially_delivered and syncs partialNotes', async () => {
-  const outbox = makeOutbox();
-  const orch = new LiveOrchestrator({ inner: stubAgent(), outbox });
+  const ledger = new InMemoryBackgroundTaskLedgerV2();
+  const outbox = ledger.outbox;
+  const orch = new LiveOrchestrator({ inner: stubAgent(), ledger });
   const { lane } = makeReadyLiveLane();
   orch.attachAudioLane(lane);
 
@@ -356,8 +407,9 @@ test('S5.4 LiveOrchestrator grades interrupted background speech: early keeps pe
 });
 
 test('S6.2 LiveOrchestrator shouldSkipBackgroundReport uses outbox as SSOT and supports 1:N announcements for one attempt', () => {
-  const outbox = makeOutbox();
-  const orch = new LiveOrchestrator({ inner: stubAgent(), outbox });
+  const ledger = new InMemoryBackgroundTaskLedgerV2();
+  const outbox = ledger.outbox;
+  const orch = new LiveOrchestrator({ inner: stubAgent(), ledger });
   const ref = makeAttemptRef('task-ssot', 'attempt-1');
 
   const first = outbox.enqueue({ sourceRefs: [ref], payload: { speech: 'First notice' } });
@@ -379,6 +431,8 @@ test('S6.2 lane replacement preserves pending task delivery state without fabric
   const state: LiveSessionState = {
     epoch: asEpoch(1),
     seq: 1,
+    disposed: false,
+    sentToolCallIds: [],
     turns: [],
     tasks: {
       'task-1': {
@@ -408,6 +462,8 @@ test('S6.2 foreground coverage emits mark_source_covered effect and supports 1:1
   const state: LiveSessionState = {
     epoch: asEpoch(1),
     seq: 1,
+    disposed: false,
+    sentToolCallIds: [],
     turns: [],
     tasks: {
       'task-1': {
@@ -469,6 +525,8 @@ test('S6.2 partial note synchronization is projected alongside unknown tasks in 
   const state: LiveSessionState = {
     epoch: asEpoch(1),
     seq: 1,
+    disposed: false,
+    sentToolCallIds: [],
     turns: [],
     tasks: {
       'task-unknown': {
@@ -567,7 +625,8 @@ test('S6.2 R5-G4 stale turn.early_guarded/turn.delegated do not mutate turns and
 });
 
 test('S5.1/S6.2 Gate 2 regressions: ID-less N:1 isolation, 1:N sibling pending preservation, Outbox write failure, fallback skip, and cancelReportable host cancel', async () => {
-  const outbox = new InMemoryAnnouncementOutbox();
+  const ledger = new InMemoryBackgroundTaskLedgerV2();
+  const outbox = ledger.outbox;
   const refA: AttemptRef = { taskId: 'task-a', attemptId: 'att-a' };
   const refB: AttemptRef = { taskId: 'task-b', attemptId: 'att-b' };
 
@@ -583,7 +642,7 @@ test('S5.1/S6.2 Gate 2 regressions: ID-less N:1 isolation, 1:N sibling pending p
     hasActiveBackgroundWork: () => true,
     cancelTurn: () => { cancelTurnCalls += 1; },
   };
-  const orchestrator = new LiveOrchestrator({ inner, outbox, log: () => {} });
+  const orchestrator = new LiveOrchestrator({ inner, ledger, log: () => {} });
   const lane: LiveAudioLane = {
     willServe: () => false,
     claim: () => null,
@@ -627,7 +686,8 @@ test('S5.1/S6.2 Gate 2 regressions: ID-less N:1 isolation, 1:N sibling pending p
   );
 
   // 4. Outbox recordAttempt failure during speakBackgroundReport keeps Live projection pending and defers.
-  const failOutbox = new InMemoryAnnouncementOutbox();
+  const failLedger = new InMemoryBackgroundTaskLedgerV2();
+  const failOutbox = failLedger.outbox;
   const failAnn = failOutbox.enqueue({
     sourceRefs: [{ taskId: 'task-fail-io', attemptId: 'att-fail-io' }],
     payload: { speech: '落盘会失败' },
@@ -642,7 +702,14 @@ test('S5.1/S6.2 Gate 2 regressions: ID-less N:1 isolation, 1:N sibling pending p
     listPartialNotes: () => failOutbox.listPartialNotes(),
     listAll: () => failOutbox.listAll(),
   };
-  const failOrch = new LiveOrchestrator({ inner, outbox: throwingOutbox, log: () => {} });
+  const throwingLedger = new Proxy<BackgroundTaskLedgerV2>(failLedger, {
+    get(target, prop) {
+      if (prop === 'outbox') return throwingOutbox;
+      const value = Reflect.get(target, prop, target) as unknown;
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  const failOrch = new LiveOrchestrator({ inner, ledger: throwingLedger, log: () => {} });
   failOrch.attachAudioLane(lane);
   const ioResult = await failOrch.speakBackgroundReport(
     { announceId: failAnn.announceId, taskId: 'task-fail-io', attemptId: 'att-fail-io', speech: '落盘会失败' },
@@ -657,7 +724,7 @@ test('S5.1/S6.2 Gate 2 regressions: ID-less N:1 isolation, 1:N sibling pending p
   failOrch.dispose();
 
   // 5. cancelReportable with pending announcements AND busy host still cancels the host turn.
-  const cancelOrch = new LiveOrchestrator({ inner, outbox, log: () => {} });
+  const cancelOrch = new LiveOrchestrator({ inner, ledger, log: () => {} });
   cancelOrch.attachAudioLane(lane);
   const events: string[] = [];
   for await (const ev of cancelOrch.toEngine().respond(

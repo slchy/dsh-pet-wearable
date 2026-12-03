@@ -106,6 +106,7 @@ function ledgerPort(
     processEpoch: 'fixture-epoch',
     ledgerSeq: 1,
     outbox,
+    subscribe: () => () => {},
     create: (_input: CreateTaskV2Input) => unexpected(),
     start: () => unexpected(),
     bindHandoff: () => unexpected(),
@@ -311,7 +312,7 @@ test('S16.3 lane replacement preserves a current pending outbox announcement for
     inner: host(async () => ({ text: '本轮后台结果', speech: '本轮后台结果' })).agent,
     ledger,
   });
-  const injected: string[] = [];
+  const snapshots: string[] = [];
   try {
     orchestrator.attachAudioLane(liveLane());
     await dispatchLive(orchestrator.toEngine(), 1);
@@ -323,7 +324,7 @@ test('S16.3 lane replacement preserves a current pending outbox announcement for
     assert.ok(firstPending);
     assert.equal(firstPending.status, 'pending');
 
-    orchestrator.attachAudioLane(liveLane({ injected }));
+    orchestrator.attachAudioLane(liveLane({ snapshots }));
     assert.equal(
       orchestrator.shouldSkipBackgroundReport(report(TASK_ID, attemptId, '本轮后台结果')),
       false,
@@ -331,7 +332,11 @@ test('S16.3 lane replacement preserves a current pending outbox announcement for
     orchestrator.seedRecoveredTasks();
     await dispatchLive(orchestrator.toEngine(), 2);
 
-    assert.deepEqual(injected, ['本轮后台结果']);
+    assert.equal(
+      snapshots.some((snapshot) => snapshot.includes('本轮后台结果')),
+      true,
+      'recovered pending result must be projected into the new lane single-slot snapshot',
+    );
     assert.equal(outbox.get(firstPending.announceId)?.status, 'pending');
   } finally {
     orchestrator.dispose();

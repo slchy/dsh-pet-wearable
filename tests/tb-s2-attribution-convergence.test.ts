@@ -4,13 +4,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 
-import { FileBackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
 import {
-  AwaitingSpeechRegistry,
-  isAwaitingAttemptLive,
+  FileBackgroundTaskLedgerV2,
+  InMemoryBackgroundTaskLedgerV2,
+  type BackgroundTaskLedgerV2,
+} from '../src/background-task-ledger-v2.ts';
+import {
+  findAwaitingSpeechCandidates,
+  isAttemptAwaitingSpeech,
   LedgerSpontaneousSettlement,
   settleNativeCandidateToLedger,
-  type AwaitingSpeechAttemptRef,
   type SettleNativeCandidateOutcome,
 } from '../src/ledger-spontaneous-bridge.ts';
 import {
@@ -49,7 +52,7 @@ function openLedger(t: TestContext): FileBackgroundTaskLedgerV2 {
 }
 
 function seedDelegatedTask(
-  ledger: FileBackgroundTaskLedgerV2,
+  ledger: BackgroundTaskLedgerV2,
   options: {
     targetId: string;
     kind?: TaskKind;
@@ -89,75 +92,37 @@ function nativeEvent(
   };
 }
 
-function attemptRef(
-  taskId: string,
-  attemptId: string,
-  targetId: string,
-  kind?: TaskKind,
-): AwaitingSpeechAttemptRef {
-  return {
-    taskId,
-    attemptId,
-    targetId,
-    ...(kind === undefined ? {} : { kind }),
-  };
-}
-
-test('TB-G2.1 AwaitingSpeechRegistry maintains bounded FIFO and refresh-to-tail order', () => {
-  const evicted: Array<[string, string]> = [];
-  const registry = new AwaitingSpeechRegistry<{ label: string }>({
-    capacity: 2,
-    onEvict: (key, value) => {
-      evicted.push([key, value.label]);
-    },
+test('TB-G2.1 derives all Phase A settlements without a capacity limit', () => {
+  const ledger = new InMemoryBackgroundTaskLedgerV2({ processEpoch: 'epoch-capacity' });
+  const settlement = new LedgerSpontaneousSettlement();
+  const refs = Array.from({ length: 270 }, (_, index) => {
+    const targetId = `job-capacity-${index}`;
+    const ref = seedDelegatedTask(ledger, { targetId });
+    assert.equal(settlement.recordNativeSettled(ledger, nativeEvent(targetId)), true);
+    return ref;
   });
 
-  registry.remember('k1', { label: 'a' });
-  registry.remember('k2', { label: 'b' });
-
-  assert.equal(registry.size, 2);
-  assert.equal(registry.has('k1'), true);
-  assert.equal(registry.get('k2')?.label, 'b');
-
-  registry.remember('k1', { label: 'a2' });
-  registry.remember('k3', { label: 'c' });
-
-  assert.deepEqual(evicted, [['k2', 'b']]);
+  assert.equal(ledger.outbox.listAll().length, 0);
+  const candidates = findAwaitingSpeechCandidates(ledger);
+  assert.equal(candidates.length, refs.length);
   assert.deepEqual(
-    Array.from(registry.entries(), ([key]) => key),
-    ['k1', 'k3'],
+    new Set(candidates.map(({ taskId, attemptId }) => `${taskId}:${attemptId}`)),
+    new Set(refs.map(({ taskId, attemptId }) => `${taskId}:${attemptId}`)),
   );
-  assert.deepEqual(
-    Array.from(registry, ([key]) => key),
-    ['k1', 'k3'],
-  );
-
-  assert.equal(registry.delete('k1'), true);
-  assert.equal(registry.size, 1);
-
-  registry.clear();
-  assert.equal(registry.size, 0);
-
-  const zeroEvicted: string[] = [];
-  const zeroCap = new AwaitingSpeechRegistry<{ label: string }>({
-    capacity: 0,
-    onEvict: (key) => {
-      zeroEvicted.push(key);
-    },
-  });
-  zeroCap.remember('z1', { label: 'evict-immediately' });
-  assert.equal(zeroCap.size, 0);
-  assert.deepEqual(zeroEvicted, ['z1']);
+  for (const ref of refs) {
+    assert.equal(isAttemptAwaitingSpeech(ledger, ref), true);
+  }
 });
 
-test('TB-G2.1 isAwaitingAttemptLive follows durable ledger attempt liveness', (t) => {
+test('TB-G2.1 derives awaiting speech from the active attempt and excludes superseded attempts', (t) => {
   const ledger = openLedger(t);
-  const { taskId, attemptId } = seedDelegatedTask(ledger, {
+  const ref = seedDelegatedTask(ledger, {
     targetId: 'job-live',
   });
-  const ref = attemptRef(taskId, attemptId, 'job-live', 'job');
+  const { taskId, attemptId } = ref;
 
-  assert.equal(isAwaitingAttemptLive(ledger, ref), false);
+  assert.equal(isAttemptAwaitingSpeech(ledger, ref), false);
+  assert.deepEqual(findAwaitingSpeechCandidates(ledger), []);
 
   ledger.recordResult(
     taskId,
@@ -166,32 +131,13 @@ test('TB-G2.1 isAwaitingAttemptLive follows durable ledger attempt liveness', (t
     { enqueue: false },
   );
 
-  assert.equal(isAwaitingAttemptLive(ledger, ref), true);
-  assert.equal(
-    isAwaitingAttemptLive(
-      ledger,
-      attemptRef(taskId, attemptId, 'different-target', 'job'),
-    ),
-    false,
-  );
-  assert.equal(
-    isAwaitingAttemptLive(
-      ledger,
-      attemptRef(taskId, attemptId, 'job-live', 'continuable_subagent'),
-    ),
-    false,
-  );
-  assert.equal(
-    isAwaitingAttemptLive(
-      ledger,
-      attemptRef('unknown-task', attemptId, 'job-live', 'job'),
-    ),
-    false,
-  );
-  assert.equal(
-    isAwaitingAttemptLive(ledger, attemptRef(taskId, attemptId, 'job-live')),
-    true,
-  );
+  assert.equal(isAttemptAwaitingSpeech(ledger, ref), true);
+  assert.equal(isAttemptAwaitingSpeech(ledger, { taskId: 'unknown-task', attemptId }), false);
+  assert.equal(isAttemptAwaitingSpeech(ledger, { taskId, attemptId: 'unknown-attempt' }), false);
+  assert.deepEqual(findAwaitingSpeechCandidates(ledger, { targetId: 'different-target' }), []);
+  assert.deepEqual(findAwaitingSpeechCandidates(ledger, { kind: 'continuable_subagent' }), []);
+  const candidates = findAwaitingSpeechCandidates(ledger, { targetId: 'job-live', kind: 'job' });
+  assert.deepEqual(candidates.map(({ taskId, attemptId }) => ({ taskId, attemptId })), [ref]);
 
   ledger.retry(taskId, 'explicit_retry');
 
@@ -199,7 +145,51 @@ test('TB-G2.1 isAwaitingAttemptLive follows durable ledger attempt liveness', (t
   assert.ok(retriedTask !== undefined);
   assert.notEqual(retriedTask.activeAttemptId, attemptId);
   assert.equal(retriedTask.attempts[0]?.supersededBy, retriedTask.activeAttemptId);
-  assert.equal(isAwaitingAttemptLive(ledger, ref), false);
+  assert.equal(isAttemptAwaitingSpeech(ledger, ref), false);
+  assert.deepEqual(findAwaitingSpeechCandidates(ledger), []);
+});
+
+test('TB-G2.1 excludes Outbox coverage and prior process epochs after ledger replay', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'tb-s2-attribution-replay-'));
+  const file = join(directory, 'ledger.jsonl');
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+
+  const ledger = FileBackgroundTaskLedgerV2.open({ file, processEpoch: 'epoch-before-replay' });
+  const covered = seedDelegatedTask(ledger, { targetId: 'job-covered' });
+  const awaiting = seedDelegatedTask(ledger, { targetId: 'job-awaiting' });
+  try {
+    const settlement = new LedgerSpontaneousSettlement();
+    assert.equal(settlement.recordNativeSettled(ledger, nativeEvent('job-covered')), true);
+    assert.equal(settlement.recordNativeSettled(ledger, nativeEvent('job-awaiting', { status: 'failed' })), true);
+    assert.equal(isAttemptAwaitingSpeech(ledger, covered), true);
+
+    const announcement = ledger.outbox.enqueue({
+      sourceRefs: [covered],
+      payload: { speech: 'Already announced' },
+    });
+    assert.equal(isAttemptAwaitingSpeech(ledger, covered), false);
+    ledger.outbox.recordAttempt(announcement.announceId, { kind: 'spoken' });
+    assert.equal(ledger.outbox.get(announcement.announceId)?.status, 'delivered');
+    assert.equal(isAttemptAwaitingSpeech(ledger, covered), false);
+    assert.equal(isAttemptAwaitingSpeech(ledger, awaiting), true);
+    assert.deepEqual(
+      findAwaitingSpeechCandidates(ledger).map(({ taskId, attemptId }) => ({ taskId, attemptId })),
+      [awaiting],
+    );
+  } finally {
+    ledger.close();
+  }
+
+  const reopened = FileBackgroundTaskLedgerV2.open({ file, processEpoch: 'epoch-after-replay' });
+  try {
+    const attempt = reopened.get(awaiting.taskId)?.attempts.find((entry) => entry.attemptId === awaiting.attemptId);
+    assert.equal(attempt?.state, 'failed');
+    assert.equal(attempt?.processEpoch, 'epoch-before-replay');
+    assert.equal(isAttemptAwaitingSpeech(reopened, awaiting), false);
+    assert.deepEqual(findAwaitingSpeechCandidates(reopened), []);
+  } finally {
+    reopened.close();
+  }
 });
 
 test('TB-G1.2 settleNativeCandidateToLedger reports no_match for zero or ambiguous matches', (t) => {
@@ -361,12 +351,14 @@ test('TB-G1.2 settleNativeCandidateToLedger rejects non-unique ledger target his
   });
   assert.equal(ledger.get(current.taskId)?.attempts[0]?.state, 'running');
 
-  const webSettlement = new LedgerSpontaneousSettlement({ capacity: 0 });
+  const webSettlement = new LedgerSpontaneousSettlement();
   assert.equal(
     webSettlement.recordNativeSettled(ledger, nativeEvent('job-not-unique')),
     false,
   );
   assert.equal(ledger.get(current.taskId)?.attempts[0]?.state, 'running');
+  assert.equal(isAttemptAwaitingSpeech(ledger, older), true);
+  assert.equal(isAttemptAwaitingSpeech(ledger, current), false);
 });
 
 test('TB-G1.2 settleNativeCandidateToLedger reports recordResult failures', (t) => {
@@ -417,16 +409,27 @@ test('TB-G3.1 and TB-G3.2 cascade ledger bridge is extracted and re-exported ide
     new URL('../src/background-task-bus.ts', import.meta.url),
     'utf8',
   );
+  const spontaneousBridgeSource = readFileSync(
+    new URL('../src/ledger-spontaneous-bridge.ts', import.meta.url),
+    'utf8',
+  );
 
   assert.doesNotMatch(cascadeAgentSource, /\bclass\s+CascadeLedgerBridge\b/);
   assert.match(cascadeAgentSource, /from\s+['"]\.\/cascade-ledger-bridge\.ts['"]/);
 
   for (const source of [backgroundTaskBusSource, cascadeLedgerBridgeSource]) {
     assert.match(source, /\bsettleNativeCandidateToLedger\s*\(/);
-    assert.match(source, /\bnew\s+AwaitingSpeechRegistry\b/);
+    assert.match(source, /import\s*\{[^}]*\bfindAwaitingSpeechCandidates\b[^}]*\bisAttemptAwaitingSpeech\b[^}]*\}\s*from\s*['"][^'"]*ledger-spontaneous-bridge\.ts['"]/);
   }
 
-  assert.match(backgroundTaskBusSource, /\bisAwaitingAttemptLive\s*\(/);
+  for (const source of [backgroundTaskBusSource, cascadeLedgerBridgeSource]) {
+    assert.match(source, /\bfindAwaitingSpeechCandidates\s*\(/);
+    assert.match(source, /\bisAttemptAwaitingSpeech\s*\(/);
+    assert.doesNotMatch(source, /\b(?:AwaitingSpeechRegistry|isAwaitingAttemptLive|nativeSettledAwaitingSpeech|deliveredPreEnqueued)\b/);
+  }
+  assert.match(spontaneousBridgeSource, /export function findAwaitingSpeechCandidates\s*\(/);
+  assert.match(spontaneousBridgeSource, /export function isAttemptAwaitingSpeech\s*\(/);
+  assert.doesNotMatch(spontaneousBridgeSource, /\b(?:AwaitingSpeechRegistry|isAwaitingAttemptLive)\b/);
   assert.doesNotMatch(backgroundTaskBusSource, /\bisNativeSettledEntryLive\b/);
 
   const ledger = openLedger(t);

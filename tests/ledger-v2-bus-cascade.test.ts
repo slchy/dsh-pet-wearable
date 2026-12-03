@@ -626,6 +626,7 @@ test('S6.1 silent ledger-backed tasks pass enqueue:false and never leave pending
     const wrapped: BackgroundTaskLedgerV2 = {
       ...ledger,
       get outbox() { return ledger.outbox; },
+      get ledgerSeq() { return ledger.ledgerSeq; },
       create: (input) => ledger.create(input),
       start: (taskId, attemptId) => ledger.start(taskId, attemptId),
       bindHandoff: (taskId, attemptId, binding) => ledger.bindHandoff(taskId, attemptId, binding),
@@ -635,12 +636,13 @@ test('S6.1 silent ledger-backed tasks pass enqueue:false and never leave pending
       },
       markUnknown: (taskId, attemptId, reason) => ledger.markUnknown(taskId, attemptId, reason),
       requestCancel: (taskId, attemptId, reason) => ledger.requestCancel(taskId, attemptId, reason),
-      confirmCancelled: (taskId, attemptId) => ledger.confirmCancelled(taskId, attemptId),
+      confirmCancelled: (taskId, attemptId, reason) => ledger.confirmCancelled(taskId, attemptId, reason),
       rejectCancel: (taskId, attemptId, reason) => ledger.rejectCancel(taskId, attemptId, reason),
       retry: (taskId, options) => ledger.retry(taskId, options),
       get: (taskId) => ledger.get(taskId),
       list: () => ledger.list(),
       markRecoveredUnknown: (epoch) => ledger.markRecoveredUnknown(epoch),
+      subscribe: (listener) => ledger.subscribe(listener),
       close: () => ledger.close(),
     };
     const bus = new BackgroundTaskBus({

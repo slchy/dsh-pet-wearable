@@ -98,6 +98,8 @@ export interface LiveTaskRecord {
 export interface LiveSessionState {
   readonly epoch: Epoch;
   readonly seq: number;
+  readonly disposed: boolean;
+  readonly sentToolCallIds: readonly string[];
   readonly turns: readonly LiveTurnRecord[];
   readonly tasks: Readonly<Record<string, LiveTaskRecord>>;
   readonly taskOrder: readonly string[];
@@ -107,6 +109,7 @@ export interface LiveSessionState {
 }
 
 export type LiveSessionEvent =
+  | { readonly type: 'session.disposed' }
   | { readonly type: 'lane.replaced' }
   | {
     readonly type: 'turn.delegated';
@@ -249,6 +252,11 @@ interface Reduced {
 
 const MAX_TURNS = 12;
 const MAX_TERMINALS = 4;
+/**
+ * 单连接代际内已回过 `send_tool_output` 的 callId 保留上限。
+ * 只需覆盖一条连接近期的工具调用；超出后从最旧开始淘汰。
+ */
+const MAX_SENT_TOOL_CALL_IDS = 128;
 /** 已结算终态任务的保留上限；超出的按 taskOrder 从最旧开始淘汰。 */
 const MAX_TERMINAL_TASKS = 64;
 const MAX_CORRECTIONS = 3;
@@ -284,6 +292,8 @@ export function initialLiveSessionState(): LiveSessionState {
   return {
     epoch: asEpoch(0),
     seq: 0,
+    disposed: false,
+    sentToolCallIds: [],
     turns: [],
     tasks: {},
     taskOrder: [],
@@ -298,6 +308,12 @@ export function initialLiveSessionState(): LiveSessionState {
  * 快照字符串没变时不重复发 `sync_omni_snapshot`。
  */
 export function reduceLiveSession(state: LiveSessionState, event: LiveSessionEvent): Reduced {
+  // 吸收态：会话释放之后任何事件都不再改写投影，也不再产生外部意图。
+  if (state.disposed) return { state, effects: [] };
+  if (event.type === 'session.disposed') {
+    // 释放事件绝不经过快照投影，也不发 `sync_omni_snapshot`。
+    return { state: { ...state, seq: state.seq + 1, disposed: true }, effects: [] };
+  }
   const applied = applyEvent(state, event);
   if (applied === null) return { state, effects: [] };
   const pruned = pruneSettledTerminalTasks(applied.state);
@@ -424,6 +440,8 @@ function bigramsOf(compact: string): ReadonlySet<string> {
 
 function applyEvent(state: LiveSessionState, event: LiveSessionEvent): Reduced | null {
   switch (event.type) {
+    case 'session.disposed':
+      return null;
     case 'lane.replaced':
       return applyLaneReplaced(state);
     case 'turn.delegated':
@@ -461,6 +479,9 @@ function applyEvent(state: LiveSessionState, event: LiveSessionEvent): Reduced |
  * 连接换了。代际加一，旧 item id 就地忘掉（新连接上删不到，也不该删）。
  * 在途任务不改成 cancelled，投递也绝不伪造 `dropped`：未播结论仍归 Outbox
  * 的 `pending` 负责，下一车道或补播队列可以继续结算。
+ *
+ * 工具回执去重按连接代际重置：新连接重新开始记账，旧代际发过的 callId
+ * 不能挡住新代际的同一 callId。
  */
 function applyLaneReplaced(
   state: LiveSessionState,
@@ -476,6 +497,7 @@ function applyLaneReplaced(
       ...state,
       epoch,
       seq,
+      sentToolCallIds: [],
       turns,
       tasks,
     },
@@ -493,11 +515,17 @@ function applyDelegated(
   // 过期 attempt：直接拒绝，绝不顺手改写 state.turns 也不回 accepted_running（R5 G4）。
   if (existing !== undefined && !projectionMatches(existing, event)) return null;
   // 同尝试已终态（如早规则先完成、迟到的同轮 tool_call）：不改写 state/turns，
-  // 仅补发工具回执闭合 Omni 的 function call 协议。
+  // 仅补发工具回执闭合 Omni 的 function call 协议。已经回过的 callId 不再补发。
   if (existing !== undefined && isTerminal(existing.state)) {
-    if (!isCallId(event.toolCallId)) return null;
+    if (!isCallId(event.toolCallId) || state.sentToolCallIds.includes(event.toolCallId)) {
+      return null;
+    }
     return {
-      state,
+      state: {
+        ...state,
+        seq: state.seq + 1,
+        sentToolCallIds: rememberToolCallId(state.sentToolCallIds, event.toolCallId),
+      },
       effects: [{
         type: 'send_tool_output',
         callId: event.toolCallId,
@@ -513,17 +541,28 @@ function applyDelegated(
   const turn = mergeDelegatedTurn(state, event);
   const turns = placeTurn(state.turns, turn);
   const effects: LiveSessionEffect[] = [];
-  if (isCallId(event.toolCallId)) {
+  let sentToolCallIds = state.sentToolCallIds;
+  if (isCallId(event.toolCallId) && !sentToolCallIds.includes(event.toolCallId)) {
+    sentToolCallIds = rememberToolCallId(sentToolCallIds, event.toolCallId);
     effects.push({
       type: 'send_tool_output',
       callId: event.toolCallId,
       output: acceptedToolOutput(event.taskId),
     });
   }
-  if (effects.length === 0 && tasks === state.tasks && turns === state.turns) return null;
-  const unchanged = tasks === state.tasks && turns === state.turns;
+  if (
+    effects.length === 0
+    && tasks === state.tasks
+    && turns === state.turns
+    && sentToolCallIds === state.sentToolCallIds
+  ) {
+    return null;
+  }
+  const unchanged = tasks === state.tasks
+    && turns === state.turns
+    && sentToolCallIds === state.sentToolCallIds;
   return {
-    state: unchanged ? state : { ...state, seq, tasks, taskOrder: order, turns },
+    state: unchanged ? state : { ...state, seq, tasks, taskOrder: order, turns, sentToolCallIds },
     effects,
   };
 }
@@ -2067,6 +2106,17 @@ function trimmed(text: string | undefined): string | undefined {
 
 function copyIds(ids: readonly string[] | undefined): readonly string[] {
   return ids === undefined ? [] : [...ids];
+}
+
+/**
+ * 记账一条已回过 `send_tool_output` 的 callId。只保留最近的
+ * {@link MAX_SENT_TOOL_CALL_IDS} 条：单连接的近期回执都够用，又不会无限增长。
+ */
+function rememberToolCallId(ids: readonly string[], callId: string): readonly string[] {
+  const appended = [...ids, callId];
+  return appended.length <= MAX_SENT_TOOL_CALL_IDS
+    ? appended
+    : appended.slice(-MAX_SENT_TOOL_CALL_IDS);
 }
 
 function dedupeIds(ids: readonly string[]): readonly string[] {

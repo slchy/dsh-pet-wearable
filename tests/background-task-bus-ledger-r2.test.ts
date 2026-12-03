@@ -23,6 +23,7 @@ import type {
 } from '../src/background-task-bus.ts';
 import {
   FileBackgroundTaskLedgerV2,
+  InMemoryBackgroundTaskLedgerV2,
   type BackgroundTaskLedgerV2,
   type LedgerV2Event,
   type PersistedAttemptV2,
@@ -434,10 +435,11 @@ test('S15.5 无信封回调只兼容可唯一归属的当进程首次派发', as
   assert.equal(attemptOf(ledger, later).state, 'running');
 });
 
-test('S15.5 无账本 runner 的默认 note 保持 undefined', async (t) => {
+test('S15.5 内存账本默认 note 附加结果信封，显式 note 保留原文', async (t) => {
   const notes: Array<string | undefined> = [];
   const reports: BackgroundTaskReport[] = [];
   const bus = await makeBus({
+    ledger: new InMemoryBackgroundTaskLedgerV2(),
     runner: { async execute(req) { notes.push(req.note); return { text: '查完了' }; } },
     onReport: (report) => { reports.push(report); },
   }, (dispose) => { t.after(dispose); });
@@ -446,12 +448,21 @@ test('S15.5 无账本 runner 的默认 note 保持 undefined', async (t) => {
   await flush();
   assert.deepEqual([first.state(), second.state()], ['completed', 'completed']);
   assert.deepEqual(reports.map((report) => [report.taskId, report.attemptId]),
-    [first, second].map(({ taskId }) => [taskId, undefined]));
+    [first, second].map(({ taskId, attemptId }) => [taskId, attemptId]));
   for (const report of reports) {
-    assert.ok(report.announceId, '无账本也统一走 Outbox，必须拿到独立 announceId');
-    assert.deepEqual(report.sourceRefs, []);
+    assert.ok(report.attemptId);
+    assert.ok(report.announceId, '内存账本也必须拿到独立 announceId');
+    assert.deepEqual(report.sourceRefs, [{ taskId: report.taskId, attemptId: report.attemptId }]);
   }
-  assert.deepEqual(notes, [undefined, '保留注记']);
+  const firstNote = notes[0];
+  const secondNote = notes[1];
+  assert.ok(firstNote);
+  assert.ok(firstNote.includes(`taskId=${first.taskId}`));
+  assert.ok(firstNote.includes(`attemptId=${first.attemptId}`));
+  assert.ok(firstNote.includes('完成后必须向主会话回报'));
+  assert.ok(secondNote?.startsWith('保留注记\n\n'));
+  assert.ok(secondNote?.includes(`taskId=${second.taskId}`));
+  assert.ok(secondNote?.includes(`attemptId=${second.attemptId}`));
 });
 
 test('S15.6 生产 Live 首次 handoff 持久化双会话索引并支持续作', async (t) => {
@@ -544,5 +555,5 @@ test('S15.6 生产 Live 首次 handoff 持久化双会话索引并支持续作',
 // S15.4 / R2-M3、S15.1 / R2-H6（handoff 写失败） → S15.4 handoff 落盘失败后本地投影同步进入 unknown
 // S15.4 / R2-M3 → S15.4 容量淘汰写 unknown 失败时仍取消被淘汰的计时器
 // S15.5 / R2-M4 → S15.5 无信封回调只兼容可唯一归属的当进程首次派发
-// S15.5 / R2-M4 → S15.5 无账本 runner 的默认 note 保持 undefined
+// S15.5 / R2-M4 → S15.5 内存账本默认 note 附加信封并保留显式 note
 // S15.6 / R2-H2 → S15.6 生产 Live 首次 handoff 持久化双会话索引并支持续作

@@ -17,11 +17,12 @@ import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
+import type { AnnouncementOutbox } from './announcement-outbox.ts';
 import {
-  InMemoryAnnouncementOutbox,
-  type AnnouncementOutbox,
-} from './announcement-outbox.ts';
-import { FileBackgroundTaskLedgerV2 } from './background-task-ledger-v2.ts';
+  FileBackgroundTaskLedgerV2,
+  InMemoryBackgroundTaskLedgerV2,
+  type BackgroundTaskLedgerV2,
+} from './background-task-ledger-v2.ts';
 import { DEVICE_MODELS, describeCapabilities, resolveV1Device } from './devices/index.ts';
 import { FrontedAgent } from './fronted-agent.ts';
 import { DEFAULT_KEEPALIVE_MS, installHttpAgent } from './http-agent.ts';
@@ -372,51 +373,55 @@ async function main(): Promise<void> {
   let dshSession: DshSession | null = null;
 
   /**
-   * ADR-0006 持久账本（Schema v2）。`MIAI_TASK_LEDGER_FILE` 可覆盖路径，缺省放在
-   * `~/.voice-agent/` 下；**空串显式关闭**（不创建文件、不拿锁）。
+   * ADR-0006 账本（Schema v2）。`MIAI_TASK_LEDGER_FILE` 可覆盖路径，缺省放在
+   * `~/.voice-agent/` 下；**空串改用内存账本**（不创建文件、不拿锁，语义与持久
+   * 账本完全一致）。
    *
    * 顺序不能换：先打开并回放，再把上一进程遗留的 queued/running 收成 unknown。
    * 账本内的 `outbox` 就是全进程唯一播报状态源，启动恢复不再跨文件搬运待播条目。
    * 锁冲突直接退出，绝不退化成第二个写者。
    */
-  let taskLedger: FileBackgroundTaskLedgerV2 | null = null;
+  let taskLedger: BackgroundTaskLedgerV2;
   const ledgerFile = process.env['MIAI_TASK_LEDGER_FILE'];
   if (ledgerFile !== '') {
+    let opened: FileBackgroundTaskLedgerV2 | null = null;
     try {
-      const opened = FileBackgroundTaskLedgerV2.open({
+      opened = FileBackgroundTaskLedgerV2.open({
         file: ledgerFile ?? join(homedir(), '.voice-agent', 'background-tasks.jsonl'),
         log,
       });
-      taskLedger = opened;
       const recovered = opened.markRecoveredUnknown(opened.processEpoch);
       log(
         `账本      ${opened.file}（epoch=${opened.processEpoch}，seq=${opened.ledgerSeq}，`
         + `任务 ${opened.list().length} 条，待播 ${opened.outbox.listPending().length} 条，`
         + `启动恢复 ${recovered.length} 条）`,
       );
+      taskLedger = opened;
     } catch (error) {
       // 只关闭本次真正拿到的账本；锁冲突时 `open` 没有返回句柄，不能碰别人的锁。
-      try { taskLedger?.close(); } catch { /* 退出路径上不再制造第二个错误 */ }
-      taskLedger = null;
+      try { opened?.close(); } catch { /* 退出路径上不再制造第二个错误 */ }
       console.error(`任务账本打开失败: ${(error as Error).message}`);
       process.exit(2);
+      // 仅用于让类型检查看到 catch 路径终止；`process.exit` 已经同步结束进程。
+      throw error;
     }
+    const closingLedger = taskLedger;
     // 退出时先让编排器收掉在途任务（可能还要写账），最后只释放本 epoch 的锁。
     // 这条 exit 监听注册在装配之前，闭包里的 `disposeStreaming` 会在装配后生效。
     process.on('exit', () => {
       try { disposeStreaming(); } catch { /* 退出路径不抛 */ }
-      try { taskLedger?.close(); } catch { /* 锁已被人工处理时不覆盖原错误 */ }
-      taskLedger = null;
+      try { closingLedger.close(); } catch { /* 锁已被人工处理时不覆盖原错误 */ }
     });
   } else {
-    log('账本      已关闭（MIAI_TASK_LEDGER_FILE=""，仅进程内播报队列）');
+    taskLedger = new InMemoryBackgroundTaskLedgerV2();
+    log(`账本      内存模式（MIAI_TASK_LEDGER_FILE=""，不写盘、不拿锁，epoch=${taskLedger.processEpoch}）`);
   }
 
   /**
-   * 全进程唯一共享的播报 Outbox：有持久账本时复用 `ledger.outbox` 同一引用，
-   * 否则退化为进程内实例。连接、装配、调度器与重连补播都只认这一份。
+   * 全进程唯一共享的播报 Outbox：永远复用账本内的同一引用。
+   * 连接、装配、调度器与重连补播都只认这一份。
    */
-  const outbox: AnnouncementOutbox = taskLedger?.outbox ?? new InMemoryAnnouncementOutbox();
+  const outbox: AnnouncementOutbox = taskLedger.outbox;
 
   try {
     ({ agent, dsh: dshSession } = await buildAgent(agentSpec, {
@@ -641,7 +646,7 @@ async function main(): Promise<void> {
       audit: (name, data) => { auditSlot.emit(name, data); },
       speculate: pending.speculate,
       outbox,
-      ...(taskLedger === null ? {} : { ledger: taskLedger }),
+      ledger: taskLedger,
       log, memorySummary: pending.memorySummary, asrCorpusText: pending.asrCorpusText, asrLanguage: pending.asrLanguage,
     });
   };

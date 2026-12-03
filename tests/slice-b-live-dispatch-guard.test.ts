@@ -809,8 +809,9 @@ test('B-L3 三轮闭环：写操作先守、补参轮仍守、陈述完成后闲
   await settle();
   assert.equal(reports.length, 1);
   const firstReport = must(reports[0], '第 1 轮汇报');
+  const firstTaskId = firstReport.taskId;
+  assert.match(firstTaskId, /^task-/u);
   assert.equal(firstReport.source, 'early_rule');
-  assert.equal(firstReport.taskId, 'bg-1');
   assert.equal(firstReport.query, firstText);
   assert.equal(firstReport.summary, followUp);
 
@@ -831,7 +832,7 @@ test('B-L3 三轮闭环：写操作先守、补参轮仍守、陈述完成后闲
     },
   ), 'spoken');
   const firstReportPrompt = must(
-    lane.speaks.find((call) => call.kind === 'announce' && call.taskId === 'bg-1'),
+    lane.speaks.find((call) => call.kind === 'announce' && call.taskId === firstTaskId),
     '第 1 轮追问汇报提示',
   );
   assert.ok(firstReportPrompt.prompt.includes(followUp), '汇报提示必须包含实际追问正文');
@@ -875,8 +876,10 @@ test('B-L3 三轮闭环：写操作先守、补参轮仍守、陈述完成后闲
   assert.equal(reports.length, 2);
   assert.equal(dsh.calls.length, 2, '业务派单只有首轮与第二轮各一笔');
   const secondReport = must(reports[1], '第 2 轮汇报');
+  const secondTaskId = secondReport.taskId;
+  assert.match(secondTaskId, /^task-/u);
+  assert.notEqual(secondTaskId, firstTaskId);
   assert.equal(secondReport.source, 'early_rule');
-  assert.equal(secondReport.taskId, 'bg-2');
   assert.equal(secondReport.query, secondText);
   assert.equal(secondReport.summary, finalSummary);
   assert.equal(await host.speakBackgroundReport(

@@ -12,6 +12,7 @@ import {
   type HostSessionSummary,
 } from '../src/in-process-agent.ts';
 import { FileBackgroundTaskLedgerV2 } from '../src/voice/background-task-ledger-v2.ts';
+import { BackgroundTaskBus } from '../src/voice/background-task-bus.ts';
 import {
   extractBackgroundJobIdsFromNotice,
   extractBackgroundJobIdsFromText,
@@ -392,7 +393,7 @@ test('S26.2 Web offline settlement rejects duplicate child targets across comple
   assert.equal(relatedEntries.length, 0);
 });
 
-test('S26.2 Web offline native settlement bridges to spontaneous settlement after reconnect', { timeout: 10_000 }, async (t) => {
+test('S26.2 Web offline Phase A feeds Phase B through the shared ledger after reconnect', { timeout: 10_000 }, async (t) => {
   const { dir, ledger } = await createLedgerDirectory(t);
   const task = seedDelegatedJob(ledger, {
     taskId: 'task-bridge',
@@ -407,9 +408,15 @@ test('S26.2 Web offline native settlement bridges to spontaneous settlement afte
     && ledger.outbox.listAll().length === 0
   ));
 
-  let receivedMeta: AnnounceMeta | undefined;
-  agent.setAnnouncer((_text, _emotion, meta) => {
-    receivedMeta = meta;
+  const reports: Array<{ sourceRefs?: readonly { taskId: string; attemptId: string }[] }> = [];
+  const bus = new BackgroundTaskBus({
+    ledger,
+    runner: { async execute() { assert.fail('Phase B must not run a task'); } },
+    onReport: (report) => { reports.push(report); },
+  });
+  t.after(() => bus.dispose());
+  agent.setAnnouncer((speech, emotion, meta) => {
+    bus.ingestExternalAnnouncement(speech, emotion, undefined, meta?.targetId, meta);
   });
 
   controller.watcher.push(turnStartFrame(12, 2));
@@ -419,12 +426,17 @@ test('S26.2 Web offline native settlement bridges to spontaneous settlement afte
   controller.watcher.push(assistantMessageFrame(14, '任务桥接播报'));
   controller.watcher.push(turnEndFrame(15, 2));
 
-  await until(() => receivedMeta !== undefined);
+  await until(() => reports.length === 1 && ledger.outbox.listPending().length === 1);
   const pendingEntry = ledger.outbox.listPending().find(
-    (entry) => entry.announceId === receivedMeta?.announceId,
+    (entry) => entry.sourceRefs.some(
+      (sourceRef) => sourceRef.taskId === task.taskId && sourceRef.attemptId === task.attemptId,
+    ),
   );
   assert.ok(pendingEntry !== undefined);
   assert.deepEqual(pendingEntry.sourceRefs, [
+    { taskId: 'task-bridge', attemptId: 'att-bridge' },
+  ]);
+  assert.deepEqual(reports[0]?.sourceRefs, [
     { taskId: 'task-bridge', attemptId: 'att-bridge' },
   ]);
 });
@@ -432,6 +444,10 @@ test('S26.2 Web offline native settlement bridges to spontaneous settlement afte
 test('S26.1/S26.2 Web in-process-agent delegates notice parsing and spontaneous settlement to shared voice modules', async () => {
   const inProcessAgentSource = await readFile(
     new URL('../src/in-process-agent.ts', import.meta.url),
+    'utf8',
+  );
+  const spontaneousBridgeSource = await readFile(
+    new URL('../../../src/ledger-spontaneous-bridge.ts', import.meta.url),
     'utf8',
   );
   const rawBackgroundJobRegex = String.raw`/\bbackground job\s+/`;
@@ -442,4 +458,8 @@ test('S26.1/S26.2 Web in-process-agent delegates notice parsing and spontaneous 
   assert.equal(inProcessAgentSource.includes('settleOfflineEnvelope'), false);
   assert.equal(inProcessAgentSource.includes('bridgeOnlineNativeSettledSpeech'), false);
   assert.equal(inProcessAgentSource.includes('offlineRunningCandidates'), false);
+  assert.equal(inProcessAgentSource.includes('bridgeOnlineSpeech'), false);
+  assert.equal(inProcessAgentSource.includes('hasAwaitingSpeech'), false);
+  assert.match(spontaneousBridgeSource, /export function findAwaitingSpeechCandidates\s*\(/);
+  assert.match(spontaneousBridgeSource, /export function isAttemptAwaitingSpeech\s*\(/);
 });

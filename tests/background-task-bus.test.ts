@@ -6,6 +6,7 @@ import { test } from 'node:test';
 
 import {
   BackgroundTaskBus,
+  type BackgroundTaskBusOptions,
   clipSummary,
   needsVerbatimRead,
   parseCanonicalUserTag,
@@ -13,6 +14,7 @@ import {
   type BackgroundTaskLifecycleEvent,
   type BackgroundTaskRunner,
 } from '../src/background-task-bus.ts';
+import { InMemoryBackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
 import type { AgentImage, BackgroundTaskReport } from '../src/providers.ts';
 
 const FAILURE = '刚才那个任务没跑成，稍后可以再让我试一次。';
@@ -41,6 +43,31 @@ interface Slot {
 function must<T>(value: T | undefined, what: string): T {
   assert.ok(value, what);
   return value;
+}
+
+function makeBus(
+  options: Omit<BackgroundTaskBusOptions, 'ledger'> & {
+    readonly ledger?: BackgroundTaskBusOptions['ledger'];
+  },
+): BackgroundTaskBus {
+  return new BackgroundTaskBus({
+    ...options,
+    ledger: options.ledger ?? new InMemoryBackgroundTaskLedgerV2({ now: options.now }),
+  });
+}
+
+function assertTaskEnvelopeNote(
+  note: string | undefined,
+  taskId: string,
+  attemptId: string | undefined,
+  explicitPrefix?: string,
+): void {
+  assert.ok(note);
+  assert.ok(attemptId);
+  assert.ok(note.includes(`taskId=${taskId}`));
+  assert.ok(note.includes(`attemptId=${attemptId}`));
+  assert.ok(note.includes('完成后必须向主会话回报'));
+  if (explicitPrefix !== undefined) assert.ok(note.startsWith(`${explicitPrefix}\n\n`));
 }
 
 function flush(): Promise<void> {
@@ -75,7 +102,7 @@ function holdRunner(): {
 test('dispatch 排队、开跑、完成，播报前剥掉情绪和排版', async () => {
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onReport: (report) => { reports.push(report); },
   });
@@ -102,7 +129,7 @@ test('dispatch 排队、开跑、完成，播报前剥掉情绪和排版', async
   const call = must(held.calls[0], 'execute');
   assert.equal(call.taskId, handle.taskId);
   assert.equal(call.query, '天气怎么样');
-  assert.equal(call.note, '上一轮被打断');
+  assertTaskEnvelopeNote(call.note, handle.taskId, handle.attemptId, '上一轮被打断');
   assert.equal(call.silent, false);
   assert.equal(call.signal.aborted, false);
   assert.deepEqual(call.image, { mimeType: 'image/jpeg', data: 'img' });
@@ -137,7 +164,7 @@ test('dispatch 排队、开跑、完成，播报前剥掉情绪和排版', async
 test('同一轮 early_rule 接着 tool_call 只执行一次，还在排队就升级查询', async () => {
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onReport: (report) => { reports.push(report); },
   });
@@ -167,7 +194,7 @@ test('同一轮 early_rule 接着 tool_call 只执行一次，还在排队就升
   const call = must(held.calls[0], 'execute');
   assert.equal(call.taskId, early.taskId);
   assert.equal(call.query, '听见的完整问题');
-  assert.equal(call.note, '新注');
+  assertTaskEnvelopeNote(call.note, early.taskId, early.attemptId, '新注');
 
   const late = bus.dispatch({
     query: '太晚了不该覆盖',
@@ -213,7 +240,7 @@ test('同一轮 early_rule 接着 tool_call 只执行一次，还在排队就升
   await flush();
   const second = must(held.calls[1], 'second execute');
   assert.equal(second.query, '更全的问法');
-  assert.equal(second.note, '保留');
+  assertTaskEnvelopeNote(second.note, early2.taskId, early2.attemptId, '保留');
   must(held.pending[1], 'second slot').resolve({ text: '好' });
   await flush();
   assert.equal(must(reports[1], 'second report').query, '更全的问法');
@@ -221,7 +248,7 @@ test('同一轮 early_rule 接着 tool_call 只执行一次，还在排队就升
 
 test('空闲总线直接收到 tool_call 时执行改写查询；开跑后不能再改', async () => {
   const held = holdRunner();
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onReport: () => {},
   });
@@ -252,7 +279,7 @@ test('空闲总线直接收到 tool_call 时执行改写查询；开跑后不能
 
 test('静默任务不参与 turnNo 去重', async () => {
   const held = holdRunner();
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onReport: () => { throw new Error('静默轮不该汇报'); },
   });
@@ -278,7 +305,7 @@ test('要播报的任务排在静默记忆前面，静默成功和失败都不�
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
   const lines: string[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     now: () => 50,
     log: (line) => { lines.push(line); },
@@ -334,7 +361,7 @@ test('要播报的任务排在静默记忆前面，静默成功和失败都不�
 test('cancelAll 打断在跑的任务并丢掉排队的播报，迟到结果不发', async () => {
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onReport: (report) => { reports.push(report); },
   });
@@ -371,7 +398,7 @@ test('cancelAll 打断在跑的任务并丢掉排队的播报，迟到结果不�
 test('取消之后 runner 拒绝也不会变成失败播报', async () => {
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onReport: (report) => { reports.push(report); },
   });
@@ -389,7 +416,7 @@ test('取消之后 runner 拒绝也不会变成失败播报', async () => {
 test('cancelAll 默认留着静默记忆，includeSilent 才一起停', async () => {
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onReport: (report) => { reports.push(report); },
   });
@@ -423,7 +450,7 @@ test('cancelAll 默认留着静默记忆，includeSilent 才一起停', async ()
 test('外部 onAnnounce 收成 dsh_background，剥情绪并认出逐字稿', async () => {
   const reports: BackgroundTaskReport[] = [];
   let executed = 0;
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: {
       async execute() {
         executed += 1;
@@ -433,12 +460,24 @@ test('外部 onAnnounce 收成 dsh_background，剥情绪并认出逐字稿', as
     onReport: (report) => { reports.push(report); },
   });
 
-  bus.ingestExternalAnnouncement('[开心]查好了', undefined, '刚才那个');
-  bus.ingestExternalAnnouncement('[VERBATIM]单号 W8665881');
+  const spokenTask = bus.adoptDispatched(
+    { query: '刚才那个', source: 'dsh_background' },
+    { asyncKind: 'job', asyncTargetId: 'notice-spoken' },
+  );
+  const verbatimTask = bus.adoptDispatched(
+    { query: '', source: 'dsh_background' },
+    { asyncKind: 'job', asyncTargetId: 'notice-verbatim' },
+  );
+  const hintedTask = bus.adoptDispatched(
+    { query: '快递', source: 'dsh_background' },
+    { asyncKind: 'job', asyncTargetId: 'notice-hinted' },
+  );
+  bus.ingestExternalAnnouncement('[开心]查好了', undefined, '刚才那个', 'notice-spoken');
+  bus.ingestExternalAnnouncement('[VERBATIM]单号 W8665881', undefined, undefined, 'notice-verbatim');
   bus.ingestExternalAnnouncement('   ');
   bus.ingestExternalAnnouncement('[开心]');
   bus.ingestExternalAnnouncement('[VERBATIM]');
-  bus.ingestExternalAnnouncement('到了', '惊讶', '快递');
+  bus.ingestExternalAnnouncement('到了', '惊讶', '快递', 'notice-hinted');
 
   assert.equal(executed, 0);
   assert.equal(reports.length, 3);
@@ -463,6 +502,8 @@ test('外部 onAnnounce 收成 dsh_background，剥情绪并认出逐字稿', as
   assert.equal(hinted.emotion, 'surprised');
   assert.equal(hinted.query, '快递');
   assert.notEqual(spoken.taskId, verbatim.taskId);
+  assert.deepEqual([spokenTask.state(), verbatimTask.state(), hintedTask.state()],
+    ['completed', 'completed', 'completed']);
 
   bus.dispose();
   bus.ingestExternalAnnouncement('不该出现');
@@ -510,7 +551,7 @@ test('needsVerbatimRead 只在必须逐字念的时候为真', () => {
 
 test('逐字结果带 verbatim，普通短句不带，超长摘要被截断', async () => {
   const reports: BackgroundTaskReport[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: {
       async execute(req) {
         return { text: req.query };
@@ -604,7 +645,7 @@ test('逐字结果带 verbatim，普通短句不带，超长摘要被截断', as
 test('执行失败给兜底句，并继续后面的任务', async () => {
   const calls: string[] = [];
   const reports: BackgroundTaskReport[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: {
       async execute(req) {
         calls.push(req.query);
@@ -642,34 +683,44 @@ test('执行失败给兜底句，并继续后面的任务', async () => {
   assert.deepEqual(calls, ['会失败', '下一件', '再试']);
 });
 
-test('dispose 吃掉在途完成，而且不调用 cancelRunning', async () => {
+test('dispose 不取消账本尝试、不 abort 在途执行，并吸收迟到完成', async () => {
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
-  const bus = new BackgroundTaskBus({
+  const events: BackgroundTaskLifecycleEvent[] = [];
+  const ledger = new InMemoryBackgroundTaskLedgerV2();
+  const bus = makeBus({
+    ledger,
     runner: held.runner,
     onReport: (report) => { reports.push(report); },
+    onLifecycle: (event) => { events.push(event); },
   });
   const running = bus.dispatch({ query: '在查', source: 'tool_call' });
   const queued = bus.dispatch({ query: '还没开始', source: 'early_rule' });
   const silent = bus.dispatch({ query: '写记忆', source: 'memory_silent' });
   await flush();
   const signal = must(held.calls[0], 'call').signal;
+  const ledgerSeqBeforeDispose = ledger.ledgerSeq;
 
   bus.dispose();
   bus.dispose();
-  assert.equal(running.state(), 'cancelled');
-  assert.equal(queued.state(), 'cancelled');
-  assert.equal(silent.state(), 'cancelled');
-  assert.equal(signal.aborted, true);
+  assert.equal(running.state(), 'running');
+  assert.equal(queued.state(), 'queued');
+  assert.equal(silent.state(), 'queued');
+  assert.equal(signal.aborted, false);
   assert.equal(held.cancels.length, 0);
+  assert.equal(ledger.ledgerSeq, ledgerSeqBeforeDispose, 'dispose 不得向账本写取消');
   assert.equal(bus.activeCount(), 0);
   assert.equal(bus.hasActiveReportable(), false);
+  assert.equal(ledger.get(running.taskId)?.attempts[0]?.state, 'running');
+  assert.equal(ledger.get(queued.taskId)?.attempts[0]?.state, 'queued');
 
   must(held.pending[0], 'late').resolve({ text: '迟到' });
   await flush();
   assert.equal(reports.length, 0);
-  assert.equal(running.state(), 'cancelled');
+  assert.equal(running.state(), 'running');
   assert.equal(held.calls.length, 1);
+  assert.equal(ledger.ledgerSeq, ledgerSeqBeforeDispose, '迟到结果只审计，不写账');
+  assert.equal(events.some((event) => event.type === 'cancelled'), false);
 
   const ghost = bus.dispatch({ query: '新的', source: 'tool_call' });
   assert.equal(ghost.state(), 'cancelled');
@@ -682,7 +733,7 @@ test('dispose 吃掉在途完成，而且不调用 cancelRunning', async () => {
 
 test('还没开跑就 dispose，一条都不会执行', async () => {
   const held = holdRunner();
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onReport: () => { throw new Error('不该汇报'); },
   });
@@ -693,13 +744,13 @@ test('还没开跑就 dispose，一条都不会执行', async () => {
   await flush();
   assert.equal(held.calls.length, 0);
   assert.equal(held.cancels.length, 0);
-  assert.equal(first.state(), 'cancelled');
-  assert.equal(second.state(), 'cancelled');
+  assert.equal(first.state(), 'queued');
+  assert.equal(second.state(), 'queued');
 });
 
 test('汇报回调抛错不会停掉后面的任务', async () => {
   const reports: string[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: {
       async execute(req) {
         return { text: req.query };
@@ -721,7 +772,7 @@ test('汇报回调抛错不会停掉后面的任务', async () => {
 test('同一时间只有一个 runner.execute', async () => {
   let active = 0;
   let max = 0;
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     onReport: () => {},
     runner: {
       async execute() {
@@ -743,7 +794,7 @@ test('同一时间只有一个 runner.execute', async () => {
 
 test('队列超过上限就丢，去重不算新任务', async () => {
   const held = holdRunner();
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onReport: () => {},
     maxQueue: 1,
@@ -775,7 +826,7 @@ test('队列超过上限就丢，去重不算新任务', async () => {
 test('resetSession 后重连的 turnNo 不再被旧会话吞掉，同会话去重仍在', async () => {
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onReport: (report) => { reports.push(report); },
   });
@@ -830,7 +881,7 @@ test('resetSession 后重连的 turnNo 不再被旧会话吞掉，同会话去�
   const first = must(held.calls[1], 'reconnect execute');
   assert.equal(first.taskId, early.taskId);
   assert.equal(first.query, '重连后的完整问题');
-  assert.equal(first.note, '新注');
+  assertTaskEnvelopeNote(first.note, early.taskId, early.attemptId, '新注');
   assert.equal(early.state(), 'running');
   assert.equal(early2.state(), 'queued');
 
@@ -840,7 +891,7 @@ test('resetSession 后重连的 turnNo 不再被旧会话吞掉，同会话去�
   assert.equal(tool.state(), 'completed');
   const second = must(held.calls[2], 'turn 2 execute');
   assert.equal(second.query, '第二轮完整问题');
-  assert.equal(second.note, '保留');
+  assertTaskEnvelopeNote(second.note, early2.taskId, early2.attemptId, '保留');
 
   const blocked = bus.dispatch({ query: '新会话里不该再跑', source: 'tool_call', turnNo: 1 });
   assert.equal(blocked.deduplicated, true);
@@ -860,7 +911,7 @@ test('resetSession 后重连的 turnNo 不再被旧会话吞掉，同会话去�
 test('resetSession 不取消在跑和排队的任务，也不释放总线', async () => {
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onReport: (report) => { reports.push(report); },
   });
@@ -917,7 +968,7 @@ test('resetSession 不取消在跑和排队的任务，也不释放总线', asyn
 
 test('四位端口和版本号走逐字，天气年份钟点不走', async () => {
   const reports: BackgroundTaskReport[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: {
       async execute(req) {
         return { text: req.query };
@@ -1027,7 +1078,7 @@ test('dsh 返回的原意标签进 canonicalUser，不进播报正文', async ()
   ];
   let cursor = 0;
   const reports: BackgroundTaskReport[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: {
       async execute() {
         const script = must(scripts[cursor], `script ${cursor}`);
@@ -1149,9 +1200,18 @@ test('dsh 返回的原意标签进 canonicalUser，不进播报正文', async ()
   assert.equal(hinted.summary.includes('开心'), false);
 
   const beforeExternal = reports.length;
-  bus.ingestExternalAnnouncement('[原意: 快递到了]\n[惊讶]放门口了', undefined, '快递');
+  const externalTask = bus.adoptDispatched(
+    { query: '快递', source: 'dsh_background' },
+    { asyncKind: 'job', asyncTargetId: 'external-child' },
+  );
+  bus.ingestExternalAnnouncement(
+    '[原意: 快递到了]\n[惊讶]放门口了', undefined, '快递', 'external-child',
+  );
   assert.equal(reports.length, beforeExternal + 1);
   const external = must(reports[beforeExternal], 'external');
+  assert.equal(externalTask.state(), 'completed');
+  assert.equal(external.taskId, externalTask.taskId);
+  assert.equal(external.attemptId, externalTask.attemptId);
   assert.equal(external.source, 'dsh_background');
   assert.equal(external.query, '快递');
   assert.equal(external.canonicalUser, '快递到了');
@@ -1169,7 +1229,7 @@ test('onLifecycle 按排队、升级、运行到完成、失败或取消的顺�
   const events: BackgroundTaskLifecycleEvent[] = [];
   const reports: BackgroundTaskReport[] = [];
   const trace: string[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onLifecycle(event) {
       events.push(event);
@@ -1216,7 +1276,12 @@ test('onLifecycle 按排队、升级、运行到完成、失败或取消的顺�
   await flush();
   assert.equal(early.state(), 'running');
   assert.equal(must(held.calls[0], 'upgraded call').query, '改写后的问题');
-  assert.equal(must(held.calls[0], 'upgraded call').note, '新注');
+  assertTaskEnvelopeNote(
+    must(held.calls[0], 'upgraded call').note,
+    early.taskId,
+    early.attemptId,
+    '新注',
+  );
   assert.deepEqual(trace, ['queued', 'upgraded', 'running']);
   const running = must(events[2], 'running');
   assert.equal(running.type, 'running');
@@ -1403,7 +1468,7 @@ test('onLifecycle 按排队、升级、运行到完成、失败或取消的顺�
 
   const overflow: BackgroundTaskLifecycleEvent[] = [];
   const capped = holdRunner();
-  const full = new BackgroundTaskBus({
+  const full = makeBus({
     runner: capped.runner,
     maxQueue: 1,
     onLifecycle: (event) => { overflow.push(event); },
@@ -1422,7 +1487,7 @@ test('onLifecycle 按排队、升级、运行到完成、失败或取消的顺�
 test('onLifecycle 抛错不会打断入队和播报', async () => {
   const reports: string[] = [];
   const lines: string[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     now: () => 1,
     log: (line) => { lines.push(line); },
     runner: {
@@ -1447,7 +1512,7 @@ test('onLifecycle 抛错不会打断入队和播报', async () => {
 
 test('BusPhase：dispose 在 scheduled 挡住已入队 drain，取消未收尾时 activeCount 不自相矛盾', async () => {
   const cycleHeld = holdRunner();
-  const cycle = new BackgroundTaskBus({
+  const cycle = makeBus({
     runner: cycleHeld.runner,
     onReport: () => {},
   });
@@ -1471,7 +1536,7 @@ test('BusPhase：dispose 在 scheduled 挡住已入队 drain，取消未收尾�
   assert.equal(cycle.activeCount(), 0);
 
   let ran = false;
-  const parked = new BackgroundTaskBus({
+  const parked = makeBus({
     runner: {
       async execute() {
         ran = true;
@@ -1488,8 +1553,8 @@ test('BusPhase：dispose 在 scheduled 挡住已入队 drain，取消未收尾�
   parked.dispose();
   await flush();
   assert.equal(ran, false, 'scheduled → disposed 后已入队微任务不得再 drain');
-  assert.equal(queued.state(), 'cancelled');
-  assert.equal(quietQueued.state(), 'cancelled');
+  assert.equal(queued.state(), 'queued');
+  assert.equal(quietQueued.state(), 'queued');
   assert.equal(parked.activeCount(), 0);
   const ghost = parked.dispatch({ query: '释放后', source: 'early_rule' });
   await flush();
@@ -1498,7 +1563,7 @@ test('BusPhase：dispose 在 scheduled 挡住已入队 drain，取消未收尾�
 
   const held = holdRunner();
   const reports: string[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onReport: (report) => { reports.push(report.summary); },
   });
@@ -1531,7 +1596,7 @@ test('上游 AbortError 记为取消，不播假失败，同轮可再派单', as
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
   const events: BackgroundTaskLifecycleEvent[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onReport: (report) => { reports.push(report); },
     onLifecycle: (event) => { events.push(event); },
@@ -1569,7 +1634,7 @@ test('上游 AbortError 记为取消，不播假失败，同轮可再派单', as
 
 test('utterancePcm 透传 execute，early_rule 升级 tool_call 时保留', async () => {
   const held = holdRunner();
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onReport: () => {},
   });
@@ -1623,7 +1688,7 @@ test('utterancePcm 透传 execute，early_rule 升级 tool_call 时保留', asyn
 test('asyncDispatched 立刻放开工人循环，后一条不等前一条，前一条仍算 running', async () => {
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onReport: (report) => { reports.push(report); },
   });
@@ -1637,7 +1702,9 @@ test('asyncDispatched 立刻放开工人循环，后一条不等前一条，前�
   assert.equal(second.state(), 'queued');
 
   // 第一条只回「已派出去」，工人循环必须马上取第二条
-  must(held.pending[0], 'first async slot').resolve({ text: '', asyncDispatched: true });
+  must(held.pending[0], 'first async slot').resolve({
+    text: '', asyncDispatched: true, asyncTargetId: 'first-async-child',
+  });
   await flush();
 
   assert.equal(first.state(), 'running', '异步移交后任务仍要留在 running，等回调结算');
@@ -1661,7 +1728,7 @@ test('异步回调结算 asyncPending：沿用 taskId/turnNo/query/原意与全�
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
   const events: BackgroundTaskLifecycleEvent[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onReport: (report) => { reports.push(report); },
     onLifecycle: (event) => { events.push(event); },
@@ -1669,12 +1736,16 @@ test('异步回调结算 asyncPending：沿用 taskId/turnNo/query/原意与全�
 
   const task = bus.dispatch({ query: '查一下端口', source: 'tool_call', turnNo: 3 });
   await flush();
-  must(held.pending[0], 'async slot').resolve({ text: '', asyncDispatched: true });
+  must(held.pending[0], 'async slot').resolve({
+    text: '', asyncDispatched: true, asyncTargetId: 'port-child',
+  });
   await flush();
   assert.equal(task.state(), 'running');
   events.length = 0;
 
-  bus.ingestExternalAnnouncement('[原意: 查一下端口]\n[VERBATIM][开心]端口 8766', undefined, '查一下端口');
+  bus.ingestExternalAnnouncement(
+    '[原意: 查一下端口]\n[VERBATIM][开心]端口 8766', undefined, '查一下端口', 'port-child',
+  );
 
   assert.equal(task.state(), 'completed');
   assert.equal(bus.hasActiveReportable(), false);
@@ -1682,7 +1753,7 @@ test('异步回调结算 asyncPending：沿用 taskId/turnNo/query/原意与全�
   assert.equal(reports.length, 1, '回调只发一次，不额外造 dsh_background');
   const report = must(reports[0], 'report');
   assert.equal(report.taskId, task.taskId, '沿用原 taskId，不能让快照里的任务对不上');
-  assert.equal(report.taskId.startsWith('bg-'), true);
+  assert.ok(report.attemptId);
   assert.equal(report.turnNo, 3);
   assert.equal(report.query, '查一下端口');
   assert.equal(report.canonicalUser, '查一下端口');
@@ -1702,13 +1773,15 @@ test('异步回调结算 asyncPending：沿用 taskId/turnNo/query/原意与全�
 test('ingestExternalAnnouncement 忽略 [ASYNC] / 【ASYNC】，不结算也不播报', async () => {
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onReport: (report) => { reports.push(report); },
   });
   const task = bus.dispatch({ query: '等回调', source: 'tool_call', turnNo: 1 });
   await flush();
-  must(held.pending[0], 'async slot').resolve({ text: '', asyncDispatched: true });
+  must(held.pending[0], 'async slot').resolve({
+    text: '', asyncDispatched: true, asyncTargetId: 'async-tag-child',
+  });
   await flush();
 
   bus.ingestExternalAnnouncement('[ASYNC]');
@@ -1724,14 +1797,16 @@ test('只剩 asyncPending 时 cancelAll 仍取消任务并回传 cancelRunning',
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
   const events: BackgroundTaskLifecycleEvent[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onReport: (report) => { reports.push(report); },
     onLifecycle: (event) => { events.push(event); },
   });
   const task = bus.dispatch({ query: '等回调', source: 'tool_call', turnNo: 4 });
   await flush();
-  must(held.pending[0], 'async slot').resolve({ text: '', asyncDispatched: true });
+  must(held.pending[0], 'async slot').resolve({
+    text: '', asyncDispatched: true, asyncTargetId: 'cancel-child',
+  });
   await flush();
   assert.equal(bus.hasActiveReportable(), true);
   assert.equal(bus.activeCount(), 1);
@@ -1754,7 +1829,7 @@ test('只剩 asyncPending 时 cancelAll 仍取消任务并回传 cancelRunning',
 test('无目标回调绝不按查询重合度或 FIFO 结算，显式 targetId 才精确归属', async () => {
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onReport: (report) => { reports.push(report); },
   });
@@ -1763,33 +1838,34 @@ test('无目标回调绝不按查询重合度或 FIFO 结算，显式 targetId �
   const c = bus.dispatch({ query: '帮我订一杯咖啡', source: 'tool_call', turnNo: 3 });
 
   await flush();
-  must(held.pending[0], 'a slot').resolve({ text: '', asyncDispatched: true });
+  must(held.pending[0], 'a slot').resolve({
+    text: '', asyncDispatched: true, asyncTargetId: 'weather-child',
+  });
   await flush();
-  must(held.pending[1], 'b slot').resolve({ text: '', asyncDispatched: true });
+  must(held.pending[1], 'b slot').resolve({
+    text: '', asyncDispatched: true, asyncTargetId: 'stock-job',
+  });
   await flush();
-  must(held.pending[2], 'c slot').resolve({ text: '', asyncDispatched: true });
+  must(held.pending[2], 'c slot').resolve({
+    text: '', asyncDispatched: true, asyncTargetId: 'coffee-job',
+  });
   await flush();
   assert.equal(a.state(), 'running');
   assert.equal(b.state(), 'running');
   assert.equal(c.state(), 'running');
   assert.equal(bus.activeCount(), 3);
 
-  // S8.1：三条都没有宿主目标。带 query 的回调也不得按文本重合度认领 b，
-  // 而是作为独立 dsh_background 公告发出，所有挂起任务保持 running。
+  // 没有目标的公告只审计，query 重合度不能认领 b 或生成独立报告。
   bus.ingestExternalAnnouncement('涨了三个点', undefined, '英伟达股价');
   assert.deepEqual([a.state(), b.state(), c.state()], ['running', 'running', 'running']);
   assert.equal(bus.activeCount(), 3, '不得按重合度结算任何一条');
-  assert.equal(must(reports[0], 'first external report').source, 'dsh_background');
-  assert.equal(must(reports[0], 'first external report').query, '英伟达股价');
-  assert.equal(must(reports[0], 'first external report').summary, '涨了三个点');
+  assert.equal(reports.length, 0, '无目标公告不得生成外部播报');
 
   // 完全不带 query 的回调同样不得按 FIFO 认领最早的 a。
   bus.ingestExternalAnnouncement('晴，二十度');
   assert.deepEqual([a.state(), b.state(), c.state()], ['running', 'running', 'running']);
   assert.equal(bus.activeCount(), 3, '不得按 FIFO 结算任何一条');
-  assert.deepEqual(reports.map((report) => report.source), ['dsh_background', 'dsh_background']);
-  assert.equal(must(reports[1], 'second external report').summary, '晴，二十度');
-  assert.equal(must(reports[1], 'second external report').query, '');
+  assert.equal(reports.length, 0, '无目标公告不得落账或播报');
 
   // 有显式 targetId 的任务走精确目标匹配，绝不碰其他挂起任务。
   const exact = bus.dispatch({ query: '查子代理 A', source: 'tool_call', turnNo: 4 });
@@ -1807,17 +1883,17 @@ test('无目标回调绝不按查询重合度或 FIFO 结算，显式 targetId �
   assert.equal(exact.state(), 'completed');
   assert.deepEqual([a.state(), b.state(), c.state()], ['running', 'running', 'running']);
   assert.equal(bus.activeCount(), 3);
-  assert.equal(must(reports[2], 'exact report').taskId, exact.taskId);
-  assert.equal(must(reports[2], 'exact report').source, 'tool_call');
-  assert.equal(must(reports[2], 'exact report').query, '查子代理 A');
-  assert.deepEqual(reports.map((report) => report.source), ['dsh_background', 'dsh_background', 'tool_call']);
+  assert.equal(must(reports[0], 'exact report').taskId, exact.taskId);
+  assert.equal(must(reports[0], 'exact report').source, 'tool_call');
+  assert.equal(must(reports[0], 'exact report').query, '查子代理 A');
+  assert.deepEqual(reports.map((report) => report.source), ['tool_call']);
 });
 
-test('同一 asyncTargetId 的多条任务一次回调全部结算，只播报合并后的一条', async () => {
+test('一轮多个终局目标证据合批结算，只播报合并后的一条', async () => {
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
   const events: BackgroundTaskLifecycleEvent[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onReport: (report) => { reports.push(report); },
     onLifecycle: (event) => { events.push(event); },
@@ -1826,12 +1902,13 @@ test('同一 asyncTargetId 的多条任务一次回调全部结算，只播报�
   const second = bus.dispatch({ query: '卷二', source: 'tool_call', turnNo: 2 });
   const third = bus.dispatch({ query: '卷三', source: 'tool_call', turnNo: 3 });
 
-  for (let i = 0; i < 3; i += 1) {
+  const targetIds = ['sub-1', 'sub-2', 'sub-3'] as const;
+  for (let i = 0; i < targetIds.length; i += 1) {
     await flush();
     must(held.pending[i], `async slot ${i}`).resolve({
       text: '',
       asyncDispatched: true,
-      asyncTargetId: 'sub-1',
+      asyncTargetId: targetIds[i],
     });
   }
   await flush();
@@ -1841,7 +1918,16 @@ test('同一 asyncTargetId 的多条任务一次回调全部结算，只播报�
   assert.equal(bus.activeCount(), 3);
   events.length = 0;
 
-  bus.ingestExternalAnnouncement('三卷都读完了', undefined, '卷一', 'sub-1');
+  bus.ingestExternalAnnouncement('三卷都读完了', undefined, '卷一', undefined, {
+    evidences: targetIds.map((targetId) => ({
+      targetId,
+      kind: 'job',
+      sourceKind: 'tool-jobs',
+      noticeId: `notice-${targetId}`,
+      status: 'completed',
+      isProgress: false,
+    })),
+  });
 
   assert.equal(first.state(), 'completed');
   assert.equal(second.state(), 'completed');
@@ -1868,7 +1954,7 @@ test('同一 asyncTargetId 的多条任务一次回调全部结算，只播报�
 test('按 targetId 精准结算：乱序回调只结对应任务，未知 target 不误吞已绑定的任务', async () => {
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
-  const bus = new BackgroundTaskBus({
+  const bus = makeBus({
     runner: held.runner,
     onReport: (report) => { reports.push(report); },
   });
@@ -1900,11 +1986,11 @@ test('按 targetId 精准结算：乱序回调只结对应任务，未知 target
   bus.ingestExternalAnnouncement('未知来源的公告', undefined, undefined, 'sub-UNKNOWN');
   assert.equal(subAgent.state(), 'running', '未知 target 绝不误吞已绑定任务');
   assert.equal(bus.activeCount(), 1);
-  assert.equal(reports.length, 2);
-  assert.equal(must(reports[1], 'external report').source, 'dsh_background');
+  assert.equal(reports.length, 1, '未知 target 只审计，不生成独立外部报告');
 
   bus.ingestExternalAnnouncement('A 也跑完了', undefined, '查子代理 A', 'sub-A');
   assert.equal(subAgent.state(), 'completed');
   assert.equal(bus.activeCount(), 0);
-  assert.equal(must(reports[2], 'sub-A report').taskId, subAgent.taskId);
+  assert.equal(reports.length, 2);
+  assert.equal(must(reports[1], 'sub-A report').taskId, subAgent.taskId);
 });

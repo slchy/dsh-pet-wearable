@@ -29,11 +29,12 @@ import {
 import type { HostMountHandle } from './host-mount.ts'
 import { InProcessDshAgent } from './in-process-agent.ts'
 import { applyVoiceProfile } from './voice-config-apply.ts'
+import type { AnnouncementOutbox } from './voice/announcement-outbox.ts'
 import {
-  InMemoryAnnouncementOutbox,
-  type AnnouncementOutbox,
-} from './voice/announcement-outbox.ts'
-import { FileBackgroundTaskLedgerV2 } from './voice/background-task-ledger-v2.ts'
+  FileBackgroundTaskLedgerV2,
+  InMemoryBackgroundTaskLedgerV2,
+  type BackgroundTaskLedgerV2,
+} from './voice/background-task-ledger-v2.ts'
 import { DEFAULT_KEEPALIVE_MS, installHttpAgent } from './voice/http-agent.ts'
 import {
   KEEPALIVE_PROMPT,
@@ -141,7 +142,7 @@ export async function bootVoiceStack(
   let inProcessAgent: InProcessDshAgent | null = null
   let turnJudge: Awaited<ReturnType<typeof loadSharedTurnJudge>> = null
   let streaming: AssembledStreamingPipeline | null = null
-  let taskLedger: FileBackgroundTaskLedgerV2 | null = null
+  let taskLedger: BackgroundTaskLedgerV2 | null = null
   let stopKeepalive: () => void = () => {}
   let released = false
   let sharedVad: Awaited<ReturnType<typeof loadSharedVad>> = null
@@ -242,7 +243,7 @@ export async function bootVoiceStack(
     const stt = await buildStt(effectiveStt, { ...sttCreds(), corpusText, language }, effectiveEnv)
     const tts = await buildTts(effectiveTts, audit, selection.ttsEnv)
     report(`可替换件 STT=${stt.name}  TTS=${tts.name}（${tts.sampleRate} Hz）`)
-    // 统一单文件账本（Schema v2）：空串显式关闭，退回纯内存 Outbox。
+    // 统一单文件账本（Schema v2）：空串改用内存账本，不写盘、不拿锁。
     const ledgerFile = process.env['MIAI_TASK_LEDGER_FILE']
     if (ledgerFile !== '') {
       const opened = FileBackgroundTaskLedgerV2.open({
@@ -251,8 +252,11 @@ export async function bootVoiceStack(
       })
       taskLedger = opened
       opened.markRecoveredUnknown(opened.processEpoch)
+    } else {
+      taskLedger = new InMemoryBackgroundTaskLedgerV2()
+      report(`账本      内存模式（MIAI_TASK_LEDGER_FILE=""，不写盘、不拿锁，epoch=${taskLedger.processEpoch}）`)
     }
-    const outbox: AnnouncementOutbox = taskLedger?.outbox ?? new InMemoryAnnouncementOutbox()
+    const outbox: AnnouncementOutbox = taskLedger.outbox
 
     const sessionController = readSessionController(ctx)
     const useInProcess = config.agent === 'dsh' && sessionController !== null
@@ -271,8 +275,8 @@ export async function bootVoiceStack(
         sessionId: effectiveSessionId,
         log: report,
         outbox,
-        // 与总线共用同一份持久化账本：离线自发终局回调必须直结账本并带真实 sourceRefs。
-        ...(taskLedger === null ? {} : { ledger: taskLedger }),
+        // 与总线共用同一份账本：离线自发终局回调必须直结账本并带真实 sourceRefs。
+        ledger: taskLedger,
         // 用户说「别查了」时能真的停掉 `run_in_background` 的作业与运行中的子代理。
         // 同时传延迟取值：宿主服务可能在语音栈启动之后才注册（`ctx.inject` 时序），
         // 取消瞬间再读一次才不会拿到启动时的 null。
@@ -373,7 +377,7 @@ export async function bootVoiceStack(
         taskStatus,
         audit,
         speculate,
-        ...(taskLedger === null ? {} : { ledger: taskLedger }),
+        ledger: taskLedger,
         outbox,
         log: report,
         memorySummary: () => memoryFile.summary(),

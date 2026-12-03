@@ -10,7 +10,10 @@ import {
   type DeliveryAttemptOutcome,
 } from '../announcement-outbox.ts';
 import type { AnnounceItem } from '../app/dialog.ts';
-import type { BackgroundTaskLedgerV2 } from '../background-task-ledger-v2.ts';
+import {
+  InMemoryBackgroundTaskLedgerV2,
+  type BackgroundTaskLedgerV2,
+} from '../background-task-ledger-v2.ts';
 import type { EngineEvent, FastVoiceEngine } from '../engine-contract.ts';
 import { systemClock, trackActivity, type ActivityState } from '../keepalive.ts';
 import { defaultLogSink } from '../logger.ts';
@@ -341,8 +344,6 @@ export function assembleStreamingAgent(input: AssembleStreamingAgentDeps): Assem
     plan, env, dshAgent, tts, activity, memory, taskStatus, audit, speculate,
   } = input;
   const log = input.log ?? defaultLogSink;
-  // 唯一共享 Outbox：显式注入优先，其次复用账本内的同一引用，最后退化为进程内实例。
-  const outbox: AnnouncementOutbox = input.outbox ?? input.ledger?.outbox ?? new InMemoryAnnouncementOutbox();
 
   if (plan.mode === 'live') {
     // pure-live-assembly：只要直播编排。文本级联不装。
@@ -364,14 +365,23 @@ export function assembleStreamingAgent(input: AssembleStreamingAgentDeps): Assem
     if (refineAsr !== null) {
       log('精转      委派 dsh 前自动整句高精度重转（VOICE_REFINE_ASR=0 关闭）');
     }
+    // Live 管道必须有账本：未注入时造进程内实现，Outbox 与账本共用同一实例。
+    // 这样 `pipeline.outbox === orch.outbox === ledger.outbox` 永远成立。
+    const liveLedger: BackgroundTaskLedgerV2 = input.ledger ?? new InMemoryBackgroundTaskLedgerV2();
+    // 严禁 Outbox 脑裂：注入的投递域必须就是账本里的那一份。否则同一份播报会在
+    // 两个 Outbox 里各自结算，取消与补播各走一边，账本也看不到真实投递态。
+    if (input.outbox !== undefined && input.outbox !== liveLedger.outbox) {
+      throw new Error('Live pipeline outbox must match ledger.outbox');
+    }
+    const liveOutbox: AnnouncementOutbox = liveLedger.outbox;
     const orch = new LiveOrchestrator({
       inner: dshAgent,
       tts,
       // 编排器要的是一整段注记；记忆文件返回的是几条，调用方已经拼好。
       memory,
       log,
-      outbox,
-      ...(input.ledger === undefined ? {} : { ledger: input.ledger }),
+      outbox: liveOutbox,
+      ledger: liveLedger,
       ...(refineAsr === null ? {} : { refineAsr }),
       ...(input.onAsrRefined === undefined ? {} : { onAsrRefined: input.onAsrRefined }),
       ...(refineHotwords !== '' ? { refineHotwords } : {}),
@@ -403,6 +413,8 @@ export function assembleStreamingAgent(input: AssembleStreamingAgentDeps): Assem
 
   // pure-cascade-assembly：只要级联，或关掉快车道后的直连 dsh。不接 omni 发声。
   const fastModel = env['FAST_LANE_MODEL'] ?? 'qwen-flash';
+  // 唯一共享 Outbox：显式注入优先，其次复用账本内的同一引用，最后退化为进程内实例。
+  const outbox: AnnouncementOutbox = input.outbox ?? input.ledger?.outbox ?? new InMemoryAnnouncementOutbox();
   const baseUrl = env['FAST_LANE_BASE_URL'];
   const fastBaseUrl = baseUrl === undefined ? {} : { baseUrl };
   // time-knobs 扫这一行。不要拆行，也不要改成 process.env。

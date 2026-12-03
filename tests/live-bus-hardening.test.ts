@@ -12,6 +12,7 @@ import {
   type BackgroundTaskHandle,
   type BackgroundTaskLifecycleEvent,
 } from '../src/background-task-bus.ts';
+import { InMemoryBackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
 import { asCommitSeq, asTurnNo } from '../src/causal.ts';
 import type { EngineEvent, TurnInput } from '../src/engine-contract.ts';
 import type { LiveAudioLane } from '../src/engines/live-voice-engine.ts';
@@ -173,6 +174,7 @@ function step(state: LiveSessionState, event: LiveSessionEvent): LiveSessionStat
 
 test('maxQueue 满时 dispatch 返回 accepted:false，句柄是 cancelled', () => {
   const bus = new BackgroundTaskBus({
+    ledger: new InMemoryBackgroundTaskLedgerV2(),
     runner: {
       async execute() {
         return { text: '不该执行' };
@@ -270,10 +272,11 @@ test('early_rule 与 image 委派被队列拒绝时不记 queued 且不发虚假
   host.dispose();
 });
 
-test('maxAsyncPending 超限时淘汰最早未决任务且迟到墓碑回调被屏蔽', async () => {
+test('maxAsyncPending 超限将最早任务记为 unknown，迟到结果只接受严格身份匹配', async () => {
   const events: BackgroundTaskLifecycleEvent[] = [];
   const reports: string[] = [];
   const bus = new BackgroundTaskBus({
+    ledger: new InMemoryBackgroundTaskLedgerV2(),
     maxAsyncPending: 2,
     runner: {
       async execute(req) {
@@ -295,19 +298,29 @@ test('maxAsyncPending 超限时淘汰最早未决任务且迟到墓碑回调被�
   assert.equal(first.accepted, true);
   assert.equal(second.accepted, true);
   assert.equal(third.accepted, true);
-  assert.equal(first.state(), 'failed');
+  assert.equal(first.state(), 'unknown');
   assert.equal(second.state(), 'running');
   assert.equal(third.state(), 'running');
   assert.equal(bus.activeCount(), 2);
 
-  const failed = events.find((event) =>
-    event.type === 'failed' && event.taskId === first.taskId);
-  assert.ok(failed !== undefined, '最早未决任务必须按超时失败结算');
+  assert.ok(first.attemptId);
+  const unknown = events.find((event) =>
+    event.type === 'unknown' && event.taskId === first.taskId);
+  assert.ok(unknown !== undefined, '最早未决任务必须按 unknown 生命周期收口');
 
-  // 被淘汰目标的迟到回调必须被墓碑屏蔽，不得作为幽灵外部播报投递
-  const reportsBefore = reports.length;
+  // 没有执行身份的迟到回调只审计，不能变成独立外部播报。
+  const reportsBeforeUnmatched = reports.length;
   bus.ingestExternalAnnouncement('迟到的旧结论', undefined, '最早未决', `target-${first.taskId}`);
-  assert.equal(reports.length, reportsBefore, '已淘汰目标的迟到回调不得变成幽灵播报');
+  assert.equal(reports.length, reportsBeforeUnmatched, '无身份回调不得变成幽灵播报');
+  bus.ingestExternalAnnouncement('迟到的旧结论', undefined, '最早未决', `target-${first.taskId}`, {
+    taskId: first.taskId,
+    attemptId: first.attemptId,
+    targetId: `target-${first.taskId}`,
+    sourceKind: 'tool-jobs',
+    isProgress: false,
+  });
+  assert.equal(first.state(), 'completed', '严格匹配的迟到结果应从 unknown 结算');
+  assert.deepEqual(reports, ['迟到的旧结论']);
   bus.dispose();
 });
 
