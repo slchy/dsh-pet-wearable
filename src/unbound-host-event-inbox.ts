@@ -100,6 +100,18 @@ function dedupeKeyOf(event: UnboundHostEvent): string | undefined {
 }
 
 /**
+ * 是否是「纯目标条目」：`settled` / `cancelled`，或不同时带非空
+ * `(taskId, attemptId)` 的公告。带完整信封身份的公告按精确执行身份匹配，
+ * 不参与按目标序号的剪除。
+ */
+function isTargetOnlyEntry(event: UnboundHostEvent): boolean {
+  if (event.type === 'settled' || event.type === 'cancelled') return true;
+  const taskId = event.taskId?.trim() ?? '';
+  const attemptId = event.attemptId?.trim() ?? '';
+  return taskId === '' || attemptId === '';
+}
+
+/**
  * 一条入箱事件是否命中绑定。
  *
  * - `settled` / `cancelled` 只认 `(kind, targetId)`，必须同时给出；
@@ -243,6 +255,34 @@ export class UnboundHostEventInbox {
     this.keys.clear();
     if (reason !== undefined) {
       for (const entry of removed) this.onDrop?.(entry.event, reason);
+    }
+    return removed.length;
+  }
+
+  /**
+   * 移除入箱序号不大于 `maxSeq` 的纯目标条目（不影响带完整信封身份的公告）。
+   *
+   * `settled` / `cancelled` 与不同时带非空 `(taskId, attemptId)` 的公告都算纯目标条目；
+   * 给了 `reason` 才按到达顺序逐条 `onDrop`。
+   */
+  pruneTargetAtOrBefore(maxSeq: number, reason?: string): number {
+    const removed: UnboundHostEvent[] = [];
+    for (let index = 0; index < this.entries.length;) {
+      const entry = this.entries[index];
+      if (entry === undefined) {
+        index += 1;
+        continue;
+      }
+      if (!isTargetOnlyEntry(entry.event) || entry.seq > maxSeq) {
+        index += 1;
+        continue;
+      }
+      this.entries.splice(index, 1);
+      this.keys.delete(entry.key);
+      removed.push(entry.event);
+    }
+    if (reason !== undefined) {
+      for (const event of removed) this.onDrop?.(event, reason);
     }
     return removed.length;
   }

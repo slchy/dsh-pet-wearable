@@ -417,16 +417,21 @@ test('TB-G3.1 and TB-G3.2 cascade ledger bridge is extracted and re-exported ide
   assert.doesNotMatch(cascadeAgentSource, /\bclass\s+CascadeLedgerBridge\b/);
   assert.match(cascadeAgentSource, /from\s+['"]\.\/cascade-ledger-bridge\.ts['"]/);
 
-  for (const source of [backgroundTaskBusSource, cascadeLedgerBridgeSource]) {
+  for (const source of [backgroundTaskBusSource]) {
     assert.match(source, /\bsettleNativeCandidateToLedger\s*\(/);
     assert.match(source, /import\s*\{[^}]*\bfindAwaitingSpeechCandidates\b[^}]*\bisAttemptAwaitingSpeech\b[^}]*\}\s*from\s*['"][^'"]*ledger-spontaneous-bridge\.ts['"]/);
   }
 
-  for (const source of [backgroundTaskBusSource, cascadeLedgerBridgeSource]) {
+  for (const source of [backgroundTaskBusSource]) {
     assert.match(source, /\bfindAwaitingSpeechCandidates\s*\(/);
     assert.match(source, /\bisAttemptAwaitingSpeech\s*\(/);
     assert.doesNotMatch(source, /\b(?:AwaitingSpeechRegistry|isAwaitingAttemptLive|nativeSettledAwaitingSpeech|deliveredPreEnqueued)\b/);
   }
+  const duplicatedBridgeState = /\b(?:UnboundHostEventInbox|settleNativeCandidateToLedger|findAwaitingSpeechCandidates|isAttemptAwaitingSpeech|trySettleNativeEvidenceAnnouncement|awaitingTurns|stagedTargetSeq)\b/;
+  assert.ok(/\bnew\s+BackgroundTaskBus\s*\(/.test(cascadeLedgerBridgeSource));
+  assert.ok(/\bformatTaskResultEnvelopeNote\s*\(/.test(cascadeLedgerBridgeSource));
+  assert.equal(duplicatedBridgeState.test(cascadeLedgerBridgeSource), false);
+  assert.ok(cascadeLedgerBridgeSource.split(/\r?\n/u).length <= 300);
   assert.match(spontaneousBridgeSource, /export function findAwaitingSpeechCandidates\s*\(/);
   assert.match(spontaneousBridgeSource, /export function isAttemptAwaitingSpeech\s*\(/);
   assert.doesNotMatch(spontaneousBridgeSource, /\b(?:AwaitingSpeechRegistry|isAwaitingAttemptLive)\b/);
