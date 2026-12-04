@@ -186,6 +186,16 @@ function sameTicket(a: TurnTicket | undefined, b: TurnTicket | undefined): boole
   return a.no === b.no && a.gen === b.gen;
 }
 
+/** RPC 响应里的目标确认数组：不是数组就当作旧宿主没回传（不去猜单个元素）。 */
+function stringArrayField(
+  record: Record<string, unknown> | undefined,
+  key: string,
+): string[] | undefined {
+  const value = record?.[key];
+  if (!Array.isArray(value)) return undefined;
+  return value.filter((item): item is string => typeof item === 'string');
+}
+
 /**
  * 撤回失败是不是**已有定论**。
  *
@@ -731,24 +741,65 @@ export class DshSession {
       return;
     }
     const target = decision.sessionId;
-    void this.sdk.rpc('session/cancel', { sessionId: target }).then(
+    // 记录本次取消发出前活跃目标的版本号：若等待 RPC 期间同一子代理被新轮
+    // `send_message` 重新激活，迟到的旧取消确认不得把新激活记录抹掉。
+    const cancelSeq = this.router.readActiveTargetSeq();
+    // 纯前台取消保持旧线格式 `{ sessionId }`；只要需要动后台目标，就显式带
+    // `cancelMain` 与对应 id 数组（旧宿主会忽略多出来的字段，由 S1 补丁统一处理）。
+    const params = decision.cancelMain
+      && decision.childIds.length === 0
+      && decision.jobIds.length === 0
+      ? { sessionId: target }
+      : {
+        sessionId: target,
+        cancelMain: decision.cancelMain,
+        ...(decision.childIds.length > 0 ? { childIds: [...decision.childIds] } : {}),
+        ...(decision.jobIds.length > 0 ? { jobIds: [...decision.jobIds] } : {}),
+      };
+    void this.sdk.rpc('session/cancel', params).then(
       (result) => {
         this.sdk.noteCancelSupported();
-        const accepted = result !== null && typeof result === 'object'
-          ? (result as { accepted?: unknown }).accepted
+        const response = result !== null && typeof result === 'object'
+          ? result as Record<string, unknown>
           : undefined;
+        const accepted = response?.['accepted'];
         if (accepted === false) {
           this.log(`  取消    宿主未接受取消 ${target}（可能已空闲或已切换会话）`);
           return;
+        }
+        const interrupted = stringArrayField(response, 'interruptedChildren');
+        const killed = stringArrayField(response, 'killedJobs');
+        const sameSession = this.openSessionId === null || this.openSessionId === target;
+        const confirmed: string[] = [];
+        if (interrupted !== undefined) {
+          if (sameSession) this.router.forgetActiveSubagents(interrupted, cancelSeq);
+          if (interrupted.length > 0) confirmed.push(`中断子代理 ${interrupted.join('、')}`);
+        }
+        if (killed !== undefined) {
+          if (sameSession) this.router.forgetActiveJobs(killed, cancelSeq);
+          if (killed.length > 0) confirmed.push(`终止后台作业 ${killed.join('、')}`);
+        }
+        if (confirmed.length > 0) {
+          this.log(`  取消    宿主已确认 ${confirmed.join('；')}`);
+        }
+        // 旧版 v1 宿主只接受 `{ sessionId }`，不会回传目标确认数组。不能凭
+        // “没有报错”就当后台目标已经停掉：保留活跃集合，提示重跑补丁后再取消。
+        if (
+          (decision.childIds.length > 0 && interrupted === undefined)
+          || (decision.jobIds.length > 0 && killed === undefined)
+        ) {
+          this.log('  取消    ⚠ 宿主未回传后台目标确认；请重跑 scripts/patch-sdk-cancel.mjs（旧版 v1 补丁）');
         }
         this.log(`  取消    已请求取消 ${target} 的在途一轮`);
       },
       (error: Error) => { this.log(`  取消    ✗ ${error.message}`); },
     );
     const waiter = decision.graceWaiter;
-    setTimeout(() => {
-      this.router.releaseGrace(waiter);
-    }, CANCEL_GRACE_MS).unref?.();
+    if (waiter !== null) {
+      setTimeout(() => {
+        this.router.releaseGrace(waiter);
+      }, CANCEL_GRACE_MS).unref?.();
+    }
     if (decision.droppedLease) {
       this.log('  取消    放手的委派轮也一起取消（用户显式说了不要）');
     }
@@ -888,6 +939,7 @@ export class DshSession {
             throw new DshError('continuation 恢复到了另一主会话', { kind: 'rpc' });
           }
         }
+        this.router.clearActiveTargets();
         this.openSessionId = sessionId;
       } catch (error) {
         // continuation 不在这里自愈成新会话：恢复失败就交回适配器，保留旧指针。
@@ -896,6 +948,7 @@ export class DshSession {
         sessionId = `session-${randomUUID()}`;
         resumed = false;
         this.saveSession(sessionId);
+        this.router.clearActiveTargets();
         this.openSessionId = sessionId;
         // 旧会话的切点与撤回结果都不能带进新会话，否则下一轮会拿旧 seq 去 fork 新会话。
         this.rollback.reset();
@@ -906,6 +959,7 @@ export class DshSession {
         this.rollbackAttempt = null;
       }
     } else if (!resumed) {
+      if (this.openSessionId !== sessionId) this.router.clearActiveTargets();
       this.openSessionId = sessionId;
     }
 
@@ -1181,6 +1235,8 @@ export class DshSession {
         return sessionId;
       }
       this.openSessionId = child;
+      // 切到新主会话后，旧会话登记的活跃子代理与作业不再属于当前会话。
+      this.router.clearActiveTargets();
       // 账本里的 seq 属于旧会话，留着下次会拿无效切点去 fork 新会话
       this.rollback.reset();
       this.rollbackRetry = null;

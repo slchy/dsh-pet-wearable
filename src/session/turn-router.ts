@@ -23,10 +23,11 @@
  * 旧 `procGen` 不碰新进程是传输层的事，不在这台机器里。
  */
 import type { TurnTicket } from '../dialog-fsm.ts';
-import { parseEmotion } from '../emotion.ts';
+import { cleanForSpeech, parseEmotion, stripEmotionTags } from '../emotion.ts';
 import { extractBackgroundJobIdsFromNotice } from '../host-notice-parser.ts';
 import { SpontaneousTurn } from '../spontaneous.ts';
 import type { SessionToolReceipt } from '../subagent-continuation.ts';
+import { parseTaskResultEnvelope, splitTrailingTaskResultBlock } from '../task-envelope.ts';
 import {
   DshError,
   type AnnounceEvidence,
@@ -223,6 +224,44 @@ function sendMessageTargetId(data: Record<string, unknown> | undefined): string 
   return argumentString(toolArguments(data), ['agent_id']);
 }
 
+/** 剥掉可选情绪标签后是否只剩异步移交标记（`[ASYNC]` / `【ASYNC】`）。 */
+function isAsyncOnlyText(text: string): boolean {
+  return /^\s*[\[【]\s*ASYNC\s*[\]】]\s*$/iu.test(stripEmotionTags(text));
+}
+
+/** 是否已有可播的实质正文（不是空白，也不是只有 `[ASYNC]`）。 */
+function hasSubstantiveText(text: string): boolean {
+  return text.trim() !== '' && !isAsyncOnlyText(text);
+}
+
+/** `[原意: …]` 头与 agent.ts 的 `CANONICAL_USER_TAG` 同形，只用于判断前缀有没有正文。 */
+const CANONICAL_USER_TAG =
+  /^\s*[\[【][^\S\r\n]*原意[^\S\r\n]*[:：][^\S\r\n]*([^\r\n\]】]*?)[^\S\r\n]*[\]】][^\S\r\n]*(?:\r?\n)?/u;
+
+/** 前文除情绪标签 / `[原意: …]` 之外是否还有可朗读正文。 */
+function hasSubstantivePrefix(prefix: string): boolean {
+  const { rest } = parseEmotion(prefix);
+  const canonical = CANONICAL_USER_TAG.exec(rest);
+  const afterCanonical = canonical !== null ? rest.slice((canonical[0] ?? '').length) : rest;
+  const { rest: body } = parseEmotion(afterCanonical);
+  return cleanForSpeech(body) !== '';
+}
+
+/**
+ * `resolveTaskResultText()` 的成功且带信封分支（见 `src/agent.ts`）。
+ *
+ * 轮次机不能反向 import `agent.ts`（`agent → session → turn-router` 会成环），
+ * 所以这里只复刻它的信封判据：顶层严格信封，或前文只有情绪头/原意头时尾随的合法信封。
+ */
+function hasResolvedTaskEnvelope(raw: string): boolean {
+  if (parseTaskResultEnvelope(raw) !== null) return true;
+  if (raw.trimStart().startsWith('【TASK_RESULT】')) return false;
+  const trailing = splitTrailingTaskResultBlock(raw);
+  if (trailing === null) return false;
+  if (hasSubstantivePrefix(trailing.before)) return false;
+  return parseTaskResultEnvelope(trailing.tail) !== null;
+}
+
 /** 前台“当前这一轮”的轮号：armed 或 ended 且已绑轮，其余 null。 */
 function roundTurn(foreground: ForegroundState): number | null {
   return foreground.kind === 'armed' || foreground.kind === 'ended' ? foreground.turn : null;
@@ -289,8 +328,17 @@ export class TurnRouter {
    */
   private catalogChildren = new Set<string>();
   private registeredJobs = new Set<string>();
-  /** 当前主会话仍存活的可续作子代理（`subagent.started` 加、`subagent.finished` 移）。 */
-  private activeSubagents = new Set<string>();
+  /** 当前主会话仍存活的可续作子代理（id → 单调激活序号，用于过滤迟到取消确认）。 */
+  private activeSubagents = new Map<string, number>();
+  /** 当前主会话仍存活的后台作业（id → 单调激活序号，用于过滤迟到取消确认）。 */
+  private activeJobs = new Map<string, number>();
+  /** 活跃目标单调版本号：防止在途取消 RPC 迟到响应删掉期间重新派发的同 id 目标。 */
+  private activeTargetSeq = 0;
+  /**
+   * 本轮前台已有实质正文后，宿主动作通知被拼在正文之后（S4）。
+   * 后续若观测到新的异步派发则复置；`beginAsk` / `clearTurnState` 归零。
+   */
+  private foregroundNoticeSplicedAfterText = false;
   /**
    * 当前自发轮的**全部**宿主通知证据；`turn/start` / `beginAsk` / 结算后清空。
    * 同一轮可以有多个 job 通知，不能后一条覆盖前一条。
@@ -341,7 +389,7 @@ export class TurnRouter {
           : {}),
       };
     }
-    this.activeSubagents.add(childSessionId);
+    this.markSubagentActive(childSessionId);
     // 前台轮到达窗口内观察到的 started 也算本轮宿主派发证据：与
     // `subagent/catalog` 落在同一个 Set 里自动去重，不判冲突。
     const foreground = this.state.foreground;
@@ -351,6 +399,8 @@ export class TurnRouter {
       && this.windowCovers(foreground.turn, generation)
     ) {
       this.catalogChildren.add(childSessionId);
+      // 通知之后又派了新 child：尾步 `[ASYNC]` 仍代表一次新的异步移交。
+      this.foregroundNoticeSplicedAfterText = false;
     }
     return null;
   }
@@ -394,6 +444,8 @@ export class TurnRouter {
       const jobId = stringField(data, 'jobId');
       const owner = stringField(data, 'owner');
       if (jobId === undefined || openSessionId === null || owner !== openSessionId) return null;
+      // 结算即离开活跃集合；cause/status 的过滤只影响账本闭环，不影响这里。
+      this.activeJobs.delete(jobId);
       const cause = stringField(data, 'cause');
       const rawStatus = stringField(data, 'status');
       // 进程换代 teardown 不是「用户取消」：即使同时带 status=killed 也不闭环账本。
@@ -409,17 +461,33 @@ export class TurnRouter {
     }
 
     if (type !== 'user/message') return null;
+    const source = recordField(data, 'source');
+    const sourceKind = stringField(source, 'kind');
+    const senderSessionId = sourceKind === 'subagent-settled'
+      ? stringField(source, 'senderSessionId')?.trim()
+      : undefined;
     // 到达窗口与 `observeAnnouncementSource` 同一套：带轮号比当前轮，不带轮号看窗口。
+    // 只有真正落入当前轮窗口的宿主通知才置位前台正文保护，防止上一轮迟到通知误伤当前轮。
     const turn = eventTurn(data);
+    // 停止通知是终局：该 child 不再是可以定向取消的活跃目标。终局通知可能晚于
+    // turn/end 到达，所以不要求窗口仍开着；但仍须属于当前 SDK 代次，且带轮号时
+    // 不得是上一轮迟到的旧终局（避免误删本轮刚续写的同名子代理）。
+    if (
+      senderSessionId !== undefined
+      && senderSessionId !== ''
+      && this.windowGenerationMatches(generation)
+      && (turn === null || this.state.currentTurn === null || turn === this.state.currentTurn)
+    ) {
+      this.activeSubagents.delete(senderSessionId);
+    }
     if (turn !== null) {
       if (this.state.currentTurn === null || turn !== this.state.currentTurn) return null;
       if (!this.windowGenerationMatches(generation)) return null;
     } else if (!this.windowCovers(null, generation)) {
       return null;
     }
-    const source = recordField(data, 'source');
-    if (stringField(source, 'kind') !== 'subagent-settled') return null;
-    const senderSessionId = stringField(source, 'senderSessionId')?.trim();
+    this.noteForegroundHostNotice(data);
+    if (sourceKind !== 'subagent-settled') return null;
     if (senderSessionId === undefined || senderSessionId === '') return null;
     if (!isCancelledSubagentNotice(data)) return null;
     return {
@@ -505,11 +573,19 @@ export class TurnRouter {
       if (name === undefined) return;
       // `send_message` 的目标通常在工具参数里；顶层 targetId 只是兼容旧 fixture。
       const targetId = explicitTarget ?? (name === 'send_message' ? sendMessageTargetId(data) : undefined);
-      this.receiptCalls.push({
+      const observedCall: ToolCallObservation = {
         name,
         ...(callId === undefined ? {} : { callId }),
         ...(targetId === undefined ? {} : { targetId }),
-      });
+      };
+      this.receiptCalls.push(observedCall);
+      if (name === 'send_message') {
+        const sendTarget = this.successfulSendMessageTargetForCall(observedCall);
+        if (sendTarget !== undefined) {
+          this.markSubagentActive(sendTarget);
+          this.foregroundNoticeSplicedAfterText = false;
+        }
+      }
       return;
     }
 
@@ -529,6 +605,16 @@ export class TurnRouter {
       ...(accepted === undefined ? {} : { accepted }),
       ...(isError === undefined ? {} : { isError }),
     });
+    const observed = this.receiptResults[this.receiptResults.length - 1];
+    if (observed !== undefined) {
+      const sendTarget = this.successfulSendMessageTarget(observed);
+      if (sendTarget !== undefined) {
+        // 成功投递过的子代理可定向取消；同时这是通知之后的新异步派发，
+        // 尾步 `[ASYNC]` 仍然有效。
+        this.markSubagentActive(sendTarget);
+        this.foregroundNoticeSplicedAfterText = false;
+      }
+    }
   }
 
   /**
@@ -600,6 +686,37 @@ export class TurnRouter {
     return pairs;
   }
 
+  /**
+   * 刚观察到的 result 若与 `send_message` 确定性成功配对，返回该目标 id。
+   *
+   * 无 `callId` 的回执不得暂定抢占带 `callId` 的 `send_message` 调用（否则该调用
+   * 随后到达的精确失败回执会被提前登记的活跃目标与复置的保护位污染）。
+   */
+  private successfulSendMessageTarget(result: ToolResultObservation): string | undefined {
+    if (result.isError === true || result.accepted === false) return undefined;
+    const pair = this.pairToolObservations().find((candidate) => (
+      candidate.result === result
+      && candidate.call.name === 'send_message'
+      && !candidate.targetConflict
+      && (result.callId !== undefined || candidate.call.callId === undefined)
+    ));
+    return pair?.targetId;
+  }
+
+  /** `tool/result` 先于 `tool/call` 乱序到达时，call 落地后再补做同样的确定性成功配对。 */
+  private successfulSendMessageTargetForCall(call: ToolCallObservation): string | undefined {
+    const pair = this.pairToolObservations().find((candidate) => (
+      candidate.call === call
+      && candidate.call.name === 'send_message'
+      && candidate.result !== undefined
+      && candidate.result.isError !== true
+      && candidate.result.accepted !== false
+      && !candidate.targetConflict
+      && (call.callId !== undefined ? candidate.result.callId === call.callId : candidate.result.callId === undefined)
+    ));
+    return pair?.targetId;
+  }
+
   /** 本轮结构化回执。归属冲突的对不给出单一目标，因此不可能被判成成功投递。 */
   readToolReceipts(): readonly SessionToolReceipt[] {
     return this.pairToolObservations().map(({ call, result, targetId }) => ({
@@ -656,6 +773,16 @@ export class TurnRouter {
     const data = event['data'] as Record<string, unknown> | undefined;
     // 结算候选不属于任何一轮，空闲期也必须收；owner / 代次在记录时校验。
     if (type === 'job/settled') {
+      // 必须在 recordSettledJob 过滤 kill / teardown 之前移出活跃集合：
+      // 任何终态的 job 都不再是可以定向取消的目标。
+      const settledJobId = stringField(data, 'jobId');
+      const settledOwner = stringField(data, 'owner');
+      if (
+        settledJobId !== undefined
+        && (settledOwner === undefined || settledOwner === openSessionId)
+      ) {
+        this.activeJobs.delete(settledJobId);
+      }
       return this.recordSettledJob(data, openSessionId, generation);
     }
     if (type !== 'job/registered' && type !== 'subagent/catalog') return null;
@@ -703,11 +830,20 @@ export class TurnRouter {
   ): void {
     if (type === 'job/registered') {
       const jobId = stringField(data, 'jobId');
-      if (jobId !== undefined) this.registeredJobs.add(jobId);
+      if (jobId !== undefined) {
+        this.registeredJobs.add(jobId);
+        this.markJobActive(jobId);
+        // 通知之后又登记了新 job：尾步 `[ASYNC]` 仍代表新的异步移交。
+        this.foregroundNoticeSplicedAfterText = false;
+      }
       return;
     }
     const childId = stringField(data, 'childId');
-    if (childId !== undefined) this.catalogChildren.add(childId);
+    if (childId !== undefined) {
+      this.catalogChildren.add(childId);
+      this.markSubagentActive(childId);
+      this.foregroundNoticeSplicedAfterText = false;
+    }
   }
 
   /** 本前台轮已经观察到的 `tool/call.callId`（S26.1 的唯一证据）。 */
@@ -862,15 +998,30 @@ export class TurnRouter {
     }
     if (type !== 'user/message') return;
     const data = event['data'] as Record<string, unknown> | undefined;
+    const source = recordField(data, 'source');
+    const kind = stringField(source, 'kind');
     const turn = eventTurn(data);
+    // `subagent-settled` 是终局（终局或停止）：该 child 不再是可以定向取消的活跃
+    // 目标。终局通知可能晚于 turn/end 到达，所以不要求窗口仍开着；但仍须属于当前
+    // SDK 代次，且带轮号时不得是上一轮迟到的旧终局（避免误删本轮刚续写的子代理）。
+    if (
+      kind === 'subagent-settled'
+      && this.windowGenerationMatches(generation)
+      && (turn === null || this.state.currentTurn === null || turn === this.state.currentTurn)
+    ) {
+      const settledChildId = stringField(source, 'senderSessionId')?.trim();
+      if (settledChildId !== undefined && settledChildId !== '') {
+        this.activeSubagents.delete(settledChildId);
+      }
+    }
     if (turn !== null) {
       if (this.state.currentTurn === null || turn !== this.state.currentTurn) return;
       if (!this.windowGenerationMatches(generation)) return;
     } else if (!this.windowCovers(null, generation)) {
       return;
     }
-    const source = recordField(data, 'source');
-    const kind = stringField(source, 'kind');
+    // S4：落入当前轮窗口的完成/进度/停止通知夹在前台正文之后时置位保护，两处置位幂等。
+    this.noteForegroundHostNotice(data);
     // 宿主 `user/message.data.id` 是通知级幂等键；空白 id 当没有。
     const noticeId = stringField(data, 'id')?.trim();
     const notice = noticeId === undefined || noticeId === '' ? {} : { noticeId };
@@ -974,7 +1125,9 @@ export class TurnRouter {
       if (pair.targetConflict) return undefined;
       if (pair.result === undefined) continue;
       if (pair.result.isError === true || pair.result.accepted === false) continue;
-      if (pair.targetId !== undefined) sendTargets.add(pair.targetId);
+      if (pair.targetId !== undefined) {
+        sendTargets.add(pair.targetId);
+      }
     }
     // `send_message` 的显式投递证据优先于 catalog（后者可能是快照重放）。
     // 同类别多个目标、或 child 证据与 job 同时出现，都判归属不明，不绑 handoff。
@@ -1009,6 +1162,7 @@ export class TurnRouter {
     this.receiptResults = [];
     this.catalogChildren.clear();
     this.registeredJobs.clear();
+    this.foregroundNoticeSplicedAfterText = false;
     // 新 ask 是新的归属上下文：本轮 turn/start 还没来，上一轮残留的窗口不能
     // 收纳这中间到达的宿主事实/播报来源（迟到事件在上一轮 turn/end 已关窗）。
     this.apply({ type: 'begin_ask' });
@@ -1094,6 +1248,8 @@ export class TurnRouter {
     this.catalogChildren.clear();
     this.registeredJobs.clear();
     this.activeSubagents.clear();
+    this.activeJobs.clear();
+    this.foregroundNoticeSplicedAfterText = false;
     // 换代 / reset / stop：旧会话的结算候选不能给新会话的通知当目标。
     this.settledJobs = [];
     this.announceEvidences = [];
@@ -1132,8 +1288,12 @@ export class TurnRouter {
   }
 
   /**
-   * 取消决定。过期票据、没有进程、没有会话、既没等待者也没放手租约，都是空操作。
+   * 取消决定。过期票据、没有进程、没有会话、既没主活也没活跃后台目标，都是空操作。
    * 真正发 `session/cancel` 和宽限定时的是门面。
+   *
+   * - 带票：只取消匹配的前台轮，`childIds` / `jobIds` 恒为空，绝不误杀后台目标。
+   * - 无票：收集本轮活跃后台目标；有主活时照常推进取消迁移，只有后台目标时
+   *   主相位保持 `idle`（`cancelMain: false`）。
    */
   cancelTurn(input: {
     readonly ticket?: TurnTicket;
@@ -1142,7 +1302,14 @@ export class TurnRouter {
     readonly supported?: boolean;
   }): CancelDecision {
     const waiter = this.onIdle;
-    if (!input.hasProc || input.sessionId === null || (waiter === null && this.state.lease.kind === 'none')) {
+    const hasMainWork = waiter !== null || this.state.lease.kind !== 'none';
+    const childIds = input.ticket === undefined ? [...this.activeSubagents.keys()] : [];
+    const jobIds = input.ticket === undefined ? [...this.activeJobs.keys()] : [];
+    if (
+      !input.hasProc
+      || input.sessionId === null
+      || (!hasMainWork && childIds.length === 0 && jobIds.length === 0)
+    ) {
       return { type: 'noop' };
     }
     if (input.ticket !== undefined && !this.ticketMatches(input.ticket)) {
@@ -1156,6 +1323,18 @@ export class TurnRouter {
     if (input.supported === false) {
       return { type: 'unsupported' };
     }
+    if (!hasMainWork) {
+      // 只有后台目标：没有前台轮可迁移，主相位保持 idle。
+      return {
+        type: 'cancel',
+        sessionId: input.sessionId,
+        graceWaiter: null,
+        droppedLease: false,
+        cancelMain: false,
+        childIds,
+        jobIds,
+      };
+    }
     const droppedLease = this.state.lease.kind !== 'none';
     const result = transition(this.state, { type: 'cancel' });
     if (!result.accepted) return { type: 'noop' };
@@ -1166,7 +1345,51 @@ export class TurnRouter {
       sessionId: input.sessionId,
       graceWaiter: waiter,
       droppedLease,
+      cancelMain: true,
+      childIds,
+      jobIds,
     };
+  }
+
+  /** 活跃目标当前单调版本号：供门面在发起取消 RPC 前留快照，避免迟到确认误删重派目标。 */
+  readActiveTargetSeq(): number {
+    return this.activeTargetSeq;
+  }
+
+  /** 清空活跃子代理与作业（`session/fork` 切换主会话 ID 时调用，避免旧目标串到新会话）。 */
+  clearActiveTargets(): void {
+    this.activeSubagents.clear();
+    this.activeJobs.clear();
+  }
+
+  /** 宿主确认已中断的子代理：从活跃集合移除；给了 `maxSeq` 时只删不晚于该版本的条目。 */
+  forgetActiveSubagents(childIds: readonly string[], maxSeq?: number): void {
+    for (const childId of childIds) {
+      const seq = this.activeSubagents.get(childId);
+      if (seq !== undefined && (maxSeq === undefined || seq <= maxSeq)) {
+        this.activeSubagents.delete(childId);
+      }
+    }
+  }
+
+  /** 宿主确认已终止的后台作业：从活跃集合移除；给了 `maxSeq` 时只删不晚于该版本的条目。 */
+  forgetActiveJobs(jobIds: readonly string[], maxSeq?: number): void {
+    for (const jobId of jobIds) {
+      const seq = this.activeJobs.get(jobId);
+      if (seq !== undefined && (maxSeq === undefined || seq <= maxSeq)) {
+        this.activeJobs.delete(jobId);
+      }
+    }
+  }
+
+  private markSubagentActive(childId: string): void {
+    this.activeTargetSeq += 1;
+    this.activeSubagents.set(childId, this.activeTargetSeq);
+  }
+
+  private markJobActive(jobId: string): void {
+    this.activeTargetSeq += 1;
+    this.activeJobs.set(jobId, this.activeTargetSeq);
   }
 
   /** 取消宽限到期：等待者还是当初那个才叫醒。 */
@@ -1267,21 +1490,38 @@ export class TurnRouter {
     const output = result.output;
     if (output === undefined || output.type !== 'assistant_routed') return false;
     if (output.to !== 'foreground') return false;
-    // S1：自发轮是「多步追加」不是「后一条覆盖前一条」。已经在播报正文时，
-    // 纯空白或只剩 `[ASYNC]`（可带情绪标签）的后续消息不能把正文冲掉。
-    // 前台轮保持既有覆盖语义（含「先说话、后回 [ASYNC]」触发异步移交）。
-    if (
-      this.spontaneous.isActive
-      && this.assistantText.trim() !== ''
-      && (
-        text.trim() === ''
-        || /^\s*[\[【]\s*ASYNC\s*[\]】]\s*$/iu.test(parseEmotion(text).rest)
-      )
-    ) {
-      return true;
+    // S1/S4：已有实质正文时，后续纯空白或只剩 `[ASYNC]` 的消息不能把正文冲掉。
+    // - 自发轮：多步追加，不是后一条覆盖前一条（S1）；
+    // - 前台轮：宿主通知被拼在正文之后（S4），或正文是合法任务信封且本轮没有
+    //   新的异步派发目标（S4 条件 3）；
+    // - 其余前台轮保持既有覆盖语义（含「先说话、后回 [ASYNC]」触发异步移交）。
+    if (hasSubstantiveText(this.assistantText) && (text.trim() === '' || isAsyncOnlyText(text))) {
+      if (
+        this.spontaneous.isActive
+        || this.foregroundNoticeSplicedAfterText
+        || (hasResolvedTaskEnvelope(this.assistantText) && this.readAsyncDispatch() === undefined)
+      ) {
+        return true;
+      }
     }
     this.assistantText = text;
     return true;
+  }
+
+  /**
+   * 主会话宿主通知被拼在前台正文之后（S4）。
+   *
+   * 只认三类通知来源；前台已武装且已有实质正文时置位。停止通知与完成/进度
+   * 通知走的是同一判据（`observeHostCancellation` / `observeAnnouncementSource`
+   * 都会调用，置位幂等）。
+   */
+  private noteForegroundHostNotice(data: Record<string, unknown> | undefined): void {
+    const source = recordField(data, 'source');
+    const kind = stringField(source, 'kind');
+    if (kind !== 'subagent-settled' && kind !== 'agent-message' && kind !== 'tool-jobs') return;
+    if (this.state.foreground.kind !== 'armed') return;
+    if (!hasSubstantiveText(this.assistantText)) return;
+    this.foregroundNoticeSplicedAfterText = true;
   }
 
   /**

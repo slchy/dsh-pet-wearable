@@ -218,6 +218,9 @@ export type CancelDecision =
     readonly sessionId: string;
     readonly graceWaiter: (() => void) | null;
     readonly droppedLease: boolean;
+    readonly cancelMain: boolean;
+    readonly childIds: readonly string[];
+    readonly jobIds: readonly string[];
   };
 
 /** sdk 解析后交回门面的 JSON-RPC 通知。响应在传输层就地结算。 */

@@ -38,6 +38,7 @@ import {
   enqueueWithConflictScope,
   findAwaitingSpeechCandidates,
   findNativeCancelledCandidates,
+  hasCancelledAttemptForTarget,
   isAttemptAwaitingSpeech,
   isUniqueChildTargetForCancel,
   isUniqueChildTargetInLedger,
@@ -1042,6 +1043,29 @@ export class BackgroundTaskBus {
       return candidate.task.attempts.length > 1;
     });
     if (candidates.length !== 1) {
+      if (matches.length === 0 && candidates.length === 0) {
+        /*
+         * 目标可能早已被用户取消并闭环，这条原生取消只是迟到。此时它不属于
+         * 「早于 handoff」，暂存到未绑定收件箱只会在之后制造幽灵取消。
+         */
+        let alreadyCancelled = false;
+        try {
+          alreadyCancelled = hasCancelledAttemptForTarget(ledger, {
+            targetId,
+            kind: event.kind,
+          });
+        } catch (err) {
+          this.writeLog(
+            `  后台    原生取消读取已取消目标失败 ${targetId}（${event.kind}）：${errorText(err)}`,
+          );
+        }
+        if (alreadyCancelled) {
+          this.writeLog(
+            `  后台    原生取消命中已取消目标 ${targetId}（${event.kind}），仅审计`,
+          );
+          return false;
+        }
+      }
       if (
         matches.length === 0
         && candidates.length === 0

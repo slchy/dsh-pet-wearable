@@ -28,7 +28,7 @@ import type {
   HostSettledEvent,
   HostSettledStatus,
 } from './voice/session/types.ts';
-import { parseTaskResultEnvelope } from './voice/task-envelope.ts';
+import { parseTaskResultEnvelope, splitTrailingTaskResultBlock } from './voice/task-envelope.ts';
 
 /**
  * 空闲看门狗默认时长：这么久没有任何属于本轮的帧才判死。
@@ -258,6 +258,12 @@ class TurnState {
   sawSnapshot = false;
   streamed = '';
   committed: string | null = null;
+  /**
+   * 本轮已有实质正文之后，宿主又在主会话里夹入了一条通知
+   * （`subagent-settled` / `agent-message` / `tool-jobs`）。尾步可能只回
+   * `[ASYNC]`（宿主为拼接通知另起的 step），那是通知的收尾，不是新答案。
+   */
+  noticeSplicedAfterCommitted = false;
   firstTokenMs: number | null = null;
   detached = false;
   cancelled = false;
@@ -269,11 +275,14 @@ class TurnState {
   /** 打开 follow 时会话还忙：先到的终态帧可能是队列里上一轮的收尾。 */
   awaitingPriorTurnEnd = false;
   sawTurnStart = false;
-  /**
-   * 这一轮派过 `subagent` / `subagent_fork`。dsh 的 async-first 模式会在派活后
-   * 立刻结束主轮，结果稍后由它自己开一轮说 —— 所以这种轮次不是终态答案。
-   */
-  spawnedSubagent = false;
+  /** 尚未拿齐 `subagent/catalog` childId 的 `subagent` / `subagent_fork` 调用计数。 */
+  pendingSubagentToolCalls = 0;
+  /** 无 childId 的匿名子代理派发标记（无法按 id 逐条结算）。 */
+  spawnedAnonymousSubagent = false;
+  /** 这一轮派过（或续写过）的子代理 id。 */
+  readonly startedSubagentIds = new Set<string>();
+  /** 本轮内已经收到 `subagent-settled` 通知的子代理 id。 */
+  readonly settledSubagentIds = new Set<string>();
   /** 这一轮注册过的后台 `job`（`run_in_background: true`）。 */
   readonly startedJobIds = new Set<string>();
   /** 已经结算的后台 `job`；`job/settled` 可能永远不来（aborted）。 */
@@ -323,23 +332,43 @@ class TurnState {
 
   /** 主轮结束时还有没结算的异步活：`subagent` 没回结果，或 `job` 还没 `job/settled`。 */
   hasUnsettledAsyncWork(): boolean {
-    if (this.spawnedSubagent) return true;
+    if (this.spawnedAnonymousSubagent || this.pendingSubagentToolCalls > 0) return true;
+    for (const childId of this.startedSubagentIds) {
+      if (!this.settledSubagentIds.has(childId)) return true;
+    }
     for (const jobId of this.startedJobIds) {
       if (!this.settledJobIds.has(jobId)) return true;
     }
     return false;
   }
 
-  /** 本轮异步移交绑定的目标：优先精确目标，否则取第一个还没结算的后台 job。 */
+  /** 本轮异步移交绑定的目标：优先未结算的精确目标，否则依次取首个未结算子代理或后台 job。 */
   resolvedAsyncTargetId(): string | undefined {
-    if (this.asyncTargetId !== null && this.asyncTargetId !== '') return this.asyncTargetId;
+    const primary = this.asyncTargetId;
+    if (
+      primary !== null
+      && primary !== ''
+      && !this.settledSubagentIds.has(primary)
+      && !this.settledJobIds.has(primary)
+    ) {
+      return primary;
+    }
+    for (const childId of this.startedSubagentIds) {
+      if (!this.settledSubagentIds.has(childId)) {
+        this.asyncKind = 'continuable_subagent';
+        this.asyncChildId = childId;
+        return childId;
+      }
+    }
     for (const jobId of this.startedJobIds) {
       if (!this.settledJobIds.has(jobId)) {
-        // 只有这里是「没有精确目标、按未结算 job 兜底」，此时才补登 job 类型。
-        if (this.asyncKind === null) this.asyncKind = 'job';
+        this.asyncKind = 'job';
+        this.asyncChildId = null;
         return jobId;
       }
     }
+    this.asyncKind = null;
+    this.asyncChildId = null;
     return undefined;
   }
 
@@ -1200,10 +1229,30 @@ export class InProcessDshAgent implements AgentProvider {
     if (turn.promptDispatched && (event.type === 'turn/start' || event.type === 'user/message')) {
       turn.sawTurnStart = true;
     }
+    if (event.type === 'user/message') {
+      this.noteHostNoticeSpliced(turn, event.data);
+    }
     if (event.type === 'assistant/message') {
       if (turn.awaitingPriorTurnEnd && !turn.sawTurnStart) return;
       const text = textFromAssistantData(event.data);
-      if (text !== '') {
+      // 纯空白消息不得覆盖先前已提交的正文（否则 toView 会回退到流式缓冲）。
+      if (text.trim() !== '') {
+        const previous = turn.committed;
+        /*
+         * 宿主把 `subagent-settled` / `agent-message` / `tool-jobs` 通知拼进本轮
+         * 之后，可能再补一个只回 `[ASYNC]` 的尾步。那只是通知收尾，不能把已经
+         * 产出的正文（或合法任务信封）冲成空答复。
+         */
+        if (
+          isAsyncTagOnly(text)
+          && !turn.hasUnsettledAsyncWork()
+          && previous !== null
+          && previous.trim() !== ''
+          && !isAsyncTagOnly(previous)
+          && (turn.noticeSplicedAfterCommitted || hasResolvableTaskEnvelope(previous))
+        ) {
+          return;
+        }
         turn.committed = text;
         if (turn.streamed === '') this.pushFullText(turn, text);
       }
@@ -1229,6 +1278,32 @@ export class InProcessDshAgent implements AgentProvider {
   }
 
   /**
+   * 本轮已有实质正文之后，主会话又夹入了宿主通知。
+   *
+   * 宿主会把「子代理结算 / 中继消息 / 后台作业结果」拼进当前轮，再为它们补一个
+   * 尾步；尾步常常只有 `[ASYNC]`。记下这个事实，避免把通知的收尾当成新答案。
+   */
+  private noteHostNoticeSpliced(
+    turn: TurnState,
+    data: Record<string, unknown> | undefined,
+  ): void {
+    const source = asRecord(data?.['source']);
+    const kind = typeof source?.['kind'] === 'string' ? source['kind'] : '';
+    if (kind !== 'subagent-settled' && kind !== 'agent-message' && kind !== 'tool-jobs') {
+      return;
+    }
+    if (kind === 'subagent-settled') {
+      const senderId = typeof source?.['senderSessionId'] === 'string'
+        ? source['senderSessionId'].trim()
+        : '';
+      if (senderId !== '') turn.settledSubagentIds.add(senderId);
+    }
+    const committed = turn.committed;
+    if (committed === null || committed.trim() === '' || isAsyncTagOnly(committed)) return;
+    turn.noticeSplicedAfterCommitted = true;
+  }
+
+  /**
    * dsh 的 async-first：主轮可以派完活立刻结束，结果之后由它自己开一轮说。
    * 这一轮只要留下「还没结算的 subagent / job」，就不能当成终态答案播出去 ——
    * 否则用户只听到一句「已启动后台任务」，真正的结果再也没人念。
@@ -1239,30 +1314,56 @@ export class InProcessDshAgent implements AgentProvider {
     if (turn.awaitingPriorTurnEnd && !turn.sawTurnStart) return;
     if (event.type === 'subagent/catalog') {
       // catalog 可能挂在主会话上，也可能带子代理自己的 sessionId，两种都算派过活。
-      turn.spawnedSubagent = true;
+      // 又派了新活：之前夹入的通知不再代表本轮的收尾，尾步 `[ASYNC]` 应恢复覆盖。
+      turn.noticeSplicedAfterCommitted = false;
       const childId = typeof event.data?.['childId'] === 'string' ? event.data['childId'].trim() : '';
       if (childId !== '') {
+        if (turn.pendingSubagentToolCalls > 0) turn.pendingSubagentToolCalls -= 1;
+        turn.startedSubagentIds.add(childId);
+        turn.settledSubagentIds.delete(childId);
         turn.asyncTargetId = childId;
         turn.asyncKind = 'continuable_subagent';
         turn.asyncChildId = childId;
         this.recentSettledChildren.delete(childId);
         // 不删 cancelledChildren，避免延迟重放的 catalog 误清取消墓碑（仅 send_message 续写时清墓碑）。
+      } else {
+        turn.spawnedAnonymousSubagent = true;
+      }
+      return;
+    }
+    if (event.type === 'subagent.finished') {
+      const parentSessionId = typeof event.data?.['parentSessionId'] === 'string'
+        ? event.data['parentSessionId'].trim()
+        : '';
+      const childId = subagentChildSessionIdOf(event.data);
+      const belongsToTurn = parentSessionId !== ''
+        ? parentSessionId === turn.sessionId
+        : (event.sessionId === null || event.sessionId === turn.sessionId || turn.startedSubagentIds.has(childId));
+      if (belongsToTurn && childId !== '') {
+        turn.settledSubagentIds.add(childId);
       }
       return;
     }
     if (event.sessionId !== null && event.sessionId !== turn.sessionId) return;
     if (event.type === 'tool/call') {
       const name = toolNameOf(event.data);
-      if (isSubagentTool(name)) turn.spawnedSubagent = true;
-      if (name === 'send_message') {
+      if (name === 'subagent' || name === 'subagent_fork') {
+        turn.pendingSubagentToolCalls += 1;
+        turn.noticeSplicedAfterCommitted = false;
+      } else if (name === 'send_message') {
         // 可续写子代理：`send_message` 是同一目标的下一波任务，绑定 id 便于回调归并。
         const targetId = subagentTargetIdFromToolCall(event.data);
         if (targetId !== '') {
+          turn.startedSubagentIds.add(targetId);
+          turn.settledSubagentIds.delete(targetId);
           turn.asyncTargetId = targetId;
           turn.asyncKind = 'continuable_subagent';
           turn.asyncChildId = targetId;
+          turn.noticeSplicedAfterCommitted = false;
           this.cancelledChildren.delete(targetId);
           this.recentSettledChildren.delete(targetId);
+        } else {
+          turn.spawnedAnonymousSubagent = true;
         }
       }
       return;
@@ -1271,6 +1372,7 @@ export class InProcessDshAgent implements AgentProvider {
       const jobId = jobIdOf(event.data);
       if (jobId !== '') {
         turn.startedJobIds.add(jobId);
+        turn.noticeSplicedAfterCommitted = false;
         if (turn.asyncTargetId === null) {
           turn.asyncTargetId = jobId;
           turn.asyncKind = 'job';
@@ -2490,6 +2592,31 @@ const CANONICAL_USER_TAG =
  */
 function isAsyncTagOnly(raw: string): boolean {
   return /^[\[【]\s*ASYNC\s*[\]】]$/iu.test(parseEmotion(raw).rest.trim());
+}
+
+/** 剥掉情绪标签和首行 `[原意: …]` 后，是否还剩可朗读正文。 */
+function hasSubstantivePrefix(prefix: string): boolean {
+  const { rest } = parseEmotion(prefix);
+  const canonical = CANONICAL_USER_TAG.exec(rest);
+  const afterCanonical = canonical !== null ? rest.slice((canonical[0] ?? '').length) : rest;
+  const { rest: body } = parseEmotion(afterCanonical);
+  return cleanForSpeech(body) !== '';
+}
+
+/**
+ * 这段正文能否解析出合法的 `【TASK_RESULT】` 信封。
+ *
+ * 与仓根 `src/agent.ts` 的 `resolveTaskResultText` 判定一致：顶层严格信封，
+ * 或「前文只有原意/情绪头、尾随信封块合法」。共享的 `task-envelope.ts` 只导出
+ * 解析与拆分，这里按同样规则组合出布尔判据，不复制信封解析本身。
+ */
+function hasResolvableTaskEnvelope(raw: string): boolean {
+  if (parseTaskResultEnvelope(raw) !== null) return true;
+  if (raw.trimStart().startsWith('【TASK_RESULT】')) return false;
+  const trailing = splitTrailingTaskResultBlock(raw);
+  if (trailing === null) return false;
+  if (hasSubstantivePrefix(trailing.before)) return false;
+  return parseTaskResultEnvelope(trailing.tail) !== null;
 }
 
 /**

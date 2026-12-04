@@ -428,6 +428,34 @@ export function findNativeCancelledCandidates(
   return findNativeCandidates(ledger, event, true);
 }
 
+/**
+ * 账本里是否已有一条目标匹配、且当前活跃尝试就是 `cancelled` 的记录。
+ *
+ * 用于识别「宿主原生取消迟到」：目标早已被用户取消并闭环，晚到的原生取消
+ * 只应审计，不能再当成早到事件暂存到未绑定收件箱。只认当前活跃、未取代、
+ * 同进程代次且 `delegated=true` 的尝试，避免跨代次或历史尝试误判。
+ */
+export function hasCancelledAttemptForTarget(
+  ledger: BackgroundTaskLedgerV2,
+  event: Pick<HostSettledEvent, 'targetId' | 'kind'>,
+): boolean {
+  const targetId = event.targetId.trim();
+  if (targetId === '') return false;
+  for (const task of ledger.list()) {
+    const active = task.attempts.find((entry) => entry.attemptId === task.activeAttemptId);
+    if (active === undefined) continue;
+    if (active.supersededBy !== undefined) continue;
+    if (active.processEpoch !== ledger.processEpoch) continue;
+    if (active.state !== 'cancelled') continue;
+    const binding = active.binding;
+    if (binding === undefined || binding.delegated !== true) continue;
+    if (binding.kind !== event.kind) continue;
+    if (binding.asyncTargetId !== targetId) continue;
+    return true;
+  }
+  return false;
+}
+
 function findNativeCandidates(
   ledger: BackgroundTaskLedgerV2,
   event: Pick<HostSettledEvent, 'targetId' | 'kind'>,
