@@ -1,0 +1,2 @@
+# jio-bench 只用标准库（unittest / urllib / wave / socket / threading）。
+# 没有第三方依赖；这一行是给 "requirements.txt 呢" 这个问题的回答。

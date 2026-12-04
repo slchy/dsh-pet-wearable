@@ -55,3 +55,6 @@ docs/OPS-RECORD.md
 .dsh/
 agents/
 repair-logs/
+
+# jio-bench 的运行产物（音频缓存、workspace、档案、账本、报告）
+bench/jio/out/
