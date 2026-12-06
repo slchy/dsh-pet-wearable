@@ -57,6 +57,7 @@ export interface AnnounceFlushDecision {
   readonly action:
     | 'noop'
     | 'empty'
+    | 'defer_hold'
     | 'defer_not_wearing'
     | 'defer_grace'
     | 'wait_foreground'
@@ -181,7 +182,7 @@ function errorMessage(error: unknown): string {
  * 播报协程要不要开始下一拍。
  *
  * 判定顺序就是优先级，**不能调换**：
- * 销毁 → 单协程互斥 → 空队列 → 明确摘下 → 首帧静候 → 前台没在听 →
+ * 销毁 → 单协程互斥 → 空队列 → 用户暂停（hold）→ 明确摘下 → 首帧静候 → 前台没在听 →
  * 话筒被占 → 用户还没安静够 → 失败退避 → 可以开播。
  *
  * 佩戴门控必须排在通知宠物 / 开麦之前：否则会先 `onAnnounce(true, false)`
@@ -191,6 +192,7 @@ export function decideAnnounceFlush(input: {
   readonly disposed: boolean;
   readonly phase: AnnouncePhase;
   readonly queueLength: number;
+  readonly hold?: boolean;
   readonly wearGate: WearGateState;
   readonly graceRemainingMs: number;
   readonly foregroundListening: boolean;
@@ -211,6 +213,10 @@ export function decideAnnounceFlush(input: {
   if (input.queueLength <= 0) {
     // 队列空：即使佩戴 / 前台状态不理想，也应先落回 empty。
     return { action: 'empty', nextPhase: 'empty' };
+  }
+  if (input.hold === true) {
+    // 用户暂停：不开麦、不排定时器；队列原样留着，解除 hold 后再按序播。
+    return { action: 'defer_hold', nextPhase: 'deferred', cancelRetry: true };
   }
   if (input.wearGate === 'not_wearing') {
     // 明确摘下：不消费队列、不排重试，等 `onPresenceChanged(true)` 再补播。
@@ -263,6 +269,7 @@ export function decideAnnounceFinish(input: {
   readonly disposed: boolean;
   readonly pending: boolean;
   readonly notWearing: boolean;
+  readonly hold?: boolean;
   readonly yielded: boolean;
   readonly foregroundBusy: boolean;
 }): AnnounceFinishDecision {
@@ -272,8 +279,9 @@ export function decideAnnounceFinish(input: {
   const restPhase: AnnouncePhase = input.yielded || input.foregroundBusy
     ? 'deferred'
     : 'queued';
-  if (input.notWearing) {
-    // 摘下时不能排 800 ms 空转：戴回时由 `onPresenceChanged(true)` 立刻补播。
+  if (input.notWearing || input.hold === true) {
+    // 摘下或用户暂停：都不排 800 ms 空转。戴回由 `onPresenceChanged(true)` 立刻补播；
+    // 解除 hold 由 `setHold(false)` 再 flush。
     return { nextPhase: 'deferred', scheduleRetry: false, cancelRetry: true };
   }
   if (input.disposed) {
@@ -425,6 +433,8 @@ export class AnnounceScheduler {
   private lastUserSentenceAt = Number.NEGATIVE_INFINITY;
   /** 待触发的播报检查（安静窗、失败退避、首帧静候）。同一时刻只留一个。 */
   private announceRetry: Cancel | null = null;
+  /** 用户暂停播报的内存标志；不写 Outbox / 账本，也没有超时。 */
+  private hold = false;
 
   constructor(options: AnnounceSchedulerOptions) {
     this.options = options;
@@ -509,6 +519,7 @@ export class AnnounceScheduler {
       disposed: this.fsm.disposed,
       phase: this.fsm.phase,
       queueLength: this.queue.length,
+      hold: this.hold,
       wearGate: this.wearGateState(),
       graceRemainingMs: Math.max(0, PRESENCE_GRACE_MS - (now - this.createdAt)),
       foregroundListening: this.options.foregroundPhase() === 'listening',
@@ -527,6 +538,7 @@ export class AnnounceScheduler {
       case 'empty':
         this.moveTo(decision.nextPhase);
         return;
+      case 'defer_hold':
       case 'defer_not_wearing':
         this.moveTo(decision.nextPhase);
         return;
@@ -594,6 +606,12 @@ export class AnnounceScheduler {
           yielded = true;
           break;
         }
+        // 批内用户按了暂停：这条还没开始，排回队首，等解除 hold 再按序播。
+        if (this.hold) {
+          this.requeueAtHead(item);
+          yielded = true;
+          break;
+        }
         // 批内话筒被宠物 / 前台拿走了：这条还没开始，排回队首等空窗。
         // 不排 800 ms 重试 —— `AppSession` 在放麦的微任务里会再叫一次 flush。
         if (this.options.isFloorAvailable?.() === false) {
@@ -653,6 +671,7 @@ export class AnnounceScheduler {
               this.options.foregroundPhase() !== 'listening'
               || this.options.isFloorAvailable?.() === false
               || this.wearGateState() === 'not_wearing'
+              || this.hold
             )
           ) {
             deferred = true;
@@ -739,6 +758,7 @@ export class AnnounceScheduler {
                 && this.options.isFloorAvailable?.() !== false
                 && this.wearGateState() !== 'not_wearing'
                 && this.options.foregroundPhase() === 'listening'
+                && !this.hold
                 && this.lastUserSentenceAt <= mark,
               speak,
             });
@@ -814,6 +834,31 @@ export class AnnounceScheduler {
     }
   }
 
+  /** In-memory announcement hold (pause). No outbox / ledger writes, no timeout. */
+  setHold(on: boolean, why: string): void {
+    if (this.hold === on) {
+      return;
+    }
+    this.hold = on;
+    if (on) {
+      // 撤掉已排的安静窗 / 退避重试；队列原样留着。
+      this.cancelAnnounceRetry();
+      if (!this.fsm.busy && this.queue.length > 0) {
+        this.moveTo('deferred');
+      }
+      this.options.log(`  播报    暂停播报（${why}）`);
+      return;
+    }
+    this.options.log(`  播报    解除暂停（${why}）`);
+    // 仍受相位与安静窗约束：flush 自己决定现在能不能开口。
+    void this.flush();
+  }
+
+  /** Whether the in-memory announcement hold is set. */
+  isHeld(): boolean {
+    return this.hold;
+  }
+
   /** 清空播报队列并停掉正在播的那条（敲击关播报）。 */
   clear(): void {
     if (this.fsm.disposed) {
@@ -832,6 +877,7 @@ export class AnnounceScheduler {
     // 否则后续兼容取回会把用户刚清掉的条目又交出去。
     this.activeAttempt = null;
     this.announceRetryNotBefore = Number.NEGATIVE_INFINITY;
+    this.hold = false;
     this.cancelAnnounceRetry();
     if (!this.fsm.busy) {
       this.moveTo('empty');
@@ -1127,6 +1173,7 @@ export class AnnounceScheduler {
       disposed: this.fsm.disposed,
       pending,
       notWearing,
+      hold: this.hold,
       yielded,
       foregroundBusy,
     });

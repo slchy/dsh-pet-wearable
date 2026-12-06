@@ -10,7 +10,7 @@
  *    去重，代次只保留 0 / 1 / 2+，保证空间有限；
  * 3. 每条边都通过在新实例上重放整段序列得到，不反射、不读私有字段；
  * 4. 在全部可达配置与边上检查相位可达性以及 INV-A6 / A7 / A8 / A9；
- * 5. 对两个决策函数遍历完整笛卡尔积，检查 INV-A1..A9 与决策表规则。
+ * 5. 对两个决策函数遍历含 hold 的完整笛卡尔积，检查 INV-A1..A9、INV-S1-5 与决策表规则。
  *
  * <h2>怎么跑</h2>
  *
@@ -535,10 +535,12 @@ const WEAR_GATES: readonly WearGateState[] = ['allow', 'not_wearing', 'grace'];
 const GRACE_REMAINING_MS: readonly number[] = [0, 250, 500];
 const QUIET_REMAINING_MS: readonly number[] = [0, 400];
 const BACKOFF_REMAINING_MS: readonly number[] = [0, 500];
+const DISPOSED_AND_HOLD = COMBOS.flatMap((disposed) => COMBOS.map((hold) => [disposed, hold] as const));
 
 let flushCombos = 0;
+const heldFlushPhases = new Set<AnnouncePhase>();
 
-for (const disposed of COMBOS) {
+for (const [disposed, hold] of DISPOSED_AND_HOLD) {
   for (const phase of PHASES) {
     for (const queueLength of [0, 1] as const) {
       for (const wearGate of WEAR_GATES) {
@@ -551,6 +553,7 @@ for (const disposed of COMBOS) {
 
                   const input = {
                     disposed,
+                    hold,
                     phase,
                     queueLength,
                     wearGate,
@@ -611,6 +614,32 @@ for (const disposed of COMBOS) {
                     `队列为空，nextPhase='${decision.nextPhase}'，应为 'empty'`,
                     context,
                   );
+                }
+
+                if (hold) {
+                  check('INV-S1-5', decision.retryMs === undefined, 'hold 时仍排 flush 重试', context);
+                  if (disposed || busy) {
+                    check('INV-S1-5', decision.nextPhase === phase, 'hold 时 noop 改动了相位', context);
+                  } else {
+                    if (queueHasItem) {
+                      check(
+                        'INV-S1-5',
+                        decision.action === 'defer_hold' && decision.nextPhase === 'deferred'
+                          && decision.cancelRetry === true,
+                        'hold 时仍有待播条目，应暂缓并撤掉重试',
+                        context,
+                      );
+                    }
+                    check('INV-S1-5', !isBusyPhase(decision.nextPhase), 'hold 时进入忙相位', context);
+                    check(
+                      'INV-S1-5',
+                      decision.nextPhase === phase || EXPECTED_TRANSITIONS[phase].includes(decision.nextPhase),
+                      `hold 时非法迁移 ${phase} → ${decision.nextPhase}`,
+                      context,
+                    );
+                    heldFlushPhases.add(decision.nextPhase);
+                  }
+                  continue;
                 }
 
                 // INV-A2：明确未佩戴：暂缓、撤重试、绝不开麦，也绝不空转。
@@ -834,18 +863,22 @@ for (const disposed of COMBOS) {
   }
 }
 
+for (const phase of ['empty', 'deferred'] as const) {
+  check('INV-S1-5', heldFlushPhases.has(phase), `hold 下相位 '${phase}' 不可达`, 'flush');
+}
+
 // ------------------------------------------------------------------ finish 决策表
 
 let finishCombos = 0;
 
-for (const disposed of COMBOS) {
+for (const [disposed, hold] of DISPOSED_AND_HOLD) {
   for (const pending of COMBOS) {
     for (const notWearing of COMBOS) {
       for (const yielded of COMBOS) {
         for (const foregroundBusy of COMBOS) {
           finishCombos += 1;
 
-          const input = { disposed, pending, notWearing, yielded, foregroundBusy };
+          const input = { disposed, pending, notWearing, yielded, foregroundBusy, hold };
           const decision = decideAnnounceFinish(input);
           const context = `finish(${JSON.stringify(input)}) → ${JSON.stringify(decision)}`;
 
@@ -899,6 +932,27 @@ for (const disposed of COMBOS) {
               'pending=false 时仍 scheduleRetry=true',
               context,
             );
+          }
+
+          if (hold) {
+            check('INV-S1-5', !decision.scheduleRetry, 'hold 时仍排 finish 重试', context);
+            if (pending) {
+              check(
+                'INV-S1-5',
+                decision.nextPhase === 'deferred' && decision.cancelRetry === true,
+                'hold 时结束在途尝试，仍有待播条目，应暂缓并撤掉重试',
+                context,
+              );
+            }
+            for (const phase of ['opening_mic', 'speaking'] as const) {
+              check(
+                'INV-S1-5',
+                !isBusyPhase(decision.nextPhase) && EXPECTED_TRANSITIONS[phase].includes(decision.nextPhase),
+                `hold 时非法迁移 ${phase} → ${decision.nextPhase}`,
+                context,
+              );
+            }
+            continue;
           }
 
           // 未销毁、还有货、且不是因为未佩戴而暂缓：必须排下一次检查。
@@ -973,7 +1027,7 @@ if (failures.length === 0) {
     `✓ 全部通过：${visited.size} 个配置 / ${transitions.length} 条转移 / `
       + `${flushCombos + finishCombos} 组决策输入`,
   );
-  console.log('  INV-A1..A9、相位可达性与全部决策表分支均成立');
+  console.log('  INV-A1..A9、INV-S1-5、相位可达性与全部决策表分支均成立');
   process.exit(0);
 }
 

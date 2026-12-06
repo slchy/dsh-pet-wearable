@@ -264,13 +264,31 @@ export function needsBackendVerification(text: string): boolean {
 }
 
 /**
+ * 「停一下 / 暂停」——用户**只让播报住口**，后台任务照跑。
+ *
+ * 这些说法从取消词表里拆出来（D1 / D2）：穿戴端说「等一下」几乎都是让播报
+ * 先别出声，不是杀掉要播报的后台任务。暂停只置 `DialogRuntime` 的调度器内存
+ * hold，不写 Outbox / 账本；后台任务与已排队的播报都原样保留。
+ */
+const PAUSE_PHRASES: readonly string[] = [
+  '暂停一下',
+  '停一下',
+  '停一停',
+  '等一下',
+  '等会儿',
+  '暂停',
+  '等等',
+  '停',
+];
+
+/**
  * 「不要了 / 取消任务」——用户**显式下令取消**在跑的委派任务。
  *
  * 与「插话」严格分开：插话是"我先说别的"，dsh 那一轮**不取消**（活儿取消不了，
  * 取消只作废下游输出，丢的是用户唯一能听到的答案），跑完的答案回注记忆；
  * 只有这一句才是真的"别查了"。
  *
- * 判据要求整句完全由取消短语（及可选口语前缀/语气词）拼接而成：
+ * 判据要求整句完全由取消/暂停短语（及可选口语前缀/语气词）拼接而成：
  * 支持「取消任务」「不用查了，取消任务」「取消任务取消任务」这类组合或连喊，
  * 同时挡住「算了算了他算得对」「为什么没有取消任务」等含其他实义的正常说话。
  */
@@ -321,8 +339,6 @@ const CANCEL_PHRASES: readonly string[] = [
   '不查了',
   '别看了',
   '不看了',
-  '停一下',
-  '停一停',
   '别弄了',
   '不弄了',
   '别做了',
@@ -343,8 +359,18 @@ const CANCEL_PHRASES: readonly string[] = [
   '停下',
   '停掉',
   '停了',
-  '停',
-].sort((a, b) => b.length - a.length);
+];
+
+/**
+ * 取消与暂停共用的最长匹配词表。
+ *
+ * 必须按长度降序：`停了` / `停下` / `停掉` / `停止` / `停一下` / `停一停` 都以
+ * 「停」开头；若先匹配到单字 `停`，再吃掉语气尾「了」，就会把「停了」误判成暂停。
+ */
+const STOP_PHRASES: readonly string[] = [...PAUSE_PHRASES, ...CANCEL_PHRASES]
+  .sort((a, b) => b.length - a.length);
+
+const PAUSE_PHRASE_SET: ReadonlySet<string> = new Set(PAUSE_PHRASES);
 
 const CANCEL_PREFIX_SOFTENERS: readonly string[] = [
   '那就', '帮我', '行了', '好了', '请', '先', '那', '哎', '诶', '唉',
@@ -354,15 +380,29 @@ const CANCEL_TRAILING_PARTICLES = new Set(['了', '吧', '啊', '呀', '嘛', '�
 
 /** 这句是不是"取消在跑的任务"。调用方还要自己确认真有活儿在跑 */
 export function isCancelRequest(text: string): boolean {
+  return classifyStopRequest(text) === 'cancel';
+}
+
+/** Stop intent of a whole utterance: cancel background work, pause announcements, or neither. */
+export type StopIntent = 'cancel' | 'pause' | null;
+
+/**
+ * Classifies a whole utterance as a stop intent (cancel wins over pause).
+ *
+ * 整句必须能由「软前缀 + 短语 + 语气尾」完整切分；切分失败（含任何别的实义）
+ * 返回 `null`。切分成功后取消优先：只要出现一个取消短语就是 `'cancel'`，
+ * 否则全部是暂停短语时才是 `'pause'`。
+ */
+export function classifyStopRequest(text: string): StopIntent {
   const t = text.replace(/[\s，。、！？；：,.!?;:"'“”‘’~～]/gu, '');
   if (t.length === 0 || [...t].length > 16) {
-    return false;
+    return null;
   }
 
   let idx = 0;
   let cancelMatches = 0;
   while (idx < t.length) {
-    // 允许每段取消短语前带口语过渡词（如「哎，先帮我取消任务」「好了，不用查了」），
+    // 允许每段短语前带口语过渡词（如「哎，先帮我取消任务」「好了，不用查了」），
     // 但过渡词本身不计为取消，不能单凭「好了」「行了」触发取消。
     let consumedSoftener = true;
     while (consumedSoftener && idx < t.length) {
@@ -376,27 +416,37 @@ export function isCancelRequest(text: string): boolean {
       }
     }
     if (idx >= t.length) {
-      return false;
+      return null;
     }
 
-    let matched = false;
-    for (const phrase of CANCEL_PHRASES) {
+    let matched: string | null = null;
+    for (const phrase of STOP_PHRASES) {
       if (t.startsWith(phrase, idx)) {
         idx += phrase.length;
-        cancelMatches += 1;
-        matched = true;
+        matched = phrase;
         break;
       }
     }
-    if (!matched) {
-      return false;
+    if (matched === null) {
+      return null;
+    }
+    if (!PAUSE_PHRASE_SET.has(matched)) {
+      cancelMatches += 1;
     }
 
     while (idx < t.length && CANCEL_TRAILING_PARTICLES.has(t[idx]!)) {
       idx += 1;
     }
   }
-  return cancelMatches > 0;
+  if (cancelMatches > 0) {
+    return 'cancel';
+  }
+  return 'pause';
+}
+
+/** True when the utterance is a pure pause request: `classifyStopRequest(text) === 'pause'`. */
+export function isPauseRequest(text: string): boolean {
+  return classifyStopRequest(text) === 'pause';
 }
 
 // ---------------------------------------------------------------- 句子的形态

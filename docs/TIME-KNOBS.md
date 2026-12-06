@@ -75,7 +75,7 @@
 |:---|:---:|:---|:---|:---|:---|
 | `ANNOUNCE_QUIET_MS` | 800 | wall | `src/app/announce-scheduler.ts:31` | 无关首声（不在停嘴→出声路径上） | — |
 | `PRESENCE_GRACE_MS` | 500 | wall | `src/app/announce-scheduler.ts:37` | 无关首声（不在停嘴→出声路径上） | — |
-| `TAIL_TTL_MS` | 120000 | wall | `src/app/dialog.ts:57` | 无关首声（不在停嘴→出声路径上） | — |
+| `TAIL_TTL_MS` | 120000 | wall | `src/app/dialog.ts:58` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_SEMANTIC_BUDGET_MS` | 300 | wall | `src/assembler/semantic-gate.ts:70` | 模块兜底默认（生产由 `SEMANTIC_END_TAG_BUDGET_MS` 覆写；仅直接调 `UtteranceAssembler` 未传 `semanticBudgetMs` 时生效） | — |
 | `CLOCK_MISMATCH_MS` | 1e9 | —（判据） | `src/barge-voicing.ts:52` | 无（纯判据：只用来发现两把时钟接错，不放慢任何东西） | — |
 | `DEFAULT_CONNECT_TIMEOUT_MS` | 10000 | wall | `src/cosyvoice.ts:73` | 无关首声（纯防卡死看门狗：ASR / CosyVoice WebSocket 握手与 session.updated 上限，正常建连即拆掉） | — |

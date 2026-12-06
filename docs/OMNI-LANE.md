@@ -539,7 +539,7 @@ onFrame(frame)      → assembler.addFrame(frame) → stt.feed(pcm, voiced)
    以及未核实专名（`entityGuard`：问具体专名，但快照里没有已核实说法）。
    条件假设里顺口提到下雨（「如果明天下午不下雨的话我们就去公园」）被
    `isConditionalWeatherAside` 排除，不进守卫轮；假设后面又显式问天气的仍要查。
-4. 不是取消、也不是识图，并且 `looksMemorable`：`dispatch({ source: 'memory_silent', silent: true })`。
+4. 不是取消、暂停，也不是识图，并且 `looksMemorable`：`dispatch({ source: 'memory_silent', silent: true })`。
    成功和失败都不播报，也不挡住前台（§零 的 716–776 ms，委派垫话的
    `response.done` 约 700–960 ms，见 §10.1）。
 
@@ -552,7 +552,8 @@ onFrame(frame)      → assembler.addFrame(frame) → stt.feed(pcm, voiced)
 各支：
 
 - **取消**（`isCancelRequest` 且总线上还有要汇报的任务）：`cancelAll`，丢掉在途 omni 音频，
-  说「好，不查了。」已经在跑的 `memory_silent` 默认留着。
+  说「好，不查了。」已经在跑的 `memory_silent` 默认留着。暂停语（`isPauseRequest`）
+  不属于取消：它只置 `AnnounceScheduler` 的内存 hold，后台任务与待播队列都不动。
 - **识图**：丢掉 omni 在途音频（图是 dsh 看的，omni 没看见）。车道还能交接
   （`willServe()` 或 `canSpeakBackground()`）就把图异步派进总线（`source: 'image'`），
   前台只说「我看看。」并带 `nonBlocking`。车道接不上才同步问 dsh，再排队让 omni 把那句说出来。Pure Live 不调用外部 TTS。
@@ -982,6 +983,9 @@ Pure Live 的规矩：
 | 用户已经在说下一句，结论还没念 | **不补播**。真车道的未播结论留在单槽里；旧假车道才 `injectAnswer(..., 'unspoken')` | 补播会打断他；快照没更新的话下一轮 omni 会现编 |
 | 空窗到了（`listening` + `FloorArbiter` 上 `reply` 已放开 + 静音 800 ms） | 同一副嗓子说结论，含 `verbatim`。真车道靠 `announce.settled` 刷新快照，不静默回注 | 见 §6.2 |
 | 用户**显式下令取消**（「算了 / 别查了 / 取消」，`turn-router.isCancelRequest()`）且确有要汇报的任务 | `cancelAll('user_cancel')`。迟到结果丢掉。前台说「好，不查了。」`memory_silent` 默认不停 | 「不要了」才是真的不要了 |
+
+暂停语（「停一下 / 暂停 / 等一下」，`turn-router.isPauseRequest()`）不属于取消，也不丢
+待播汇报：只置 `AnnounceScheduler` 的内存 hold，下一句普通定稿或 `clear()` 时解除。
 
 > **旧装配曾经漏了一整条路**：`FrontedAgent` 里写的是 `this.inner.detachTurn?.(ticket)`，
 > 而 `DshAgent` **从来没有实现 `detachTurn()`** —— 可选调用遇到 `undefined` 静默空转。

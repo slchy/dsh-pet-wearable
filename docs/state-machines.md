@@ -886,7 +886,8 @@ dsh 继续跑完；回来的答复交给 `setAnnouncer` —— 与「后台任�
 - **只有显式下令才取消**：`turn-router.isCancelRequest()`（整句就是"算了/别查了/取消"
   那几个说法）→ `FrontedAgent.cancelRunningTask()` → `session/cancel`，**连已放手的轮
   一起取消**（`DshSession.cancelTurn` 认 `detached`，`isBusy()` 报有没有活儿）。
-  插话 ≠ 取消，这两件事在真机上是完全不同的话术。
+  插话 ≠ 取消，这两件事在真机上是完全不同的话术。暂停语（`isPauseRequest`）也不属于
+  取消：它只置播报调度器的内存 hold，后台任务照跑。
 
 > **曾经漏了一整条路**：`FrontedAgent` 写的是 `this.inner.detachTurn?.(ticket)`，而
 > `DshAgent` **从来没有实现 `detachTurn()`** —— 可选调用遇到 `undefined` 静默空转，
@@ -991,8 +992,12 @@ Live 决策与 `guard_intercept` 形状没有 `why`，Cascade 快照的 `why` �
 | `willServe()` 或有 `answerFromText`，其余 | `live_direct` | `playLive`，没有可认领封段时改 `answerFromText` |
 | 车道两个入口都没有 | `fallback_dsh` | 同步 dsh。`remember` 把车道写成 `'dsh'`，`lastLedgerLane()` 原样读出来（`pet` 仍当成没答过） |
 
-`looksMemorable` 且决策不是 `cancel_bg` / `photo_delegate` 时，另派一条 `memory_silent`。
+`looksMemorable` 且决策不是 `cancel_bg` / `pause_hold` / `photo_delegate` 时，另派一条 `memory_silent`。
 它不进 `turnNo` 去重，也不播报。
+
+暂停语（`isPauseRequest`，如「停一下 / 暂停 / 等一下」）排在取消之后、识图之前，
+决策是 `pause_hold`：丢掉在途 Omni 回复、以空 `done` 结束本轮，不调 `cancelAll`；
+内存 hold 由 `DialogRuntime` 置在 `AnnounceScheduler` 上。
 
 **宠物负票是旁路，不是前台轮。** 宠物环自己铸的票是 `{ no: < 0, gen: 0 }`，正常对话
 永远铸不出这个坐标。`LiveOrchestrator.reply()` 在取消词判定与后台总线之前把负票原样
@@ -1120,6 +1125,9 @@ stateDiagram-v2
 
 已经 `deliver` 进播报队列的汇报不由 `cancelAll` 撤回。没念出去的抑制发生在
 「还没变成 `BackgroundTaskReport`」这一侧。
+
+暂停语两者都不是：不 `cancelAll`、也不丢已排队的播报，只置 `AnnounceScheduler` 的
+内存 `hold`，下一句普通定稿解除后按序补播；`clear()` 清队时一并复位 hold。
 
 ### `origin: 'announce'` 与 `flushAnnounce`
 

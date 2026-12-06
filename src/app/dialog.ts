@@ -44,6 +44,7 @@ import type { AgentProvider, DelegateReason, TtsProvider } from '../providers.ts
 import { SessionCore, type CoreEffect, type CoreEvent } from '../session-core.ts';
 import type { ImageAttachment } from '../session.ts';
 import type { DownlinkSink } from '../transport.ts';
+import { isPauseRequest } from '../turn-router.ts';
 import { TurnRunner, type TurnResult } from '../turn-runner.ts';
 import type { AsrCommitCandidate } from '../voice/asr-commit-history.ts';
 
@@ -499,6 +500,18 @@ export class DialogRuntime {
       // 误判的代价不对称：打断错的代价是丢掉一整条后台汇报，不打断只是晚几百毫秒安静。
       if (!isBackchannelOnly(event.text)) {
         this.interruptCanned();
+        // 暂停语只置调度器内存 hold：后台任务与待播队列都不动，也不清 Outbox。
+        // `sentence` 一定稿就置，尽量在 800 ms 安静窗重播之前挡住。
+        if (event.type === 'sentence' && isPauseRequest(event.text)) {
+          this.announcer.setHold(true, 'pause_sentence');
+        } else if (event.type === 'utterance') {
+          if (isPauseRequest(event.text)) {
+            this.announcer.setHold(true, 'pause');
+          } else if (this.announcer.isHeld()) {
+            // 下一句既非暂停、也非纯旁听反馈的定稿解除 hold（无超时）。
+            this.announcer.setHold(false, 'next_utterance');
+          }
+        }
       }
     }
     this.execute(effects);

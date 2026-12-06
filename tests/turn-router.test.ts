@@ -6,6 +6,7 @@ import {
   isActionRequest,
   isCancelRequest,
   isClockTimeRequest,
+  isPauseRequest,
   isRealtimeFactRequest,
   looksLikeAnswer,
   looksLikeFollowUp,
@@ -272,7 +273,6 @@ test('显式取消：只认短句，别把正常说话当成中断指令', () =>
     '别查了',
     '不用了',
     '取消',
-    '停一下',
     '取消任务',
     '取消任务。',
     '取消任务取消任务。',
@@ -291,6 +291,8 @@ test('显式取消：只认短句，别把正常说话当成中断指令', () =>
   ]) {
     assert.equal(isCancelRequest(said), true, `「${said}」应当算取消`);
   }
+  assert.equal(isPauseRequest('停一下'), true, 'T14: 停一下是暂停');
+  assert.equal(isCancelRequest('停一下'), false, 'T14: 停一下保留后台任务');
   for (const said of [
     '算了算了他算得对',
     '你算什么？',

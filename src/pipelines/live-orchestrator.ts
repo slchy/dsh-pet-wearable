@@ -83,6 +83,7 @@ import {
   isActionRequest,
   isCancelRequest,
   isClockTimeRequest,
+  isPauseRequest,
   isRealtimeFactRequest,
   looksMemorable,
   needsBackendVerification,
@@ -390,6 +391,7 @@ function turnContext(turn: TurnInput): TurnContext | undefined {
 export type LiveTurnDecision =
   | 'photo_delegate'
   | 'cancel_bg'
+  | 'pause_hold'
   | 'clock_override'
   | 'confirm_asr'
   | 'fallback_dsh'
@@ -402,6 +404,8 @@ export interface LiveTurnFacts {
   readonly hasImage: boolean;
   /** 这句话是取消，且总线上还有要汇报的任务 */
   readonly cancelActive: boolean;
+  /** This utterance is a pure pause request (see `isPauseRequest`); independent of active work. */
+  readonly pauseRequest?: boolean;
   /** 识图可以丢给后台（车道还能开口，或至少还能播汇报） */
   readonly photoHandOff: boolean;
   /** 封段健康，或 `canAnswerText()` 为真。钟点覆盖只认这个，不认「方法在不在」 */
@@ -470,6 +474,8 @@ export function isSubstantivePendingFollowUp(text: string): boolean {
 
 export function decideLiveTurn(facts: LiveTurnFacts): LiveTurnDecision {
   if (facts.cancelActive) return 'cancel_bg';
+  // 暂停只让播报住口，不依赖有没有活跃任务；必须排在图片 / 钟点 / 守卫之前。
+  if (facts.pauseRequest === true) return 'pause_hold';
   if (facts.hasImage) return facts.photoHandOff ? 'photo_delegate' : 'fallback_dsh';
   if (isClockTimeRequest(facts.text)) {
     return facts.laneCanAnswer ? 'clock_override' : 'fallback_dsh';
@@ -2625,6 +2631,7 @@ export class LiveOrchestrator implements AgentProvider {
         && (this.bus.hasActiveReportable()
           || this.inner.hasActiveBackgroundWork?.() === true
           || this.hasPendingAnnouncements()),
+      pauseRequest: isPauseRequest(turn.text),
       photoHandOff: this.photoCanHandOff(),
       laneCanAnswer: this.laneCanAnswer(),
       willServe: lane?.willServe() === true,
@@ -2645,6 +2652,7 @@ export class LiveOrchestrator implements AgentProvider {
 
     if (
       decision !== 'cancel_bg'
+      && decision !== 'pause_hold'
       && decision !== 'photo_delegate'
       && decision !== 'confirm_asr'
       // 守卫轮与无车道兜底已经（或即将）把原话交给后台；再派 memory_silent
@@ -2748,6 +2756,11 @@ export class LiveOrchestrator implements AgentProvider {
       case 'live_with_bg_guard':
       case 'live_direct':
         yield* this.playOmni(turn, turnSignal, decision === 'live_with_bg_guard');
+        return;
+      case 'pause_hold':
+        this.audioLane?.discard?.();
+        this.writeLog('  直播    用户暂停（不取消后台）');
+        yield { type: 'done', fullText: '' };
         return;
       default: {
         const unreachable: never = decision;

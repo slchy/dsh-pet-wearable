@@ -86,6 +86,8 @@ response、也没有还没 commit 的用户音频。过了就 `speakFromText()`�
 
 插话不取消已经派出去的后台任务。只有 `isCancelRequest`（整句就是「算了 / 别查了 /
 取消」）才 `cancelAll`。取消之后 runner 才回来的结果直接丢掉，不再变成汇报。
+暂停语（`isPauseRequest`）也不属于取消：它只置播报调度器的内存 hold，后台任务照跑，
+待播队列原样保留。
 播到 0 字节就被掐掉的 announce：`deleteOnDone` 只删助手项，留下那条 user 事实旁注。
 
 ## 3 不选的做法
