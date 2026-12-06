@@ -341,6 +341,121 @@ export function buildAsrConfirmPrompt(finalText: string, preCommitPartial: strin
   ].join('\n');
 }
 
+export interface LiveCancelOutcomeView {
+  readonly taskId: string;
+  readonly query?: string;
+  readonly status:
+    | 'cancelled'
+    | 'already_completed'
+    | 'already_failed'
+    | 'already_cancelled'
+    | 'not_found'
+    | 'rejected';
+  readonly reason?: string;
+}
+
+/** 回执里点名一条任务：有 query 用 query，没有就退回 taskId。 */
+function liveCancelTaskLabel(query: string | undefined, taskId: string): string {
+  const normalized = query?.replace(/\s+/gu, ' ').trim() ?? '';
+  return normalized === '' ? taskId : normalized;
+}
+
+/** 一条任务在取消回执里的真实状态措辞。 */
+function liveCancelStatusText(outcome: LiveCancelOutcomeView): string {
+  switch (outcome.status) {
+    case 'cancelled':
+      return '已取消';
+    case 'already_completed':
+      return '已经查完、已完成';
+    case 'already_failed':
+      return '此前已经失败';
+    case 'already_cancelled':
+      return '此前已经取消';
+    case 'not_found':
+      return '未找到该任务';
+    case 'rejected': {
+      const reason = outcome.reason?.replace(/\s+/gu, ' ').trim() ?? '';
+      return reason === ''
+        ? '没能取消（拒绝/仍在运行）'
+        : `没能取消（拒绝/仍在运行，原因：${reason}）`;
+    }
+  }
+}
+
+/** 把仍在继续运行的任务逐条列进回执，绝不让它们被说成已停。 */
+function appendRemainingActive(
+  lines: string[],
+  remaining: readonly { readonly taskId: string; readonly query: string }[],
+): void {
+  if (remaining.length === 0) return;
+  lines.push('下面这些任务没有取消，仍在继续运行，要明确告诉哥它们会继续跑：');
+  for (const task of remaining) {
+    lines.push(`- 「${liveCancelTaskLabel(task.query, task.taskId)}」（${task.taskId}）仍会继续运行`);
+  }
+}
+
+/**
+ * 取消回执提示：按逐项实际取消结果如实播报，绝不无条件声称「已停掉」。
+ *
+ * 三种形态：
+ * - `ambiguousCandidates` 非空：只反问要取消哪一条并列出候选，严禁声称已动过任何任务；
+ * - 全部 `cancelled`：逐条点名确实取消的任务；有剩余活跃任务时说明它们会继续跑；
+ * - 存在非 `cancelled` 项：逐条如实给出真实状态（已完成 / 此前失败 / 此前取消 /
+ *   未找到 / 没能取消），并禁止笼统说成所有任务都已停止。
+ */
+export function buildLiveCancelReceiptPrompt(input: {
+  readonly outcomes: readonly LiveCancelOutcomeView[];
+  readonly remainingActive?: readonly { readonly taskId: string; readonly query: string }[];
+  readonly ambiguousCandidates?: readonly { readonly taskId: string; readonly query: string }[];
+}): string {
+  const lines = [
+    `哥让取消后台任务。用一两句口语，以${PERSONA_NAME}的身份把真实结果逐条告诉哥。`,
+    '不要调用任何工具，也不要把这段提示再念一遍。',
+  ];
+  const candidates = input.ambiguousCandidates ?? [];
+  if (candidates.length > 0) {
+    lines.push(
+      '现在还确定不了哥要取消哪一条，先反问哥具体要取消哪一条，并把下面的候选任务都列给哥听。',
+      '严禁声称任何任务已经停止、已经处理或被取消；不要自己挑一条，也不要真的去动它们。',
+      '候选任务：',
+    );
+    for (const task of candidates) {
+      lines.push(`- 「${liveCancelTaskLabel(task.query, task.taskId)}」（${task.taskId}）`);
+    }
+    return lines.join('\n');
+  }
+
+  const outcomes = input.outcomes;
+  const remaining = input.remainingActive ?? [];
+  if (outcomes.length === 0) {
+    lines.push('这次没有找到可以取消的任务，不要声称任何任务已经停止。');
+    appendRemainingActive(lines, remaining);
+    return lines.join('\n');
+  }
+
+  if (outcomes.every((outcome) => outcome.status === 'cancelled')) {
+    lines.push('下面这些任务确实已经取消，逐条点名告诉哥：');
+    for (const outcome of outcomes) {
+      lines.push(
+        `- 「${liveCancelTaskLabel(outcome.query, outcome.taskId)}」（${outcome.taskId}）：已取消`,
+      );
+    }
+    appendRemainingActive(lines, remaining);
+    return lines.join('\n');
+  }
+
+  lines.push('下面是每一条任务的真实结果，逐条如实告诉哥，不要含糊：');
+  for (const outcome of outcomes) {
+    lines.push(
+      `- 「${liveCancelTaskLabel(outcome.query, outcome.taskId)}」（${outcome.taskId}）：`
+      + `${liveCancelStatusText(outcome)}`,
+    );
+  }
+  lines.push('严禁笼统声称「全部任务都已停止」；没有停的就要说没有停，不许糊弄过去。');
+  appendRemainingActive(lines, remaining);
+  return lines.join('\n');
+}
+
 /** 进度查询提示词的单条活跃任务视图。 */
 export interface LiveProgressTaskView {
   readonly query: string;

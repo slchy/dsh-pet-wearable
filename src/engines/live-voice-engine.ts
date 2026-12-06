@@ -103,6 +103,16 @@ export async function* streamLiveAnswer(
   if (signal.aborted) {
     return;
   }
+  // 取消工具与委派工具是两条互斥的分派：取消这一轮绝不发 `delegate`。
+  const cancelCall = answer.cancelTaskCall?.() ?? null;
+  if (cancelCall !== null && cancelCall.taskIds.length > 0) {
+    yield {
+      type: 'cancel_task',
+      taskIds: cancelCall.taskIds,
+      ...(cancelCall.reason === undefined ? {} : { reason: cancelCall.reason }),
+      ...(cancelCall.callId === null ? {} : { callId: cancelCall.callId }),
+    };
+  }
   // omni 自己决定转 dsh（`tool_call`）：音频可能已经说过一句垫话，照常播完了
   const reason = answer.delegateReason?.() ?? null;
   if (reason !== null) {

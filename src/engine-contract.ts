@@ -224,6 +224,13 @@ export type EngineEvent =
     readonly rewrittenQuery: string | null;
     readonly callId?: string | null;
   }
+  /** 引擎调用了 `cancel_background_task` 选择性撤回指定后台任务。 */
+  | {
+    readonly type: 'cancel_task';
+    readonly taskIds: readonly string[];
+    readonly reason?: string;
+    readonly callId?: string | null;
+  }
   /**
    * 可观测元信息（只用于档案埋点与记账，不改变控制流）：
    * - `path`：这一轮由哪条路径答的（`'omni' | 'fast' | 'dsh'`）

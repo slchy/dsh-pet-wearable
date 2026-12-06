@@ -47,10 +47,13 @@ import {
   buildRealtimeWsUrl,
   buildSessionUpdate,
   BYTES_PER_MILLISECOND,
+  CANCEL_TASK_TOOL,
   clipText,
   composeInstructions,
+  DELEGATE_TOOL,
   DOWNSTREAM_RATE,
   MAX_INJECT_CHARS,
+  parseCancelTaskCall,
   parseDelegateRequest,
   realtimeLiveDefaults,
   resolveRealtimeDialect,
@@ -80,6 +83,7 @@ import type {
   RealtimeResponseDoneEvent,
   RealtimeSocket,
   RealtimeSocketFactory,
+  ResponseOrigin,
   ResponsePhase,
   SealMeta,
   ServerEvent,
@@ -183,6 +187,7 @@ export class OmniShadow implements RealtimeUplinkLane {
         asrLanguage: this.opts.asrLanguage,
         asrCorpusText: this.opts.asrCorpusText,
         serve: (this.opts.serve ?? 'off') !== 'off',
+        ...(this.opts.enableCancelTool === true ? { enableCancelTool: true } : {}),
       }),
       gate: () => ({
         state: this.state,
@@ -510,6 +515,7 @@ export class OmniShadow implements RealtimeUplinkLane {
       transcript: () => current()?.text ?? '',
       delegateReason: () => current()?.delegate ?? null,
       delegateText: () => current()?.delegateRequest ?? null,
+      cancelTaskCall: () => current()?.cancelTaskCall ?? null,
       ...liveControls(current),
       chunks: (async function* iterate() {
         // 还没绑上具体那一份时，后来的 `claim()` 已经把预留槽抢走了：
@@ -717,7 +723,7 @@ export class OmniShadow implements RealtimeUplinkLane {
     this.demoteReadyResp(true);
     this.control.flushReady();
     const sentAt = this.now();
-    const resp = blankPending({
+    const resp = this.newPending({
       seq: 0,
       silenceMs: 0,
       anchor: sentAt,
@@ -749,6 +755,7 @@ export class OmniShadow implements RealtimeUplinkLane {
       transcript: () => target.text,
       delegateReason: () => target.delegate,
       delegateText: () => target.delegateRequest,
+      cancelTaskCall: () => target.cancelTaskCall ?? null,
       ...liveControls(() => target),
       chunks: iterateSolo(target),
     };
@@ -774,7 +781,7 @@ export class OmniShadow implements RealtimeUplinkLane {
     this.demoteReadyResp(true);
     this.control.flushReady();
     const sentAt = this.now();
-    const resp = blankPending({
+    const resp = this.newPending({
       seq: 0,
       silenceMs: 0,
       anchor: sentAt,
@@ -802,6 +809,7 @@ export class OmniShadow implements RealtimeUplinkLane {
       transcript: () => target.text,
       delegateReason: () => target.delegate,
       delegateText: () => target.delegateRequest,
+      cancelTaskCall: () => target.cancelTaskCall ?? null,
       ...liveControls(() => target),
       interrupt: () => {
         if (isSettled(target)) {
@@ -846,7 +854,7 @@ export class OmniShadow implements RealtimeUplinkLane {
       return null;
     }
     const sentAt = this.now();
-    const resp = blankPending({
+    const resp = this.newPending({
       seq: 0,
       silenceMs: 0,
       anchor: sentAt,
@@ -871,6 +879,7 @@ export class OmniShadow implements RealtimeUplinkLane {
       transcript: () => target.text,
       delegateReason: () => target.delegate,
       delegateText: () => target.delegateRequest,
+      cancelTaskCall: () => target.cancelTaskCall ?? null,
       ...liveControls(() => target),
       interrupt: () => {
         entry.cancelled = true;
@@ -1104,6 +1113,21 @@ export class OmniShadow implements RealtimeUplinkLane {
 
   // ---------------------------------------------------------------- 内部
 
+  /**
+   * 新建一份 `PendingResponse`，同时初始化取消工具需要的槽。
+   *
+   * 工具名分派属于 shadow 的状态机，不放进纯相位模块 `response.ts`：
+   * 那份 `blankPending()` 仍只管公共字段，这里补四枚取消工具专用字段。
+   */
+  private newPending(meta: SealMeta, origin: ResponseOrigin, sentAt: number): PendingResponse {
+    const resp = blankPending(meta, origin, sentAt);
+    resp.cancelTaskCall = null;
+    resp.cancelTaskCallId = null;
+    resp.functionCallNames = new Map<string, string>();
+    resp.lastFunctionCallName = null;
+    return resp;
+  }
+
   private sendSeal(entry: { readonly meta: SealMeta; readonly segment: ParkedSegment }): void {
     // 只 append 这一份 seal 自己的帧：排队段的音频在 `seal()` 时就已隔离出来，
     // 当前 live held 属于下一段，都不能混进这次 commit。
@@ -1117,7 +1141,7 @@ export class OmniShadow implements RealtimeUplinkLane {
     const sentAt = this.now();
     this.send({ type: 'input_audio_buffer.commit' });
     this.send(buildRealtimeResponseCreate(this.dialect, false));
-    this.resp = blankPending(entry.meta, 'user', sentAt);
+    this.resp = this.newPending(entry.meta, 'user', sentAt);
     // 接上「谁顶掉了谁」：读端要靠它跟到真正那份答案（见 claim() 的 chunks）
     if (this.supersededPrev !== null) {
       this.supersededPrev.next = this.resp;
@@ -1252,6 +1276,28 @@ export class OmniShadow implements RealtimeUplinkLane {
     return this.socket.send(payload);
   }
 
+  /**
+   * 取当前 function_call 的工具名。
+   *
+   * 优先按 `call_id` 回查 added 事件记下的精确名字；若事件带了不认识的 `call_id`
+   * 且本轮已有映射，绝不借用别的 `call_id` 的 `lastFunctionCallName` 防止串话。
+   */
+  private functionCallName(resp: PendingResponse, callId: unknown, name: unknown): string {
+    const id = typeof callId === 'string' ? callId : '';
+    const mapped = id === '' ? undefined : resp.functionCallNames?.get(id);
+    if (mapped !== undefined) {
+      return mapped;
+    }
+    const direct = typeof name === 'string' ? name.trim() : '';
+    if (direct !== '') {
+      return direct;
+    }
+    if (id !== '' && (resp.functionCallNames?.size ?? 0) > 0) {
+      return '__unknown__';
+    }
+    return resp.lastFunctionCallName ?? '';
+  }
+
   private onEvent(ev: ServerEvent): void {
     switch (ev.type) {
       case 'session.updated':
@@ -1294,11 +1340,33 @@ export class OmniShadow implements RealtimeUplinkLane {
             this.resp.itemIds.push(id);
           }
           if (item.type === 'function_call') {
-            // 真服务线序：function_call 比首块音频早约 150 ms。这里就标委派，
-            // 守卫轮才能在出声前拦住胡编。
-            this.resp.delegate ??= 'delegate';
-            if (typeof item.call_id === 'string' && item.call_id !== '') {
-              this.resp.delegateCallId ??= item.call_id;
+            const name = typeof item.name === 'string' ? item.name.trim() : '';
+            const callId = typeof item.call_id === 'string' && item.call_id !== ''
+              ? item.call_id
+              : '';
+            if (name !== '') {
+              this.resp.lastFunctionCallName = name;
+              if (callId !== '') {
+                this.resp.functionCallNames?.set(callId, name);
+              }
+            }
+            if (name === CANCEL_TASK_TOOL.name) {
+              // 取消工具绝不能被当成委派；同时提前占位让守卫轮在首块音频到达前
+              // 识别在途取消工具调用，不误派 early_rule 查询。
+              if (callId !== '') {
+                this.resp.cancelTaskCallId ??= callId;
+              }
+              this.resp.cancelTaskCall ??= {
+                callId: callId !== '' ? callId : (this.resp.cancelTaskCallId ?? null),
+                taskIds: [],
+              };
+            } else if (name === '' || name === DELEGATE_TOOL.name) {
+              // 真服务线序：function_call 比首块音频早约 150 ms。这里就标委派，
+              // 守卫轮才能在出声前拦住胡编。未知工具名不冒充委派。
+              this.resp.delegate ??= 'delegate';
+              if (callId !== '') {
+                this.resp.delegateCallId ??= callId;
+              }
             }
           }
         }
@@ -1337,18 +1405,48 @@ export class OmniShadow implements RealtimeUplinkLane {
       case 'response.function_call_arguments.delta':
         // omni 自己决定转 dsh。音频可能还没出（纯调用），也可能已经说了句垫音。
         if (this.resp !== null) {
-          this.resp.delegate ??= 'delegate';
+          const name = this.functionCallName(this.resp, ev.call_id, ev.name);
+          if (name === '' || name === DELEGATE_TOOL.name) {
+            this.resp.delegate ??= 'delegate';
+          }
         }
         return;
       case 'response.function_call_arguments.done':
         // 完整参数在这一条里（delta 是分段，拼起来容易漏引号）。解析失败不算错：
         // 委派照旧进行，只是那一轮退回 ASR 原话。
         if (this.resp !== null) {
-          this.resp.delegate ??= 'delegate';
-          if (typeof ev.call_id === 'string' && ev.call_id !== '') {
-            this.resp.delegateCallId = ev.call_id;
+          const name = this.functionCallName(this.resp, ev.call_id, ev.name);
+          if (name === CANCEL_TASK_TOOL.name) {
+            // 按工具名严格分派：取消工具只记自己的结构化参数，绝不置 delegate；
+            // 同轮若连续调用多次取消工具，保序合并去重不丢先前的 taskId。
+            const parsed = parseCancelTaskCall(ev.arguments);
+            if (parsed !== null) {
+              const callId = typeof ev.call_id === 'string' && ev.call_id !== ''
+                ? ev.call_id
+                : (this.resp.cancelTaskCallId ?? null);
+              const existing = this.resp.cancelTaskCall ?? null;
+              const mergedIds = existing !== null && existing.taskIds.length > 0
+                ? [...new Set([...existing.taskIds, ...parsed.taskIds])]
+                : parsed.taskIds;
+              const reason = parsed.reason ?? existing?.reason;
+              this.resp.cancelTaskCall = {
+                callId: existing?.callId ?? callId,
+                taskIds: mergedIds,
+                ...(reason === undefined ? {} : { reason }),
+              };
+              if (callId !== null) {
+                this.resp.cancelTaskCallId ??= callId;
+              }
+            } else if (this.resp.cancelTaskCall != null && this.resp.cancelTaskCall.taskIds.length === 0) {
+              this.resp.cancelTaskCall = null;
+            }
+          } else if (name === '' || name === DELEGATE_TOOL.name) {
+            this.resp.delegate ??= 'delegate';
+            if (typeof ev.call_id === 'string' && ev.call_id !== '') {
+              this.resp.delegateCallId = ev.call_id;
+            }
+            this.resp.delegateRequest = parseDelegateRequest(ev.arguments) ?? this.resp.delegateRequest;
           }
-          this.resp.delegateRequest = parseDelegateRequest(ev.arguments) ?? this.resp.delegateRequest;
         }
         return;
       case 'response.audio.delta':
@@ -1391,6 +1489,10 @@ export class OmniShadow implements RealtimeUplinkLane {
     this.resp = null;
     this.clearResponseTimer();
     if (resp !== null) {
+      // 未解析出任何有效 taskId 的在途取消占位在收口前清零，不对外暴露空调用。
+      if (resp.cancelTaskCall !== null && resp.cancelTaskCall !== undefined && resp.cancelTaskCall.taskIds.length === 0) {
+        resp.cancelTaskCall = null;
+      }
       // 先收到 done 再唤醒：读端要知道「再等也没有了」
       this.noteDone(resp);
       if (resp.origin === 'announce' && this.claimedResp === resp) {
@@ -1419,11 +1521,23 @@ export class OmniShadow implements RealtimeUplinkLane {
       const ids = new Set([...resp.itemIds, ...assistantItemIds(ev)]);
       resp.itemIds = [...ids];
       if (resp.delegateCallId === null) {
+        const cancelCallId = resp.cancelTaskCallId ?? null;
         for (const it of ev.response?.output ?? []) {
-          if (it.type === 'function_call' && typeof it.call_id === 'string' && it.call_id !== '') {
-            resp.delegateCallId = it.call_id;
-            break;
+          if (it.type !== 'function_call'
+            || typeof it.call_id !== 'string'
+            || it.call_id === '') {
+            continue;
           }
+          // 非委派工具（取消或未知工具）的 call_id 绝不能变成 delegateCallId。
+          const outName = typeof it.name === 'string' ? it.name.trim() : '';
+          if (
+            (outName !== '' && outName !== DELEGATE_TOOL.name)
+            || it.call_id === cancelCallId
+          ) {
+            continue;
+          }
+          resp.delegateCallId = it.call_id;
+          break;
         }
       }
       const parkReady = resp.origin === 'user'

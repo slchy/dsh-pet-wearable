@@ -267,6 +267,19 @@ function roundTurn(foreground: ForegroundState): number | null {
   return foreground.kind === 'armed' || foreground.kind === 'ended' ? foreground.turn : null;
 }
 
+/** 子集取消的目标 id：去首尾空白、丢空串、保序去重。 */
+function normalizeCancelIds(ids: readonly string[] | undefined): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of ids ?? []) {
+    const id = raw.trim();
+    if (id === '' || seen.has(id)) continue;
+    seen.add(id);
+    result.push(id);
+  }
+  return result;
+}
+
 export interface DetachedLease {
   readonly turnNo: number | null;
   readonly userText: string;
@@ -1300,7 +1313,15 @@ export class TurnRouter {
     readonly hasProc: boolean;
     readonly sessionId: string | null;
     readonly supported?: boolean;
+    readonly targets?: {
+      readonly cancelMain?: boolean;
+      readonly childIds?: readonly string[];
+      readonly jobIds?: readonly string[];
+    };
   }): CancelDecision {
+    if (input.targets !== undefined) {
+      return this.cancelTurnTargets(input, input.targets);
+    }
     const waiter = this.onIdle;
     const hasMainWork = waiter !== null || this.state.lease.kind !== 'none';
     const childIds = input.ticket === undefined ? [...this.activeSubagents.keys()] : [];
@@ -1335,6 +1356,84 @@ export class TurnRouter {
         jobIds,
       };
     }
+    const droppedLease = this.state.lease.kind !== 'none';
+    const result = transition(this.state, { type: 'cancel' });
+    if (!result.accepted) return { type: 'noop' };
+    this.state = result.state;
+    this.syncSpontaneous();
+    return {
+      type: 'cancel',
+      sessionId: input.sessionId,
+      graceWaiter: waiter,
+      droppedLease,
+      cancelMain: true,
+      childIds,
+      jobIds,
+    };
+  }
+
+  /**
+   * 子集取消：只按显式目标推进，绝不把 `activeSubagents` / `activeJobs` 里的
+   * 兄弟目标并进来。`cancelMain !== true` 时主会话前台状态与放手租约原样保留。
+   */
+  private cancelTurnTargets(
+    input: {
+      readonly ticket?: TurnTicket;
+      readonly hasProc: boolean;
+      readonly sessionId: string | null;
+      readonly supported?: boolean;
+    },
+    targets: {
+      readonly cancelMain?: boolean;
+      readonly childIds?: readonly string[];
+      readonly jobIds?: readonly string[];
+    },
+  ): CancelDecision {
+    const wantMain = targets.cancelMain === true;
+    const childIds = normalizeCancelIds(targets.childIds);
+    const jobIds = normalizeCancelIds(targets.jobIds);
+    if (
+      !input.hasProc
+      || input.sessionId === null
+      || (!wantMain && childIds.length === 0 && jobIds.length === 0)
+    ) {
+      return { type: 'noop' };
+    }
+    if (input.ticket !== undefined && !this.ticketMatches(input.ticket)) {
+      return {
+        type: 'stale',
+        line: `  取消    票据过期（#${input.ticket.no}/${input.ticket.gen}）→ 丢弃`,
+      };
+    }
+    if (input.supported === false) return { type: 'unsupported' };
+
+    const hasMainWork = this.onIdle !== null || this.state.lease.kind !== 'none';
+    if (!wantMain) {
+      return {
+        type: 'cancel',
+        sessionId: input.sessionId,
+        graceWaiter: null,
+        droppedLease: false,
+        cancelMain: false,
+        childIds,
+        jobIds,
+      };
+    }
+    if (!hasMainWork) {
+      if (childIds.length === 0 && jobIds.length === 0) return { type: 'noop' };
+      // 主轮目标但当前没有主活：只下发显式子集，主相位保持 idle。
+      return {
+        type: 'cancel',
+        sessionId: input.sessionId,
+        graceWaiter: null,
+        droppedLease: false,
+        cancelMain: false,
+        childIds,
+        jobIds,
+      };
+    }
+
+    const waiter = this.onIdle;
     const droppedLease = this.state.lease.kind !== 'none';
     const result = transition(this.state, { type: 'cancel' });
     if (!result.accepted) return { type: 'noop' };

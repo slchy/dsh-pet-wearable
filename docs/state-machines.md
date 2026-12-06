@@ -982,12 +982,13 @@ Live 决策与 `guard_intercept` 形状没有 `why`，Cascade 快照的 `why` �
 `respond()` 开头把这一轮收成一张纯函数表，再 `switch`。穷尽，没有落在表外的分支。
 表的**行序就是优先级**，第一个命中的行胜出：
 
-`cancel_bg` > `pause_hold` > `resume_partial` > `photo_delegate` / `clock_override` /
+`cancel_bg` > `cancel_selective` > `pause_hold` > `resume_partial` > `photo_delegate` / `clock_override` /
 `progress_inquiry` / `live_with_bg_guard` / `confirm_asr` / `live_direct` / `fallback_dsh`
 
 | 事实（按这个顺序看） | 决策 | 做什么 |
 |---|---|---|
-| `isCancelRequest` 且 `cancelActive`（总线还有要汇报的任务，或 Outbox 还有 `pending` / `partially_delivered` 公告） | `cancel_bg` | `cancelReportable()`：停掉要播报的后台任务，待播公告逐条 `dismissed('user_cancel')`（只剩 `partially_delivered` 时也算取消目标），丢掉在途 omni，念取消句 |
+| `isCancelRequest` 且 `cancelActive`（总线还有要汇报的任务，或 Outbox 还有 `pending` / `partially_delivered` 公告） | `cancel_bg` | `cancelReportable()`：停掉要播报的后台任务，待播公告逐条 `dismissed('user_cancel')`（只剩 `partially_delivered` 时也算取消目标），丢掉在途 omni，念取消句。取消前先快照活跃可汇报任务，取消后按账本当前 attempt 的真实状态逐项核验：全部确实取消才用兼容短确认；只要有一条仍是 `queued` / `running` / `unknown`（`rejected`），改用 `buildLiveCancelReceiptPrompt` 如实说哪些没停掉 |
+| `selectiveCancelActive === true`（活跃可汇报任务 `>= 2`，且这句带指代取消语；纯全量取消与 0/1 任务不走这里） | `cancel_selective` | `discard()` 丢掉在途 Omni 回复；`resolveSelectiveCancelTargets` 解析目标：`ambiguous` 时零取消、只反问要取消哪一条并列出候选；`matched` 时逐条 `cancelBackgroundTask(taskId)`，用逐项真实结果与剩余活跃任务清单播报回执；一律不派 `memory_silent`。纯全量取消（`cancelActive`）优先走 `cancel_bg`，绝不因为句子里带「取消」二字就误停全部兄弟 |
 | `isPauseRequest`（`pauseRequest === true`，如「停一下 / 暂停 / 等一下」） | `pause_hold` | `discard()` 丢掉在途 Omni 回复，以 `{ type: 'done', fullText: '' }` 静默收轮。**不调** `cancelAll`、不写 Outbox / 账本；内存 hold 由 `DialogRuntime` 置在 `AnnounceScheduler` 上 |
 | `isResumeRequest` 且 `resumePartial === true`（Outbox 里有可续播的 `partially_delivered`，或有 `pending` 公告） | `resume_partial` | `discard()` 丢掉 Omni 推测回复；不派 `memory_silent`、不写空轮次 `remember`；`resumePartialAnnouncement('user_resume')` 把那条迁回 `pending` 并重新入队；以空 `done` 静默收轮。没有可续播条目时 `resumePartial` 不会置真，照下面的路径放行 |
 | 本轮带图，且 `photoHandOff`（`willServe()` 或 `canSpeakBackground()`） | `photo_delegate` | `discard()`，派 `image`，念拍照垫话 |
@@ -1000,7 +1001,7 @@ Live 决策与 `guard_intercept` 形状没有 `why`，Cascade 快照的 `why` �
 | `willServe()` 或有 `answerFromText`，其余 | `live_direct` | `playLive`，没有可认领封段时改 `answerFromText` |
 | 车道两个入口都没有 | `fallback_dsh` | 同步 dsh。`remember` 把车道写成 `'dsh'`，`lastLedgerLane()` 原样读出来（`pet` 仍当成没答过） |
 
-`looksMemorable` 且决策不是 `cancel_bg` / `pause_hold` / `resume_partial` / `photo_delegate` /
+`looksMemorable` 且决策不是 `cancel_bg` / `cancel_selective` / `pause_hold` / `resume_partial` / `photo_delegate` /
 `progress_inquiry` / `confirm_asr` / `live_with_bg_guard` / `fallback_dsh` 时，另派一条
 `memory_silent`。它不进 `turnNo` 去重，也不播报。守卫轮与兜底轮已经把原话交给后台，
 再补一条静默记忆就是双重提交；暂停 / 续播 / 进度查询本身也不是「值得记住的事实」。

@@ -30,6 +30,7 @@ import type {
   AgentAnnouncer,
   AgentProvider,
   AnnounceMeta,
+  CancelTargetsInput,
   DelegateReason,
   RollbackOutcome,
 } from './providers.ts';
@@ -397,6 +398,11 @@ export class VoiceAgent implements AgentProvider {
   /** 取消在途一轮（快车道胜出后，慢车道那一轮已经没人要了）。 */
   cancelTurn(ticket?: TurnTicket): void {
     this.session.cancelTurn(ticket);
+  }
+
+  /** 按目标子集定向取消指定主轮、子代理或后台作业，不误杀兄弟任务。 */
+  cancelTargets(targets: CancelTargetsInput): void {
+    this.session.cancelTargets(targets);
   }
 
   /**

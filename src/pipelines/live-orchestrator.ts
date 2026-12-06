@@ -19,7 +19,9 @@ import {
   type BackgroundRetryDispatchInput,
   type BackgroundTaskHandle,
   type BackgroundTaskLifecycleEvent,
+  type BackgroundCancelTarget,
   type BackgroundTaskRequest,
+  type CancelTaskResult,
 } from '../background-task-bus.ts';
 import {
   MAX_PARTIAL_NOTES,
@@ -50,9 +52,11 @@ import {
   LIVE_BACKEND_TASK_DIRECTIVE,
   buildAsrConfirmPrompt,
   buildLiveAckPrompt,
+  buildLiveCancelReceiptPrompt,
   buildLiveProgressPrompt,
   buildLiveReportPrompt,
   type LiveAckKind,
+  type LiveCancelOutcomeView,
 } from '../persona.ts';
 import type {
   AgentAnnouncer,
@@ -97,6 +101,11 @@ import {
   looksMemorable,
   needsBackendVerification,
 } from '../turn-router.ts';
+import {
+  isReferentialCancelRequest,
+  resolveSelectiveCancelTargets,
+  type ActiveTaskCandidate,
+} from '../selective-cancel.ts';
 
 /** 文本入口（无音频 `reply()`）用户取消时的返回值。语音轮一律由 omni 自己开口。 */
 const CANCEL_LINE = '好，不查了。';
@@ -439,6 +448,7 @@ function turnContext(turn: TurnInput): TurnContext | undefined {
 export type LiveTurnDecision =
   | 'photo_delegate'
   | 'cancel_bg'
+  | 'cancel_selective'
   | 'pause_hold'
   | 'resume_partial'
   | 'clock_override'
@@ -454,6 +464,8 @@ export interface LiveTurnFacts {
   readonly hasImage: boolean;
   /** 这句话是取消，且总线上还有要汇报的任务 */
   readonly cancelActive: boolean;
+  /** 活跃可汇报任务 >= 2 且本轮是带指代的选择性取消请求。 */
+  readonly selectiveCancelActive?: boolean;
   /** This utterance is a pure pause request (see `isPauseRequest`); independent of active work. */
   readonly pauseRequest?: boolean;
   /** This utterance is a pure resume request with resumable partial or pending announcements. */
@@ -528,6 +540,9 @@ export function isSubstantivePendingFollowUp(text: string): boolean {
 
 export function decideLiveTurn(facts: LiveTurnFacts): LiveTurnDecision {
   if (facts.cancelActive) return 'cancel_bg';
+  // 有 >= 2 条活跃可汇报任务、且这句是带指代的选择性取消：只停指定子集，
+  // 必须先于暂停/续播与直答判定。0/1 任务与纯全量取消不会置这个事实。
+  if (facts.selectiveCancelActive === true) return 'cancel_selective';
   // 暂停只让播报住口，不依赖有没有活跃任务；必须排在图片 / 钟点 / 守卫之前。
   if (facts.pauseRequest === true) return 'pause_hold';
   // 续播同样不依赖当前路由：有可续播条目时先截住 Omni，绝不让它自由编一段“好的”+续文。
@@ -707,6 +722,11 @@ export class LiveOrchestrator implements AgentProvider {
   private foregroundActive = false;
   /** 正在等的那一次兜底的票据。对不上的 `cancelTurn` 直接丢掉。 */
   private activeForegroundTicket: TurnTicket | null = null;
+  /**
+   * 总线上正在本进程 `execute` 的那条任务（S6-3）。
+   * 定向取消 `running_local` 前先核对它，绝不误杀已经换到下一条的兄弟。
+   */
+  private activeLocalTaskId: string | null = null;
   /** 会话级中止源：`dispose()` 时与每轮/执行的 signal 合并，唤醒所有挂起的等待。 */
   private readonly disposeController = new AbortController();
 
@@ -762,7 +782,21 @@ export class LiveOrchestrator implements AgentProvider {
           if (isClockTimeRequest(query) || isClockTimeRequest(req.query)) {
             note = appendHostClockNote(note, formatHostClockNote(this.now()));
           }
-          const reply = await this.inner.reply(query, req.image, note);
+          // S6-3：仅在真正进入 `inner.reply` 期间登记 `activeLocalTaskId`，精转等待
+          // 阶段不得抢占宿主主轮取消权，防止误杀不相关的前台对话。
+          this.activeLocalTaskId = req.taskId;
+          let reply: AgentReplyView;
+          try {
+            reply = await this.inner.reply(query, req.image, note);
+          } finally {
+            if (this.activeLocalTaskId === req.taskId) this.activeLocalTaskId = null;
+          }
+          // 若主轮在 `inner.reply` 在途期间被取消，但宿主仍刚拉起了一个异步子代理/作业，
+          // 必须立刻按精准目标收尾，避免产生无人认领的孤儿后台任务。
+          if (execSignal.aborted && reply.asyncDispatched === true) {
+            this.reapAbortedHandoff(reply);
+            return { text: '', speech: '' };
+          }
           // S15.6：可续作 handoff 需要本轮 dsh 主会话 id。宿主证据取 provider
           // 当前 sessionId（reply 返回时已切到本轮会话）；缺省就不伪造。
           const dshSessionId = this.inner.sessionId;
@@ -786,8 +820,60 @@ export class LiveOrchestrator implements AgentProvider {
             ...(reply.asyncKind === undefined ? {} : { asyncKind: reply.asyncKind }),
           };
         },
-        cancelRunning: () => {
-          this.inner.cancelTurn?.();
+        cancelRunning: (reason?: string, target?: BackgroundCancelTarget) => {
+          if (target === undefined) {
+            // 来自 `cancelAll` 的无参全量取消：保持既有语义一字不动。
+            this.inner.cancelTurn?.();
+            return;
+          }
+          if (target.phase === 'running_local') {
+            // 只认当前真正在跑的那一条；对不上就什么都不做，绝不杀错任务。
+            if (this.activeLocalTaskId !== target.taskId) return;
+            if (typeof this.inner.cancelTargets === 'function') {
+              this.inner.cancelTargets({ cancelMain: true, childIds: [], jobIds: [] });
+              return;
+            }
+            // 没有定向能力时，只有确认没有别的已移交兄弟才允许退回无参取消。
+            if (!this.bus.hasHandedOffWork()) {
+              this.inner.cancelTurn?.();
+              return;
+            }
+            throw new Error('host does not support targeted cancelTargets');
+          }
+          // handed_off / unknown：必须定向只停这一条，绝不退回无参 `cancelTurn()`
+          // 误杀所有兄弟任务。宿主不支持就抛错，让总线把这次取消如实拒绝。
+          if (typeof this.inner.cancelTargets !== 'function') {
+            throw new Error('host does not support targeted cancelTargets');
+          }
+          // 若账本 binding 记录了归属 dshSessionId 且当前宿主会话明确不同，
+          // 拒绝跨会话发送定向取消，避免误伤新会话的同名目标。
+          const currentSession = typeof this.inner.sessionId === 'string'
+            ? this.inner.sessionId.trim()
+            : '';
+          if (currentSession !== '') {
+            const boundSession = this.boundSessionIdFor(target.taskId, target.attemptId);
+            if (boundSession !== undefined && boundSession !== currentSession) {
+              throw new Error('handoff session mismatch');
+            }
+          }
+          const explicitChildId = target.asyncChildId?.trim() ?? '';
+          const targetId = target.asyncTargetId?.trim() ?? '';
+          let childId = explicitChildId;
+          let jobId = '';
+          if (childId === '' && target.asyncKind === 'job') {
+            jobId = targetId;
+          } else if (childId === '' && target.asyncKind === 'continuable_subagent') {
+            childId = targetId;
+          }
+          if (childId === '' && jobId === '') {
+            throw new Error('missing verified handoff target kind or id');
+          }
+          // 只带对应非空的那个数组键：空数组键会让宿主把兄弟也扫进去。
+          this.inner.cancelTargets(
+            childId !== ''
+              ? { cancelMain: false, childIds: [childId] }
+              : { cancelMain: false, jobIds: [jobId] },
+          );
         },
       },
       onLifecycle: (ev) => {
@@ -1038,7 +1124,104 @@ export class LiveOrchestrator implements AgentProvider {
 
   /** 显式「别查了」。插话不走这里。 */
   cancelBackgroundTasks(): boolean {
-    return this.cancelReportable();
+    return this.cancelReportable().handled;
+  }
+
+  /** 按 `taskId` 选择性取消单条后台任务，并清理该条独占的未播/部分播报公告。 */
+  cancelBackgroundTask(taskId: string, reason = 'user_cancel'): CancelTaskResult {
+    if (this.state.disposed) {
+      return { taskId, status: 'rejected', reason: 'disposed' };
+    }
+    const canonicalTaskId = taskId.trim();
+    const result = this.bus.cancelTask(taskId, reason);
+    // 已取消或此前已取消但 Outbox 清理曾失败时，均允许重试清理该条独占公告。
+    if (result.status !== 'cancelled' && result.status !== 'already_cancelled') return result;
+    if (canonicalTaskId === '') return result;
+    // 只作废「sourceRefs 全部属于该 canonicalTaskId」的未播/部分播报公告：共享公告
+    // （N:1 合批）与兄弟任务的公告一律不动，否则会把别人的播报一起吞掉。
+    let announcements: readonly PersistedAnnouncement[] = [];
+    try {
+      announcements = this.announcementOutbox.listAll();
+    } catch (error) {
+      this.writeLog(`  播报    列举 Outbox 失败（${describeError(error)}）`);
+    }
+    for (const announcement of announcements) {
+      if (announcement.status !== 'pending' && announcement.status !== 'partially_delivered') {
+        continue;
+      }
+      if (
+        announcement.sourceRefs.length === 0
+        || !announcement.sourceRefs.every((ref) => ref.taskId === canonicalTaskId)
+      ) {
+        continue;
+      }
+      try {
+        const updated = this.announcementOutbox.recordAttempt(announcement.announceId, {
+          kind: 'dismissed',
+          reason,
+        });
+        const query = queryOfAnnouncement(updated);
+        this.projectAnnouncementSettlement(
+          {
+            announceId: updated.announceId,
+            sourceRefs: updated.sourceRefs,
+            ...(query === undefined ? {} : { query }),
+          },
+          updated,
+          'dropped',
+        );
+      } catch (error) {
+        this.writeLog(
+          `  播报    取消专属公告失败 ${announcement.announceId}（${describeError(error)}）`,
+        );
+      }
+    }
+    if (this.lastCancelledInFlight !== null) {
+      const inFlight = this.lastCancelledInFlight;
+      const refs = inFlight.item.sourceRefs ?? [];
+      // 共享合批公告（sourceRefs 含兄弟任务）绝不能因单条取消而被抹掉暂停恢复快照。
+      const exclusive = refs.length > 0
+        ? refs.every((ref) => ref.taskId === canonicalTaskId)
+        : inFlight.item.taskId === canonicalTaskId;
+      if (exclusive) this.lastCancelledInFlight = null;
+    }
+    this.syncPartialNotes();
+    return result;
+  }
+
+  /** 读取账本当前 attempt 的 handoff 归属 dshSessionId（缺失返回 undefined）。 */
+  private boundSessionIdFor(taskId: string, attemptId?: string): string | undefined {
+    try {
+      const persisted = this.ledger.get(taskId);
+      if (persisted === undefined) return undefined;
+      const id = attemptId ?? persisted.activeAttemptId;
+      const attempt = persisted.attempts.find((entry) => entry.attemptId === id);
+      const raw = attempt?.binding?.dshSessionId?.trim();
+      return raw === undefined || raw === '' ? undefined : raw;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 主轮在 `inner.reply` 在途被取消，但宿主刚拉起异步子代理/作业时立刻定向收尾。 */
+  private reapAbortedHandoff(reply: AgentReplyView): void {
+    if (typeof this.inner.cancelTargets !== 'function') return;
+    const childId = reply.asyncChildId?.trim()
+      || (reply.asyncKind === 'continuable_subagent' ? reply.asyncTargetId?.trim() : '')
+      || '';
+    const jobId = childId === '' && reply.asyncKind === 'job'
+      ? (reply.asyncTargetId?.trim() ?? '')
+      : '';
+    if (childId === '' && jobId === '') return;
+    try {
+      this.inner.cancelTargets(
+        childId !== ''
+          ? { cancelMain: false, childIds: [childId] }
+          : { cancelMain: false, jobIds: [jobId] },
+      );
+    } catch (error) {
+      this.writeLog(`  后台    收尾已中止异步移交失败（${describeError(error)}）`);
+    }
   }
 
   /**
@@ -2354,16 +2537,31 @@ export class LiveOrchestrator implements AgentProvider {
     this.announcer?.(report.summary, report.emotion, hasMeta ? meta : undefined);
   }
 
-  private cancelReportable(): boolean {
+  /**
+   * 全量取消，并汇总「取消前后每条活跃任务的真实结局」。
+   *
+   * 回执不能只说「都停掉了」：`bus.cancelAll` 只返回是否至少取消了一条，
+   * 账本/宿主可能拒绝其中某几条。取消前先快照活跃可汇报任务，取消后逐条读
+   * 账本当前 attempt 的真实状态；任何一条仍是活跃态就算 `rejected`。
+   */
+  private cancelReportable(): {
+    readonly handled: boolean;
+    readonly outcomes: readonly LiveCancelOutcomeView[];
+    readonly remainingActive: readonly { readonly taskId: string; readonly query: string }[];
+    readonly hasRejected: boolean;
+  } {
     this.lastCancelledInFlight = null;
     this.resumeRequestedDuringPause = false;
+    const beforeActive = this.activeCancelCandidates();
     const cancelled = this.bus.cancelAll('user_cancel');
     const hostBusy = this.inner.hasActiveBackgroundWork?.() === true;
     const pending = this.hasPendingAnnouncements();
     // 只剩部分投递、没有活跃任务也没有待播条目时，用户这句「算了/取消」仍是
     // 对它有效的作废指令：不清掉注记，稍后自动续播还会把旧尾段念出来。
     const partials = this.listAllPartialAnnouncements();
-    if (!cancelled && !hostBusy && !pending && partials.length === 0) return false;
+    if (!cancelled && !hostBusy && !pending && partials.length === 0 && beforeActive.length === 0) {
+      return { handled: false, outcomes: [], remainingActive: [], hasRejected: false };
+    }
     // 不再补一条 `task.cancelled_all`：`bus.cancelAll` 已对每条在账本确认取消的
     // 任务精确发送逐条 cancelled 生命周期；一刀切会把同批中被账本拒绝取消的
     // 其他任务误标为 cancelled。
@@ -2401,10 +2599,59 @@ export class LiveOrchestrator implements AgentProvider {
       }
     }
     this.syncPartialNotes();
+    let hostCancelError: string | undefined;
     if (!cancelled && hostBusy) {
-      this.inner.cancelTurn?.();
+      try {
+        this.inner.cancelTurn?.();
+      } catch (error) {
+        hostCancelError = describeError(error);
+        this.writeLog(`  后台    宿主全量取消失败（${hostCancelError}）`);
+      }
     }
-    return true;
+    const outcomes: LiveCancelOutcomeView[] = beforeActive.map((task) =>
+      this.cancelOutcomeFor(task.taskId, task.query));
+    if (hostCancelError !== undefined && outcomes.length === 0) {
+      outcomes.push({
+        taskId: 'host_background',
+        query: '后台任务',
+        status: 'rejected',
+        reason: hostCancelError,
+      });
+    }
+    const remainingActive = this.activeCancelCandidates()
+      .map(({ taskId, query }) => ({ taskId, query }));
+    return {
+      handled: true,
+      outcomes,
+      remainingActive,
+      // 只要有活跃任务不是真正 `cancelled`（含 rejected / already_completed / already_failed），
+      // 就必须逐项如实回执，绝不笼统声称「已停掉」。
+      hasRejected: outcomes.some((outcome) => outcome.status !== 'cancelled'),
+    };
+  }
+
+  /** 取消后按账本当前 attempt 的实际状态收一条回执视图。 */
+  private cancelOutcomeFor(taskId: string, query: string): LiveCancelOutcomeView {
+    let state: PersistedAttemptV2['state'] | undefined;
+    try {
+      const task = this.ledger.get(taskId);
+      state = task?.attempts
+        .find((attempt) => attempt.attemptId === task.activeAttemptId)?.state;
+    } catch (error) {
+      this.writeLog(`  后台    读取取消结局失败 ${taskId}（${describeError(error)}）`);
+      state = undefined;
+    }
+    switch (state) {
+      case 'cancelled':
+        return { taskId, query, status: 'cancelled' };
+      case 'completed':
+        return { taskId, query, status: 'already_completed' };
+      case 'failed':
+        return { taskId, query, status: 'already_failed' };
+      default:
+        // queued / running / unknown（或账本暂无记录）都表示这条并没有真的停下。
+        return { taskId, query, status: 'rejected' };
+    }
   }
 
   private hasPendingAnnouncements(): boolean {
@@ -2867,6 +3114,8 @@ export class LiveOrchestrator implements AgentProvider {
     let audioBytes = 0;
     let ackText = '';
     let sawDelegate = false;
+    // S6-5：这一轮已经用 `cancel_background_task` 处理过取消，守卫轮不得再补派查询。
+    let sawCancelTask = false;
     let supplemented = false;
     let linkedTaskId: string | undefined;
     for await (const ev of source) {
@@ -2878,7 +3127,9 @@ export class LiveOrchestrator implements AgentProvider {
           guardBackground
           && audioBytes === 0
           && !sawDelegate
+          && !sawCancelTask
           && (answer?.delegateReason?.() ?? null) === null
+          && (answer?.cancelTaskCall?.() ?? null) === null
         ) {
           this.writeLog('  直播    守卫轮前台未调工具，拦截未核实音频并转交后台');
           this.audioLane?.discard?.();
@@ -2978,12 +3229,65 @@ export class LiveOrchestrator implements AgentProvider {
         }
         continue;
       }
+      if (ev.type === 'cancel_task') {
+        // S6-5：Omni 调了 `cancel_background_task`。校验多任务与可汇报边界后逐项真取消，
+        // 把逐项结果与剩余活跃任务回给同一个 callId 闭环；这一轮绝不冒充 delegate 再派查询。
+        const beforeCandidates = this.activeCancelCandidates();
+        const allowSelectiveTool = beforeCandidates.length >= 2;
+        const results: CancelTaskResult[] = ev.taskIds.map((rawTaskId) => {
+          const canonical = rawTaskId.trim();
+          if (!allowSelectiveTool) {
+            return {
+              taskId: rawTaskId,
+              status: 'rejected',
+              reason: 'requires_multiple_active_tasks',
+            };
+          }
+          if (this.isSilentTask(canonical)) {
+            return {
+              taskId: rawTaskId,
+              status: 'rejected',
+              reason: 'not_reportable',
+            };
+          }
+          return this.cancelBackgroundTask(rawTaskId, ev.reason ?? 'user_cancel');
+        });
+        const remaining = this.activeCancelCandidates()
+          .map(({ taskId, query }) => ({ taskId, query }));
+        if (ev.callId !== undefined && ev.callId !== null && ev.callId !== '') {
+          try {
+            this.audioLane?.sendFunctionCallOutput?.(
+              ev.callId,
+              JSON.stringify({
+                outcomes: results.map(({ taskId, status }) => ({ taskId, status })),
+                remainingActive: remaining,
+              }),
+            );
+          } catch (error) {
+            this.writeLog(`  工具    回执投递失败 ${ev.callId}（${describeError(error)}）`);
+          }
+        }
+        yield ev;
+        sawCancelTask = true;
+        const hasNonCancelled = results.some((item) => item.status !== 'cancelled');
+        if ((audioBytes === 0 || hasNonCancelled) && !signal.aborted) {
+          const receipt = yield* this.speakViaOmni(
+            buildLiveCancelReceiptPrompt({ outcomes: results, remainingActive: remaining }),
+            signal,
+            'ack',
+            turn.text,
+          );
+          audioBytes += receipt.spokenBytes;
+          ackText = receipt.spokenText.trim();
+        }
+        continue;
+      }
       if (ev.type === 'done') {
         const origSaid = (ev.speech ?? ev.fullText).trim();
         // 补派必须赶在 remember 之前入队：工人晚一个微任务开跑，注记在 dispatch 时已经封好。
         // 有音频却没 delegate 的，已经在首块之前 return 了。这里留下的是 0 音频边界。
         let preferAck = false;
-        if (guardBackground && !sawDelegate && !signal.aborted) {
+        if (guardBackground && !sawDelegate && !sawCancelTask && !signal.aborted) {
           const early = this.dispatchEarly(turn, answer?.assistantItemIds?.() ?? []);
           supplemented = true;
           await Promise.resolve();
@@ -3028,7 +3332,7 @@ export class LiveOrchestrator implements AgentProvider {
     }
     // 守卫轮：Omni 自己发了 delegate 就走上面的 tool_call，主查询仍是用户原话。
     // 整段结束仍没有，才用原话补一笔 early_rule。中止或已释放不再派。
-    if (guardBackground && !sawDelegate && !supplemented && !signal.aborted) {
+    if (guardBackground && !sawDelegate && !sawCancelTask && !supplemented && !signal.aborted) {
       this.dispatchEarly(turn, answer?.assistantItemIds?.() ?? []);
     }
   }
@@ -3038,6 +3342,86 @@ export class LiveOrchestrator implements AgentProvider {
     const lane = this.audioLane;
     if (lane === null) return false;
     return lane.willServe() || lane.canAnswerText?.() === true;
+  }
+
+  /** 判断某任务是否属于内部静默任务（禁止被外部取消工具操作）。 */
+  private isSilentTask(taskId: string): boolean {
+    if (taskId === '') return false;
+    const projected = this.state.tasks[taskId];
+    if (projected !== undefined && (projected.source === 'memory_silent' || projected.delivered === 'silent')) {
+      return true;
+    }
+    try {
+      const persisted = this.ledger.get(taskId);
+      return persisted?.silent === true || persisted?.source === 'memory_silent';
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 当前代际里可汇报的活跃任务（静默任务不进去），供选择性取消解析与回执点名单。
+   *
+   * 合并 Live 投影与账本当前 active attempt，剔除账本已终结的任务，并按创建时间
+   * 升序排列（保持「第一个/最后一个」与真实派发顺序一致）。
+   */
+  private activeCancelCandidates(): ActiveTaskCandidate[] {
+    interface OrderedCandidate {
+      readonly candidate: ActiveTaskCandidate;
+      readonly startedAt: number;
+      readonly order: number;
+    }
+    const ledgerById = new Map<string, ReturnType<BackgroundTaskLedgerV2['list']>[number]>();
+    try {
+      for (const task of this.ledger.list()) {
+        ledgerById.set(task.taskId, task);
+      }
+    } catch (error) {
+      this.writeLog(`  后台    列举活跃任务失败（${describeError(error)}）`);
+    }
+
+    const entries: OrderedCandidate[] = [];
+    const seen = new Set<string>();
+    let order = 0;
+    for (const taskId of this.state.taskOrder) {
+      const task = this.state.tasks[taskId];
+      if (task === undefined || task.epoch !== this.state.epoch) continue;
+      if (task.source === 'memory_silent' || task.delivered === 'silent') continue;
+      const persisted = ledgerById.get(taskId);
+      const attempt = persisted?.attempts.find((entry) => entry.attemptId === persisted.activeAttemptId);
+      const effectiveState = attempt?.state ?? task.state;
+      if (effectiveState !== 'queued' && effectiveState !== 'running' && effectiveState !== 'unknown') {
+        seen.add(taskId);
+        continue;
+      }
+      entries.push({
+        candidate: { taskId, query: task.query, state: effectiveState },
+        startedAt: persisted?.createdAtMs ?? task.startedAt ?? Number.MAX_SAFE_INTEGER,
+        order: order++,
+      });
+      seen.add(taskId);
+    }
+    for (const task of ledgerById.values()) {
+      if (seen.has(task.taskId) || task.silent || task.source === 'memory_silent') continue;
+      const attempt = task.attempts
+        .find((entry) => entry.attemptId === task.activeAttemptId);
+      if (attempt === undefined) continue;
+      if (
+        attempt.state !== 'queued'
+        && attempt.state !== 'running'
+        && attempt.state !== 'unknown'
+      ) {
+        continue;
+      }
+      entries.push({
+        candidate: { taskId: task.taskId, query: task.query, state: attempt.state },
+        startedAt: task.createdAtMs,
+        order: order++,
+      });
+      seen.add(task.taskId);
+    }
+    entries.sort((left, right) => (left.startedAt - right.startedAt) || (left.order - right.order));
+    return entries.map((entry) => entry.candidate);
   }
 
   /** 当前代际里可汇报的活跃任务视图（静默任务不进去）。 */
@@ -3116,16 +3500,24 @@ export class LiveOrchestrator implements AgentProvider {
     const pendingBackendQuestion = hasPendingBackendQuestion(this.state)
       && isSubstantivePendingFollowUp(turn.text);
     const hasActiveReportable = this.bus.hasActiveReportable();
+    // S6-6：只有「>= 2 条活跃可汇报任务 + 带指代的选择性取消」才走新路径。
+    // 指代取消句可能也含「取消」字样，必须让位给 selective，绝不能误停全部兄弟。
+    const activeCandidates = this.activeCancelCandidates();
+    const referentialCancel = activeCandidates.length >= 2
+      && isReferentialCancelRequest(turn.text);
+    const cancelActive = !referentialCancel && isCancelRequest(turn.text)
+      && (this.bus.hasActiveReportable()
+        || this.inner.hasActiveBackgroundWork?.() === true
+        || this.hasPendingAnnouncements()
+        || this.hasPartialAnnouncements());
+    const selectiveCancelActive = !cancelActive && referentialCancel;
     // 同 `commitSeq` 的显著分歧只看第一条：候选列表本来按句绑定，跨号不配对。
     const divergence = turn.asrCandidates?.[0];
     const decision = decideLiveTurn({
       text: turn.text,
       hasImage: turn.hasImage && turn.image !== undefined,
-      cancelActive: isCancelRequest(turn.text)
-        && (this.bus.hasActiveReportable()
-          || this.inner.hasActiveBackgroundWork?.() === true
-          || this.hasPendingAnnouncements()
-          || this.hasPartialAnnouncements()),
+      cancelActive,
+      selectiveCancelActive,
       pauseRequest: isPauseRequest(turn.text),
       resumePartial: isResumeRequest(turn.text)
         && (this.hasResumablePartial('explicit') || this.hasPendingAnnouncements()),
@@ -3162,18 +3554,69 @@ export class LiveOrchestrator implements AgentProvider {
       && decision !== 'fallback_dsh'
       && decision !== 'progress_inquiry'
       && decision !== 'resume_partial'
+      && decision !== 'cancel_selective'
       && looksMemorable(turn.text)
     ) {
       this.dispatchTracked({ source: 'memory_silent', silent: true, query: turn.text });
     }
 
     switch (decision) {
-      case 'cancel_bg':
-        this.cancelReportable();
+      case 'cancel_bg': {
+        const report = this.cancelReportable();
         this.audioLane?.discard?.();
         this.writeLog('  直播    用户取消后台任务');
+        if (report.hasRejected) {
+          // 有任务没真的停掉（账本/宿主拒绝）：绝不假称「已停掉」，逐项如实播报。
+          yield { type: 'meta', path: 'omni' };
+          const res = yield* this.speakViaOmni(
+            buildLiveCancelReceiptPrompt({
+              outcomes: report.outcomes,
+              remainingActive: report.remainingActive,
+            }),
+            turnSignal,
+            'ack',
+            turn.text,
+          );
+          if (turnSignal.aborted) return;
+          const said = res.spokenText.trim();
+          this.remember(turn, said, 'live');
+          yield { type: 'done', fullText: said, speech: said };
+          return;
+        }
         yield* this.speakAck(turn, turnSignal, 'cancel', { type: 'meta', path: 'omni' });
         return;
+      }
+      case 'cancel_selective': {
+        this.audioLane?.discard?.();
+        this.writeLog('  直播    用户选择性取消后台任务');
+        const match = resolveSelectiveCancelTargets(turn.text, activeCandidates);
+        if (match.kind === 'none') {
+          // 解析器保底：不取消任何任务，按普通轮次放行（绝不假称已取消）。
+          yield* this.playOmni(turn, turnSignal, false);
+          return;
+        }
+        let prompt: string;
+        if (match.kind === 'ambiguous') {
+          // 零取消：只反问具体要取消哪一条，并把候选任务逐条摆给 Omni。
+          prompt = buildLiveCancelReceiptPrompt({
+            outcomes: [],
+            ambiguousCandidates: match.candidates.map(({ taskId, query }) => ({ taskId, query })),
+          });
+        } else {
+          const outcomes = match.taskIds.map((taskId) =>
+            this.cancelBackgroundTask(taskId, 'user_cancel'));
+          const remainingActive = this.activeCancelCandidates()
+            .map(({ taskId, query }) => ({ taskId, query }));
+          prompt = buildLiveCancelReceiptPrompt({ outcomes, remainingActive });
+        }
+        yield { type: 'meta', path: 'omni' };
+        const res = yield* this.speakViaOmni(prompt, turnSignal, 'ack', turn.text);
+        if (turnSignal.aborted) return;
+        const said = res.spokenText.trim();
+        this.remember(turn, said, 'live');
+        yield { type: 'done', fullText: said, speech: said };
+        return;
+      }
       case 'photo_delegate': {
         this.audioLane?.discard?.();
         const handle = this.dispatchTracked({

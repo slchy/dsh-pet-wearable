@@ -243,11 +243,90 @@ export function composeInstructions(input: {
   return instructions;
 }
 
+export const CANCEL_TASK_TOOL = {
+  type: 'function',
+  name: 'cancel_background_task',
+  description:
+    '当后台同时有两条及以上正在运行的任务、且用户明确指代要取消其中某一条或某几条（保留其他任务）时调用。'
+    + '传入要取消的任务 ID（从动态上下文的「任务 <taskId>」读取）；禁止在只有一个任务或用户说全部取消时调用。',
+  parameters: {
+    type: 'object',
+    properties: {
+      task_id: {
+        type: 'string',
+        description: '要取消的单个后台任务 ID。',
+      },
+      task_ids: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '需要一次取消多条指定后台任务时的任务 ID 列表。',
+      },
+      reason: {
+        type: 'string',
+        description: '取消原因（可选）。',
+      },
+    },
+  },
+} as const;
+
+/**
+ * 解析 `cancel_background_task` 的参数。
+ *
+ * 容错与 {@link parseDelegateRequest} 同口径：JSON 字符串、对象都吃；非法输入、
+ * 非对象、取不到任何非空任务 ID 返回 `null`。`task_id` 与 `task_ids` 合并，
+ * 逐项 `trim()`、过滤空串、保序去重。`reason` 为空串时不带该字段。
+ */
+export function parseCancelTaskCall(
+  raw: unknown,
+): { readonly taskIds: readonly string[]; readonly reason?: string } | null {
+  let parsed: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null;
+  }
+  const record = parsed as {
+    readonly task_id?: unknown;
+    readonly task_ids?: unknown;
+    readonly reason?: unknown;
+  };
+  const taskIds: string[] = [];
+  const push = (value: unknown): void => {
+    if (typeof value !== 'string') {
+      return;
+    }
+    const taskId = value.trim();
+    if (taskId !== '' && !taskIds.includes(taskId)) {
+      taskIds.push(taskId);
+    }
+  };
+  push(record.task_id);
+  if (Array.isArray(record.task_ids)) {
+    for (const value of record.task_ids) {
+      push(value);
+    }
+  } else {
+    push(record.task_ids);
+  }
+  if (taskIds.length === 0) {
+    return null;
+  }
+  const reason = typeof record.reason === 'string' ? record.reason.trim() : '';
+  return reason === '' ? { taskIds } : { taskIds, reason };
+}
+
 export interface SessionUpdateInput {
   readonly instructions: string;
   readonly asrLanguage?: string;
   readonly asrCorpusText?: string;
   readonly serve: boolean;
+  /** 仅当显式启用时才向会话下发 `cancel_background_task` 工具；缺省保持仅 `[DELEGATE_TOOL]`。 */
+  readonly enableCancelTool?: boolean;
   /** 协议方言；缺省 `'dashscope'`，保证旧报文逐字一致。 */
   readonly dialect?: RealtimeDialect;
   /** 输出音色（如 OpenAI `alloy`/`verse`/`marin` 或 DashScope 自定义音色）；空白不传。 */
@@ -267,6 +346,10 @@ export function buildSessionUpdate(input: SessionUpdateInput): Record<string, un
   const corpus = input.asrCorpusText;
   const voice = input.voice?.trim() ?? '';
   const asrModel = input.asrModel?.trim() || defaults.asrModel;
+  // 缺省 / false 保持与既有报文逐字一致：只有委派工具，长度 1；三种方言同一口径。
+  const tools = input.enableCancelTool === true
+    ? [DELEGATE_TOOL, CANCEL_TASK_TOOL]
+    : [DELEGATE_TOOL];
 
   if (dialect === 'openai-beta') {
     const transcription: Record<string, unknown> = {
@@ -288,7 +371,7 @@ export function buildSessionUpdate(input: SessionUpdateInput): Record<string, un
       input_audio_transcription: transcription,
     };
     if (input.serve) {
-      session['tools'] = [DELEGATE_TOOL];
+      session['tools'] = tools;
       session['tool_choice'] = 'auto';
     }
     return { type: 'session.update', session };
@@ -324,7 +407,7 @@ export function buildSessionUpdate(input: SessionUpdateInput): Record<string, un
       },
     };
     if (input.serve) {
-      session['tools'] = [DELEGATE_TOOL];
+      session['tools'] = tools;
       session['tool_choice'] = 'auto';
     }
     return { type: 'session.update', session };
@@ -363,7 +446,7 @@ export function buildSessionUpdate(input: SessionUpdateInput): Record<string, un
     input_audio_transcription: transcription,
   };
   if (input.serve) {
-    session['tools'] = [DELEGATE_TOOL];
+    session['tools'] = tools;
     session['tool_choice'] = 'auto';
   }
   return { type: 'session.update', session };

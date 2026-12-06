@@ -2,9 +2,14 @@
  * omni 影子旁路的共享类型。协调器、账本、控制面、socket 都从这里取，
  * 避免把同一份字段形状再抄一份。
  */
-import type { DelegateReason, InjectKind } from '../providers.ts';
+import type { CancelTaskCall, DelegateReason, InjectKind } from '../providers.ts';
 import type { RealtimeSocket, RealtimeSocketFactory } from '../qwen-realtime-asr.ts';
 import type { RealtimeDialect } from '../realtime-dialect.ts';
+import type {
+  DashScopeRealtimeEvent,
+  RealtimeErrorEvent,
+  RealtimeResponseDoneEvent,
+} from '../realtime-events.ts';
 
 export type { DelegateReason, InjectKind, RealtimeDialect, RealtimeSocket, RealtimeSocketFactory };
 
@@ -57,6 +62,8 @@ export interface OmniShadowOptions {
   readonly now?: () => number;
   /** 测试注入；生产用 `ws` */
   readonly socketFactory?: RealtimeSocketFactory;
+  /** 显式开启 `cancel_background_task`；缺省只下发 `DELEGATE_TOOL`。 */
+  readonly enableCancelTool?: boolean;
   /** 握手多久没就绪算废 */
   readonly connectTimeoutMs?: number;
   /** 一份 response 多久没 done 算废（不是性能判据，只是防挂死） */
@@ -189,6 +196,19 @@ export interface PendingResponse {
   /** `function_call` 的 `call_id`；还没见到就是 `null` */
   delegateCallId: string | null;
   /**
+   * 本轮 `cancel_background_task` 解析后的参数；没调用就是 `null`。
+   *
+   * 取消工具专用槽在 `shadow.newPending()` 统一初始化；声明成可选是为了让
+   * 其它直接调用 `blankPending()` 的旧测试构造不被迫改字段。
+   */
+  cancelTaskCall?: CancelTaskCall | null;
+  /** 取消工具的 `call_id`；用于 done 回退与跳过 `delegateCallId` 误填。 */
+  cancelTaskCallId?: string | null;
+  /** `call_id → function name`：delta / done 事件可能不带 name，必须按调用 ID 回查。 */
+  functionCallNames?: Map<string, string>;
+  /** 最近一次见到的 function name（事件不带 call_id 时兜底）。 */
+  lastFunctionCallName?: string | null;
+  /**
    * 这条 user 项是临时 meta-prompt（`speakFromText` / `enqueueSpeech`），
    * `response.done` 时删掉。`answerFromText` 与用户封段绝不能设。
    */
@@ -211,12 +231,25 @@ export interface QueuedSpeech {
  *
  * 旧导入 `import type { ServerEvent } from './types.ts'` 一个字都不用改；
  * `response.done` / `error` 的窄类型另外导出，函数签名别再拿宽联合去访问字段。
+ *
+ * 这里只补 realtime 事件里真实存在、但基础联合没声明的两个字段：
+ * - `function_call` 项与 `function_call_arguments.*` 事件带工具名 `name`；
+ * - `response.done.response.output` 的项同样带 `name`（`finish()` 要靠它跳过取消工具）。
  */
-export type {
-  DashScopeRealtimeEvent as ServerEvent,
-  RealtimeErrorEvent,
-  RealtimeResponseDoneEvent,
-} from '../realtime-events.ts';
+declare module '../realtime-events.ts' {
+  interface RealtimeItemRef {
+    readonly name?: string;
+  }
+
+  interface RealtimeResponseOutputItem {
+    readonly name?: string;
+  }
+}
+
+type NamedServerEvent<T> = T extends unknown ? T & { readonly name?: string } : never;
+
+export type ServerEvent = NamedServerEvent<DashScopeRealtimeEvent>;
+export type { RealtimeErrorEvent, RealtimeResponseDoneEvent };
 
 /** 没人认领就 completed 的一份回复。下一轮开口时连 user 项一起删。 */
 export interface OrphanRecord {

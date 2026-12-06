@@ -20,6 +20,7 @@ export const OPTIONAL_AGENT_KEYS = {
   setDetachedAnswerSink: true,
   attachLiveSink: true,
   cancelTurn: true,
+  cancelTargets: true,
   setDelegateHook: true,
   interruptTurn: true,
   detachTurn: true,

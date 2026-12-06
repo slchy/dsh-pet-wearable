@@ -20,8 +20,10 @@ import type {
   BackgroundTaskLedgerV2,
   LedgerV2Event,
   PersistedAttemptV2,
+  PersistedBackgroundTaskV2,
   PersistedExecutionResult,
   PersistedHandoffBinding,
+  PersistentAttemptStateV2,
   RecordResultV2Outcome,
 } from './background-task-ledger-v2.ts';
 import {
@@ -262,6 +264,32 @@ export function formatTaskResultEnvelopeNote(
   return note === undefined || note.trim() === '' ? instruction : `${note}\n\n${instruction}`;
 }
 
+export type CancelTaskStatus =
+  | 'cancelled'
+  | 'already_completed'
+  | 'already_failed'
+  | 'already_cancelled'
+  | 'not_found'
+  | 'rejected';
+
+export interface CancelTaskResult {
+  readonly taskId: string;
+  readonly attemptId?: string;
+  readonly query?: string;
+  readonly status: CancelTaskStatus;
+  readonly phase?: BusTaskPhase['kind'];
+  readonly reason?: string;
+}
+
+export interface BackgroundCancelTarget {
+  readonly taskId: string;
+  readonly attemptId?: string;
+  readonly phase: 'running_local' | 'handed_off' | 'unknown';
+  readonly asyncTargetId?: string;
+  readonly asyncChildId?: string;
+  readonly asyncKind?: 'job' | 'continuable_subagent';
+}
+
 export interface BackgroundTaskRunner {
   /**
    * 跑一条任务。`signal` abort 或 `cancelRunning` 之后这个 Promise 必须 settle，
@@ -300,8 +328,8 @@ export interface BackgroundTaskRunner {
     /** 本次异步移交是 job 还是可续作 child。 */
     readonly asyncKind?: 'job' | 'continuable_subagent';
   }>;
-  /** 显式取消正在运行的底层 dsh 轮次/后台任务 */
-  cancelRunning?(reason: string): void;
+  /** 显式取消正在运行的底层 dsh 轮次/后台任务；带 `target` 时只停该条目标不误杀兄弟任务。 */
+  cancelRunning?(reason: string, target?: BackgroundCancelTarget): void;
 }
 
 /**
@@ -564,6 +592,18 @@ export function isProgressOnlyAnnouncement(meta: AnnounceMeta | undefined): bool
   const evidences = meta?.evidences;
   if (evidences === undefined) return true;
   return !evidences.some((evidence) => evidence.isProgress !== true);
+}
+
+/** 已终态时对应的精确取消结果；非终态返回 `undefined`。 */
+function alreadyCancelledStatus(
+  state: BusTaskPhase['kind'] | PersistentAttemptStateV2 | undefined,
+): CancelTaskStatus | undefined {
+  switch (state) {
+    case 'completed': return 'already_completed';
+    case 'failed': return 'already_failed';
+    case 'cancelled': return 'already_cancelled';
+    default: return undefined;
+  }
 }
 
 /** S7.3：同一自发轮里可结算的终局宿主目标（按 targetId 去重保序）。 */
@@ -2919,6 +2959,335 @@ export class BackgroundTaskBus {
     const n = this.stopTasks(reason, options?.includeSilent === true, true);
     if (n > 0) this.writeLog(`  后台    取消 ${n} 个播报任务（${reason}）`);
     return n > 0;
+  }
+
+  /**
+   * 按 `taskId` 三相选择性取消单条任务，不触碰兄弟任务。
+   *
+   * - `queued`：只确认这一条的账本取消并摘出队列，绝不碰宿主/正在跑的兄弟；
+   * - `running_local`：只 abort 这条任务自己的 controller，再向宿主确认；
+   * - `handed_off` / `unknown`：从账本 handoff 读目标身份后定向调用宿主，
+   *   缺目标或宿主拒绝时回滚账本取消请求（fail-closed），绝不无参全停。
+   */
+  cancelTask(taskId: string, reason = 'user_cancel'): CancelTaskResult {
+    if (this.cycle === 'disposed') {
+      return { taskId, status: 'rejected', reason: 'disposed' };
+    }
+    const key = taskId.trim();
+    if (key === '') return { taskId, status: 'not_found' };
+
+    const rawLocal = this.tasks.get(key);
+    const persisted = this.readPersistedTask(key);
+    if (rawLocal === undefined && persisted === undefined) {
+      return { taskId, status: 'not_found' };
+    }
+    const activeAttemptId = persisted?.activeAttemptId;
+    const activeAttempt = activeAttemptId === undefined
+      ? undefined
+      : persisted?.attempts.find((entry) => entry.attemptId === activeAttemptId);
+    // 账本已切换到新重试 attempt 时，旧本地终态投影不能遮盖新活跃尝试。
+    const local = rawLocal !== undefined
+      && activeAttemptId !== undefined
+      && attemptIdOf(rawLocal) !== activeAttemptId
+      ? undefined
+      : rawLocal;
+    const attemptId = local === undefined ? activeAttempt?.attemptId : attemptIdOf(local);
+    const query = local?.query ?? persisted?.query;
+    const resultBase = {
+      taskId,
+      ...(attemptId === undefined ? {} : { attemptId }),
+      ...(query === undefined ? {} : { query }),
+    };
+
+    if (activeAttempt !== undefined) {
+      const terminal = alreadyCancelledStatus(activeAttempt.state);
+      if (terminal !== undefined) return { ...resultBase, status: terminal };
+    }
+    if (local !== undefined) {
+      const terminal = alreadyCancelledStatus(local.phase.kind);
+      if (terminal !== undefined) return { ...resultBase, status: terminal };
+    }
+    if (local?.phase.kind === 'cancelling') {
+      return {
+        ...resultBase,
+        status: 'rejected',
+        phase: 'cancelling',
+        reason: 'already_cancelling',
+      };
+    }
+    if (attemptId === undefined) {
+      return { ...resultBase, status: 'rejected', reason: 'missing_attempt' };
+    }
+
+    let requested = false;
+    try {
+      requested = this.ledger.requestCancel(key, attemptId, reason) === true;
+    } catch (err) {
+      this.writeLog(`  后台    选择性取消请求失败 ${key}:${attemptId}：${errorText(err)}`);
+    }
+    if (!requested) {
+      const state = this.readAttemptState(key, attemptId);
+      const terminal = alreadyCancelledStatus(state);
+      if (terminal !== undefined) return { ...resultBase, status: terminal };
+      return {
+        ...resultBase,
+        status: 'rejected',
+        ...(local === undefined ? {} : { phase: local.phase.kind }),
+        reason: 'cancel_rejected',
+      };
+    }
+
+    if (local === undefined) {
+      return this.cancelLedgerOnlyTask(
+        key,
+        { taskId, attemptId, ...(query === undefined ? {} : { query }) },
+        activeAttempt,
+        reason,
+      );
+    }
+    return this.cancelKnownTask(local, activeAttempt, reason, {
+      taskId,
+      attemptId,
+      ...(query === undefined ? {} : { query }),
+    });
+  }
+
+  /**
+   * 账本里有、本地投影已不在（总线外续作重试等）的尝试：只能按账本相位收敛。
+   * 没有本地 controller 可 abort，`running` 且无 handoff 目标时拒绝，绝不盲杀。
+   */
+  private cancelLedgerOnlyTask(
+    key: string,
+    base: { readonly taskId: string; readonly attemptId: string; readonly query?: string },
+    attempt: PersistedAttemptV2 | undefined,
+    reason: string,
+  ): CancelTaskResult {
+    const attemptId = base.attemptId;
+    if (attempt?.state === 'queued') {
+      try {
+        this.ledger.confirmCancelled(key, attemptId, reason);
+        return { ...base, status: 'cancelled', phase: 'queued' };
+      } catch (err) {
+        this.writeLog(`  后台    选择性取消确认失败 ${key}:${attemptId}：${errorText(err)}`);
+        this.rollbackCancelRequest(key, attemptId, 'cancel_confirm_failed');
+        return { ...base, status: 'rejected', phase: 'queued', reason: 'cancel_confirm_failed' };
+      }
+    }
+    const phase: 'handed_off' | 'unknown' | 'running_local' = attempt?.state === 'unknown'
+      ? 'unknown'
+      : attempt?.binding === undefined ? 'running_local' : 'handed_off';
+    if (phase === 'running_local' || typeof this.runner.cancelRunning !== 'function') {
+      this.rollbackCancelRequest(key, attemptId, 'cancel_target_missing');
+      return { ...base, status: 'rejected', phase, reason: 'cancel_target_missing' };
+    }
+    const target = this.buildCancelTarget(key, attemptId, phase, attempt);
+    if (target === undefined) {
+      this.rollbackCancelRequest(key, attemptId, 'cancel_target_missing');
+      return { ...base, status: 'rejected', phase, reason: 'cancel_target_missing' };
+    }
+    try {
+      this.runner.cancelRunning(reason, target);
+    } catch (err) {
+      this.rollbackCancelRequest(key, attemptId, 'cancel_refused_by_host');
+      return { ...base, status: 'rejected', phase, reason: errorText(err) };
+    }
+    try {
+      this.ledger.confirmCancelled(key, attemptId, reason);
+      return { ...base, status: 'cancelled', phase };
+    } catch (err) {
+      this.writeLog(`  后台    选择性取消确认失败 ${key}:${attemptId}：${errorText(err)}`);
+      try {
+        this.ledger.markUnknown(key, attemptId, 'cancel_confirm_failed');
+      } catch (markErr) {
+        this.writeLog(`  后台    选择性取消确认失败后 markUnknown 失败 ${key}:${attemptId}：${errorText(markErr)}`);
+      }
+      return { ...base, status: 'rejected', phase, reason: 'cancel_confirm_failed' };
+    }
+  }
+
+  /** 本地登记表里的任务按相位取消；兄弟任务与宿主的无参全停都不参与。 */
+  private cancelKnownTask(
+    task: TaskRecord,
+    attempt: PersistedAttemptV2 | undefined,
+    reason: string,
+    base: { readonly taskId: string; readonly attemptId: string; readonly query?: string },
+  ): CancelTaskResult {
+    const phase = task.phase.kind;
+    if (phase === 'queued') {
+      try {
+        this.ledger.confirmCancelled(task.taskId, base.attemptId, reason);
+        return { ...base, status: 'cancelled', phase: 'queued' };
+      } catch (err) {
+        this.writeLog(`  后台    选择性取消确认失败 ${task.taskId}:${base.attemptId}：${errorText(err)}`);
+        this.rollbackCancelRequest(task.taskId, base.attemptId, 'cancel_confirm_failed');
+        return { ...base, status: 'rejected', phase: 'queued', reason: 'cancel_confirm_failed' };
+      }
+    }
+    if (phase === 'running_local') {
+      if (!this.advance(task, { type: 'cancel_requested' })) {
+        this.rollbackCancelRequest(task.taskId, base.attemptId, 'phase_changed');
+        return { ...base, status: 'rejected', phase, reason: 'phase_changed' };
+      }
+      // 只 abort 这条任务自己的 controller；确认取消后本地相位与槽位由
+      // `finishCancelled` 收尾，兄弟任务不受影响。
+      task.controller?.abort(reason);
+      try {
+        this.ledger.confirmCancelled(task.taskId, base.attemptId, reason);
+      } catch (err) {
+        this.writeLog(`  后台    选择性取消确认失败 ${task.taskId}:${base.attemptId}：${errorText(err)}`);
+        this.recordUnknown(
+          task,
+          base.attemptId,
+          'cancel_confirm_failed',
+          '  后台    选择性取消确认失败后 markUnknown 失败',
+        );
+        return { ...base, status: 'rejected', phase: 'running_local', reason: 'cancel_confirm_failed' };
+      }
+      try {
+        this.runner.cancelRunning?.(reason, {
+          taskId: task.taskId,
+          attemptId: base.attemptId,
+          phase: 'running_local',
+        });
+      } catch (err) {
+        // 本地已 abort 且账本已确认；宿主这一路的失败只审计，不能把已停掉的任务说成还在跑。
+        this.writeLog(`  后台    选择性取消通知宿主失败 ${task.taskId}：${errorText(err)}`);
+      }
+      return { ...base, status: 'cancelled', phase: 'running_local' };
+    }
+    if (phase !== 'handed_off' && phase !== 'unknown') {
+      const terminal = alreadyCancelledStatus(phase);
+      return terminal === undefined
+        ? { ...base, status: 'rejected', phase, reason: 'not_cancellable' }
+        : { ...base, status: terminal };
+    }
+
+    if (!this.advance(task, { type: 'cancel_requested' })) {
+      this.rollbackCancelRequest(task.taskId, base.attemptId, 'phase_changed');
+      return { ...base, status: 'rejected', phase, reason: 'phase_changed' };
+    }
+    const target = this.buildCancelTarget(task.taskId, base.attemptId, phase, attempt);
+    if (typeof this.runner.cancelRunning !== 'function' || target === undefined) {
+      this.rejectHostCancellation(task, 'cancel_target_missing');
+      return { ...base, status: 'rejected', phase, reason: 'cancel_target_missing' };
+    }
+    try {
+      this.runner.cancelRunning(reason, target);
+    } catch (err) {
+      this.rejectHostCancellation(task, 'cancel_refused_by_host');
+      return { ...base, status: 'rejected', phase, reason: errorText(err) };
+    }
+    try {
+      this.ledger.confirmCancelled(task.taskId, base.attemptId, reason);
+    } catch (err) {
+      this.writeLog(`  后台    选择性取消确认失败 ${task.taskId}:${base.attemptId}：${errorText(err)}`);
+      this.recordUnknown(
+        task,
+        base.attemptId,
+        'cancel_confirm_failed',
+        '  后台    选择性取消确认失败后 markUnknown 失败',
+      );
+      return { ...base, status: 'rejected', phase, reason: 'cancel_confirm_failed' };
+    }
+    return { ...base, status: 'cancelled', phase };
+  }
+
+  /** 从账本 active attempt 的 handoff（以及本地 handed_off 目标）构造定向取消目标。 */
+  private buildCancelTarget(
+    taskId: string,
+    attemptId: string,
+    phase: 'handed_off' | 'unknown' | 'running_local',
+    attempt: PersistedAttemptV2 | undefined,
+  ): BackgroundCancelTarget | undefined {
+    if (phase === 'running_local') {
+      return { taskId, attemptId, phase };
+    }
+    const boundAttempt = attempt?.attemptId === attemptId
+      ? attempt
+      : this.readPersistedTask(taskId)?.attempts.find((entry) => entry.attemptId === attemptId);
+    const binding = boundAttempt?.binding;
+    const localPhase = this.tasks.get(taskId)?.phase;
+    let localTarget = '';
+    if (localPhase?.kind === 'handed_off') {
+      localTarget = localPhase.asyncTargetId ?? '';
+    } else if (
+      localPhase?.kind === 'cancelling'
+      && localPhase.prior.kind === 'handed_off'
+    ) {
+      localTarget = localPhase.prior.asyncTargetId ?? '';
+    }
+    const asyncTargetId = (binding?.asyncTargetId ?? localTarget).trim();
+    const asyncChildId = binding?.kind === 'continuable_subagent'
+      ? binding.childId?.trim()
+      : undefined;
+    if (asyncTargetId === '' && (asyncChildId === undefined || asyncChildId === '')) {
+      return undefined;
+    }
+    const resolvedTargetId = asyncTargetId === '' ? asyncChildId : asyncTargetId;
+    if (resolvedTargetId === undefined || resolvedTargetId === '') return undefined;
+    return {
+      taskId,
+      attemptId,
+      phase,
+      asyncTargetId: resolvedTargetId,
+      ...(asyncChildId === undefined || asyncChildId === ''
+        ? {}
+        : { asyncChildId }),
+      ...(binding?.kind === undefined ? {} : { asyncKind: binding.kind }),
+    };
+  }
+
+  private readPersistedTask(taskId: string): PersistedBackgroundTaskV2 | undefined {
+    try {
+      return this.ledger.get(taskId);
+    } catch (err) {
+      this.writeLog(`  后台    选择性取消读取账本失败 ${taskId}：${errorText(err)}`);
+      return undefined;
+    }
+  }
+
+  private readAttemptState(
+    taskId: string,
+    attemptId: string,
+  ): PersistentAttemptStateV2 | undefined {
+    const persisted = this.readPersistedTask(taskId);
+    return persisted?.attempts.find((entry) => entry.attemptId === attemptId)?.state;
+  }
+
+  private rollbackCancelRequest(taskId: string, attemptId: string, code: string): void {
+    try {
+      this.ledger.rejectCancel(taskId, attemptId, code);
+    } catch (err) {
+      this.writeLog(`  后台    选择性取消回滚失败 ${taskId}:${attemptId}：${errorText(err)}`);
+    }
+  }
+
+  /** 是否存在尚未终结的已移交（`handed_off` / `unknown`）后台任务。 */
+  hasHandedOffWork(): boolean {
+    if (this.cycle === 'disposed') return false;
+    for (const task of this.tasks.values()) {
+      if (task.phase.kind === 'handed_off' || task.phase.kind === 'unknown') return true;
+      if (
+        task.phase.kind === 'cancelling'
+        && (task.phase.prior.kind === 'handed_off' || task.phase.prior.kind === 'unknown')
+      ) {
+        return true;
+      }
+    }
+    // 本地投影可能已不在（总线外续作重试）：账本里仍有已绑定 handoff 的活跃尝试也算。
+    try {
+      for (const task of this.ledger.list()) {
+        const attempt = task.attempts.find((entry) => entry.attemptId === task.activeAttemptId);
+        if (attempt === undefined || attempt.supersededBy !== undefined) continue;
+        if (attempt.state !== 'running' && attempt.state !== 'unknown') continue;
+        if (attempt.binding !== undefined) return true;
+      }
+    } catch (err) {
+      this.writeLog(`  后台    读取已移交任务失败：${errorText(err)}`);
+      // 账本不可读时无法排除已移交兄弟存在：fail-closed，阻止无参全停回退。
+      return true;
+    }
+    return false;
   }
 
   /**

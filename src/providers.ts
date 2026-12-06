@@ -90,6 +90,18 @@ export interface AgentImage {
  * 那时首块已经发过来了 —— 实现方必须在 `seal()` 之后就开始缓冲 PCM，
  * 否则句首一两个字会被吞掉。
  */
+export interface CancelTargetsInput {
+  readonly cancelMain?: boolean;
+  readonly childIds?: readonly string[];
+  readonly jobIds?: readonly string[];
+}
+
+export interface CancelTaskCall {
+  readonly callId: string | null;
+  readonly taskIds: readonly string[];
+  readonly reason?: string;
+}
+
 export interface AgentAudioAnswer {
   /** PCM16（s16le / 单声道），采样率见 `sampleRate` */
   readonly chunks: AsyncIterable<Buffer>;
@@ -119,6 +131,8 @@ export interface AgentAudioAnswer {
    * 编排层用它回 `function_call_output`，把工具结果写回同一条会话。
    */
   delegateCallId?(): string | null;
+  /** 这一轮若调用了 `cancel_background_task`，返回其结构化参数与 `call_id`。 */
+  cancelTaskCall?(): CancelTaskCall | null;
   /** 这一轮对应的 user 项 id；还没创建出来就是 `null`。 */
   userItemId?(): string | null;
   /** 这一轮助手项（含 `function_call` 项）的 id。 */
@@ -488,6 +502,8 @@ export interface AgentProvider {
    * 票据过期的取消直接丢弃 —— 否则迟到的取消会杀掉下一轮（实测踩过）。
    */
   cancelTurn?(ticket?: TurnTicket): void;
+  /** 可选能力：按目标子集定向取消主轮或指定子代理/后台作业，不误杀兄弟任务。 */
+  cancelTargets?(targets: CancelTargetsInput): void;
   /**
    * 可选能力：**撤回上一轮**（把已经答完的那一轮从会话历史里切掉）。
    *

@@ -46,7 +46,7 @@ import { dirname, join } from 'node:path';
 import type { Epoch } from './causal.ts';
 import type { TurnTicket } from './dialog-fsm.ts';
 import { LIVE_TOKEN_THRESHOLD, type LiveEvent, type LiveMessage } from './live-text.ts';
-import type { RollbackOutcome } from './providers.ts';
+import type { CancelTargetsInput, RollbackOutcome } from './providers.ts';
 import { TaskBoard } from './task-board.ts';
 import { HeadlessRunner } from './session/headless.ts';
 import { LiveSideband } from './session/live-sideband.ts';
@@ -197,6 +197,18 @@ function stringArrayField(
   const value = record?.[key];
   if (!Array.isArray(value)) return undefined;
   return value.filter((item): item is string => typeof item === 'string');
+}
+
+/** 按顺序取第一个存在的确认数组；空数组也算宿主明确回传（不再往后找）。 */
+function firstStringArrayField(
+  record: Record<string, unknown> | undefined,
+  keys: readonly string[],
+): string[] | undefined {
+  for (const key of keys) {
+    const value = stringArrayField(record, key);
+    if (value !== undefined) return value;
+  }
+  return undefined;
 }
 
 /**
@@ -670,7 +682,7 @@ export class DshSession {
     entry.cancelled = true;
     const settle = entry.resolveCancelled;
     entry.resolveCancelled = null;
-    this.log(`  取消    排队中的请求（#${ticket.no}/${ticket.gen}）→ 只摘这一张票`);
+    this.log?.(`  取消    排队中的请求（#${ticket.no}/${ticket.gen}）→ 只摘这一张票`);
     settle?.(this.cancelledAskResult(entry));
     return true;
   }
@@ -723,12 +735,23 @@ export class DshSession {
    * 取消当前在途的一轮。过期票据是空操作；不带票据的显式取消仍然放行。
    * 取消是故意的：被取消的那一轮收成空答复，不抛错。
    */
-  cancelTurn(ticket?: TurnTicket): void {
-    if (ticket !== undefined) {
+  cancelTurn(
+    ticket?: TurnTicket,
+    targets?: CancelTargetsInput,
+  ): void {
+    let effectiveTargets = targets;
+    if (ticket !== undefined && (targets === undefined || targets.cancelMain === true)) {
       const active = this.router.readTicket();
       const activeMatches = active !== null && active.no === ticket.no && active.gen === ticket.gen;
       // 执行中的那一轮优先走 session/cancel；只有还没臂上的排队票据才从队列里摘。
-      if (!activeMatches && this.cancelQueuedAsk(ticket)) return;
+      // 子集取消若同时指定了 childIds/jobIds，摘掉排队主轮后仍要继续下发后台子集 RPC。
+      if (!activeMatches && this.cancelQueuedAsk(ticket)) {
+        if (targets === undefined) return;
+        const hasBackgroundTargets = (targets.childIds?.some((id) => id.trim() !== '') ?? false)
+          || (targets.jobIds?.some((id) => id.trim() !== '') ?? false);
+        if (!hasBackgroundTargets) return;
+        effectiveTargets = { ...targets, cancelMain: false };
+      }
     }
     const sessionId = this.openSessionId ?? this.readSession();
     const decision = this.router.cancelTurn({
@@ -736,59 +759,82 @@ export class DshSession {
       hasProc: this.sdk.hasProc,
       sessionId,
       supported: this.sdk.cancelSupported !== false,
+      ...(effectiveTargets === undefined ? {} : { targets: effectiveTargets }),
     });
     if (decision.type === 'noop') return;
     if (decision.type === 'stale') {
-      this.log(decision.line);
+      this.log?.(decision.line);
       return;
     }
     if (decision.type === 'unsupported') {
       // 补丁没打（比如 dsh 刚升级过）。不假装成功，也不硬 SIGINT 杀进程 —— 只等它自己说完。
       // 判据在轮次机里：这里早退，不发 RPC、不注册宽限定时器、不动放手租约。
-      this.log('  取消    ✗ 宿主没有 session/cancel，这一轮取消不了');
+      this.log?.('  取消    ✗ 宿主没有 session/cancel，这一轮取消不了');
       return;
     }
     const target = decision.sessionId;
     // 记录本次取消发出前活跃目标的版本号：若等待 RPC 期间同一子代理被新轮
     // `send_message` 重新激活，迟到的旧取消确认不得把新激活记录抹掉。
     const cancelSeq = this.router.readActiveTargetSeq();
-    // 纯前台取消保持旧线格式 `{ sessionId }`；只要需要动后台目标，就显式带
-    // `cancelMain` 与对应 id 数组（旧宿主会忽略多出来的字段，由 S1 补丁统一处理）。
-    const params = decision.cancelMain
-      && decision.childIds.length === 0
-      && decision.jobIds.length === 0
-      ? { sessionId: target }
-      : {
+    // 子集取消必须显式带 `cancelMain` 与对应非空 id 数组，绝不发裸 `{ sessionId }`：
+    // 旧宿主会把裸参数当成全停。无 targets 的旧路径保持原有线格式。
+    const params = effectiveTargets !== undefined
+      ? {
         sessionId: target,
         cancelMain: decision.cancelMain,
         ...(decision.childIds.length > 0 ? { childIds: [...decision.childIds] } : {}),
         ...(decision.jobIds.length > 0 ? { jobIds: [...decision.jobIds] } : {}),
-      };
+      }
+      : decision.cancelMain
+        && decision.childIds.length === 0
+        && decision.jobIds.length === 0
+        ? { sessionId: target }
+        : {
+          sessionId: target,
+          cancelMain: decision.cancelMain,
+          ...(decision.childIds.length > 0 ? { childIds: [...decision.childIds] } : {}),
+          ...(decision.jobIds.length > 0 ? { jobIds: [...decision.jobIds] } : {}),
+        };
     void this.sdk.rpc('session/cancel', params).then(
       (result) => {
-        this.sdk.noteCancelSupported();
+        this.sdk.noteCancelSupported?.();
         const response = result !== null && typeof result === 'object'
           ? result as Record<string, unknown>
           : undefined;
         const accepted = response?.['accepted'];
         if (accepted === false) {
-          this.log(`  取消    宿主未接受取消 ${target}（可能已空闲或已切换会话）`);
+          this.log?.(`  取消    宿主未接受取消 ${target}（可能已空闲或已切换会话）`);
           return;
         }
-        const interrupted = stringArrayField(response, 'interruptedChildren');
-        const killed = stringArrayField(response, 'killedJobs');
+        const interrupted = firstStringArrayField(response, [
+          'interruptedChildren',
+          'cancelledChildIds',
+        ]);
+        const killed = firstStringArrayField(response, ['killedJobs', 'cancelledJobIds']);
         const sameSession = this.openSessionId === null || this.openSessionId === target;
+        const requestedChildren = effectiveTargets !== undefined && !decision.cancelMain
+          ? new Set(decision.childIds)
+          : null;
+        const requestedJobs = effectiveTargets !== undefined && !decision.cancelMain
+          ? new Set(decision.jobIds)
+          : null;
         const confirmed: string[] = [];
         if (interrupted !== undefined) {
-          if (sameSession) this.router.forgetActiveSubagents(interrupted, cancelSeq);
-          if (interrupted.length > 0) confirmed.push(`中断子代理 ${interrupted.join('、')}`);
+          const toForget = requestedChildren === null
+            ? interrupted
+            : interrupted.filter((id) => requestedChildren.has(id));
+          if (sameSession && toForget.length > 0) this.router.forgetActiveSubagents(toForget, cancelSeq);
+          if (toForget.length > 0) confirmed.push(`中断子代理 ${toForget.join('、')}`);
         }
         if (killed !== undefined) {
-          if (sameSession) this.router.forgetActiveJobs(killed, cancelSeq);
-          if (killed.length > 0) confirmed.push(`终止后台作业 ${killed.join('、')}`);
+          const toForget = requestedJobs === null
+            ? killed
+            : killed.filter((id) => requestedJobs.has(id));
+          if (sameSession && toForget.length > 0) this.router.forgetActiveJobs(toForget, cancelSeq);
+          if (toForget.length > 0) confirmed.push(`终止后台作业 ${toForget.join('、')}`);
         }
         if (confirmed.length > 0) {
-          this.log(`  取消    宿主已确认 ${confirmed.join('；')}`);
+          this.log?.(`  取消    宿主已确认 ${confirmed.join('；')}`);
         }
         // 旧版 v1 宿主只接受 `{ sessionId }`，不会回传目标确认数组。不能凭
         // “没有报错”就当后台目标已经停掉：保留活跃集合，提示重跑补丁后再取消。
@@ -796,11 +842,11 @@ export class DshSession {
           (decision.childIds.length > 0 && interrupted === undefined)
           || (decision.jobIds.length > 0 && killed === undefined)
         ) {
-          this.log('  取消    ⚠ 宿主未回传后台目标确认；请重跑 scripts/patch-sdk-cancel.mjs（旧版 v1 补丁）');
+          this.log?.('  取消    ⚠ 宿主未回传后台目标确认；请重跑 scripts/patch-sdk-cancel.mjs（旧版 v1 补丁）');
         }
-        this.log(`  取消    已请求取消 ${target} 的在途一轮`);
+        this.log?.(`  取消    已请求取消 ${target} 的在途一轮`);
       },
-      (error: Error) => { this.log(`  取消    ✗ ${error.message}`); },
+      (error: Error) => { this.log?.(`  取消    ✗ ${error.message}`); },
     );
     const waiter = decision.graceWaiter;
     if (waiter !== null) {
@@ -809,8 +855,13 @@ export class DshSession {
       }, CANCEL_GRACE_MS).unref?.();
     }
     if (decision.droppedLease) {
-      this.log('  取消    放手的委派轮也一起取消（用户显式说了不要）');
+      this.log?.('  取消    放手的委派轮也一起取消（用户显式说了不要）');
     }
+  }
+
+  /** 取消在途一轮（快车道胜出后）或按子集定向取消指定子代理/后台作业。 */
+  cancelTargets(targets: CancelTargetsInput): void {
+    this.cancelTurn(undefined, targets);
   }
 
   /**

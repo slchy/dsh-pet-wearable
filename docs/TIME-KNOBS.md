@@ -97,7 +97,7 @@
 | `ABANDON_TIMEOUT_MS` | 3000 | wall | `src/omni-tts.ts:142` | 无关首声（只在「上一条合成已作废」时出现；正常轮等到 done 就走，不进这个循环） | — |
 | `DEFAULT_CAPTURE_TIMEOUT_MS` | 20000 | wall | `src/photo-inbox.ts:38` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_CONFIRM_TIMEOUT_MS` | 40000 | wall | `src/photo-inbox.ts:45` | 无关首声（不在停嘴→出声路径上） | — |
-| `PARTIAL_PAUSE_PROMOTE_WINDOW_MS` | 3000 | wall | `src/pipelines/live-orchestrator.ts:116` | 无关首声（同句暂停 ASR partial 抢先普通打断后，允许补升格为显式暂停的时间窗，不产生任何等待） | — |
+| `PARTIAL_PAUSE_PROMOTE_WINDOW_MS` | 3000 | wall | `src/pipelines/live-orchestrator.ts:125` | 无关首声（同句暂停 ASR partial 抢先普通打断后，允许补升格为显式暂停的时间窗，不产生任何等待） | — |
 | `DEFAULT_DECODE_TIMEOUT_MS` | 8000 | wall | `src/qwen-realtime-asr.ts:57` | 无关首声（纯防卡死看门狗：正常 ASR 定稿 ~200 ms 即拆掉，只在服务端丢回包时触发解锁） | — |
 | `REFINE_TIMEOUT_MS` | 3500 | wall | `src/runtime/asr-refine.ts:21` | 无关首声（仅异步委派 dsh 前的整句精转超时；前台 Omni 应声不等待它，超时安全回退流式初转） | — |
 | `REFINE_MIN_DURATION_MS` | 200 | audio（门控） | `src/runtime/asr-refine.ts:22` | 无（纯判据：整句 PCM 不足 200 ms 跳过精转，不加任何延迟） | — |
