@@ -18,6 +18,9 @@ import type { AttemptRef } from './task-identity.ts';
 
 export const DEFAULT_MAX_EARLY_RETRIES = 2;
 
+/** 前台动态上下文与 Outbox 注记口最多暴露的部分播报条数。 */
+export const MAX_PARTIAL_NOTES = 2;
+
 export type AnnouncementStatus =
   | 'pending'
   | 'delivered'
@@ -33,7 +36,9 @@ export type DeliveryAttemptOutcome =
     readonly progress: DeliveryInterruptProgress;
     readonly spokenText?: string;
     readonly remainingText?: string;
+    readonly explicitPause?: boolean;
   }
+  | { readonly kind: 'resumed'; readonly reason?: string }
   | { readonly kind: 'covered_foreground'; readonly reason?: string }
   | { readonly kind: 'dismissed'; readonly reason?: string };
 
@@ -278,12 +283,20 @@ function cloneDeliveryOutcome(outcome: DeliveryAttemptOutcome): DeliveryAttemptO
       }
       const spokenText = optionalString(raw['spokenText'], 'outcome.spokenText');
       const remainingText = optionalString(raw['remainingText'], 'outcome.remainingText');
+      if (raw['explicitPause'] !== undefined && typeof raw['explicitPause'] !== 'boolean') {
+        throw new TypeError('outcome.explicitPause must be a boolean');
+      }
       return {
         kind: 'interrupted',
         progress,
         ...(spokenText === undefined ? {} : { spokenText }),
         ...(remainingText === undefined ? {} : { remainingText }),
+        ...(raw['explicitPause'] === true ? { explicitPause: true } : {}),
       };
+    }
+    case 'resumed': {
+      const reason = optionalString(raw['reason'], 'outcome.reason');
+      return reason === undefined ? { kind: 'resumed' } : { kind: 'resumed', reason };
     }
     case 'covered_foreground': {
       const reason = optionalString(raw['reason'], 'outcome.reason');
@@ -321,6 +334,29 @@ function cloneAnnouncement(announcement: PersistedAnnouncement): PersistedAnnoun
       ? {}
       : { idempotencyKey: announcement.idempotencyKey }),
   };
+}
+
+function compareAnnouncementRecency(
+  left: PersistedAnnouncement,
+  right: PersistedAnnouncement,
+): number {
+  if (left.updatedAtMs !== right.updatedAtMs) return left.updatedAtMs - right.updatedAtMs;
+  if (left.createdAtMs !== right.createdAtMs) return left.createdAtMs - right.createdAtMs;
+  return left.announceId < right.announceId ? -1 : left.announceId > right.announceId ? 1 : 0;
+}
+
+/** 取最近更新的部分播报注记（最多 `MAX_PARTIAL_NOTES` 条），按时间升序返回克隆。 */
+export function selectRecentPartialNotes(
+  list: readonly PersistedAnnouncement[],
+): PersistedAnnouncement[] {
+  const selected = list
+    .filter((announcement) =>
+      announcement.status === 'partially_delivered'
+      && isNonBlankString(announcement.remainingText))
+    .map(cloneAnnouncement)
+    .sort((left, right) => compareAnnouncementRecency(right, left))
+    .slice(0, MAX_PARTIAL_NOTES);
+  return selected.sort(compareAnnouncementRecency);
 }
 
 export function createAnnouncement(input: EnqueueAnnouncementInput): PersistedAnnouncement {
@@ -378,13 +414,10 @@ export function applyDeliveryAttempt(
     );
   }
 
-  if (current.status === 'partially_delivered') {
-    if (safeOutcome.kind === 'interrupted' && safeOutcome.progress === 'substantial') {
-      return { changed: false, announcement: cloneAnnouncement(current) };
-    }
-    throw new OutboxTransitionError(
-      `cannot apply ${safeOutcome.kind} to partially delivered announcement ${current.announceId}`,
-    );
+  if (current.status === 'partially_delivered'
+    && safeOutcome.kind === 'interrupted'
+    && (safeOutcome.progress === 'substantial' || safeOutcome.explicitPause === true)) {
+    return { changed: false, announcement: cloneAnnouncement(current) };
   }
 
   const base = cloneAnnouncement(current);
@@ -425,14 +458,43 @@ export function applyDeliveryAttempt(
     };
   }
 
-  if (safeOutcome.progress === 'substantial') {
+  if (safeOutcome.kind === 'resumed') {
+    if (base.status !== 'partially_delivered') {
+      throw new OutboxTransitionError(
+        `cannot apply resumed to ${base.status} announcement ${current.announceId}`,
+      );
+    }
+    return {
+      changed: true,
+      announcement: {
+        ...base,
+        status: 'pending',
+        updatedAtMs: safeAtMs,
+        earlyInterruptCount: 0,
+        attempts,
+      },
+    };
+  }
+
+  if (base.status === 'partially_delivered') {
+    throw new OutboxTransitionError(
+      `cannot apply ${safeOutcome.kind} to partially delivered announcement ${current.announceId}`,
+    );
+  }
+
+  const carriedRemainingText = firstNonBlankString(
+    safeOutcome.remainingText,
+    base.remainingText,
+  );
+
+  if (safeOutcome.progress === 'substantial' || safeOutcome.explicitPause === true) {
     return {
       changed: true,
       announcement: {
         ...base,
         status: 'partially_delivered',
         updatedAtMs: safeAtMs,
-        remainingText: remainingTextFor(base.payload, safeOutcome.remainingText),
+        remainingText: remainingTextFor(base.payload, carriedRemainingText),
         attempts,
       },
     };
@@ -450,7 +512,7 @@ export function applyDeliveryAttempt(
           earlyInterruptCount,
           attempts,
         },
-        undefined,
+        carriedRemainingText,
       ),
     };
   }
@@ -462,7 +524,7 @@ export function applyDeliveryAttempt(
       status: 'partially_delivered',
       updatedAtMs: safeAtMs,
       earlyInterruptCount,
-      remainingText: remainingTextFor(base.payload, safeOutcome.remainingText),
+      remainingText: remainingTextFor(base.payload, carriedRemainingText),
       attempts,
     },
   };
@@ -480,7 +542,7 @@ export function applySourceCovered(
   }
   const safeAtMs = requireFiniteNumber(atMs, 'atMs');
 
-  if (current.status !== 'pending') {
+  if (current.status !== 'pending' && current.status !== 'partially_delivered') {
     return { changed: false, announcement: cloneAnnouncement(current) };
   }
   if (!current.sourceRefs.some((source) => sameAttemptRef(source, covered))) {
@@ -640,16 +702,7 @@ export class InMemoryAnnouncementOutbox implements AnnouncementOutbox {
   }
 
   listPartialNotes(): readonly PersistedAnnouncement[] {
-    const notes: PersistedAnnouncement[] = [];
-    for (const announcement of this.announcements.values()) {
-      if (
-        announcement.status === 'partially_delivered'
-        && isNonBlankString(announcement.remainingText)
-      ) {
-        notes.push(cloneAnnouncement(announcement));
-      }
-    }
-    return notes;
+    return selectRecentPartialNotes([...this.announcements.values()]);
   }
 
   listAll(): readonly PersistedAnnouncement[] {

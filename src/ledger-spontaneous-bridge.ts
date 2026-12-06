@@ -110,6 +110,7 @@ function toAwaitingSpeechCandidate(
   if (attempt.state !== 'completed' && attempt.state !== 'failed') return null;
   if (attempt.result === undefined || attempt.result.speech !== undefined) return null;
   if (!includeSilent && task.silent) return null;
+  if (attempt.speechEnqueued === true) return null;
   if (coveredRefs.has(attemptRefKey({
     taskId: task.taskId,
     attemptId: attempt.attemptId,

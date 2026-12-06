@@ -9,6 +9,7 @@
  * 快照文本只在这里投影。空快照必须是空串：纯闲聊不往 Omni 的 instructions 上贴段落。
  * 静默记忆（`memory_silent` / `delivered: 'silent'`）不进这份快照，避免写记忆扰动前台。
  */
+import { MAX_PARTIAL_NOTES } from '../announcement-outbox.ts';
 import {
   asEpoch,
   nextEpoch,
@@ -29,6 +30,8 @@ export interface PartialDeliveryNote {
   readonly sourceRefs: readonly AttemptRef[];
   readonly query?: string;
   readonly remainingText: string;
+  /** 较早或已有更新播报到来时降级为低权重备查注记（仅被追问时补充）。 */
+  readonly degraded?: boolean;
 }
 
 /** 一条前台轮次。同一 `epoch` 里 `turnNo` 唯一；重连后再从 1 编号也不会撞上一代。 */
@@ -282,6 +285,8 @@ const OLDER_TERMINAL_BODY_CHARS = 260;
 /** 预算见底时，剩余这么多码点才值得裁一条非最新终态的行留下。 */
 const MIN_TAIL_CLIP_CHARS = 60;
 const DEFAULT_DIALOG_TURNS = 4;
+/** 降级部分播报注记的剩余正文最多投影多少个码点（含省略号）。 */
+const DEGRADED_PARTIAL_NOTE_MAX_CHARS = 48;
 
 /** 去重口径：只留中文、字母、数字，空白与标点都不参与 2-gram。 */
 const COMPACT_DROP = /[^\p{L}\p{N}]+/gu;
@@ -979,7 +984,8 @@ function applyPartialNotesSynced(
   state: LiveSessionState,
   event: Extract<LiveSessionEvent, { type: 'outbox.partial_notes_synced' }>,
 ): Reduced | null {
-  const notes = [...event.notes];
+  // 前台动态上下文只留最近几条：更旧的尾段没有追问价值，还会挤掉当前结论。
+  const notes = event.notes.slice(-MAX_PARTIAL_NOTES);
   if (samePartialNotes(state.partialNotes ?? [], notes)) return null;
   return {
     state: {
@@ -989,6 +995,19 @@ function applyPartialNotesSynced(
     },
     effects: [],
   };
+}
+
+/**
+ * 新的播报正文到达时，旧的部分播报注记降为低权重备查：只在用户追问时才补。
+ *
+ * 全部已降级或没有注记时返回原数组引用（reducer 据此保持状态与快照不动）。
+ */
+function degradePartialNotes(
+  notes: readonly PartialDeliveryNote[] | undefined,
+): readonly PartialDeliveryNote[] | undefined {
+  if (notes === undefined || notes.length === 0) return notes;
+  if (notes.every((note) => note.degraded === true)) return notes;
+  return notes.map((note) => ({ ...note, degraded: true }));
 }
 
 function samePartialNotes(
@@ -1004,6 +1023,7 @@ function samePartialNotes(
       a.announceId !== b.announceId
       || a.query !== b.query
       || a.remainingText !== b.remainingText
+      || a.degraded !== b.degraded
     ) {
       return false;
     }
@@ -1104,6 +1124,11 @@ function applyCompleted(
   const report = completeReportIdentity(event.report, readAttemptRef(task));
   const tasks = putTask(state.tasks, task);
   const order = withTaskId(state.taskOrder, task.taskId);
+  // 新的非静默完成播报即将出声：此前暴露的尾段全部降级为备查，
+  // 免得旧注记与新结论在单槽里抢篇幅。
+  const partialNotes = !silent && event.awaitingSpeech !== true
+    ? degradePartialNotes(state.partialNotes)
+    : state.partialNotes;
   let turns = state.turns;
   const effects: LiveSessionEffect[] = [];
   if (canonical !== undefined && located !== undefined) {
@@ -1128,7 +1153,14 @@ function applyCompleted(
     }));
   }
   return {
-    state: { ...state, seq, tasks, taskOrder: order, turns },
+    state: {
+      ...state,
+      seq,
+      tasks,
+      taskOrder: order,
+      turns,
+      ...(partialNotes !== state.partialNotes ? { partialNotes } : {}),
+    },
     effects,
   };
 }
@@ -1186,6 +1218,8 @@ function applySpeechReady(
   const seq = state.seq + 1;
   const turnNo = event.turnNo ?? existing.turnNo;
   const canonical = trimmed(event.canonicalUser) ?? trimmed(event.report.canonicalUser);
+  // Phase B 的正文即将出声，与 `applyCompleted` 同口径：旧尾段降级为备查。
+  const partialNotes = degradePartialNotes(state.partialNotes);
   const next: LiveTaskRecord = {
     ...existing,
     summary: event.report.summary,
@@ -1221,7 +1255,13 @@ function applySpeechReady(
     previousUserText: located?.turn.rawAsr,
   }));
   return {
-    state: { ...state, seq, tasks: putTask(state.tasks, next), turns },
+    state: {
+      ...state,
+      seq,
+      tasks: putTask(state.tasks, next),
+      turns,
+      ...(partialNotes !== state.partialNotes ? { partialNotes } : {}),
+    },
     effects,
   };
 }
@@ -1814,10 +1854,23 @@ function snapshotFacts(state: LiveSessionState): readonly SnapshotFact[] {
   return [...active, ...partialNotes, ...terminals, ...corrections];
 }
 
-/** 部分投递注记必须让前台看见 `remainingText`，否则用户追问时只能重编。 */
+/**
+ * 部分投递注记必须让前台看见 `remainingText`，否则用户追问时只能重编。
+ *
+ * 降级注记（之后已有更新播报）只留裁剪后的尾段备查：旧结论不与新结论抢篇幅，
+ * 用户明确追问时仍答得上来。
+ */
 function partialNoteLine(note: PartialDeliveryNote): string {
   const query = note.query?.trim();
-  return `- 部分播报 ${note.announceId} | 查询：${query === undefined ? '（未提供）' : oneLine(query)} | 剩余内容：${oneLine(note.remainingText)}`;
+  const queryLabel = query === undefined ? '（未提供）' : oneLine(query);
+  if (note.degraded === true) {
+    const body = oneLine(note.remainingText);
+    const degradedBody = codePointLength(body) > DEGRADED_PARTIAL_NOTE_MAX_CHARS
+      ? `${clipCodePoints(body, DEGRADED_PARTIAL_NOTE_MAX_CHARS - 1)}…`
+      : body;
+    return `- 旧部分播报（已降级，仅被追问时补充） ${note.announceId} | 查询：${queryLabel} | 剩余内容：${degradedBody}`;
+  }
+  return `- 部分播报 ${note.announceId} | 查询：${queryLabel} | 剩余内容：${oneLine(note.remainingText)}`;
 }
 
 /** 投影进快照的终态任务：当前代际、非静默、最近 `MAX_TERMINALS` 条，最新在前。 */

@@ -37,6 +37,7 @@ import {
   applySourceCovered,
   createAnnouncement,
   sameSourceRefSet,
+  selectRecentPartialNotes,
 } from './announcement-outbox.ts';
 export { AnnouncementIdempotencyConflictError };
 import type {
@@ -97,6 +98,8 @@ export interface PersistedAttemptV2 {
   readonly binding?: PersistedHandoffBinding;
   readonly processEpoch: string;
   readonly supersededBy?: string;
+  /** 单调消费标记：该 attempt 至少有一次播报已入 Outbox；跨同代次 `compact()` 保留以防重入队。 */
+  readonly speechEnqueued?: true;
   readonly deferredResult?: PersistedExecutionResult;
   readonly result?: PersistedExecutionResult;
 }
@@ -336,6 +339,7 @@ const ANNOUNCEMENT_STATUSES: ReadonlySet<string> = new Set([
 const DELIVERY_KINDS: ReadonlySet<string> = new Set([
   'spoken',
   'interrupted',
+  'resumed',
   'covered_foreground',
   'dismissed',
 ]);
@@ -652,6 +656,7 @@ function copyAttemptV2(value: unknown): PersistedAttemptV2 {
   const cancelRequested = optionalBoolean(value['cancelRequested'], 'attempt.cancelRequested');
   const binding = value['binding'] === undefined ? undefined : copyHandoffBinding(value['binding']);
   const supersededBy = optionalNonEmptyString(value['supersededBy'], 'attempt.supersededBy');
+  const speechEnqueued = optionalBoolean(value['speechEnqueued'], 'attempt.speechEnqueued');
   const deferredResult = value['deferredResult'] === undefined
     ? undefined
     : copyExecutionResult(value['deferredResult']);
@@ -692,6 +697,7 @@ function copyAttemptV2(value: unknown): PersistedAttemptV2 {
     ...(cancelRequested === true ? { cancelRequested: true } : {}),
     ...(binding === undefined ? {} : { binding }),
     ...(supersededBy === undefined ? {} : { supersededBy }),
+    ...(speechEnqueued === true ? { speechEnqueued: true } : {}),
     ...(deferredResult === undefined ? {} : { deferredResult }),
     ...(result === undefined ? {} : { result }),
   };
@@ -844,11 +850,23 @@ function copyDeliveryOutcome(value: unknown): DeliveryAttemptOutcome {
         value['remainingText'],
         'delivery outcome.remainingText',
       );
+      const explicitPause = optionalBoolean(
+        value['explicitPause'],
+        'delivery outcome.explicitPause',
+      );
       return {
         kind: 'interrupted',
         progress: progress as 'none' | 'early' | 'substantial',
         ...(spokenText === undefined ? {} : { spokenText }),
         ...(remainingText === undefined ? {} : { remainingText }),
+        ...(explicitPause === true ? { explicitPause: true } : {}),
+      };
+    }
+    case 'resumed': {
+      const reason = optionalDisplayString(value['reason'], 'delivery outcome.reason');
+      return {
+        kind: 'resumed',
+        ...(reason === undefined ? {} : { reason }),
       };
     }
     case 'covered_foreground': {
@@ -936,7 +954,7 @@ function copyAnnouncement(value: unknown): PersistedAnnouncement {
     ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
   };
   for (const record of attempts) {
-    if (replayed.status !== 'pending') {
+    if (replayed.status === 'delivered' || replayed.status === 'dismissed') {
       fail(`announcement ${announceId} has attempts after terminal status ${replayed.status}`);
     }
     const transition = applyDeliveryAttempt(replayed, record.outcome, record.atMs);
@@ -1557,6 +1575,17 @@ function applyEvent(view: LedgerView, event: LedgerV2Event): void {
         fail(`idempotency key ${announcement.idempotencyKey} already exists`);
       }
       view.setAnnouncement(announcement);
+      for (const ref of announcement.sourceRefs) {
+        const task = view.getTask(ref.taskId);
+        if (task === undefined) continue;
+        const attempt = task.attempts.find((entry) => entry.attemptId === ref.attemptId);
+        if (attempt === undefined || attempt.speechEnqueued === true) continue;
+        view.setTask({
+          ...task,
+          attempts: task.attempts.map((entry) =>
+            entry.attemptId === ref.attemptId ? { ...entry, speechEnqueued: true as const } : entry),
+        });
+      }
       return;
     }
 
@@ -2569,7 +2598,7 @@ export class InMemoryBackgroundTaskLedgerV2 implements BackgroundTaskLedgerV2 {
       : requireFiniteNumber(atMs, 'markSourceCovered.atMs');
     const updated: PersistedAnnouncement[] = [];
     for (const current of this.announcements.values()) {
-      if (current.status !== 'pending') continue;
+      if (current.status !== 'pending' && current.status !== 'partially_delivered') continue;
       if (!current.sourceRefs.some((source) => sameAttemptRef(source, coveredRef))) continue;
       const transition = applySourceCovered(current, coveredRef, text, at);
       if (!transition.changed) continue;
@@ -2642,17 +2671,7 @@ export class InMemoryBackgroundTaskLedgerV2 implements BackgroundTaskLedgerV2 {
   }
 
   private listPartialAnnouncements(): readonly PersistedAnnouncement[] {
-    const notes: PersistedAnnouncement[] = [];
-    for (const announcement of this.announcements.values()) {
-      if (
-        announcement.status === 'partially_delivered'
-        && typeof announcement.remainingText === 'string'
-        && announcement.remainingText.trim() !== ''
-      ) {
-        notes.push(copyAnnouncement(announcement));
-      }
-    }
-    return notes;
+    return selectRecentPartialNotes([...this.announcements.values()]);
   }
 
   private listAllAnnouncements(): readonly PersistedAnnouncement[] {

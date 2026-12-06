@@ -22,6 +22,7 @@ import {
   type BackgroundTaskRequest,
 } from '../background-task-bus.ts';
 import {
+  MAX_PARTIAL_NOTES,
   classifyInterruptProgress,
   type AnnouncementOutbox,
   type AnnouncementPayload,
@@ -77,6 +78,7 @@ import {
   type LiveSessionEvent,
   type LiveSessionState,
   type LiveTaskDelivery,
+  type PartialDeliveryNote,
 } from './live-session-store.ts';
 import { extractQuestionSubject, hasEntityQuery } from './entity-divergence.ts';
 import type { AsrCommitCandidate } from '../voice/asr-commit-history.ts';
@@ -240,6 +242,35 @@ function attemptRefsOf(item: DeliveryIdentity): readonly AttemptRef[] {
 function queryOfAnnouncement(announcement: PersistedAnnouncement): string | undefined {
   const query = announcement.payload.query?.trim();
   return query === undefined || query === '' ? undefined : query;
+}
+
+/**
+ * 一条部分播报注记是否已被更新的播报盖过。
+ *
+ * 「更新」按 Outbox 自己的时间口径：另一条未取消公告的创建/更新时间晚于该注记的
+ * 最后更新时间；`updatedAtMs` 相同时按 `createdAtMs`、再按 `announceId` 降序
+ * （与 `listPartialNotes()` 的平手排序完全一致）。被盖过的注记降级为「仅被追问时补充」。
+ */
+function hasNewerAnnouncement(
+  announcement: PersistedAnnouncement,
+  allAnnouncements: readonly PersistedAnnouncement[],
+): boolean {
+  for (const other of allAnnouncements) {
+    if (other.announceId === announcement.announceId) continue;
+    if (other.status === 'dismissed') continue;
+    if (
+      other.createdAtMs > announcement.updatedAtMs
+      || other.updatedAtMs > announcement.updatedAtMs
+      || (other.updatedAtMs === announcement.updatedAtMs && (
+        other.createdAtMs > announcement.createdAtMs
+        || (other.createdAtMs === announcement.createdAtMs
+          && other.announceId > announcement.announceId)
+      ))
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -571,6 +602,17 @@ function appendPreCommitCandidates(
   return `${note}\n${block}`;
 }
 
+/** 一次后台播报的播放结局（`playAudio` 的返回）。 */
+interface BackgroundPlaybackResult {
+  readonly spokenBytes: number;
+  readonly interrupted: boolean;
+  readonly transcript: string;
+  readonly spokenMs?: number;
+  readonly totalMs?: number;
+  /** 播放端明确告知这是「显式暂停」，与用户插话/自动打断区分。 */
+  readonly explicitPause?: boolean;
+}
+
 /**
  * `VOICE_PIPELINE=live` 的唯一前台。
  *
@@ -611,6 +653,14 @@ export class LiveOrchestrator implements AgentProvider {
    * 意图补投一次，成功后删除；换车道时整本清掉，旧连接的失败值不会泄进新车道。
    */
   private readonly pendingReports = new Map<string, BackgroundTaskReport>();
+
+  /** 当前是否真有一段后台播报占着车道（`playAudio` 在途）。 */
+  private backgroundSpeechActive = false;
+  /**
+   * 在途后台播报被显式暂停：下一次结算必须写 `explicitPause`，直落
+   * `partially_delivered` 而不是回到 800ms 自动重试环。
+   */
+  private explicitPauseInFlight = false;
 
   private audioLane: LiveAudioLane | null = null;
   private taskReporter: ((report: BackgroundTaskReport) => void) | null = null;
@@ -1135,13 +1185,7 @@ export class LiveOrchestrator implements AgentProvider {
    */
   async speakBackgroundReport(
     item: SpokenItem,
-    playAudio: (answer: AgentAudioAnswer) => Promise<{
-      readonly spokenBytes: number;
-      readonly interrupted: boolean;
-      readonly transcript: string;
-      readonly spokenMs?: number;
-      readonly totalMs?: number;
-    }>,
+    playAudio: (answer: AgentAudioAnswer) => Promise<BackgroundPlaybackResult>,
   ): Promise<'spoken' | 'defer' | 'fallback'> {
     if (this.state.disposed) return 'defer';
     // 纵深防御：`DialogRuntime` 出队前也会查一次，但别的调用方（bench、宠物环）
@@ -1215,7 +1259,7 @@ export class LiveOrchestrator implements AgentProvider {
       auditOutcome('defer_busy', 0, false, false);
       return 'defer';
     }
-    const res = await playAudio(answer);
+    const { res, explicitPause } = await this.playBackgroundAudio(playAudio, answer);
     // 车道在播放过程中被用户开口/封段取消：`OmniShadow.seal()` / `restart()`
     // 会 cancel 当前回复，`playAudio` 可能既没字节也没报 `interrupted`。
     // 这是取消导致的 0 字节，必须走重排，不能当成播放失败吞掉。
@@ -1262,6 +1306,7 @@ export class LiveOrchestrator implements AgentProvider {
             progress,
             spokenText: effectiveSpokenText,
             remainingText,
+            ...(explicitPause ? { explicitPause: true } : {}),
           });
         } catch (error) {
           recordFailed = true;
@@ -1331,6 +1376,31 @@ export class LiveOrchestrator implements AgentProvider {
     auditOutcome('spoken', res.spokenBytes, false, false);
     this.projectAnnouncementSettlement(item, announcement, 'spoken');
     return 'spoken';
+  }
+
+  /**
+   * 播放在途标记：显式暂停要能区分「用户主动叫停」与普通插话/自动打断。
+   *
+   * 必须在真正开始 `playAudio` 之前立起 `backgroundSpeechActive`，否则
+   * `pauseBackgroundSpeech()` 与播放启动的竞态会漏标。无论播放成功、被打断
+   * 还是抛错，`finally` 都要复位两个标记，避免下一次播报被误判为暂停。
+   */
+  private async playBackgroundAudio(
+    playAudio: (answer: AgentAudioAnswer) => Promise<BackgroundPlaybackResult>,
+    answer: AgentAudioAnswer,
+  ): Promise<{ readonly res: BackgroundPlaybackResult; readonly explicitPause: boolean }> {
+    this.backgroundSpeechActive = true;
+    this.explicitPauseInFlight = false;
+    try {
+      const res = await playAudio(answer);
+      return {
+        res,
+        explicitPause: res.explicitPause === true || this.explicitPauseInFlight,
+      };
+    } finally {
+      this.backgroundSpeechActive = false;
+      this.explicitPauseInFlight = false;
+    }
   }
 
   /**
@@ -1513,35 +1583,43 @@ export class LiveOrchestrator implements AgentProvider {
     return this.state.seq !== before;
   }
 
-  /** 把 Outbox 的部分投递注记刷新进前台单槽。内容没变时 reducer 保持 seq 不动。 */
+  /**
+   * 把 Outbox 的部分投递注记刷新进前台单槽。内容没变时 reducer 保持 seq 不动。
+   *
+   * 注记是否降级也在这里按 Outbox 事实判定：只要还有另一条未取消的公告比它更
+   * 新（`listPartialNotes()` 的时间平手排序口径），旧注记就降为「仅被追问时补充」。
+   */
   private syncPartialNotes(): void {
     if (this.state.disposed) return;
-    let notes: Array<{
-      readonly announceId: string;
-      readonly sourceRefs: readonly AttemptRef[];
-      readonly query?: string;
-      readonly remainingText: string;
-    }> = [];
+    let partials: readonly PersistedAnnouncement[] = [];
+    let allAnnouncements: readonly PersistedAnnouncement[] = [];
     try {
-      notes = this.announcementOutbox.listPartialNotes().flatMap((announcement) => {
-        const remainingText = announcement.remainingText;
-        if (remainingText === undefined || remainingText.trim() === '') return [];
-        const query = queryOfAnnouncement(announcement);
-        return [{
-          announceId: announcement.announceId,
-          sourceRefs: announcement.sourceRefs.map((ref) => ({
-            taskId: ref.taskId,
-            attemptId: ref.attemptId,
-          })),
-          ...(query === undefined ? {} : { query }),
-          remainingText,
-        }];
-      });
+      partials = this.announcementOutbox.listPartialNotes();
+      allAnnouncements = this.announcementOutbox.listAll();
     } catch (error) {
       this.writeLog(`  播报    读取部分投递注记失败（${describeError(error)}）`);
       return;
     }
-    this.apply({ type: 'outbox.partial_notes_synced', notes });
+    const notes: PartialDeliveryNote[] = [];
+    for (const announcement of partials) {
+      const remainingText = announcement.remainingText;
+      if (remainingText === undefined || remainingText.trim() === '') continue;
+      const query = queryOfAnnouncement(announcement);
+      notes.push({
+        announceId: announcement.announceId,
+        sourceRefs: announcement.sourceRefs.map((ref) => ({
+          taskId: ref.taskId,
+          attemptId: ref.attemptId,
+        })),
+        ...(query === undefined ? {} : { query }),
+        remainingText,
+        ...(hasNewerAnnouncement(announcement, allAnnouncements) ? { degraded: true } : {}),
+      });
+    }
+    this.apply({
+      type: 'outbox.partial_notes_synced',
+      notes: notes.slice(-MAX_PARTIAL_NOTES),
+    });
   }
 
   /**
@@ -1560,6 +1638,14 @@ export class LiveOrchestrator implements AgentProvider {
 
   cancelBackgroundSpeech(): void {
     this.audioLane?.cancelBackgroundSpeech?.();
+  }
+
+  /** 显式暂停当前在途后台播报：绕过 50% 阈值直落 `partially_delivered`。 */
+  pauseBackgroundSpeech(): void {
+    // 先立标记再取消：`cancelBackgroundSpeech()` 可能同步 settle `playAudio`，
+    // 晚一步标记就会退化成普通打断、回到 800ms 自动重试环。
+    if (this.backgroundSpeechActive) this.explicitPauseInFlight = true;
+    this.cancelBackgroundSpeech();
   }
 
   /**
@@ -1633,6 +1719,8 @@ export class LiveOrchestrator implements AgentProvider {
         return;
       case 'deliver_report':
         this.commitReport(this.reportForDelivery(effect));
+        // 新汇报已交给前台/播报队列：按 Outbox 事实降级旧注记并刷新单槽。
+        this.syncPartialNotes();
         return;
       case 'mark_source_covered':
         this.coverSources(effect.refs, effect.reason, effect.legacyCovered);
