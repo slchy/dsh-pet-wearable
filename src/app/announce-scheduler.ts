@@ -39,6 +39,9 @@ export const PRESENCE_GRACE_MS = 500;
 /** 后台播报队列默认容量上限；超限时淘汰最旧条目并按 dropped 结算。 */
 export const DEFAULT_MAX_ANNOUNCE_QUEUE = 64;
 
+/** 优先播报门控的默认纯内存 TTL 上限（防目标任务迟迟不返导致普通播报永久饿死）。 */
+export const DEFAULT_PRIORITY_GATE_TTL_MS = 25_000;
+
 /**
  * 播报协程的唯一相位。
  *
@@ -63,6 +66,7 @@ export interface AnnounceFlushDecision {
     | 'wait_foreground'
     | 'wait_quiet'
     | 'wait_backoff'
+    | 'defer_priority'
     | 'start';
   readonly nextPhase: AnnouncePhase;
   readonly retryMs?: number;
@@ -183,7 +187,7 @@ function errorMessage(error: unknown): string {
  *
  * 判定顺序就是优先级，**不能调换**：
  * 销毁 → 单协程互斥 → 空队列 → 用户暂停（hold）→ 明确摘下 → 首帧静候 → 前台没在听 →
- * 话筒被占 → 用户还没安静够 → 失败退避 → 可以开播。
+ * 话筒被占 → 用户还没安静够 → 失败退避 → 优先门控未命中 → 可以开播。
  *
  * 佩戴门控必须排在通知宠物 / 开麦之前：否则会先 `onAnnounce(true, false)`
  * 让宠物让位、甚至对盒子里的眼镜 `listen.start`，然后才发现不该说。
@@ -199,6 +203,8 @@ export function decideAnnounceFlush(input: {
   readonly floorAvailable?: boolean;
   readonly quietRemainingMs: number;
   readonly backoffRemainingMs: number;
+  readonly priorityRemainingMs?: number;
+  readonly headMatchesPriority?: boolean;
 }): AnnounceFlushDecision {
   // 已经 `deferred` 时继续保持：那是在等空窗，不是新占麦。
   const waitingPhase: AnnouncePhase = input.phase === 'deferred' ? 'deferred' : 'queued';
@@ -253,6 +259,16 @@ export function decideAnnounceFlush(input: {
       action: 'wait_backoff',
       nextPhase: 'deferred',
       retryMs: Math.max(1, input.backoffRemainingMs),
+    };
+  }
+  const priorityRemainingMs = input.priorityRemainingMs ?? 0;
+  if (priorityRemainingMs > 0 && input.headMatchesPriority !== true) {
+    // 纯内存优先门控：目标尚未到队首，普通播报先让路。等到 TTL 到点或目标
+    // 入队 / 被提升到队首后，下一次 flush 会自然放行；绝不抢占在播的句子。
+    return {
+      action: 'defer_priority',
+      nextPhase: 'deferred',
+      retryMs: Math.max(1, priorityRemainingMs),
     };
   }
   return { action: 'start', nextPhase: 'opening_mic' };
@@ -435,6 +451,16 @@ export class AnnounceScheduler {
   private announceRetry: Cancel | null = null;
   /** 用户暂停播报的内存标志；不写 Outbox / 账本，也没有超时。 */
   private hold = false;
+  /**
+   * 纯内存优先门控：目标任务尚未入队时，普通播报最多等它到 `expiresAtMs`。
+   * 绝不写入 Outbox / WAL / 账本 —— 断连即随实例消失。
+   */
+  private pinnedPriority: { readonly taskId: string; readonly expiresAtMs: number } | null = null;
+  /**
+   * 最近一次被提升的目标任务 ID。队列溢出时保护「当前优先目标」（未到期 pin 优先，
+   * 否则取刚在队内提首的该目标）不被误淘汰；历史已过期的提升不参与保护。
+   */
+  private lastPromotedTaskId: string | null = null;
 
   constructor(options: AnnounceSchedulerOptions) {
     this.options = options;
@@ -487,11 +513,46 @@ export class AnnounceScheduler {
       this.options.log(`  播报    重复 announceId 已在播或排队，忽略 ${item.announceId ?? ''}`);
       return;
     }
-    this.queue.push(item);
+    const now = this.options.clock.now();
+    const priorityRemaining = this.activePriorityRemainingMs(now);
+    if (
+      priorityRemaining > 0
+      && this.pinnedPriority !== null
+      && this.itemMatchesTaskId(item, this.pinnedPriority.taskId)
+    ) {
+      // 目标任务的 1:N 播报：插到队首所有同 taskId 条目之后、全部普通条目之前。
+      // 必须先抢在普通条之前，否则目标到了也会被前面排队的汇报拖到 TTL 之后。
+      const pinnedTaskId = this.pinnedPriority.taskId;
+      let insertAt = 0;
+      while (
+        insertAt < this.queue.length
+        && this.itemMatchesTaskId(this.queue[insertAt]!, pinnedTaskId)
+      ) {
+        insertAt += 1;
+      }
+      this.queue.splice(insertAt, 0, item);
+    } else {
+      this.queue.push(item);
+    }
     this.trimQueueToLimit();
     if (this.wearGateState() !== 'allow') {
       // 明确摘下或首帧静候窗内：直接落进 deferred，不先翻成 queued，
       // 也不提前 onAnnounce(true, false) 让宠物让位（戴回或静候期满进入 flush 再通知）。
+      if (!this.fsm.busy) {
+        this.moveTo('deferred');
+      }
+      void this.flush();
+      return;
+    }
+    const headItem = this.queue[0];
+    if (
+      priorityRemaining > 0
+      && this.pinnedPriority !== null
+      && headItem !== undefined
+      && !this.itemMatchesTaskId(headItem, this.pinnedPriority.taskId)
+    ) {
+      // 队首被未过期的优先门控挡住：绝不提前 `onAnnounce(true, false)` 占话筒。
+      // 落 deferred 并按剩余 TTL 排重试；目标入队或 TTL 到点后 flush 会再通知。
       if (!this.fsm.busy) {
         this.moveTo('deferred');
       }
@@ -515,6 +576,7 @@ export class AnnounceScheduler {
    */
   async flush(): Promise<void> {
     const now = this.options.clock.now();
+    const headItem = this.queue[0];
     const decision = decideAnnounceFlush({
       disposed: this.fsm.disposed,
       phase: this.fsm.phase,
@@ -526,6 +588,10 @@ export class AnnounceScheduler {
       floorAvailable: this.options.isFloorAvailable?.() ?? true,
       quietRemainingMs: Math.max(0, ANNOUNCE_QUIET_MS - (now - this.lastUserSpeechAt)),
       backoffRemainingMs: Math.max(0, this.announceRetryNotBefore - now),
+      priorityRemainingMs: this.activePriorityRemainingMs(now),
+      headMatchesPriority: this.pinnedPriority !== null
+        && headItem !== undefined
+        && this.itemMatchesTaskId(headItem, this.pinnedPriority.taskId),
     });
 
     if (decision.cancelRetry === true) {
@@ -554,6 +620,14 @@ export class AnnounceScheduler {
         this.moveTo(decision.nextPhase);
         this.scheduleAnnounceRetry(decision.retryMs ?? 1);
         return;
+      case 'defer_priority':
+        this.moveTo(decision.nextPhase);
+        // 此前入队时可能已发过 `onAnnounce(true, false)` 占麦；进入优先暂缓必须释放话筒。
+        if (this.announceSignaled) {
+          this.notifyAnnounce(false, false);
+        }
+        this.scheduleAnnounceRetry(decision.retryMs ?? 1);
+        return;
       case 'start':
         break;
     }
@@ -566,6 +640,9 @@ export class AnnounceScheduler {
         break;
       }
       this.queue.shift();
+      // 目标被跳过且不再有同 taskId 待播项：立刻解除门控，别让后续普通条
+      // 陪它饿到 TTL。
+      this.clearPriorityIfTargetExhausted(head);
     }
     if (this.queue.length === 0) {
       // 队首在 `shouldSkipAnnounce` 下被整队跳光：入队时已经用
@@ -587,17 +664,30 @@ export class AnnounceScheduler {
     let spokeAny = false;
     /** 这一条被排回队首（车道忙或开麦时用户说了一句），不是被丢掉。 */
     let yielded = false;
+    /** 批循环是否因优先门控主动让出（用于收尾时检测门控是否恰已过期，避免多余 800 ms 等待）。 */
+    let yieldedForPriority = false;
     // 播报占的是 `announce`，不是 `reply`：它是后台汇报，不是对话层的一轮。
     this.notifyAnnounce(true, false);
 
     try {
       while (this.queue.length > 0) {
+        // 批内出现新的未到期优先意图：当前句播完就立刻让出，等目标到达。
+        if (
+          this.activePriorityRemainingMs(this.options.clock.now()) > 0
+          && this.pinnedPriority !== null
+          && !this.itemMatchesTaskId(this.queue[0]!, this.pinnedPriority.taskId)
+        ) {
+          yielded = true;
+          yieldedForPriority = true;
+          break;
+        }
         const item = this.queue.shift();
         if (item === undefined) {
           break;
         }
         // 批内前后条各自独立：前一条开麦 / 出声期间，这一条可能刚被前台代播。
         if (this.options.shouldSkipAnnounce?.(item) === true) {
+          this.clearPriorityIfTargetExhausted(item);
           continue;
         }
         // 开麦 / 出声期间被摘下：这条还没出声，排回队首，等戴回再续播。
@@ -827,6 +917,9 @@ export class AnnounceScheduler {
           break;
         }
         spokeAny = true;
+        // 目标已正常播完、队列里也没有同 taskId 待播项：立刻放行门控，
+        // 让同批排在后面的普通条目紧接着 FIFO 连播。
+        this.clearPriorityIfTargetExhausted(item);
         // 播报期间用户说话了：这条已经被 `cancelAnnounce` 掐断，剩下的留到下一轮结束。
         if (
           this.options.foregroundPhase() !== 'listening'
@@ -840,7 +933,7 @@ export class AnnounceScheduler {
         // 整批播完关麦（与 `pet/sim/world.ts` 同一个函数）。
         closeAnnounceMic({ listenStart: mic.listenStart, call: mic.call });
       }
-      this.finishAnnounce(spokeAny, yielded);
+      this.finishAnnounce(spokeAny, yielded, yieldedForPriority);
     }
   }
 
@@ -869,6 +962,76 @@ export class AnnounceScheduler {
     return this.hold;
   }
 
+  /** 纯内存提升指定后台任务的播报优先级（绝不落盘，绝不抢占正在播报的句子）。 */
+  promote(taskId: string, ttlMs = DEFAULT_PRIORITY_GATE_TTL_MS): boolean {
+    if (this.fsm.disposed || taskId.trim() === '') {
+      return false;
+    }
+    const id = taskId.trim();
+    const boundedTtl = Number.isFinite(ttlMs)
+      ? Math.max(1, Math.floor(ttlMs))
+      : DEFAULT_PRIORITY_GATE_TTL_MS;
+    // 正在播的就是目标：确认提升，但绝不抢占 / 不重复播这一句。
+    if (
+      this.activeAttempt !== null
+      && this.itemMatchesTaskId(this.activeAttempt.item, id)
+    ) {
+      this.pinnedPriority = null;
+      this.lastPromotedTaskId = id;
+      return true;
+    }
+    const matches = this.queue.filter((entry) => this.itemMatchesTaskId(entry, id));
+    if (matches.length > 0) {
+      // 稳定重排：匹配项之间、非匹配项之间都保持原相对顺序。
+      const rest = this.queue.filter((entry) => !this.itemMatchesTaskId(entry, id));
+      this.queue.length = 0;
+      this.queue.push(...matches, ...rest);
+      // 目标已经到队首，不再需要阻滞门控；若正忙，flush 自然 noop，等当前句播完。
+      this.pinnedPriority = null;
+      this.lastPromotedTaskId = id;
+      void this.flush();
+      return true;
+    }
+    // 目标尚未入队：只钉一个纯内存 TTL，到点自动放行普通播报。
+    this.pinnedPriority = {
+      taskId: id,
+      expiresAtMs: this.options.clock.now() + boundedTtl,
+    };
+    this.lastPromotedTaskId = id;
+    if (!this.fsm.busy && this.queue.length > 0) {
+      // 让已在排队的普通条目立即落入 deferred，并按剩余 TTL 排精准重试；
+      // 不抢占正在 speaking / opening_mic 的句子。
+      void this.flush();
+    }
+    return true;
+  }
+
+  /** 释放纯内存播报优先级门控；传入 `taskId` 时仅释放匹配项。 */
+  releasePriority(taskId?: string): void {
+    const filter = taskId?.trim() ?? '';
+    if (filter === '' || this.lastPromotedTaskId === filter) {
+      this.lastPromotedTaskId = null;
+    }
+    if (this.pinnedPriority === null) {
+      return;
+    }
+    if (filter !== '' && this.pinnedPriority.taskId !== filter) {
+      return;
+    }
+    this.pinnedPriority = null;
+    if (!this.fsm.disposed) {
+      this.cancelAnnounceRetry();
+      void this.flush();
+    }
+  }
+
+  /** 当前生效的纯内存优先门控目标任务 ID（无门控或已过期时为 `null`）。 */
+  get pinnedPriorityTaskId(): string | null {
+    return this.activePriorityRemainingMs(this.options.clock.now()) > 0
+      ? this.pinnedPriority!.taskId
+      : null;
+  }
+
   /** 清空播报队列并停掉正在播的那条（敲击关播报）。 */
   clear(): void {
     if (this.fsm.disposed) {
@@ -888,6 +1051,8 @@ export class AnnounceScheduler {
     this.activeAttempt = null;
     this.announceRetryNotBefore = Number.NEGATIVE_INFINITY;
     this.hold = false;
+    this.pinnedPriority = null;
+    this.lastPromotedTaskId = null;
     this.cancelAnnounceRetry();
     if (!this.fsm.busy) {
       this.moveTo('empty');
@@ -969,6 +1134,8 @@ export class AnnounceScheduler {
     // 断连收尾不再发新的播报信号；先清标记，迟到的结局也不会再释放一次。
     this.announceSignaled = false;
     this.announceRetryNotBefore = Number.NEGATIVE_INFINITY;
+    this.pinnedPriority = null;
+    this.lastPromotedTaskId = null;
     this.cancelAnnounceRetry();
     // 无条件收敛：即使正处在 `opening_mic` / `speaking`，`phase` 与 `busy`
     // 也必须同步落到空态（`DialogRuntime.idle` 不等迟到的结局）。
@@ -1018,6 +1185,55 @@ export class AnnounceScheduler {
   }
 
   /**
+   * 条目是否属于某个后台任务：要么顶层 `taskId` 相同，要么任一源引用相同。
+   * 两侧都先 `trim`，避免调用方传进来的空白把匹配弄丢。
+   */
+  private itemMatchesTaskId(item: AnnounceItem, taskId: string): boolean {
+    const id = taskId.trim();
+    if (item.taskId?.trim() === id) {
+      return true;
+    }
+    return item.sourceRefs?.some((ref) => ref.taskId.trim() === id) === true;
+  }
+
+  /**
+   * 未过期优先门控的剩余时间；没有门控或已到点返回 0。
+   * 到点即清 pin，保证 TTL 之后普通播报一定放行（零饿死）。
+   */
+  private activePriorityRemainingMs(now: number): number {
+    if (this.pinnedPriority === null) {
+      return 0;
+    }
+    if (now >= this.pinnedPriority.expiresAtMs) {
+      this.pinnedPriority = null;
+      return 0;
+    }
+    return this.pinnedPriority.expiresAtMs - now;
+  }
+
+  /**
+   * 目标条目（被跳过或刚播完）离开队列后，若不再有同 `taskId` 待播项，
+   * 立刻解除门控 —— 否则后面的普通播报要陪等到 TTL。
+   */
+  private clearPriorityIfTargetExhausted(item: AnnounceItem): void {
+    const pin = this.pinnedPriority;
+    if (
+      pin !== null
+      && this.itemMatchesTaskId(item, pin.taskId)
+      && !this.queue.some((entry) => this.itemMatchesTaskId(entry, pin.taskId))
+    ) {
+      this.pinnedPriority = null;
+    }
+    if (
+      this.lastPromotedTaskId !== null
+      && this.itemMatchesTaskId(item, this.lastPromotedTaskId)
+      && !this.queue.some((entry) => this.itemMatchesTaskId(entry, this.lastPromotedTaskId!))
+    ) {
+      this.lastPromotedTaskId = null;
+    }
+  }
+
+  /**
    * 用户还在说话 / 退避未到 / 首帧静候窗未到时，稍后再看一次播报队列。
    *
    * 同一时刻只留一个定时器；重复调用会**替换**旧的那个 —— 先排的 800 ms 空窗
@@ -1047,7 +1263,16 @@ export class AnnounceScheduler {
    */
   private trimQueueToLimit(): void {
     while (this.queue.length > this.maxQueue) {
-      const evicted = this.queue.shift();
+      const protectedTaskId = this.activePriorityRemainingMs(this.options.clock.now()) > 0
+        ? (this.pinnedPriority?.taskId ?? null)
+        : this.lastPromotedTaskId;
+      // 溢出淘汰只保护当前优先目标，历史旧提升不阻挡淘汰最旧普通项。
+      const candidate = protectedTaskId === null
+        ? 0
+        : this.queue.findIndex((entry) => !this.itemMatchesTaskId(entry, protectedTaskId));
+      const evicted = candidate >= 0
+        ? this.queue.splice(candidate, 1)[0]
+        : this.queue.shift();
       if (evicted === undefined) {
         break;
       }
@@ -1065,9 +1290,27 @@ export class AnnounceScheduler {
     return this.queue.some((item) => item.announceId === announceId);
   }
 
-  /** 将未出声条目排回队首，同时维持 `queue.length <= maxQueue` 硬上限。 */
+  /**
+   * 将未出声条目排回队首，同时维持 `queue.length <= maxQueue` 硬上限。
+   * 若队首已有匹配当前未过期优先门控的目标条目，普通条目必须插在优先前缀之后，
+   * 绝不能挡住刚到达的优先目标。
+   */
   private requeueAtHead(item: AnnounceItem): void {
-    this.queue.unshift(item);
+    const activePin = this.activePriorityRemainingMs(this.options.clock.now()) > 0
+      ? this.pinnedPriority
+      : null;
+    if (activePin !== null && !this.itemMatchesTaskId(item, activePin.taskId)) {
+      let insertAt = 0;
+      while (
+        insertAt < this.queue.length
+        && this.itemMatchesTaskId(this.queue[insertAt]!, activePin.taskId)
+      ) {
+        insertAt += 1;
+      }
+      this.queue.splice(insertAt, 0, item);
+    } else {
+      this.queue.unshift(item);
+    }
     this.trimQueueToLimit();
   }
 
@@ -1172,7 +1415,11 @@ export class AnnounceScheduler {
    * 剩下的条目记成 `deferred`：那是在等空窗，不是再去占麦。摘下时不排
    * 800 ms 空转，戴回时由 `onPresenceChanged(true)` 立刻补播。
    */
-  private finishAnnounce(spokeAny: boolean, yielded: boolean): void {
+  private finishAnnounce(
+    spokeAny: boolean,
+    yielded: boolean,
+    yieldedForPriority = false,
+  ): void {
     const pending = this.queue.length > 0;
     const foreground = this.options.foregroundPhase();
     const foregroundBusy = foreground === 'thinking'
@@ -1192,14 +1439,37 @@ export class AnnounceScheduler {
       this.cancelAnnounceRetry();
     }
     this.moveTo(decision.nextPhase);
-    if (decision.scheduleRetry) {
-      this.scheduleAnnounceRetry(ANNOUNCE_QUIET_MS);
-    }
+    const now = this.options.clock.now();
+    // 队首被未到期优先门控挡住时，按剩余 TTL 精准重试（不是 800 ms 盲轮询）；
+    // 同时释放播报话筒信号：普通条目在等目标，不该一直占着麦。
+    const prioMs = this.activePriorityRemainingMs(now);
+    const headItem = this.queue[0];
+    const headBlocked = prioMs > 0
+      && this.pinnedPriority !== null
+      && headItem !== undefined
+      && !this.itemMatchesTaskId(headItem, this.pinnedPriority.taskId);
     if (this.fsm.disposed) {
       // 销毁是同步收敛：迟到的旧尝试不得再发出新的 `onAnnounce`。
       return;
     }
+    if (decision.scheduleRetry) {
+      if (headBlocked) {
+        this.scheduleAnnounceRetry(Math.max(1, prioMs));
+      } else if (yieldedForPriority) {
+        // 批内因优先让出但收尾时门控恰已到期：按剩余安静窗立即重评估，不空等 800 ms。
+        const quietRemaining = Math.max(0, ANNOUNCE_QUIET_MS - (now - this.lastUserSpeechAt));
+        this.notifyAnnounce(pending, spokeAny);
+        if (quietRemaining <= 0) {
+          void this.flush();
+        } else {
+          this.scheduleAnnounceRetry(quietRemaining);
+        }
+        return;
+      } else {
+        this.scheduleAnnounceRetry(ANNOUNCE_QUIET_MS);
+      }
+    }
     // `spoken: true`：播报出声算「最近出过声」，由 minGap 推迟下一次搭话（ADR-0001 §6）。
-    this.notifyAnnounce(pending, spokeAny);
+    this.notifyAnnounce(pending && !headBlocked, spokeAny);
   }
 }

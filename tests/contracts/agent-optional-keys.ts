@@ -28,6 +28,7 @@ export const OPTIONAL_AGENT_KEYS = {
   hasActiveBackgroundWork: true,
   taskStatus: true,
   setTaskReporter: true,
+  setAnnouncePriorityController: true,
   cancelBackgroundTasks: true,
   continueSubagent: true,
   retryBackgroundTask: true,

@@ -129,6 +129,7 @@ CLOCK: dict[str, str] = {
     "RECENT_MS": "wall",
     "TAIL_TTL_MS": "wall",
     "ANNOUNCE_QUIET_MS": "wall",
+    "DEFAULT_PRIORITY_GATE_TTL_MS": "wall",
     "PRESENCE_GRACE_MS": "wall",
     "DEFAULT_KEEPALIVE_MS": "wall（连接空闲）",
     "DEFAULT_CAPTURE_TIMEOUT_MS": "wall",
@@ -259,6 +260,7 @@ SHADED_BY: dict[str, str] = {
     ),
     "REFINE_MIN_DURATION_MS": "无（纯判据：整句 PCM 不足 200 ms 跳过精转，不加任何延迟）",
     "PARTIAL_PAUSE_PROMOTE_WINDOW_MS": "无关首声（同句暂停 ASR partial 抢先普通打断后，允许补升格为显式暂停的时间窗，不产生任何等待）",
+    "DEFAULT_PRIORITY_GATE_TTL_MS": "无关首声（纯内存播报优先级门控的最大等待上限，防目标任务迟迟不返导致普通播报饿死，不参与首声路径）",
 }
 
 #: 上限：这条参数有没有硬顶
@@ -301,6 +303,7 @@ NOT_ON_PATH = {
     "PET_PROACTIVE",
     "TAIL_TTL_MS",
     "PARTIAL_PAUSE_PROMOTE_WINDOW_MS",
+    "DEFAULT_PRIORITY_GATE_TTL_MS",
     "SUPERSEDED_TTL_MS",
     "ANNOUNCE_QUIET_MS",
     "PRESENCE_GRACE_MS",

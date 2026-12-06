@@ -10,7 +10,8 @@
  *    去重，代次只保留 0 / 1 / 2+，保证空间有限；
  * 3. 每条边都通过在新实例上重放整段序列得到，不反射、不读私有字段；
  * 4. 在全部可达配置与边上检查相位可达性以及 INV-A6 / A7 / A8 / A9；
- * 5. 对两个决策函数遍历含 hold 的完整笛卡尔积，检查 INV-A1..A9、INV-S1-5 与决策表规则。
+ * 5. 对两个决策函数遍历含 hold / 优先门控的完整笛卡尔积，检查 INV-A1..A9、
+ *    INV-S1-5、INV-S7-1..3 与决策表规则。
  *
  * <h2>怎么跑</h2>
  *
@@ -535,6 +536,8 @@ const WEAR_GATES: readonly WearGateState[] = ['allow', 'not_wearing', 'grace'];
 const GRACE_REMAINING_MS: readonly number[] = [0, 250, 500];
 const QUIET_REMAINING_MS: readonly number[] = [0, 400];
 const BACKOFF_REMAINING_MS: readonly number[] = [0, 500];
+const PRIORITY_REMAINING_MS: readonly number[] = [0, 5_000];
+const HEAD_MATCHES_PRIORITY: readonly boolean[] = [false, true];
 const DISPOSED_AND_HOLD = COMBOS.flatMap((disposed) => COMBOS.map((hold) => [disposed, hold] as const));
 
 let flushCombos = 0;
@@ -549,6 +552,8 @@ for (const [disposed, hold] of DISPOSED_AND_HOLD) {
             for (const floorAvailable of COMBOS) {
               for (const quietRemainingMs of QUIET_REMAINING_MS) {
                 for (const backoffRemainingMs of BACKOFF_REMAINING_MS) {
+                  for (const priorityRemainingMs of PRIORITY_REMAINING_MS) {
+                    for (const headMatchesPriority of HEAD_MATCHES_PRIORITY) {
                   flushCombos += 1;
 
                   const input = {
@@ -562,6 +567,8 @@ for (const [disposed, hold] of DISPOSED_AND_HOLD) {
                     floorAvailable,
                     quietRemainingMs,
                     backoffRemainingMs,
+                    priorityRemainingMs,
+                    headMatchesPriority,
                   };
                   const decision = decideAnnounceFlush(input);
                   const context = `flush(${JSON.stringify(input)}) → ${JSON.stringify(decision)}`;
@@ -612,6 +619,28 @@ for (const [disposed, hold] of DISPOSED_AND_HOLD) {
                     'FLUSH-EMPTY',
                     decision.nextPhase === 'empty',
                     `队列为空，nextPhase='${decision.nextPhase}'，应为 'empty'`,
+                    context,
+                  );
+                }
+
+                // INV-S7-1：优先门控是最后一道闸门，绝不覆盖更高优先级的
+                // disposed / busy / empty / hold / 佩戴 / 前台 / 话筒 / 安静窗 / 退避。
+                if (
+                  disposed
+                  || busy
+                  || !queueHasItem
+                  || hold
+                  || wearGate !== 'allow'
+                  || !foregroundListening
+                  || !floorAvailable
+                  || quietRemainingMs > 0
+                  || backoffRemainingMs > 0
+                ) {
+                  check(
+                    'INV-S7-1',
+                    decision.action !== 'defer_priority',
+                    `高优先级闸门未通过时仍返回 'defer_priority'（优先级 ${String(priorityRemainingMs)}，`
+                      + `队首命中 ${String(headMatchesPriority)}）`,
                     context,
                   );
                 }
@@ -776,8 +805,46 @@ for (const [disposed, hold] of DISPOSED_AND_HOLD) {
                   );
                 }
 
-                // 所有闸门都通过：可以开播。
+                // INV-S7-2 / INV-S7-3：优先门控只在其余闸门全通过后生效；门控生效时
+                // 必须 `defer_priority` + `deferred` + 正数重试，TTL 到期或队首命中
+                // 目标时必须放行 `start`（零饿死）。这里已排除 hold（上面 continue）。
                 if (gateOpen && quietRemainingMs === 0 && backoffRemainingMs === 0) {
+                  if (priorityRemainingMs > 0 && !headMatchesPriority) {
+                    check(
+                      'INV-S7-2',
+                      decision.action === 'defer_priority',
+                      `优先门控生效时返回 '${decision.action}'，应为 'defer_priority'`,
+                      context,
+                    );
+                    check(
+                      'INV-S7-2',
+                      decision.nextPhase === 'deferred',
+                      `优先门控生效时 nextPhase='${decision.nextPhase}'，应为 'deferred'`,
+                      context,
+                    );
+                    check(
+                      'INV-S7-2',
+                      retryAtLeastOne(decision) && decision.retryMs === Math.max(1, priorityRemainingMs),
+                      `优先门控生效时 retryMs=${String(decision.retryMs)}，应为 ${Math.max(1, priorityRemainingMs)}`,
+                      context,
+                    );
+                  } else {
+                    check(
+                      'INV-S7-3',
+                      decision.action === 'start',
+                      `优先门控放行时返回 '${decision.action}'，应为 'start'（无饿死）`,
+                      context,
+                    );
+                  }
+                }
+
+                // 所有闸门都通过：可以开播。优先门控生效时由 INV-S7-2 断言 defer_priority。
+                if (
+                  gateOpen
+                  && quietRemainingMs === 0
+                  && backoffRemainingMs === 0
+                  && (priorityRemainingMs === 0 || headMatchesPriority)
+                ) {
                   check(
                     'FLUSH-START',
                     decision.action === 'start',
@@ -853,6 +920,8 @@ for (const [disposed, hold] of DISPOSED_AND_HOLD) {
                     );
                   }
                 }
+              }
+              }
               }
             }
             }
@@ -1027,7 +1096,7 @@ if (failures.length === 0) {
     `✓ 全部通过：${visited.size} 个配置 / ${transitions.length} 条转移 / `
       + `${flushCombos + finishCombos} 组决策输入`,
   );
-  console.log('  INV-A1..A9、INV-S1-5、相位可达性与全部决策表分支均成立');
+  console.log('  INV-A1..A9、INV-S1-5、INV-S7-1..3、相位可达性与全部决策表分支均成立');
   process.exit(0);
 }
 

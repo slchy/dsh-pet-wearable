@@ -799,6 +799,12 @@ export class VoiceConnection {
     this.options.agent.setTaskReporter?.((report) => {
       this.onTaskReport(report);
     });
+    // S7：播报优先级门控的唯一运行期入口。纯内存、只作用于这条连接；
+    // 解绑在 `onClose()` 的 owner 守卫里，旧连接绝不摘新连接。
+    this.options.agent.setAnnouncePriorityController?.({
+      promote: (taskId, ttlMs) => this.dialog.promoteAnnounce(taskId, ttlMs),
+      release: (taskId) => { this.dialog.releaseAnnouncePriority(taskId); },
+    });
 
     // 上次离线期间攒下的播报：`outbox` 是唯一状态源，连上就把 pending 逐条投影
     // 进调度队列。这里没有 claim/commit：条目在真正结算前一直保持 pending，
@@ -1093,6 +1099,7 @@ export class VoiceConnection {
       this.options.agent.attachAudioLane?.(null);
       this.options.agent.setAnnouncer?.(null);
       this.options.agent.setTaskReporter?.(null);
+      this.options.agent.setAnnouncePriorityController?.(null);
     }
     // 吸收序：先停上行，再拆还在吃音频的人。`closed` 必须在 `app.dispose()`
     // 之后仍能发出（端口不许在 dispose 里摘掉），所以 dispatch 放在这六步之后。

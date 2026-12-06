@@ -69,12 +69,13 @@
 
 ## 四、三级看门狗、运维超时与离线诊断阈值（无关首声热路径）
 
-共 39 项。不在停嘴→出声路径上，改它们不动首声。
+共 40 项。不在停嘴→出声路径上，改它们不动首声。
 
 | 参数 | 默认 | 时钟 | 持有者 | 被谁遮住 | 上限 |
 |:---|:---:|:---|:---|:---|:---|
 | `ANNOUNCE_QUIET_MS` | 800 | wall | `src/app/announce-scheduler.ts:31` | 无关首声（不在停嘴→出声路径上） | — |
 | `PRESENCE_GRACE_MS` | 500 | wall | `src/app/announce-scheduler.ts:37` | 无关首声（不在停嘴→出声路径上） | — |
+| `DEFAULT_PRIORITY_GATE_TTL_MS` | 25000 | wall | `src/app/announce-scheduler.ts:43` | 无关首声（纯内存播报优先级门控的最大等待上限，防目标任务迟迟不返导致普通播报饿死，不参与首声路径） | — |
 | `TAIL_TTL_MS` | 120000 | wall | `src/app/dialog.ts:58` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_SEMANTIC_BUDGET_MS` | 300 | wall | `src/assembler/semantic-gate.ts:70` | 模块兜底默认（生产由 `SEMANTIC_END_TAG_BUDGET_MS` 覆写；仅直接调 `UtteranceAssembler` 未传 `semanticBudgetMs` 时生效） | — |
 | `CLOCK_MISMATCH_MS` | 1e9 | —（判据） | `src/barge-voicing.ts:52` | 无（纯判据：只用来发现两把时钟接错，不放慢任何东西） | — |
@@ -97,7 +98,7 @@
 | `ABANDON_TIMEOUT_MS` | 3000 | wall | `src/omni-tts.ts:142` | 无关首声（只在「上一条合成已作废」时出现；正常轮等到 done 就走，不进这个循环） | — |
 | `DEFAULT_CAPTURE_TIMEOUT_MS` | 20000 | wall | `src/photo-inbox.ts:38` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_CONFIRM_TIMEOUT_MS` | 40000 | wall | `src/photo-inbox.ts:45` | 无关首声（不在停嘴→出声路径上） | — |
-| `PARTIAL_PAUSE_PROMOTE_WINDOW_MS` | 3000 | wall | `src/pipelines/live-orchestrator.ts:125` | 无关首声（同句暂停 ASR partial 抢先普通打断后，允许补升格为显式暂停的时间窗，不产生任何等待） | — |
+| `PARTIAL_PAUSE_PROMOTE_WINDOW_MS` | 3000 | wall | `src/pipelines/live-orchestrator.ts:128` | 无关首声（同句暂停 ASR partial 抢先普通打断后，允许补升格为显式暂停的时间窗，不产生任何等待） | — |
 | `DEFAULT_DECODE_TIMEOUT_MS` | 8000 | wall | `src/qwen-realtime-asr.ts:57` | 无关首声（纯防卡死看门狗：正常 ASR 定稿 ~200 ms 即拆掉，只在服务端丢回包时触发解锁） | — |
 | `REFINE_TIMEOUT_MS` | 3500 | wall | `src/runtime/asr-refine.ts:21` | 无关首声（仅异步委派 dsh 前的整句精转超时；前台 Omni 应声不等待它，超时安全回退流式初转） | — |
 | `REFINE_MIN_DURATION_MS` | 200 | audio（门控） | `src/runtime/asr-refine.ts:22` | 无（纯判据：整句 PCM 不足 200 ms 跳过精转，不加任何延迟） | — |
@@ -138,11 +139,11 @@
 语义判停明确回 `more`（`unsureAteBudget()` 豁免）；
 序列句改走 `WAIT_BUDGET_SEQUENCE_MS=1200`。
 
-**3. 总表按三层旋钮 + 独立开关节共四张表组织（合计 77 项），双检口径对齐。**
+**3. 总表按三层旋钮 + 独立开关节共四张表组织（合计 78 项），双检口径对齐。**
 
 四张表是：一级 `.env` 公开可调的运行旋钮；路径布尔开关；
 二级热路径内部常量；三级看门狗、运维超时与离线诊断阈值。
-合计 77 项，这个数由扫描结果填上，不在文里写死。
+合计 78 项，这个数由扫描结果填上，不在文里写死。
 
 `validateVoiceTiming` 守全部单配置运行时不变量，非法组合进不了会话。
 `--check` 对齐同一套，并额外守跨模块源码默认值

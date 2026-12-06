@@ -504,3 +504,50 @@ export function buildLiveProgressPrompt(input: {
   );
   return lines.join('\n');
 }
+
+/**
+ * 优先变更回执提示。
+ *
+ * 命中唯一目标时只让 omni 简短确认「记下了、稍后先播这条」，不重新派活；
+ * 存在歧义时只反问要优先哪一条并列出候选，绝不声称已经改过播报顺序。
+ */
+export function buildLivePriorityPrompt(input: {
+  readonly target?: { readonly taskId: string; readonly query: string };
+  readonly ambiguousCandidates?: readonly { readonly taskId: string; readonly query: string }[];
+  readonly rejected?: boolean;
+}): string {
+  const candidates = input.ambiguousCandidates ?? [];
+  if (candidates.length > 0) {
+    const lines = [
+      `哥要求调整后台任务的播报顺序，但现在还不能确定是哪一条。用一句极短的口语，以${PERSONA_NAME}的身份反问哥具体要优先哪一条，并把下面的候选任务逐条念给哥听。`,
+      '不要调用任何工具，也不要把这段提示再念一遍。',
+      '在哥明确回答之前，严禁声称已完成调整或已改动播报顺序。',
+      '候选任务：',
+    ];
+    for (const task of candidates) {
+      lines.push(`- 「${liveCancelTaskLabel(task.query, task.taskId)}」（${task.taskId}）`);
+    }
+    return lines.join('\n');
+  }
+
+  if (input.target !== undefined) {
+    if (input.rejected === true) {
+      return [
+        `哥要求把一条后台任务调到前面先播，但当前调度器未能接受这次顺序调整。用一句极短的口语，以${PERSONA_NAME}的身份如实告知暂时无法调整顺序，会在完成后照常播报，严禁声称已完成调整。`,
+        '不要调用任何工具，也不要把这段提示再念一遍。',
+        `请求调整的任务：${liveCancelTaskLabel(input.target.query, input.target.taskId)}`,
+      ].join('\n');
+    }
+    return [
+      `哥要求把一条后台任务调到前面先播。用一句极短的口语，以${PERSONA_NAME}的身份确认：这条已经记下，如果它在等待窗口内完成会尽量最先播报，不要编造结果。`,
+      '不要调用任何工具，也不要把这段提示再念一遍。',
+      `要优先的任务：${liveCancelTaskLabel(input.target.query, input.target.taskId)}`,
+    ].join('\n');
+  }
+
+  return [
+    `哥要求调整后台任务的播报顺序，但现在还不能确定是哪一条。用一句极短的口语，以${PERSONA_NAME}的身份反问哥具体要优先哪一条。`,
+    '不要调用任何工具，也不要把这段提示再念一遍。',
+    '在哥明确回答之前，严禁声称已完成调整或已改动播报顺序。',
+  ].join('\n');
+}

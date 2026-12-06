@@ -402,6 +402,12 @@ export function rollbackNeedsCompensation(outcome: RollbackOutcome | undefined):
   return outcome === 'failed' || outcome === 'unknown' || outcome === 'pending';
 }
 
+/** 播报优先级门控控制器（纯内存，不落盘；由 DialogRuntime/AnnounceScheduler 实现）。 */
+export interface AnnouncePriorityController {
+  readonly promote: (taskId: string, ttlMs?: number) => boolean;
+  readonly release: (taskId?: string) => void;
+}
+
 /**
  * Agent（LLM）。**给定一句用户话术，返回一句话回复。**
  *
@@ -594,6 +600,8 @@ export interface AgentProvider {
   taskStatus?(): string;
   /** Pure Live 模式下接收后台任务完成汇报（路由到 DialogRuntime 的播报空窗） */
   setTaskReporter?(cb: ((report: BackgroundTaskReport) => void) | null): void;
+  /** Pure Live 模式下接收纯内存播报优先级门控控制器（路由到 DialogRuntime/AnnounceScheduler） */
+  setAnnouncePriorityController?(ctrl: AnnouncePriorityController | null): void;
   /** 显式取消所有在途后台任务（「算了 / 别查了」）；返回是否确实取消了任务 */
   cancelBackgroundTasks?(): boolean;
   /** 可选能力：按 ADR-0005 用新 attempt 续作 local continuable subagent。 */

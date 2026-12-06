@@ -831,6 +831,16 @@ export class DialogRuntime {
     return this.announcer.flush();
   }
 
+  /** 纯内存提升指定后台任务播报优先级。 */
+  promoteAnnounce(taskId: string, ttlMs?: number): boolean {
+    return this.announcer.promote(taskId, ttlMs);
+  }
+
+  /** 释放纯内存播报优先级门控。 */
+  releaseAnnouncePriority(taskId?: string): void {
+    this.announcer.releasePriority(taskId);
+  }
+
   dispose(): void {
     if (this.disposed) {
       return;
