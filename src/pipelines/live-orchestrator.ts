@@ -37,6 +37,7 @@ import {
 } from '../background-task-ledger-v2.ts';
 import { readAttemptRef, sameAttemptRef, type AttemptRef } from '../task-identity.ts';
 import { TTS_CHARS_PER_SEC } from '../interrupted-tail.ts';
+import { computeSpeechResidue, splitSpeechSentences } from '../speech-residue.ts';
 import { pcm16DurationMs } from '../pcm.ts';
 import type { AudioFrame, EngineEvent, FastVoiceEngine, TurnInput } from '../engine-contract.ts';
 import { EVENTS } from '../events.ts';
@@ -348,17 +349,6 @@ function announcementExactRefsMatch(
   return taskId !== undefined
     && announcement.sourceRefs.length === 1
     && announcement.sourceRefs[0]?.taskId === taskId;
-}
-
-/** 打断后还剩哪段没播：已播转写必须真是原文前缀，否则按整段待补。 */
-function remainingSpeech(full: string, spoken: string): string {
-  const all = [...full];
-  const heard = [...spoken];
-  if (heard.length === 0 || heard.length >= all.length) return full;
-  for (let i = 0; i < heard.length; i += 1) {
-    if (heard[i] !== all[i]) return full;
-  }
-  return all.slice(heard.length).join('');
 }
 
 function deliveryOutcomeFor(
@@ -1222,6 +1212,11 @@ export class LiveOrchestrator implements AgentProvider {
       return 'defer';
     }
     const announcement = this.ensureAnnouncement(item);
+    // Outbox 的 `remainingText` 是重试时的单一真源：上一次已听完的句子不再重播。
+    const carriedRemainingText = announcement?.remainingText;
+    const textToSpeak = carriedRemainingText !== undefined && carriedRemainingText.trim() !== ''
+      ? carriedRemainingText
+      : item.speech;
     const announceId = announcement?.announceId ?? item.announceId ?? null;
     const taskId = item.taskId ?? null;
     const auditOutcome = (
@@ -1248,7 +1243,7 @@ export class LiveOrchestrator implements AgentProvider {
     };
     const prompt = buildLiveReportPrompt({
       query: item.query ?? '',
-      summary: item.speech,
+      summary: textToSpeak,
       needsConfirm: item.needsConfirm,
       verbatim: item.verbatim,
     });
@@ -1280,7 +1275,7 @@ export class LiveOrchestrator implements AgentProvider {
         && res.spokenMs >= 0
         ? res.spokenMs
         : sentMs;
-      const speechChars = [...item.speech].length;
+      const speechChars = [...textToSpeak].length;
       const estimatedMs = speechChars > 0
         ? Math.max(1, Math.round((speechChars / TTS_CHARS_PER_SEC) * 1000))
         : undefined;
@@ -1295,8 +1290,20 @@ export class LiveOrchestrator implements AgentProvider {
         ...(totalMs === undefined ? {} : { totalMs }),
       });
       // 0 字节说明生成端转写一个音都没发出去，不能当成「已听内容」去裁剪待补正文。
+      const residue = computeSpeechResidue({
+        fullText: textToSpeak,
+        transcript: res.transcript,
+        spokenBytes: res.spokenBytes,
+        spokenMs,
+        ...(totalMs === undefined ? {} : { totalMs }),
+      });
       const effectiveSpokenText = res.spokenBytes > 0 ? res.transcript : '';
-      const remainingText = res.spokenBytes > 0 ? remainingSpeech(item.speech, res.transcript) : item.speech;
+      // 绝不向 Outbox 写空串：全句已覆盖但尾音被打断时，保守保留最后一句。
+      const remainingText = res.spokenBytes > 0
+        ? (residue.remainingText !== ''
+          ? residue.remainingText
+          : (splitSpeechSentences(textToSpeak).at(-1) ?? textToSpeak))
+        : textToSpeak;
       if (announcement !== undefined) {
         let updated = announcement;
         let recordFailed = false;
