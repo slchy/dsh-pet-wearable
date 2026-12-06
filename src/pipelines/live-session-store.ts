@@ -20,6 +20,7 @@ import type { BackgroundTaskReport, BackgroundTaskSource } from '../providers.ts
 import {
   readAttemptRef,
   sameAttemptRef,
+  attemptRefKey,
   type AttemptRef,
   type TaskExecutionState,
 } from '../task-identity.ts';
@@ -215,6 +216,13 @@ export type LiveSessionEvent =
     readonly summary?: string;
   }
   | {
+    readonly type: 'announce.resumed';
+    readonly announceId?: string;
+    readonly sourceRefs?: readonly AttemptRef[];
+    readonly taskId: string;
+    readonly attemptId?: string;
+  }
+  | {
     readonly type: 'outbox.partial_notes_synced';
     readonly notes: readonly PartialDeliveryNote[];
   }
@@ -259,6 +267,7 @@ export type LiveSessionEffect =
     readonly type: 'mark_source_covered';
     readonly refs: readonly AttemptRef[];
     readonly legacyCovered?: readonly { readonly taskId: string; readonly announceId?: string }[];
+    readonly coveredAnnounceIds?: readonly string[];
     readonly reason: string;
   };
 
@@ -485,6 +494,8 @@ function applyEvent(state: LiveSessionState, event: LiveSessionEvent): Reduced |
       return applySpeechReady(state, event);
     case 'announce.settled':
       return applyAnnounceSettled(state, event);
+    case 'announce.resumed':
+      return applyAnnounceResumed(state, event);
     case 'task.seeded':
       return applySeeded(state, event);
     case 'outbox.partial_notes_synced':
@@ -639,12 +650,15 @@ function applyRecorded(
   const covered = markForegroundCoveredTasks(state, turn, seq);
   const tasks = covered.tasks;
   const turnChanged = current === undefined || !sameTurn(current, turn);
-  const effects: LiveSessionEffect[] = covered.refs.length === 0 && covered.legacyCovered.length === 0
+  const effects: LiveSessionEffect[] = covered.refs.length === 0
+    && covered.legacyCovered.length === 0
+    && covered.coveredAnnounceIds.length === 0
     ? []
     : [{
       type: 'mark_source_covered',
       refs: covered.refs,
       ...(covered.legacyCovered.length === 0 ? {} : { legacyCovered: covered.legacyCovered }),
+      ...(covered.coveredAnnounceIds.length === 0 ? {} : { coveredAnnounceIds: covered.coveredAnnounceIds }),
       reason: 'foreground_covered',
     }];
   if (
@@ -671,6 +685,8 @@ interface ForegroundCoverage {
   readonly tasks: Readonly<Record<string, LiveTaskRecord>>;
   readonly refs: readonly AttemptRef[];
   readonly legacyCovered: readonly { readonly taskId: string; readonly announceId?: string }[];
+  /** 无 `AttemptRef` 的独立公告：由 `coverSources` 直接按 announceId 结算。 */
+  readonly coveredAnnounceIds: readonly string[];
 }
 
 /**
@@ -680,45 +696,72 @@ interface ForegroundCoverage {
  * `AttemptRef` 交给 `mark_source_covered`，由 Outbox 的 1:1 / N:1 覆盖语义
  * 决定是否真的结清。无 `attemptId` 的旧投影同时记录到 `legacyCovered`，
  * 让解释器同步结清 Outbox 中对应的待播条目，避免重连或调度器重复播报。
+ *
+ * 部分播报注记同样在扫描范围内：前台这一轮把 `remainingText` 说完了，
+ * 就等于替播报队列念过了尾段 —— 必须立刻核销，否则稍后的自动/手动续播会双播。
+ * 有 `sourceRefs` 的走 `refs`（由 `coverSources` 先写 Outbox 再投影结算）；
+ * 0 源的独立公告只能按 `announceId` 核销。
  */
 function markForegroundCoveredTasks(
   state: LiveSessionState,
   turn: LiveTurnRecord,
   seq: number,
 ): ForegroundCoverage {
-  if (turn.lane !== 'live' || turn.truncated || turn.assistantSpoken.trim() === '') {
-    return { tasks: state.tasks, refs: [], legacyCovered: [] };
+  if (turn.truncated || turn.assistantSpoken.trim() === '') {
+    return { tasks: state.tasks, refs: [], legacyCovered: [], coveredAnnounceIds: [] };
   }
   let tasks: Record<string, LiveTaskRecord> | null = null;
   const refs: AttemptRef[] = [];
   const legacyCovered: Array<{ readonly taskId: string; readonly announceId?: string }> = [];
-  for (const taskId of state.taskOrder) {
-    const task = state.tasks[taskId];
-    if (task === undefined || task.epoch !== state.epoch || isSilentTask(task)) continue;
-    if (task.state !== 'completed' && task.state !== 'failed') continue;
-    if (task.delivered !== 'pending') continue;
-    // 完整核实稿也在比对范围内：Omni 念的是长报告的后半段时，160 字 summary
-    // 根本覆盖不到，只比 summary 会把已经讲过的任务又排进播报队列（双讲）。
-    const summary = task.summary?.trim() ?? '';
-    const verbatim = task.verbatim?.trim() ?? '';
-    const isCovered = (summary !== '' && foregroundCoveredReport(turn.assistantSpoken, summary))
-      || (verbatim !== '' && foregroundCoveredReport(turn.assistantSpoken, verbatim));
-    if (!isCovered) continue;
-    const ref = readAttemptRef(task);
-    if (ref !== null) {
-      refs.push(ref);
+  if (turn.lane === 'live') {
+    for (const taskId of state.taskOrder) {
+      const task = state.tasks[taskId];
+      if (task === undefined || task.epoch !== state.epoch || isSilentTask(task)) continue;
+      if (task.state !== 'completed' && task.state !== 'failed') continue;
+      if (task.delivered !== 'pending') continue;
+      // 完整核实稿也在比对范围内：Omni 念的是长报告的后半段时，160 字 summary
+      // 根本覆盖不到，只比 summary 会把已经讲过的任务又排进播报队列（双讲）。
+      const summary = task.summary?.trim() ?? '';
+      const verbatim = task.verbatim?.trim() ?? '';
+      const isCovered = (summary !== '' && foregroundCoveredReport(turn.assistantSpoken, summary))
+        || (verbatim !== '' && foregroundCoveredReport(turn.assistantSpoken, verbatim));
+      if (!isCovered) continue;
+      const ref = readAttemptRef(task);
+      if (ref !== null) {
+        refs.push(ref);
+        continue;
+      }
+      // 无 attemptId 的旧投影保持 reducer 内更新，并交由解释器结清对应 Outbox 条目。
+      if (task.attemptId !== undefined) continue;
+      if (tasks === null) tasks = { ...state.tasks };
+      tasks[taskId] = { ...task, delivered: 'spoken', updatedSeq: seq };
+      legacyCovered.push({
+        taskId,
+        ...(task.announceId === undefined ? {} : { announceId: task.announceId }),
+      });
+    }
+  }
+  const coveredAnnounceIds: string[] = [];
+  const refKeys = new Set(refs.map((ref) => attemptRefKey(ref)));
+  const seenAnnounceIds = new Set<string>();
+  for (const note of state.partialNotes ?? []) {
+    if (!foregroundCoveredReport(turn.assistantSpoken, note.remainingText)) continue;
+    if (note.sourceRefs.length > 0) {
+      for (const raw of note.sourceRefs) {
+        const ref = readAttemptRef(raw);
+        if (ref === null) continue;
+        const key = attemptRefKey(ref);
+        if (refKeys.has(key)) continue;
+        refKeys.add(key);
+        refs.push(ref);
+      }
       continue;
     }
-    // 无 attemptId 的旧投影保持 reducer 内更新，并交由解释器结清对应 Outbox 条目。
-    if (task.attemptId !== undefined) continue;
-    if (tasks === null) tasks = { ...state.tasks };
-    tasks[taskId] = { ...task, delivered: 'spoken', updatedSeq: seq };
-    legacyCovered.push({
-      taskId,
-      ...(task.announceId === undefined ? {} : { announceId: task.announceId }),
-    });
+    if (seenAnnounceIds.has(note.announceId)) continue;
+    seenAnnounceIds.add(note.announceId);
+    coveredAnnounceIds.push(note.announceId);
   }
-  return { tasks: tasks ?? state.tasks, refs, legacyCovered };
+  return { tasks: tasks ?? state.tasks, refs, legacyCovered, coveredAnnounceIds };
 }
 
 /** 只改票据完全相同的最后一条。对不上就原样返回，连序号都不动。 */
@@ -1300,9 +1343,12 @@ function applyAnnounceSettled(
       effects: [],
     };
   }
-  // 已经终结的投递（spoken / interrupted / dropped / silent）绝不覆盖；
-  // 迟到的 interrupted/dropped 不得把已说完的结论改回去。
-  if (existing.delivered !== 'pending') return null;
+  // 已经终结的投递绝不覆盖；迟到的 interrupted/dropped 不得把已说完的结论改回去。
+  // 唯一例外是 `interrupted → spoken`：前台代播把剩余内容念完，可将部分投递
+  // 直接核销为已说；`interrupted → dropped/interrupted` 仍一律拒绝。
+  const allowed = existing.delivered === 'pending'
+    || (existing.delivered === 'interrupted' && event.outcome === 'spoken');
+  if (!allowed) return null;
   if (!projectionMatches(existing, event)) return null;
   if (isSilentTask(existing)) return null;
   const seq = state.seq + 1;
@@ -1313,6 +1359,33 @@ function applyAnnounceSettled(
   };
   return {
     state: { ...state, seq, tasks: putTask(state.tasks, next) },
+    effects: [],
+  };
+}
+
+/**
+ * 续播把被打断的投递恢复成 `pending`（`partially_delivered → pending`）。
+ *
+ * 只认当前投影的当前 attempt，且它必须正好停在 `interrupted`：已说完、已作废、
+ * 静默记忆或过期 attempt 的迟到续播事件一律不改写任何状态（幂等返回 `null`）。
+ */
+function applyAnnounceResumed(
+  state: LiveSessionState,
+  event: Extract<LiveSessionEvent, { type: 'announce.resumed' }>,
+): Reduced | null {
+  if (!hasValidEventIdentity(event)) return null;
+  const existing = state.tasks[event.taskId];
+  if (existing === undefined) return null;
+  if (!projectionMatches(existing, event)) return null;
+  if (isSilentTask(existing)) return null;
+  if (existing.delivered !== 'interrupted') return null;
+  const seq = state.seq + 1;
+  return {
+    state: {
+      ...state,
+      seq,
+      tasks: putTask(state.tasks, { ...existing, delivered: 'pending', updatedSeq: seq }),
+    },
     effects: [],
   };
 }
@@ -1857,8 +1930,11 @@ function snapshotFacts(state: LiveSessionState): readonly SnapshotFact[] {
 /**
  * 部分投递注记必须让前台看见 `remainingText`，否则用户追问时只能重编。
  *
+ * 未降级注记明确要求「未被追问时勿代念」：剩余内容仍归续播队列，Omni 只在
+ * 用户主动追问时才补充，免得把尾段提前念掉造成双播。稍后自动续播。
+ *
  * 降级注记（之后已有更新播报）只留裁剪后的尾段备查：旧结论不与新结论抢篇幅，
- * 用户明确追问时仍答得上来。
+ * 用户明确追问时仍答得上来。降级行的格式与 48 码点裁剪是 S3 既有契约，逐字不变。
  */
 function partialNoteLine(note: PartialDeliveryNote): string {
   const query = note.query?.trim();
@@ -1870,7 +1946,7 @@ function partialNoteLine(note: PartialDeliveryNote): string {
       : body;
     return `- 旧部分播报（已降级，仅被追问时补充） ${note.announceId} | 查询：${queryLabel} | 剩余内容：${degradedBody}`;
   }
-  return `- 部分播报 ${note.announceId} | 查询：${queryLabel} | 剩余内容：${oneLine(note.remainingText)}`;
+  return `- 部分播报 ${note.announceId} | 查询：${queryLabel} | 未追问勿代念，稍后自动续播 | 剩余内容：${oneLine(note.remainingText)}`;
 }
 
 /** 投影进快照的终态任务：当前代际、非静默、最近 `MAX_TERMINALS` 条，最新在前。 */

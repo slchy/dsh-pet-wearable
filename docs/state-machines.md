@@ -980,24 +980,50 @@ Live 决策与 `guard_intercept` 形状没有 `why`，Cascade 快照的 `why` �
 ### 前台决策 `decideLiveTurn`
 
 `respond()` 开头把这一轮收成一张纯函数表，再 `switch`。穷尽，没有落在表外的分支。
+表的**行序就是优先级**，第一个命中的行胜出：
+
+`cancel_bg` > `pause_hold` > `resume_partial` > `photo_delegate` / `clock_override` /
+`progress_inquiry` / `live_with_bg_guard` / `confirm_asr` / `live_direct` / `fallback_dsh`
 
 | 事实（按这个顺序看） | 决策 | 做什么 |
 |---|---|---|
-| `isCancelRequest` 且 `hasActiveReportable()` | `cancel_bg` | `cancelAll('user_cancel')`，丢掉在途 omni，念取消句 |
-| 本轮带图，且 `willServe()` 或 `canSpeakBackground()` | `photo_delegate` | `discard()`，派 `image`，念拍照垫话 |
+| `isCancelRequest` 且 `cancelActive`（总线还有要汇报的任务，或 Outbox 还有 `pending` / `partially_delivered` 公告） | `cancel_bg` | `cancelReportable()`：停掉要播报的后台任务，待播公告逐条 `dismissed('user_cancel')`（只剩 `partially_delivered` 时也算取消目标），丢掉在途 omni，念取消句 |
+| `isPauseRequest`（`pauseRequest === true`，如「停一下 / 暂停 / 等一下」） | `pause_hold` | `discard()` 丢掉在途 Omni 回复，以 `{ type: 'done', fullText: '' }` 静默收轮。**不调** `cancelAll`、不写 Outbox / 账本；内存 hold 由 `DialogRuntime` 置在 `AnnounceScheduler` 上 |
+| `isResumeRequest` 且 `resumePartial === true`（Outbox 里有可续播的 `partially_delivered`，或有 `pending` 公告） | `resume_partial` | `discard()` 丢掉 Omni 推测回复；不派 `memory_silent`、不写空轮次 `remember`；`resumePartialAnnouncement('user_resume')` 把那条迁回 `pending` 并重新入队；以空 `done` 静默收轮。没有可续播条目时 `resumePartial` 不会置真，照下面的路径放行 |
+| 本轮带图，且 `photoHandOff`（`willServe()` 或 `canSpeakBackground()`） | `photo_delegate` | `discard()`，派 `image`，念拍照垫话 |
 | 带图但车道开不了口 | `fallback_dsh` | 同步 `inner.reply`，再排队让 omni 说；说不了就只留文本 |
-| 问钟点，且 `willServe()` 或 `canAnswerText()` | `clock_override` | 立刻 `discard()`，当场 `dispatchEarly`（`early_rule`），前台只念垫话 |
+| 问钟点，且 `laneCanAnswer`（`willServe()` 或 `canAnswerText()`） | `clock_override` | 立刻 `discard()`，当场 `dispatchEarly`（`early_rule`），前台只念垫话 |
 | 问钟点但车道开不了口 | `fallback_dsh` | 同步 dsh，不经 omni |
+| `hasActiveReportable` 且 `isProgressInquiry`（如「查好没？」） | `progress_inquiry`（`willServe` / `answerFromText` / `canAnswerText` 全不可用时 `fallback_dsh`） | 读**真实**进度直答：先 `discard()` 推测音频，再把各任务的阶段词拼成 prompt 让 Omni 用自己的嗓子说，绝不另派一条后台任务；车道不能主动口播时退回快照直答（同 `live_direct`） |
 | `willServe()` 或有 `answerFromText`，且命中任一守卫：`isActionRequest` / `isRealtimeFactRequest` / `needsBackendVerification` / `awaitingBackendReply` / `pendingBackendQuestion` / `entityGuard` | `live_with_bg_guard` | 先让 omni 开口，首块音频前没标 `delegate` 就丢弃并转后台。`pendingBackendQuestion` 只算「最新一条待播追问 + 用户这句给了实质补参」；`entityGuard` 是未核实专名。条件假设里的天气（「如果…不下雨的话就…」且没有显式问天气）不算实时事实 |
+| `willServe()` 或有 `answerFromText`，`hasAsrDivergence` 且没被上面的守卫接走 | `confirm_asr` | 用同一 `commitSeq` 的 partial 与定稿分歧让 Omni 先问一句确认（账本仍记定稿）；没候选就按直答走，车道不可用或没出声则连同双候选交给 dsh |
 | `willServe()` 或有 `answerFromText`，其余 | `live_direct` | `playLive`，没有可认领封段时改 `answerFromText` |
 | 车道两个入口都没有 | `fallback_dsh` | 同步 dsh。`remember` 把车道写成 `'dsh'`，`lastLedgerLane()` 原样读出来（`pet` 仍当成没答过） |
 
-`looksMemorable` 且决策不是 `cancel_bg` / `pause_hold` / `photo_delegate` 时，另派一条 `memory_silent`。
-它不进 `turnNo` 去重，也不播报。
+`looksMemorable` 且决策不是 `cancel_bg` / `pause_hold` / `resume_partial` / `photo_delegate` /
+`progress_inquiry` / `confirm_asr` / `live_with_bg_guard` / `fallback_dsh` 时，另派一条
+`memory_silent`。它不进 `turnNo` 去重，也不播报。守卫轮与兜底轮已经把原话交给后台，
+再补一条静默记忆就是双重提交；暂停 / 续播 / 进度查询本身也不是「值得记住的事实」。
 
-暂停语（`isPauseRequest`，如「停一下 / 暂停 / 等一下」）排在取消之后、识图之前，
-决策是 `pause_hold`：丢掉在途 Omni 回复、以空 `done` 结束本轮，不调 `cancelAll`；
-内存 hold 由 `DialogRuntime` 置在 `AnnounceScheduler` 上。
+**暂停、续播与 `AnnounceScheduler` 的内存 hold。** `pause_hold` 与 `resume_partial` 都只动
+播报，不动后台任务与 Outbox 里的任务投递态：
+
+- 显式暂停（`sentence` / `utterance` 整句是暂停语）在 `DialogRuntime.dispatch()` 里走
+  `pauseAnnounce`（未注入时回退 `cancelAnnounce`），让 Outbox 把在途播报记成
+  `partially_delivered`（保留 `remainingText`），并 `setHold(true, 'pause' | 'pause_sentence')`。
+  `partial`（还没定稿的半句）只算「他还在说」，走普通打断，不置 hold、不标部分投递。
+- hold 是**纯内存**状态：不改 Outbox / 账本、不超时、不清队列。置上时撤掉已排的安静窗 /
+  退避重试；解除时只 `flush()` 一次，仍受相位与 800 ms 安静窗约束。
+- 解除 hold 的两种来路：`utterance` 是纯续播句时记 `reason: 'resume'`，其余普通定稿记
+  `next_utterance`；`clear()` 清队时一并复位 hold。
+- 显式续播：`resumePartialAnnouncement('user_resume')` 把 `partially_delivered` 迁回
+  `pending`（`earlyInterruptCount = 0`，`remainingText` 保留）并重新入队；目标已
+  `delivered` / `dismissed` / 已 `pending` 时天然幂等返回 `null`，绝不重复入队。
+- 追问后自动续播：前台轮**正常收尾**（`!interrupted`、未 dispose、队列里没有下一轮、
+  FSM 已在 `listening`、没有 hold，且本轮不是暂停 / 取消 / 续播句）时 `DialogRuntime` 调
+  `onForegroundTurnSettled({ text })`，Pure Live 接到 `resumeAfterInquiry()`；它只挑
+  **非降级**的 `partially_delivered`（被更新的播报降级过的不续播），原因记
+  `inquiry_resume`。已被本轮前台代播核销的条目同样返回 `null`，不再自动续播。
 
 **宠物负票是旁路，不是前台轮。** 宠物环自己铸的票是 `{ no: < 0, gen: 0 }`，正常对话
 永远铸不出这个坐标。`LiveOrchestrator.reply()` 在取消词判定与后台总线之前把负票原样

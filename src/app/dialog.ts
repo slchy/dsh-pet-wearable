@@ -44,7 +44,7 @@ import type { AgentProvider, DelegateReason, TtsProvider } from '../providers.ts
 import { SessionCore, type CoreEffect, type CoreEvent } from '../session-core.ts';
 import type { ImageAttachment } from '../session.ts';
 import type { DownlinkSink } from '../transport.ts';
-import { isPauseRequest } from '../turn-router.ts';
+import { isCancelRequest, isPauseRequest, isResumeRequest } from '../turn-router.ts';
 import { TurnRunner, type TurnResult } from '../turn-runner.ts';
 import type { AsrCommitCandidate } from '../voice/asr-commit-history.ts';
 
@@ -212,6 +212,10 @@ export interface DialogOptions {
   readonly shouldSkipAnnounce?: (item: AnnounceItem) => boolean;
   /** 可选：插话或双击清空播报时，同步掐断正在播的自定义后台汇报（例如 Omni `cancelBackgroundSpeech()`） */
   readonly cancelAnnounce?: () => void;
+  /** 可选：显式暂停语触发时掐断正在播的后台汇报，使 Outbox 绕过 50% 阈值进入 `partially_delivered`。 */
+  readonly pauseAnnounce?: () => void;
+  /** 可选：前台普通轮次正常收尾回到 `listening` 后回调（供追问后自动续播触发）。 */
+  readonly onForegroundTurnSettled?: (info: { readonly text: string }) => void;
   /**
    * 可选：条目**尚未开始**就被 `clearAnnounce()` 清掉时的结算口。
    *
@@ -499,7 +503,11 @@ export class DialogRuntime {
       // 只是「嗯」一声、或者 ASR 把一个语气词当成中间结果 —— 这不算打断。
       // 误判的代价不对称：打断错的代价是丢掉一整条后台汇报，不打断只是晚几百毫秒安静。
       if (!isBackchannelOnly(event.text)) {
-        this.interruptCanned();
+        // 只有「他真的说了一句」（`sentence` / `utterance`）的显式暂停才走暂停端口：
+        // `partial` 只是「他还在说」，既没有整句语义，也不该把在途播报标成部分投递。
+        const explicitPause = (event.type === 'sentence' || event.type === 'utterance')
+          && isPauseRequest(event.text);
+        this.interruptCanned(explicitPause);
         // 暂停语只置调度器内存 hold：后台任务与待播队列都不动，也不清 Outbox。
         // `sentence` 一定稿就置，尽量在 800 ms 安静窗重播之前挡住。
         if (event.type === 'sentence' && isPauseRequest(event.text)) {
@@ -509,7 +517,8 @@ export class DialogRuntime {
             this.announcer.setHold(true, 'pause');
           } else if (this.announcer.isHeld()) {
             // 下一句既非暂停、也非纯旁听反馈的定稿解除 hold（无超时）。
-            this.announcer.setHold(false, 'next_utterance');
+            // 纯续播句单独记原因，档案里才分得清「用户说继续」和「用户换了个话题」。
+            this.announcer.setHold(false, isResumeRequest(event.text) ? 'resume' : 'next_utterance');
           }
         }
       }
@@ -546,10 +555,18 @@ export class DialogRuntime {
    * 不自动补播：系统不知道哥刚才问的是什么，硬补会在人家已经聊到别处时插一句
    * 无关的旧结论。模型手里有上下文，让它判断该不该接着说（见
    * `announceInterruptionNote`）—— 这和「一轮回答被打断」是同一套处理。
+   *
+   * `explicitPause` 只对**整句就是暂停语**的定稿为真：那一下走暂停端口
+   * （`pauseAnnounce` → `pauseBackgroundSpeech()`），让 Outbox 把在途播报记成
+   * `partially_delivered` 并保留 `remainingText`；其余打断仍走取消端口。
    */
-  private interruptCanned(): void {
+  private interruptCanned(explicitPause = false): void {
     this.runner.cancelCanned();
-    this.options.cancelAnnounce?.();
+    if (explicitPause && this.options.pauseAnnounce !== undefined) {
+      this.options.pauseAnnounce();
+    } else {
+      this.options.cancelAnnounce?.();
+    }
     const residue = this.runner.takeCannedResidue();
     if (residue === null) {
       return;
@@ -635,6 +652,22 @@ export class DialogRuntime {
           // `interrupted=false` 却少念了大半段 —— 那一半也得交给下一轮。
           // 判定在 `rememberTail` 里，两者共用同一把尺。
           this.rememberTail(result);
+          // 追问后自动续播（`resumeAfterInquiry`）：只有**正常收尾**的前台轮才算
+          // 「这一问真问完了」。被插话、已 dispose、后面还排着一轮、状态已经离开
+          // `listening`、调度器还 hold 着（暂停语刚置的），或者本轮本身就是暂停 /
+          // 取消 / 续播指令时都不许触发 —— 否则会把刚被掐断的旁白立刻拉回来双播。
+          if (
+            !result.interrupted
+            && !this.disposed
+            && this.queued <= 1
+            && this.core.fsm.state === 'listening'
+            && !this.announcer.isHeld()
+            && !isPauseRequest(text)
+            && !isCancelRequest(text)
+            && !isResumeRequest(text)
+          ) {
+            this.options.onForegroundTurnSettled?.({ text });
+          }
         }
       } finally {
         this.options.env.onTurnEnd?.();

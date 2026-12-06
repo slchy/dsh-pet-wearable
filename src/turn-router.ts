@@ -362,15 +362,67 @@ const CANCEL_PHRASES: readonly string[] = [
 ];
 
 /**
- * 取消与暂停共用的最长匹配词表。
+ * 「接着说 / 继续刚才」——用户让被暂停或在半途的播报继续说下去。
+ *
+ * 与取消、暂停共用同一套整句切分：只有整句完全由这些短语（及口语前缀/语气尾）
+ * 组成才算续播。「继续帮我查天气」「恢复出厂设置」都含别的实义，切分失败落回 `null`。
+ *
+ * 混合句的优先级固定为 **取消 > 暂停 > 续播**：停控是更强的意图，
+ * 「算了，继续」「暂停一下，接着说」不能因为后半句是续播就把取消/暂停吃掉。
+ */
+const RESUME_PHRASES: readonly string[] = [
+  '接着刚才继续说',
+  '接着刚才继续播',
+  '接着刚才继续讲',
+  '接着刚才说',
+  '接着刚才播',
+  '接着刚才讲',
+  '继续刚才的',
+  '接着刚才的',
+  '接着往下说',
+  '继续往下说',
+  '继续说下去',
+  '接着说下去',
+  '把剩下的说完',
+  '剩下的继续说',
+  '接着刚才',
+  '继续刚才',
+  '继续播报',
+  '接着播报',
+  '恢复播报',
+  '继续说完',
+  '接着说完',
+  '可以继续说',
+  '可以继续播',
+  '可以继续讲',
+  '可以继续',
+  '现在继续说',
+  '现在继续',
+  '继续说',
+  '接着说',
+  '继续播',
+  '接着播',
+  '继续讲',
+  '接着讲',
+  '往下说',
+  '说下去',
+  '继续',
+  '接着',
+  '恢复',
+];
+
+/**
+ * 取消、暂停与续播共用的最长匹配词表。
  *
  * 必须按长度降序：`停了` / `停下` / `停掉` / `停止` / `停一下` / `停一停` 都以
  * 「停」开头；若先匹配到单字 `停`，再吃掉语气尾「了」，就会把「停了」误判成暂停。
  */
-const STOP_PHRASES: readonly string[] = [...PAUSE_PHRASES, ...CANCEL_PHRASES]
+const STOP_PHRASES: readonly string[] = [...PAUSE_PHRASES, ...CANCEL_PHRASES, ...RESUME_PHRASES]
   .sort((a, b) => b.length - a.length);
 
 const PAUSE_PHRASE_SET: ReadonlySet<string> = new Set(PAUSE_PHRASES);
+
+const RESUME_PHRASE_SET: ReadonlySet<string> = new Set(RESUME_PHRASES);
 
 const CANCEL_PREFIX_SOFTENERS: readonly string[] = [
   '那就', '帮我', '行了', '好了', '请', '先', '那', '哎', '诶', '唉',
@@ -383,15 +435,15 @@ export function isCancelRequest(text: string): boolean {
   return classifyStopRequest(text) === 'cancel';
 }
 
-/** Stop intent of a whole utterance: cancel background work, pause announcements, or neither. */
-export type StopIntent = 'cancel' | 'pause' | null;
+/** Stop intent of a whole utterance: cancel background work, pause announcements, resume paused announcements, or neither. */
+export type StopIntent = 'cancel' | 'pause' | 'resume' | null;
 
 /**
- * Classifies a whole utterance as a stop intent (cancel wins over pause).
+ * Classifies a whole utterance as a stop intent (cancel wins over pause, pause over resume).
  *
  * 整句必须能由「软前缀 + 短语 + 语气尾」完整切分；切分失败（含任何别的实义）
- * 返回 `null`。切分成功后取消优先：只要出现一个取消短语就是 `'cancel'`，
- * 否则全部是暂停短语时才是 `'pause'`。
+ * 返回 `null`。切分成功后按固定优先级取唯一意图：出现一个取消短语就是 `'cancel'`，
+ * 否则出现暂停短语是 `'pause'`，剩下的才是 `'resume'`。
  */
 export function classifyStopRequest(text: string): StopIntent {
   const t = text.replace(/[\s，。、！？；：,.!?;:"'“”‘’~～]/gu, '');
@@ -401,6 +453,8 @@ export function classifyStopRequest(text: string): StopIntent {
 
   let idx = 0;
   let cancelMatches = 0;
+  let pauseMatches = 0;
+  let resumeMatches = 0;
   while (idx < t.length) {
     // 允许每段短语前带口语过渡词（如「哎，先帮我取消任务」「好了，不用查了」），
     // 但过渡词本身不计为取消，不能单凭「好了」「行了」触发取消。
@@ -430,7 +484,11 @@ export function classifyStopRequest(text: string): StopIntent {
     if (matched === null) {
       return null;
     }
-    if (!PAUSE_PHRASE_SET.has(matched)) {
+    if (PAUSE_PHRASE_SET.has(matched)) {
+      pauseMatches += 1;
+    } else if (RESUME_PHRASE_SET.has(matched)) {
+      resumeMatches += 1;
+    } else {
       cancelMatches += 1;
     }
 
@@ -441,12 +499,20 @@ export function classifyStopRequest(text: string): StopIntent {
   if (cancelMatches > 0) {
     return 'cancel';
   }
-  return 'pause';
+  if (pauseMatches > 0) {
+    return 'pause';
+  }
+  return resumeMatches > 0 ? 'resume' : null;
 }
 
 /** True when the utterance is a pure pause request: `classifyStopRequest(text) === 'pause'`. */
 export function isPauseRequest(text: string): boolean {
   return classifyStopRequest(text) === 'pause';
+}
+
+/** True when the utterance is a pure resume request: `classifyStopRequest(text) === 'resume'`. */
+export function isResumeRequest(text: string): boolean {
+  return classifyStopRequest(text) === 'resume';
 }
 
 // ---------------------------------------------------------------- 句子的形态

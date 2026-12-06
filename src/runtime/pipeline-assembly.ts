@@ -259,6 +259,8 @@ export interface AssembledStreamingPipeline {
   readonly omniShadow?: VoiceSessionOptions['omniShadow'];
   readonly speakAnnounce?: VoiceSessionOptions['speakAnnounce'];
   readonly cancelAnnounce?: VoiceSessionOptions['cancelAnnounce'];
+  readonly pauseAnnounce?: VoiceSessionOptions['pauseAnnounce'];
+  readonly onForegroundTurnSettled?: VoiceSessionOptions['onForegroundTurnSettled'];
   readonly shouldSkipAnnounce?: VoiceSessionOptions['shouldSkipAnnounce'];
   readonly onFallbackAnnounceSpoken?: VoiceSessionOptions['onFallbackAnnounceSpoken'];
   /**
@@ -279,6 +281,8 @@ export interface AssembledStreamingPipeline {
 export type VoiceServerAnnounceOptions = Partial<Pick<VoiceSessionOptions,
   | 'speakAnnounce'
   | 'cancelAnnounce'
+  | 'pauseAnnounce'
+  | 'onForegroundTurnSettled'
   | 'onFallbackAnnounceSpoken'
   | 'shouldSkipAnnounce'
   | 'onAnnounceDropped'
@@ -291,14 +295,20 @@ export type VoiceServerAnnounceOptions = Partial<Pick<VoiceSessionOptions,
  *
  * 只复制确实存在的回调，不能让 `{ speakAnnounce: undefined }` 这种键混进
  * `runVoiceServer`：`DialogRuntime` 用「键是否存在」判断能力，例如
- * `cancelAnnounce` 只在同一装配里真的能接管播报时才有意义。其余结算/门控回调
- * 与 `speakAnnounce` 相互独立 —— Cascade 没有自定义播报口，但 `outbox` 与
- * `onAnnounceOutcome` 仍必须转发，否则重连补播与结算无处落地。
+ * `cancelAnnounce` 只在同一装配里真的能接管播报时才有意义。`pauseAnnounce` 与
+ * `cancelAnnounce` 同口径 —— 没有自定义播报口时，「暂停播报」本身就没有可暂停的
+ * 对象，孤立的 `pauseAnnounce` 不转发（`DialogRuntime` 会回退到 `cancelAnnounce`）。
+ * 其余结算/门控回调与 `speakAnnounce` 相互独立 —— Cascade 没有自定义播报口，但
+ * `outbox` 与 `onAnnounceOutcome` 仍必须转发，否则重连补播与结算无处落地。
+ * `onForegroundTurnSettled` 也独立转发：它管的是「前台这一问问完了」，
+ * 与播报口是不是 live 无关。
  */
 export function voiceServerAnnounceOptions(
   streaming: Partial<Pick<AssembledStreamingPipeline,
     | 'speakAnnounce'
     | 'cancelAnnounce'
+    | 'pauseAnnounce'
+    | 'onForegroundTurnSettled'
     | 'onFallbackAnnounceSpoken'
     | 'shouldSkipAnnounce'
     | 'onAnnounceDropped'
@@ -310,6 +320,8 @@ export function voiceServerAnnounceOptions(
   const {
     speakAnnounce,
     cancelAnnounce,
+    pauseAnnounce,
+    onForegroundTurnSettled,
     onFallbackAnnounceSpoken,
     shouldSkipAnnounce,
     onAnnounceDropped,
@@ -325,7 +337,9 @@ export function voiceServerAnnounceOptions(
       : {
         speakAnnounce,
         ...(cancelAnnounce === undefined ? {} : { cancelAnnounce }),
+        ...(pauseAnnounce === undefined ? {} : { pauseAnnounce }),
       }),
+    ...(onForegroundTurnSettled === undefined ? {} : { onForegroundTurnSettled }),
     ...(onFallbackAnnounceSpoken === undefined ? {} : { onFallbackAnnounceSpoken }),
     ...(shouldSkipAnnounce === undefined ? {} : { shouldSkipAnnounce }),
     ...(onAnnounceDropped === undefined ? {} : { onAnnounceDropped }),
@@ -400,6 +414,10 @@ export function assembleStreamingAgent(input: AssembleStreamingAgentDeps): Assem
       ...(omniShadow === undefined ? {} : { omniShadow }),
       speakAnnounce: (item, playAudio) => orch.speakBackgroundReport(item, playAudio),
       cancelAnnounce: () => { orch.cancelBackgroundSpeech(); },
+      // 显式暂停与「插话打断」不是一件事：前者要 Outbox 把在途播报记成
+      // `partially_delivered`（保留 `remainingText`，之后能续播），后者是取消。
+      pauseAnnounce: () => { orch.pauseBackgroundSpeech(); },
+      onForegroundTurnSettled: () => { orch.resumeAfterInquiry(); },
       shouldSkipAnnounce: (item) => orch.shouldSkipBackgroundReport(item),
       onFallbackAnnounceSpoken: (item, interrupted) => {
         orch.noteFallbackAnnounceSpoken(item, interrupted);

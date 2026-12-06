@@ -136,6 +136,7 @@ CLOCK: dict[str, str] = {
     "SUPERSEDED_TTL_MS": "wall",
     "REFINE_TIMEOUT_MS": "wall",
     "REFINE_MIN_DURATION_MS": "audio（门控）",
+    "PARTIAL_PAUSE_PROMOTE_WINDOW_MS": "wall",
 }
 
 #: 布尔开关没有「时钟」这个概念 —— 它们开关的是机制，不是时长
@@ -257,6 +258,7 @@ SHADED_BY: dict[str, str] = {
         "前台 Omni 应声不等待它，超时安全回退流式初转）"
     ),
     "REFINE_MIN_DURATION_MS": "无（纯判据：整句 PCM 不足 200 ms 跳过精转，不加任何延迟）",
+    "PARTIAL_PAUSE_PROMOTE_WINDOW_MS": "无关首声（同句暂停 ASR partial 抢先普通打断后，允许补升格为显式暂停的时间窗，不产生任何等待）",
 }
 
 #: 上限：这条参数有没有硬顶
@@ -298,6 +300,7 @@ NOT_ON_PATH = {
     "DEFAULT_PLAYBACK_TAIL_MS",
     "PET_PROACTIVE",
     "TAIL_TTL_MS",
+    "PARTIAL_PAUSE_PROMOTE_WINDOW_MS",
     "SUPERSEDED_TTL_MS",
     "ANNOUNCE_QUIET_MS",
     "PRESENCE_GRACE_MS",

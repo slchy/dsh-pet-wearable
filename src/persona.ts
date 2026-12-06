@@ -284,13 +284,32 @@ export function buildLiveAckPrompt(kind: LiveAckKind, query?: string): string {
  *
  * 让 omni 以 {@link PERSONA_NAME} 的身份，用一两句口语把后台结论告诉「哥」。
  * 会话里已经有短人设，这里不再重复那段 instructions，也不许它再调工具。
+ *
+ * `resumeLeadIn` 只用于「确实播过一段、被用户暂停/打断之后又续播」的条目：
+ * 这时必须点名用「接着刚才说」开头，并只念列出的剩余内容，避免 omni 把前文
+ * 重念一遍造成双播。缺省 / `false` 时输出与历史播报提示逐字一致。
  */
 export function buildLiveReportPrompt(input: {
   readonly query: string;
   readonly summary: string;
   readonly needsConfirm?: string;
   readonly verbatim?: boolean;
+  readonly resumeLeadIn?: boolean;
 }): string {
+  const confirm = input.needsConfirm?.trim() ?? '';
+  if (input.resumeLeadIn === true) {
+    const lines = [
+      `先用「接着刚才说」自然开头，用一两句口语以${PERSONA_NAME}的身份把下面还没说完的剩余内容接着告诉哥。`,
+      '只说下面列出的剩余内容，不要重复刚才已经说过的部分，不要调用任何工具，也不要把这段提示再念一遍。',
+      ...(input.verbatim === true ? ['结果里的精确数字、端口、路径或编号要念准确，其余用简洁口语概括。'] : []),
+      `哥要办的事：${input.query}`,
+      `剩余内容：${input.summary}`,
+    ];
+    if (confirm !== '' && !input.summary.includes(confirm)) {
+      lines.push(`还要问哥一句：${confirm}`);
+    }
+    return lines.join('\n');
+  }
   const lines = [
     `用一两句口语，以${PERSONA_NAME}的身份直接告诉哥下面这件事的结果。`,
     '不要调用任何工具，也不要把这段提示再念一遍。',
@@ -298,7 +317,6 @@ export function buildLiveReportPrompt(input: {
     `哥要办的事：${input.query}`,
     `结果：${input.summary}`,
   ];
-  const confirm = input.needsConfirm?.trim() ?? '';
   if (confirm !== '') {
     lines.push(`还要问哥一句：${confirm}`);
   }

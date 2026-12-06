@@ -165,6 +165,10 @@ export interface VoiceSessionOptions {
   readonly shouldSkipAnnounce?: (item: AnnounceItem) => boolean;
   /** 插话/双击时同步掐断正在播的 Omni 后台汇报 */
   readonly cancelAnnounce?: () => void;
+  /** 显式暂停语触发时同步暂停正在播的 Omni 后台汇报 */
+  readonly pauseAnnounce?: () => void;
+  /** 前台普通轮次正常收尾回到 `listening` 后回调 */
+  readonly onForegroundTurnSettled?: (info: { readonly text: string }) => void;
   /** 当某条后台汇报退回 TTS 播完后通知上层（用于静默回注 Omni 上下文） */
   readonly onFallbackAnnounceSpoken?: (item: AnnounceItem, interrupted: boolean) => void;
   /** 上行增益（喂给 STT 前放大；眼镜 mic 电平偏低） */

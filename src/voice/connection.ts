@@ -395,6 +395,16 @@ export class VoiceConnection {
             cancelAnnounce: options.cancelAnnounce,
             onFallbackAnnounceSpoken: options.onFallbackAnnounceSpoken,
           }),
+      // 暂停端口独立透传：直接构造 VoiceConnection 并注入 `pauseAnnounce` 时
+      // 也能送达 DialogRuntime；生产流式装配仍由 `voiceServerAnnounceOptions` 配对过滤。
+      ...(options.pauseAnnounce === undefined
+        ? {}
+        : { pauseAnnounce: options.pauseAnnounce }),
+      // 前台轮结算回调与播报口无关（Cascade 没有自定义播报口时也要透传）：
+      // 它管的是「这一问正常问完了、可以自动续播」，与谁念的无关。
+      ...(options.onForegroundTurnSettled === undefined
+        ? {}
+        : { onForegroundTurnSettled: options.onForegroundTurnSettled }),
       ...(options.shouldSkipAnnounce === undefined
         ? {}
         : { shouldSkipAnnounce: options.shouldSkipAnnounce }),
