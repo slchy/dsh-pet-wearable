@@ -8,7 +8,7 @@
  * `tts.synthesizeStream`，流式失败再退回整段 `synthesize`。
  */
 import { cleanForSpeech, looksLikeUnbackedPromise } from '../agent.ts';
-import type { HostCancelledEvent, HostSettledEvent } from '../session/types.ts';
+import type { HostCancelledEvent, HostProgressEvent, HostSettledEvent } from '../session/types.ts';
 import {
   asTurnGen,
   asTurnNo,
@@ -318,6 +318,11 @@ export class CascadeAgent implements AgentProvider {
   /** 把宿主原生取消钩子透传给真正的 dsh provider。 */
   setNativeCancelledHandler(cb: ((event: HostCancelledEvent) => void) | null): void {
     this.inner.setNativeCancelledHandler?.(cb);
+  }
+
+  /** 把宿主活跃子代理进度钩子透传给真正的 dsh provider。 */
+  setNativeProgressHandler(cb: ((event: HostProgressEvent) => void) | null): void {
+    this.inner.setNativeProgressHandler?.(cb);
   }
 
   setDetachedAnswerSink(

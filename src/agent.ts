@@ -20,6 +20,7 @@ import type {
   AnnounceEvidence,
   AskResult,
   HostCancelledEvent,
+  HostProgressEvent,
   HostSettledEvent,
   ImageAttachment,
 } from './session.ts';
@@ -356,6 +357,11 @@ export class VoiceAgent implements AgentProvider {
     this.session.onNativeCancelled = this.disposed ? null : cb;
   }
 
+  /** 注册宿主活跃子代理进度事件钩子。关闭之后注册不生效。 */
+  setNativeProgressHandler(cb: ((event: HostProgressEvent) => void) | null): void {
+    this.session.onNativeProgress = this.disposed ? null : cb;
+  }
+
   /** 关闭后到达的回调不再进入任何出口；持久条目已在账本 Outbox 中。 */
   dispose(): void {
     if (this.disposed) return;
@@ -363,6 +369,7 @@ export class VoiceAgent implements AgentProvider {
     this.announcer = null;
     this.session.onNativeSettled = null;
     this.session.onNativeCancelled = null;
+    this.session.onNativeProgress = null;
   }
 
   /** 放手那一轮跑完之后把答案交出去（回注记忆，见 `DshSession.onDetachedAnswer`）。 */

@@ -17,6 +17,7 @@ import type {
   AnnounceEvidence,
   AnnounceSourceKind,
   HostCancelledEvent,
+  HostProgressEvent,
   HostSettledEvent,
   HostSettledStatus,
 } from './session/types.ts';
@@ -619,6 +620,8 @@ export interface AgentProvider {
   setNativeSettledHandler?(cb: ((event: HostSettledEvent) => void) | null): void;
   /** 可选：宿主原生取消/中止事件到达时即时闭环账本与本地任务相位。 */
   setNativeCancelledHandler?(cb: ((event: HostCancelledEvent) => void) | null): void;
+  /** 可选：活跃子代理只读阶段进度事件回调（不写账、不结算）。 */
+  setNativeProgressHandler?(cb: ((event: HostProgressEvent) => void) | null): void;
   /**
    * 可选能力：**放手那一轮**（委派轮被打断、但没取消）跑完之后，把答案交出来。
    *

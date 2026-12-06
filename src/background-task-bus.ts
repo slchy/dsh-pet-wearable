@@ -48,7 +48,12 @@ import {
   type AwaitingSpeechCandidate,
 } from './ledger-spontaneous-bridge.ts';
 import { parseTaskResultEnvelope, type TaskResultEnvelope } from './task-envelope.ts';
-import type { HostCancelledEvent, HostSettledEvent, HostSettledStatus } from './session/types.ts';
+import type {
+  HostCancelledEvent,
+  HostProgressEvent,
+  HostSettledEvent,
+  HostSettledStatus,
+} from './session/types.ts';
 import type { AttemptRef, TaskExecutionState } from './task-identity.ts';
 import {
   describeUnboundHostEvent,
@@ -379,6 +384,14 @@ export type BackgroundTaskLifecycleEvent =
       readonly reason: string;
     };
 
+/** 非终局后台任务阶段进度事件（绝不写账、绝不推进终态）。 */
+export interface BackgroundTaskProgressEvent {
+  readonly taskId: string;
+  readonly attemptId?: string;
+  readonly stage: string;
+  readonly toolName?: string;
+}
+
 export interface BackgroundTaskBusOptions {
   readonly runner: BackgroundTaskRunner;
   readonly onReport: (report: BackgroundTaskReport) => void;
@@ -391,6 +404,8 @@ export interface BackgroundTaskBusOptions {
   readonly outbox?: AnnouncementOutbox;
   /** 状态迁移通知。抛错只记日志，不影响入队、执行和播报。 */
   readonly onLifecycle?: (event: BackgroundTaskLifecycleEvent) => void;
+  /** 非终局阶段进度通知。抛错只记日志，绝不改账本或推进任务相位。 */
+  readonly onProgress?: (event: BackgroundTaskProgressEvent) => void;
   /**
    * 等待上限使用的时钟。缺省 `SystemClock`；测试可注入手工时钟，
    * 让 `asyncTimeoutMs` 完全由推进时钟触发。
@@ -686,6 +701,7 @@ export class BackgroundTaskBus {
   private readonly unsubscribeLedger: () => void;
   private readonly outboxImpl: AnnouncementOutbox;
   private readonly onLifecycle: ((event: BackgroundTaskLifecycleEvent) => void) | undefined;
+  private readonly onProgress: ((event: BackgroundTaskProgressEvent) => void) | undefined;
   private readonly clock: Clock;
   private readonly now: () => number;
   private readonly log: (line: string) => void;
@@ -737,6 +753,7 @@ export class BackgroundTaskBus {
     this.runner = options.runner;
     this.onReport = options.onReport;
     this.onLifecycle = options.onLifecycle;
+    this.onProgress = options.onProgress;
     this.ledger = options.ledger;
     // 投递域与执行域共用同一条 WAL：显式 outbox 必须就是账本那一条，
     // 否则总线会向一个账本不认识的 Outbox 写公告，重放/去重直接脑裂。
@@ -895,6 +912,60 @@ export class BackgroundTaskBus {
     this.emitLifecycle({ type: 'queued', ...this.taskLifecycle(task) });
     this.kick();
     return this.toHandle(task, false);
+  }
+
+  /** 活跃子代理非终局阶段进度上报：仅转发到 `onProgress`，绝不写账或结算。 */
+  reportNativeProgress(event: HostProgressEvent): boolean {
+    if (this.cycle === 'disposed') return false;
+    const targetId = typeof event.targetId === 'string' ? event.targetId.trim() : '';
+    const stage = typeof event.stage === 'string' ? event.stage.trim() : '';
+    if (targetId === '' || stage === '') return false;
+
+    // 按 taskId 去重：本地投影与账本可能同时命中同一任务，只允许一个候选。
+    // 任何一条别的任务也能命中同一个 target 时都算歧义，绝不猜。
+    const matches = new Map<string, string>();
+    for (const task of this.tasks.values()) {
+      if (task.phase.kind !== 'handed_off') continue;
+      if (task.phase.asyncTargetId !== targetId) continue;
+      matches.set(task.taskId, attemptIdOf(task));
+    }
+    const ledger = this.ledger;
+    let persisted: ReturnType<BackgroundTaskLedgerV2['list']> = [];
+    try {
+      persisted = ledger.list();
+    } catch (err) {
+      this.writeLog(`  后台    进度匹配读取账本失败 ${targetId}：${errorText(err)}`);
+      return false;
+    }
+    for (const task of persisted) {
+      const attempt = task.attempts.find((entry) => entry.attemptId === task.activeAttemptId);
+      if (attempt === undefined) continue;
+      if (attempt.state !== 'running' || attempt.supersededBy !== undefined) continue;
+      const binding = attempt.binding;
+      if (binding === undefined) continue;
+      if (binding.asyncTargetId !== targetId && binding.childId !== targetId) continue;
+      if (!matches.has(task.taskId)) matches.set(task.taskId, attempt.attemptId);
+    }
+    if (matches.size !== 1) return false;
+    let taskId = '';
+    let attemptId = '';
+    for (const [id, attempt] of matches) {
+      taskId = id;
+      attemptId = attempt;
+    }
+    if (taskId === '') return false;
+    const toolName = typeof event.toolName === 'string' ? event.toolName.trim() : '';
+    try {
+      this.onProgress?.({
+        taskId,
+        ...(attemptId === '' ? {} : { attemptId }),
+        stage,
+        ...(toolName === '' ? {} : { toolName }),
+      });
+    } catch (err) {
+      this.writeLog(`  后台    进度回调异常 ${taskId}：${errorText(err)}`);
+    }
+    return true;
   }
 
   /**
@@ -1687,10 +1758,85 @@ export class BackgroundTaskBus {
     }
     // S7.2：中间进度不是终局证据，任何一条路径都不得结算账本 attempt 或运行中任务。
     if (isProgressOnlyAnnouncement(meta)) {
-      this.writeLog('  后台    中间进度回调不结算任何运行中任务，仅审计');
+      this.forwardProgressAnnouncement(rawText, targetId, meta);
       return;
     }
     this.ingestLedgerAnnouncement(rawText, emotion, query, targetId, meta);
+  }
+
+  /**
+   * 中间进度只做单行阶段词转发：不结算、不写账、不改任何任务相位。
+   * 先按宿主 targetId 汇聚；没有可匹配目标时才用显式 meta.taskId 找唯一活跃任务。
+   */
+  private forwardProgressAnnouncement(
+    rawText: string,
+    targetId: string | undefined,
+    meta: AnnounceMeta | undefined,
+  ): void {
+    if (typeof rawText !== 'string') return;
+    const stage = clipSummary(
+      rawText
+        .replace(/^\uFEFF/u, '')
+        .replace(/【\s*TASK_RESULT\s*】/gu, '')
+        .replace(/\s+/gu, ' ')
+        .trim(),
+      24,
+    ).trim();
+    if (stage === '') {
+      this.writeLog('  后台    中间进度正文为空，不转发');
+      return;
+    }
+    const explicitTarget = typeof targetId === 'string' ? targetId.trim() : '';
+    const metaTarget = typeof meta?.targetId === 'string' ? meta.targetId.trim() : '';
+    const firstEvidence = meta?.evidences?.[0];
+    const evidenceTarget = typeof firstEvidence?.targetId === 'string'
+      ? firstEvidence.targetId.trim()
+      : '';
+    const resolvedTarget = metaTarget !== '' ? metaTarget : explicitTarget !== '' ? explicitTarget : evidenceTarget;
+    if (resolvedTarget !== '' && this.reportNativeProgress({ targetId: resolvedTarget, stage })) {
+      this.writeLog(`  后台    中间进度 ${resolvedTarget} → ${stage}`);
+      return;
+    }
+
+    const taskId = typeof meta?.taskId === 'string' ? meta.taskId.trim() : '';
+    if (taskId === '') {
+      this.writeLog('  后台    中间进度无目标可归属，仅审计');
+      return;
+    }
+    let attemptId: string | undefined;
+    const local = this.tasks.get(taskId);
+    if (local !== undefined && !isTerminalBusPhase(local.phase)) {
+      attemptId = attemptIdOf(local);
+    } else {
+      try {
+        const persisted = this.ledger.get(taskId);
+        const active = persisted === undefined
+          ? undefined
+          : persisted.attempts.find((entry) => entry.attemptId === persisted.activeAttemptId);
+        if (
+          active !== undefined
+          && active.supersededBy === undefined
+          && active.state !== 'completed'
+          && active.state !== 'failed'
+          && active.state !== 'cancelled'
+        ) {
+          attemptId = active.attemptId;
+        }
+      } catch (err) {
+        this.writeLog(`  后台    中间进度读取任务 ${taskId} 失败：${errorText(err)}`);
+        return;
+      }
+    }
+    if (attemptId === undefined) {
+      this.writeLog(`  后台    中间进度任务 ${taskId} 不是活跃非终态，仅审计`);
+      return;
+    }
+    try {
+      this.onProgress?.({ taskId, attemptId, stage });
+      this.writeLog(`  后台    中间进度 ${taskId}:${attemptId} → ${stage}`);
+    } catch (err) {
+      this.writeLog(`  后台    进度回调异常 ${taskId}：${errorText(err)}`);
+    }
   }
 
   /**

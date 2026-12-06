@@ -16,6 +16,7 @@ export const OPTIONAL_AGENT_KEYS = {
   setAnnouncer: true,
   setNativeSettledHandler: true,
   setNativeCancelledHandler: true,
+  setNativeProgressHandler: true,
   setDetachedAnswerSink: true,
   attachLiveSink: true,
   cancelTurn: true,

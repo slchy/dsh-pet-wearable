@@ -527,6 +527,57 @@ export function looksLikeFollowUp(text: string): boolean {
   return FOLLOW_UP_CUES.some((w) => t.includes(w));
 }
 
+/**
+ * 显式查办进度词。刻意不收裸「好了吗 / 怎么样了」：那两句离开指代就是
+ * 家常话（「饭好了吗」「电影怎么样了」），交给 Live 当闲聊答才对。
+ */
+const EXPLICIT_PROGRESS_CUES =
+  /(?:查好了吗|查好了|查好没|查到了吗|查到了|查到没|搜好了吗|搜好了|搜好没|搜到了吗|搜到了|找好了吗|找到了吗|跑完了吗|跑完没|执行完了|办好了吗|办好没|弄好了吗|搞好了吗|做好了吗|还没好吗|还没好|还在跑吗|还在查吗|还在搜吗|还在弄吗|还在找吗|进度怎么样|进展怎么样|什么进度|到哪一步|到哪步|到哪了|还要多久|还得多久)/u;
+
+/** 指代前文任务的说法；单独出现不行，必须同时有进度状态词。 */
+const PROGRESS_REFERENCE_CUE =
+  /(?:刚才|刚刚|前面|之前|那个|这个|那件|这件|那条|这条|那项|这项|任务|后台|事情|事儿|问题|它|你[^，。！？]{0,8}查的)/u;
+
+/** 进度状态词；单独出现也不行（同上，反例是「饭好了吗」）。 */
+const PROGRESS_STATUS_CUE =
+  /(?:好了吗|好没|好了没|好了没有|完了吗|完没|搞定了吗|搞定没|有结果了吗|有结果没|出结果了吗|出结果没|怎么样了|咋样了|进展|进度|到哪了|到哪一步|还要多久|还得多久|在跑吗|在查吗|在弄吗)/u;
+
+/** 显式发起新查办动作：疑问句里夹着这些就是在下新指令，不是问旧任务。 */
+const PROGRESS_NEW_ACTION =
+  /(?:帮我查一下|帮我查查|查一下|查一查|搜一下|搜一搜|去查|再查|重新查|再搜|重新搜|拍照|拍张照|拍一张|提醒我|记住|写一个|写一下|改一下|修一下|打开|关掉|关闭|删除|删掉|发个|发一条)/u;
+
+/** 第一人称过去陈述：我昨天查好了。这是讲结果，不是问进度。 */
+const PROGRESS_PAST_STATEMENT =
+  /^我(?:昨天|前天|刚才|刚刚|已经)?[^，。！？]{0,4}(?:查好了|查到了|搜好了|找到了|弄好了|搞好了|办好了|做好了|跑完了)/u;
+
+/**
+ * 窄白名单进度查询：仅在后台有活跃待汇报任务时放行直答进度，
+ * 排在 `FOLLOW_UP_CUES`（含「查好了吗」）之前，避免把进度询问误派 dsh。
+ *
+ * 只认两种形态：显式查办进度问句，或「指代 + 进度状态」组合。
+ * 停控、钟点、实时事实、新闻/纠偏/技术参数、写操作、新动作与过去陈述
+ * 全部留在原路径；长度上限按码点算，避免长句被半句关键词误放行。
+ */
+export function isProgressInquiry(text: string): boolean {
+  const t = text.trim();
+  if (t === '' || [...t].length > 24) return false;
+  if (classifyStopRequest(t) !== null) return false;
+  if (isRealtimeFactRequest(t)) return false;
+  if (
+    NEWS_CUES.test(t)
+    || TECH_PARAM_CUES.test(t)
+    || CORRECTION_CUES.test(t)
+    || NEGATED_CORRECTION.test(t)
+    || BUSINESS_WRITE_CUES.test(t)
+    || OBJECT_FIRST_WRITE.test(t)
+  ) {
+    return false;
+  }
+  if (PROGRESS_NEW_ACTION.test(t) || PROGRESS_PAST_STATEMENT.test(t)) return false;
+  return EXPLICIT_PROGRESS_CUES.test(t)
+    || (PROGRESS_REFERENCE_CUE.test(t) && PROGRESS_STATUS_CUE.test(t));
+}
+
 export interface RouteContext {
   /** 音频直出车道（Live）现在能不能接活。**只报事实**：off=没开、down=断了 */
   readonly live: 'ready' | 'down' | 'off';
@@ -536,6 +587,8 @@ export interface RouteContext {
   readonly dshAwaiting: boolean;
   /** 上一轮是谁答的（`null` = 还没有过一轮） */
   readonly lastLane: Lane | null;
+  /** 后台是否存在活跃待汇报任务；仅在此为真时进度查询白名单生效。 */
+  readonly hasActiveReportable?: boolean;
 }
 
 export interface RouteDecision {
@@ -565,6 +618,13 @@ export function routeTurn(text: string, ctx: RouteContext): RouteDecision {
   }
   if (looksMemorable(text)) {
     return { lane: 'dsh', why: 'memorable' };
+  }
+  // 窄白名单只在后台真有活跃待汇报任务时生效；没有这个事实时，
+  // 「查好了吗」仍按原来的 stick-to-dsh 承接规则走。
+  if (ctx.hasActiveReportable === true && isProgressInquiry(text)) {
+    if (ctx.live === 'ready') return { lane: 'live', why: 'progress-inquiry' };
+    if (ctx.cascade) return { lane: 'cascade', why: 'progress-inquiry' };
+    return { lane: 'dsh', why: 'no-fast-lane' };
   }
   if (isActionRequest(text)) {
     return { lane: 'dsh', why: 'action' };

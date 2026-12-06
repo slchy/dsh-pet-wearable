@@ -47,6 +47,7 @@ import {
   LIVE_BACKEND_TASK_DIRECTIVE,
   buildAsrConfirmPrompt,
   buildLiveAckPrompt,
+  buildLiveProgressPrompt,
   buildLiveReportPrompt,
   type LiveAckKind,
 } from '../persona.ts';
@@ -84,6 +85,7 @@ import {
   isCancelRequest,
   isClockTimeRequest,
   isPauseRequest,
+  isProgressInquiry,
   isRealtimeFactRequest,
   looksMemorable,
   needsBackendVerification,
@@ -393,6 +395,7 @@ export type LiveTurnDecision =
   | 'cancel_bg'
   | 'pause_hold'
   | 'clock_override'
+  | 'progress_inquiry'
   | 'confirm_asr'
   | 'fallback_dsh'
   | 'live_with_bg_guard'
@@ -406,6 +409,8 @@ export interface LiveTurnFacts {
   readonly cancelActive: boolean;
   /** This utterance is a pure pause request (see `isPauseRequest`); independent of active work. */
   readonly pauseRequest?: boolean;
+  /** 后台是否存在活跃待汇报任务；仅在此为真时进度查询窄白名单生效。 */
+  readonly hasActiveReportable?: boolean;
   /** 识图可以丢给后台（车道还能开口，或至少还能播汇报） */
   readonly photoHandOff: boolean;
   /** 封段健康，或 `canAnswerText()` 为真。钟点覆盖只认这个，不认「方法在不在」 */
@@ -479,6 +484,13 @@ export function decideLiveTurn(facts: LiveTurnFacts): LiveTurnDecision {
   if (facts.hasImage) return facts.photoHandOff ? 'photo_delegate' : 'fallback_dsh';
   if (isClockTimeRequest(facts.text)) {
     return facts.laneCanAnswer ? 'clock_override' : 'fallback_dsh';
+  }
+  // 活跃进度询问排在动作/补参/实体/ASR 守卫之前：它问的是**已经在跑**的
+  // 那件事，必须读真实进度直答，不能因为句子里带动作词再派一遍后台。
+  if (facts.hasActiveReportable === true && isProgressInquiry(facts.text)) {
+    return facts.willServe || facts.canTryText || facts.laneCanAnswer
+      ? 'progress_inquiry'
+      : 'fallback_dsh';
   }
   const entityGuard = hasEntityQuery(facts.text) && facts.entityAlreadyVerified !== true;
   const guard = isActionRequest(facts.text)
@@ -693,6 +705,15 @@ export class LiveOrchestrator implements AgentProvider {
       onLifecycle: (ev) => {
         this.onBusLifecycle(ev);
       },
+      onProgress: (ev) => {
+        if (this.state.disposed) return;
+        this.apply({
+          type: 'task.progress_updated',
+          taskId: ev.taskId,
+          ...(ev.attemptId === undefined ? {} : { attemptId: ev.attemptId }),
+          stage: ev.stage,
+        });
+      },
       onReport: (report) => {
         // S16.3 / TB-H1.1：原生 settled 已把投影收成 completed/failed（无正文），
         // 随后到达的自发轮正文经 reducer 推进投递（awaiting_speech → pending），
@@ -741,6 +762,12 @@ export class LiveOrchestrator implements AgentProvider {
       if (this.state.disposed) return;
       this.bus.cancelNativeExecution(event);
     });
+    // S2：活跃子代理的阶段词只在内存里走一条路 —— 总线按 target 唯一匹配任务后
+    // 发 `onProgress`，再由 reducer 按变化去重、刷新 Omni 单槽。绝不结算。
+    this.inner.setNativeProgressHandler?.((event) => {
+      if (this.state.disposed) return;
+      this.bus.reportNativeProgress(event);
+    });
     // dsh 自己的后台作业不另开嗓子：收进同一条总线，再由空窗交给 omni。
     this.inner.setAnnouncer?.((speech, emotion, meta) => {
       // dispose() 会摘掉宿主出口，但已经排到这里的迟到回调仍会进来：
@@ -788,6 +815,7 @@ export class LiveOrchestrator implements AgentProvider {
         executed: attempt.state === 'completed',
         delivered: recoveredDeliveryState(task.silent, attempt, matching),
         recovered: true,
+        startedAt: task.createdAtMs,
         ...(result?.canonicalUser === undefined ? {} : { canonicalUser: result.canonicalUser }),
         ...(result?.summary === undefined ? {} : { summary: result.summary }),
         ...(result?.verbatim === undefined ? {} : { verbatim: result.verbatim }),
@@ -1554,6 +1582,7 @@ export class LiveOrchestrator implements AgentProvider {
     this.inner.setAnnouncer?.(null);
     this.inner.setNativeSettledHandler?.(null);
     this.inner.setNativeCancelledHandler?.(null);
+    this.inner.setNativeProgressHandler?.(null);
     this.unsubscribeLedger();
     this.bus.dispose();
     this.pendingReports.clear();
@@ -1834,6 +1863,9 @@ export class LiveOrchestrator implements AgentProvider {
     const identity = {
       ...(ev.attemptId === undefined ? {} : { attemptId: ev.attemptId }),
     };
+    const startedAt = ev.type === 'queued' || ev.type === 'running'
+      ? this.ledgerCreatedAt(ev.taskId) ?? this.now()
+      : undefined;
     switch (ev.type) {
       case 'queued':
       case 'upgraded':
@@ -1857,6 +1889,7 @@ export class LiveOrchestrator implements AgentProvider {
           source: ev.source,
           query: ev.query,
           silent: ev.silent,
+          ...(startedAt === undefined ? {} : { startedAt }),
         });
         return;
       case 'completed':
@@ -1911,6 +1944,16 @@ export class LiveOrchestrator implements AgentProvider {
         const neverEv: never = ev;
         return neverEv;
       }
+    }
+  }
+
+  /** 账本里的任务创建时刻；读不到就不伪造，交给后续事件再补。 */
+  private ledgerCreatedAt(taskId: string): number | undefined {
+    try {
+      const task = this.ledger.get(taskId);
+      return task?.createdAtMs;
+    } catch {
+      return undefined;
     }
   }
 
@@ -2497,6 +2540,7 @@ export class LiveOrchestrator implements AgentProvider {
           toolCallId,
           omniUserItemId: answer?.userItemId?.() ?? null,
           omniAssistantItemIds: answer?.assistantItemIds?.() ?? [],
+          startedAt: this.now(),
           nowMs: this.now(),
         });
         yield ev;
@@ -2576,6 +2620,34 @@ export class LiveOrchestrator implements AgentProvider {
     return lane.willServe() || lane.canAnswerText?.() === true;
   }
 
+  /** 当前代际里可汇报的活跃任务视图（静默任务不进去）。 */
+  private activeProgressTasks(): Array<{
+    readonly query: string;
+    readonly state: 'queued' | 'running';
+    readonly startedAt?: number;
+    readonly progressStage?: string;
+  }> {
+    const tasks: Array<{
+      readonly query: string;
+      readonly state: 'queued' | 'running';
+      readonly startedAt?: number;
+      readonly progressStage?: string;
+    }> = [];
+    for (const taskId of this.state.taskOrder) {
+      const task = this.state.tasks[taskId];
+      if (task === undefined || task.epoch !== this.state.epoch) continue;
+      if (task.source === 'memory_silent' || task.delivered === 'silent') continue;
+      if (task.state !== 'queued' && task.state !== 'running') continue;
+      tasks.push({
+        query: task.query,
+        state: task.state,
+        ...(task.startedAt === undefined ? {} : { startedAt: task.startedAt }),
+        ...(task.progressStage === undefined ? {} : { progressStage: task.progressStage }),
+      });
+    }
+    return tasks;
+  }
+
   private dispatchEarly(
     turn: TurnInput,
     omniAssistantItemIds?: readonly string[],
@@ -2600,6 +2672,7 @@ export class LiveOrchestrator implements AgentProvider {
       taskId: handle.taskId,
       ...(handle.attemptId === undefined ? {} : { attemptId: handle.attemptId }),
       ...(omniAssistantItemIds === undefined ? {} : { omniAssistantItemIds }),
+      startedAt: this.now(),
     });
     return handle;
   }
@@ -2622,6 +2695,7 @@ export class LiveOrchestrator implements AgentProvider {
     // 否则 Omni 会把「订单号是 W8665881」当闲聊自己编掉。
     const pendingBackendQuestion = hasPendingBackendQuestion(this.state)
       && isSubstantivePendingFollowUp(turn.text);
+    const hasActiveReportable = this.bus.hasActiveReportable();
     // 同 `commitSeq` 的显著分歧只看第一条：候选列表本来按句绑定，跨号不配对。
     const divergence = turn.asrCandidates?.[0];
     const decision = decideLiveTurn({
@@ -2632,6 +2706,7 @@ export class LiveOrchestrator implements AgentProvider {
           || this.inner.hasActiveBackgroundWork?.() === true
           || this.hasPendingAnnouncements()),
       pauseRequest: isPauseRequest(turn.text),
+      hasActiveReportable,
       photoHandOff: this.photoCanHandOff(),
       laneCanAnswer: this.laneCanAnswer(),
       willServe: lane?.willServe() === true,
@@ -2659,6 +2734,7 @@ export class LiveOrchestrator implements AgentProvider {
       // 会让「我叫朱娜，邮编430074，确认」这类补参句被双重提交。
       && decision !== 'live_with_bg_guard'
       && decision !== 'fallback_dsh'
+      && decision !== 'progress_inquiry'
       && looksMemorable(turn.text)
     ) {
       this.dispatchTracked({ source: 'memory_silent', silent: true, query: turn.text });
@@ -2762,6 +2838,32 @@ export class LiveOrchestrator implements AgentProvider {
         this.writeLog('  直播    用户暂停（不取消后台）');
         yield { type: 'done', fullText: '' };
         return;
+      case 'progress_inquiry': {
+        const laneNow = this.audioLane;
+        const canSpeak = laneNow !== null && (
+          typeof laneNow.enqueueSpeech === 'function'
+          || (laneNow.canSpeakBackground?.() !== false && typeof laneNow.speakFromText === 'function')
+        );
+        if (laneNow === null || !canSpeak) {
+          // 车道不能主动口播：回退到既有快照直答路径，绝不另派后台任务。
+          yield* this.playOmni(turn, turnSignal, false);
+          return;
+        }
+        // 先丢掉推测音频，再用真实阶段词让 omni 直答；这里绝不 `bus.dispatch`。
+        laneNow.discard?.();
+        const prompt = buildLiveProgressPrompt({
+          userText: turn.text,
+          tasks: this.activeProgressTasks(),
+          nowMs: this.now(),
+        });
+        yield { type: 'meta', path: 'omni' };
+        const res = yield* this.speakViaOmni(prompt, turnSignal, 'ack', turn.text);
+        if (turnSignal.aborted) return;
+        const said = res.spokenText.trim();
+        this.remember(turn, said, 'live');
+        yield { type: 'done', fullText: said, speech: said };
+        return;
+      }
       default: {
         const unreachable: never = decision;
         return unreachable;

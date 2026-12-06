@@ -58,10 +58,12 @@ import type { ContinuationAskResult } from './subagent-continuation.ts';
 import {
   classifySessionFrame,
   DshError,
+  stageFromSubagentEvent,
   type AnnounceEvidence,
   type AskResult,
   type DshTurnPhase,
   type HostCancelledEvent,
+  type HostProgressEvent,
   type HostSettledEvent,
   type HostSettledStatus,
   type ImageAttachment,
@@ -77,12 +79,13 @@ export type {
   AskResult,
   DshTurnPhase,
   HostCancelledEvent,
+  HostProgressEvent,
   HostSettledEvent,
   HostSettledStatus,
   ImageAttachment,
   SessionOptions,
 } from './session/types.ts';
-export { DshError } from './session/types.ts';
+export { DshError, stageFromSubagentEvent } from './session/types.ts';
 export type { DshErrorCode, DshErrorKind } from './session/types.ts';
 export type { TokenUsage } from './session/usage.ts';
 export { foldStepUsage } from './session/usage.ts';
@@ -222,6 +225,8 @@ export class DshSession {
   private readonly model: string;
 
   private readonly router = new TurnRouter();
+  /** 各活跃 child 最近一次已上报的阶段词，用于按 child 做连续去重。 */
+  private readonly lastChildStage = new Map<string, string>();
   private readonly rollback = new RollbackLedger();
   private readonly tasks = new TaskBoard(() => this.openSessionId);
   private readonly live: LiveSideband;
@@ -296,6 +301,8 @@ export class DshSession {
   onNativeSettled: ((event: HostSettledEvent) => void) | null = null;
   /** 宿主原生取消/中止事件的即时回调。 */
   onNativeCancelled: ((event: HostCancelledEvent) => void) | null = null;
+  /** 活跃子代理的只读阶段进度回调（不结算账本、不推进终态）。 */
+  onNativeProgress: ((event: HostProgressEvent) => void) | null = null;
   /**
    * 放手那一轮的答案回来了 —— **无论用户是不是已经问了新问题**都要回注记忆。
    *
@@ -413,6 +420,7 @@ export class DshSession {
     this.rollbackTicket = undefined;
     this.rollbackOutcome = null;
     this.continuationLeases.clear();
+    this.lastChildStage.clear();
     this.router.clearTurnState();
     if (existsSync(this.sessionFile)) this.writeSessionAtomically('{}');
   }
@@ -859,6 +867,7 @@ export class DshSession {
   /** 关掉常驻进程（有的话）。headless 模式无副作用。先清轮次，再按代次停传输。 */
   stop(): void {
     this.continuationLeases.clear();
+    this.lastChildStage.clear();
     this.router.clearTurnState();
     if (this.sdk.stop()) this.openSessionId = null;
   }
@@ -1275,6 +1284,10 @@ export class DshSession {
   private handleLine(note: JsonRpcNotice): void {
     const frame = classifySessionFrame(note);
     if (frame === null) return;
+    if (frame.kind === 'subagent_finished') {
+      // child 结束后重新开始的新一轮必须能再次上报同一阶段词。
+      this.lastChildStage.delete(frame.childSessionId);
+    }
     if (frame.kind === 'subagent_started' || frame.kind === 'subagent_finished') {
       // 生命周期帧不参与任务板/轮次文本；只维护「这个 child 还在不在跑」。
       // 外国 parent 与旧 SDK 代次由轮次机自己挡掉；有效终局立即交给原生结算回调。
@@ -1294,6 +1307,23 @@ export class DshSession {
       return;
     }
     this.stepTasks(frame);
+    // 子会话进度在「非主会话」门之前处理：这里只读事件、不碰主轮状态，
+    // 也不进轮次机。只认仍在运行的 child，避免迟到事件把已结束任务又点亮。
+    if (
+      frame.kind === 'event'
+      && !isMainSession(frame.sessionId, this.openSessionId)
+      && this.router.isChildActive(frame.sessionId)
+    ) {
+      const progress = stageFromSubagentEvent(frame.type, frame.data);
+      if (progress !== null && this.lastChildStage.get(frame.sessionId) !== progress.stage) {
+        this.lastChildStage.set(frame.sessionId, progress.stage);
+        this.onNativeProgress?.({
+          targetId: frame.sessionId,
+          stage: progress.stage,
+          ...(progress.toolName === undefined ? {} : { toolName: progress.toolName }),
+        });
+      }
+    }
     if (!isMainSession(frame.sessionId, this.openSessionId)) return;
     this.stepRollback(frame);
     const assistant = this.stepTurn(frame);

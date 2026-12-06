@@ -27,6 +27,61 @@ export interface HostCancelledEvent {
   readonly reason: string;
 }
 
+/** 活跃子代理/后台任务的只读进度事件（不结算账本、不改终态）。 */
+export interface HostProgressEvent {
+  readonly targetId: string;
+  readonly stage: string;
+  readonly toolName?: string;
+}
+
+/** 工具名归类：按标识符边界匹配，先看搜索/抓取，再按读、写、命令、子任务、MCP 兜底。 */
+function stageForToolName(toolName: string): string {
+  const name = toolName.trim().toLowerCase();
+  if (/(?:^|[^a-z0-9])(?:search|fetch|web|curl|http|browse|weather|bangumi)(?:$|[^a-z0-9])/u.test(name)) {
+    return '搜索资料';
+  }
+  if (/(?:^|[^a-z0-9])(?:read|read_file|view_file|grep|ripgrep|glob|find|ls|list_dir)(?:$|[^a-z0-9])/u.test(name)) {
+    return '查阅资料';
+  }
+  if (/(?:^|[^a-z0-9])(?:write|write_file|edit|edit_file|patch|apply_patch)(?:$|[^a-z0-9])/u.test(name)) {
+    return '修改文件';
+  }
+  if (/(?:^|[^a-z0-9])(?:bash|pwsh|shell|exec|run_command|terminal)(?:$|[^a-z0-9])/u.test(name)) {
+    return '运行命令';
+  }
+  if (/(?:^|[^a-z0-9])(?:subagent|subagent_fork|send_message)(?:$|[^a-z0-9])/u.test(name)) {
+    return '协调子任务';
+  }
+  if (name.startsWith('mcp__')) return '查询工具';
+  return '调用工具';
+}
+
+/** 将子代理 `session.event` 映射为简洁中文阶段词（无进展意义时返回 null）。 */
+export function stageFromSubagentEvent(
+  type: string,
+  data: Record<string, unknown> | null | undefined,
+): { readonly stage: string; readonly toolName?: string } | null {
+  if (type === 'step/start') {
+    if (data !== undefined && (data === null || typeof data !== 'object' || Array.isArray(data))) {
+      return null;
+    }
+    const step = data?.['step'];
+    if (step !== undefined && step !== 1) return null;
+    return { stage: '开始分析' };
+  }
+  if (type !== 'tool/call') return null;
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) return null;
+  let toolName: string | undefined;
+  for (const key of ['name', 'tool', 'toolName'] as const) {
+    const value = data[key];
+    if (typeof value !== 'string' || value.trim() === '') continue;
+    toolName = value;
+    break;
+  }
+  if (toolName === undefined) return null;
+  return { stage: stageForToolName(toolName), toolName };
+}
+
 /** 宿主侧观察到的异步目标身份（不是 child 自报的信封字段）。 */
 export interface HostAsyncTarget {
   readonly targetId: string;

@@ -179,6 +179,7 @@ export const TASK_RULE = [
   '- 用户问进度（好了吗/查到了吗/还在跑吗/怎么样了/还要多久），**不要委派**，',
   '  直接用那条事实说一句：在跑就说还在跑，别报结果；',
   '- 事实说没有在跑的，就别编「正在查」，也别编「刚查到」；',
+  '- 未写明当前阶段或无进展行时，只说还在处理，严禁编造具体进展或工具动作；',
   '- 不要复述整条事实，用口语说一句。',
 ].join('\n');
 
@@ -195,6 +196,7 @@ export const TASK_RULE_PLAIN = [
   '- 用户问进度（好了吗/查到了吗/还在跑吗/怎么样了/还要多久），**直接照那条事实说一句**：',
   '  在跑就说还在跑，别报结果；',
   '- 事实说没有在跑的，就别编「正在查」，也别编「刚查到」；',
+  '- 未写明当前阶段或无进展行时，只说还在处理，严禁编造具体进展或工具动作；',
   '- 不要复述整条事实，用口语说一句。',
 ].join('\n');
 
@@ -319,4 +321,53 @@ export function buildAsrConfirmPrompt(finalText: string, preCommitPartial: strin
     `预提交候选：${partial}`,
     '只问是哪一版，不要自己下结论，不要调用任何工具，也不要把这段提示再念一遍。',
   ].join('\n');
+}
+
+/** 进度查询提示词的单条活跃任务视图。 */
+export interface LiveProgressTaskView {
+  readonly query: string;
+  readonly state: 'queued' | 'running';
+  readonly startedAt?: number;
+  readonly progressStage?: string;
+}
+
+/** 构建进度查询的 Omni 直答提示词（无进展行时不许编）。 */
+export function buildLiveProgressPrompt(input: {
+  readonly userText: string;
+  readonly tasks: readonly LiveProgressTaskView[];
+  readonly nowMs: number;
+}): string {
+  const lines = [
+    `哥刚问：${input.userText}`,
+    '只按下面的后台事实回答，别补充没写的细节：',
+  ];
+  if (input.tasks.length === 0) {
+    lines.push('- 当前没有可汇报的活跃任务。');
+  }
+  for (const task of input.tasks) {
+    const parts = [
+      `查询：${task.query.replace(/\s+/gu, ' ').trim()}`,
+      `状态=${task.state}`,
+    ];
+    if (
+      task.startedAt !== undefined
+      && Number.isFinite(task.startedAt)
+      && Number.isFinite(input.nowMs)
+      && input.nowMs >= task.startedAt
+    ) {
+      parts.push(`已耗时约 ${Math.floor((input.nowMs - task.startedAt) / 1000)} 秒`);
+    }
+    const stage = task.progressStage?.replace(/\s+/gu, ' ').trim() ?? '';
+    if (stage !== '') {
+      parts.push(`当前阶段：${stage}`);
+    } else {
+      parts.push('还在处理中（未写明当前阶段）');
+    }
+    lines.push(`- ${parts.join(' | ')}`);
+  }
+  lines.push(
+    '未写明当前阶段或无进展行时，只照实说还在处理，严禁编造具体进展、工具动作或结论。'
+    + '不要调用任何工具，也不要把这段提示再念一遍。',
+  );
+  return lines.join('\n');
 }

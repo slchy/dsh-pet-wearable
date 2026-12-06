@@ -91,6 +91,10 @@ export interface LiveTaskRecord {
   readonly emotion?: string;
   readonly announceId?: string;
   readonly delivered: LiveTaskDelivery;
+  /** 任务开始时刻（epoch ms，不可变；仅按需用于计算已耗时，不写入静态快照）。 */
+  readonly startedAt?: number;
+  /** 最近一次非终态阶段词（按变化去重；终态时清空）。 */
+  readonly progressStage?: string;
   readonly updatedSeq: number;
 }
 
@@ -122,6 +126,7 @@ export type LiveSessionEvent =
     readonly omniUserItemId?: string | null;
     readonly omniAssistantItemIds?: readonly string[];
     readonly nowMs?: number;
+    readonly startedAt?: number;
   }
   | {
     readonly type: 'turn.early_guarded';
@@ -131,6 +136,7 @@ export type LiveSessionEvent =
     readonly taskId: string;
     readonly attemptId?: string;
     readonly omniAssistantItemIds?: readonly string[];
+    readonly startedAt?: number;
   }
   | {
     readonly type: 'turn.recorded';
@@ -160,6 +166,13 @@ export type LiveSessionEvent =
     readonly source?: BackgroundTaskSource;
     readonly query?: string;
     readonly silent?: boolean;
+    readonly startedAt?: number;
+  }
+  | {
+    readonly type: 'task.progress_updated';
+    readonly taskId: string;
+    readonly attemptId?: string;
+    readonly stage: string;
   }
   | { readonly type: 'task.cancelled_all' }
   | {
@@ -223,6 +236,7 @@ export type LiveSessionEvent =
     readonly verbatim?: string;
     readonly needsConfirm?: string;
     readonly emotion?: string;
+    readonly startedAt?: number;
   };
 
 /** 解释器去执行的意图。这个文件只声明，不发送。 */
@@ -454,6 +468,8 @@ function applyEvent(state: LiveSessionState, event: LiveSessionEvent): Reduced |
       return applyReconciled(state, event);
     case 'task.lifecycle':
       return applyLifecycle(state, event);
+    case 'task.progress_updated':
+      return applyProgressUpdated(state, event);
     case 'task.cancelled_all':
       return applyCancelAll(state);
     case 'task.completed':
@@ -792,6 +808,56 @@ function applyLifecycle(
   return applyQueued(state, event, existing);
 }
 
+/** 只接受有限数；`0` 是合法开始时刻。 */
+function finiteStartedAt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/**
+ * 同一次尝试的开始时刻一旦写过就不再覆盖；只有还没写过时才接受新事实。
+ * 判断必须用 `=== undefined`，不能用真值判断（`0` 有效）。
+ */
+function mergedStartedAt(
+  existing: LiveTaskRecord | undefined,
+  incoming: unknown,
+): number | undefined {
+  if (existing?.startedAt !== undefined) return existing.startedAt;
+  return finiteStartedAt(incoming);
+}
+
+/** 终态清空阶段词：删掉键，而不是留一个 `undefined` 的可枚举属性。 */
+function withoutProgressStage(task: LiveTaskRecord): LiveTaskRecord {
+  const { progressStage: _omitted, ...rest } = task;
+  return rest;
+}
+
+/** 阶段词只留单行、去首尾空白，并按码点截到 32；空串表示没有可投影的进展。 */
+function normalizeProgressStage(text: unknown): string {
+  if (typeof text !== 'string') return '';
+  return clipCodePoints(text.replace(/\s+/gu, ' ').trim(), 32).trim();
+}
+
+function applyProgressUpdated(
+  state: LiveSessionState,
+  event: Extract<LiveSessionEvent, { type: 'task.progress_updated' }>,
+): Reduced | null {
+  if (!hasValidEventIdentity(event)) return null;
+  const existing = state.tasks[event.taskId];
+  if (existing === undefined || !projectionMatches(existing, event)) return null;
+  if (isTerminal(existing.state) || isSilentTask(existing)) return null;
+  const stage = normalizeProgressStage(event.stage);
+  if (stage === '' || stage === existing.progressStage) return null;
+  const seq = state.seq + 1;
+  return {
+    state: {
+      ...state,
+      seq,
+      tasks: putTask(state.tasks, { ...existing, progressStage: stage, updatedSeq: seq }),
+    },
+    effects: [],
+  };
+}
+
 function applyQueuedReset(
   state: LiveSessionState,
   event: Extract<LiveSessionEvent, { type: 'task.lifecycle' }>,
@@ -809,6 +875,7 @@ function applyQueuedReset(
     state: 'queued',
     executed: false,
     delivered: silent ? 'silent' : 'pending',
+    startedAt: event.startedAt,
     updatedSeq: seq,
   });
   if (task === null) return null;
@@ -842,6 +909,7 @@ function applyUnknown(
       state: 'unknown',
       executed: false,
       delivered: silent ? 'silent' : 'pending',
+      startedAt: mergedStartedAt(existing, event.startedAt),
       updatedSeq: seq,
     });
     if (task === null) return null;
@@ -856,8 +924,10 @@ function applyUnknown(
     };
   }
   const seq = state.seq + 1;
+  const startedAt = mergedStartedAt(existing, event.startedAt);
   const next: LiveTaskRecord = {
     ...withAttemptIdentity(existing, event),
+    ...(startedAt === undefined ? {} : { startedAt }),
     state: 'unknown',
     executed: false,
     updatedSeq: seq,
@@ -890,6 +960,7 @@ function applySeeded(
     ...(event.verbatim === undefined ? {} : { verbatim: event.verbatim }),
     ...(event.needsConfirm === undefined ? {} : { needsConfirm: event.needsConfirm }),
     ...(event.emotion === undefined ? {} : { emotion: event.emotion }),
+    startedAt: mergedStartedAt(existing, event.startedAt),
     updatedSeq: seq,
   });
   if (task === null) return null;
@@ -974,9 +1045,11 @@ function applyUpgraded(
   if (!projectionMatches(existing, event)) return null;
   if (event.query === undefined || event.query === existing.query) return null;
   const seq = state.seq + 1;
+  const startedAt = mergedStartedAt(existing, event.startedAt);
   const next: LiveTaskRecord = {
     ...withAttemptIdentity(existing, event),
     query: event.query,
+    ...(startedAt === undefined ? {} : { startedAt }),
     updatedSeq: seq,
   };
   return {
@@ -994,7 +1067,7 @@ function applyCancelAll(state: LiveSessionState): Reduced | null {
     if (task.state !== 'queued' && task.state !== 'running' && task.state !== 'unknown') continue;
     if (tasks === null) tasks = { ...state.tasks };
     tasks[taskId] = {
-      ...task,
+      ...withoutProgressStage(task),
       state: 'cancelled',
       executed: false,
       delivered: 'dropped',
@@ -1226,6 +1299,7 @@ function applyCancelOne(
       state: 'cancelled',
       executed: false,
       delivered: silent ? 'silent' : 'dropped',
+      startedAt: mergedStartedAt(existing, event.startedAt),
       updatedSeq: seq,
     });
     if (task === null) return null;
@@ -1248,11 +1322,13 @@ function applyCancelOne(
   }
   const seq = state.seq + 1;
   const silent = isSilentTask(existing) || event.silent === true || event.source === 'memory_silent';
+  const startedAt = mergedStartedAt(existing, event.startedAt);
   const next: LiveTaskRecord = {
-    ...withAttemptIdentity(existing, event),
+    ...withoutProgressStage(withAttemptIdentity(existing, event)),
     state: 'cancelled',
     executed: false,
     delivered: silent ? 'silent' : 'dropped',
+    ...(startedAt === undefined ? {} : { startedAt }),
     updatedSeq: seq,
   };
   return { state: { ...state, seq, tasks: putTask(state.tasks, next) }, effects: [] };
@@ -1277,6 +1353,7 @@ function applyRunning(
       state: 'running',
       executed: false,
       delivered: silent ? 'silent' : 'pending',
+      startedAt: mergedStartedAt(existing, event.startedAt),
       updatedSeq: seq,
     });
     if (task === null) return null;
@@ -1292,8 +1369,10 @@ function applyRunning(
   }
   if (existing.state !== 'queued') return null;
   const seq = state.seq + 1;
+  const startedAt = mergedStartedAt(existing, event.startedAt);
   const next: LiveTaskRecord = {
     ...withAttemptIdentity(existing, event),
+    ...(startedAt === undefined ? {} : { startedAt }),
     state: 'running',
     executed: false,
     delivered: silent || isSilentTask(existing) ? 'silent' : 'pending',
@@ -1323,6 +1402,7 @@ function applyQueued(
       state: 'queued',
       executed: false,
       delivered: silent ? 'silent' : 'pending',
+      startedAt: mergedStartedAt(existing, event.startedAt),
       updatedSeq: seq,
     });
     if (task === null) return null;
@@ -1339,8 +1419,10 @@ function applyQueued(
   // 已经在跑就不能退回排队，查询也冻住。
   if (existing.state !== 'queued') return null;
   const seq = state.seq + 1;
+  const startedAt = mergedStartedAt(existing, event.startedAt);
   const next: LiveTaskRecord = {
     ...withAttemptIdentity(existing, event),
+    ...(startedAt === undefined ? {} : { startedAt }),
     query: event.query ?? existing.query,
     turnNo: event.turnNo ?? existing.turnNo,
     delivered: silent || isSilentTask(existing) ? 'silent' : existing.delivered === 'silent' ? 'silent' : 'pending',
@@ -1369,6 +1451,7 @@ function taskForDelegated(
       state: 'queued',
       executed: false,
       delivered: 'pending',
+      startedAt: event.startedAt ?? event.nowMs,
       updatedSeq: seq,
     });
   }
@@ -1376,14 +1459,22 @@ function taskForDelegated(
   const withIdentity = withAttemptIdentity(existing, event);
   const toolCallId = supplementCallId(withIdentity.toolCallId, event.toolCallId);
   const turnNo = withIdentity.turnNo ?? event.turnNo;
+  const startedAt = mergedStartedAt(withIdentity, event.startedAt ?? event.nowMs);
   if (
     withIdentity === existing
     && toolCallId === existing.toolCallId
     && turnNo === existing.turnNo
+    && startedAt === existing.startedAt
   ) {
     return existing;
   }
-  return { ...withIdentity, toolCallId, turnNo, updatedSeq: seq };
+  return {
+    ...withIdentity,
+    toolCallId,
+    turnNo,
+    ...(startedAt === undefined ? {} : { startedAt }),
+    updatedSeq: seq,
+  };
 }
 
 function taskForEarly(
@@ -1407,6 +1498,7 @@ function taskForEarly(
       executed: false,
       unverifiedReplyCleared,
       delivered: 'pending',
+      startedAt: event.startedAt,
       updatedSeq: seq,
     });
   }
@@ -1419,6 +1511,7 @@ function taskForEarly(
     return { ...withIdentity, unverifiedReplyCleared: true, updatedSeq: seq };
   }
   const query = withIdentity.source === 'tool_call' ? withIdentity.query : event.query;
+  const startedAt = mergedStartedAt(withIdentity, event.startedAt);
   const next: LiveTaskRecord = {
     ...withIdentity,
     turnNo: withIdentity.turnNo ?? event.turnNo,
@@ -1426,6 +1519,7 @@ function taskForEarly(
     executed: false,
     unverifiedReplyCleared,
     delivered: isSilentTask(withIdentity) ? 'silent' : 'pending',
+    ...(startedAt === undefined ? {} : { startedAt }),
     updatedSeq: seq,
   };
   return sameTask(withIdentity, next) ? (withIdentity === existing ? existing : next) : next;
@@ -1466,6 +1560,7 @@ function taskForCompleted(
       : event.awaitingSpeech === true
         ? 'awaiting_speech'
         : 'pending',
+    startedAt: mergedStartedAt(existing, undefined),
     updatedSeq: patch.seq,
   });
 }
@@ -1516,6 +1611,7 @@ function taskForFailed(
       : event.awaitingSpeech === true
         ? 'awaiting_speech'
         : 'pending',
+    startedAt: mergedStartedAt(existing, undefined),
     updatedSeq: seq,
   });
 }
@@ -1636,6 +1732,10 @@ interface TaskDraft {
   readonly emotion?: string;
   readonly announceId?: string;
   readonly delivered: LiveTaskDelivery;
+  /** 任务开始时刻（epoch ms，不可变；仅按需用于计算已耗时，不写入静态快照）。 */
+  readonly startedAt?: number;
+  /** 最近一次非终态阶段词（按变化去重；终态时清空）。 */
+  readonly progressStage?: string;
   readonly updatedSeq: number;
 }
 
@@ -1666,6 +1766,12 @@ function createTask(draft: TaskDraft): LiveTaskRecord | null {
     ...(draft.verbatim !== undefined ? { verbatim: draft.verbatim } : {}),
     ...(draft.needsConfirm !== undefined ? { needsConfirm: draft.needsConfirm } : {}),
     ...(draft.emotion !== undefined ? { emotion: draft.emotion } : {}),
+    ...(draft.startedAt !== undefined && Number.isFinite(draft.startedAt)
+      ? { startedAt: draft.startedAt }
+      : {}),
+    ...(draft.progressStage !== undefined && draft.progressStage !== ''
+      ? { progressStage: draft.progressStage }
+      : {}),
     delivered: draft.delivered,
     updatedSeq: draft.updatedSeq,
   };
@@ -1770,7 +1876,9 @@ function taskLine(task: LiveTaskRecord, bodyLimit = 0): string {
 function statusClause(task: LiveTaskRecord, bodyLimit: number): string {
   if (task.state === 'queued' || task.state === 'running') {
     const extra = task.unverifiedReplyCleared === true ? '，此前口头回复未经执行核实' : '';
-    return `状态=${task.state}（未执行完${extra}）`;
+    const stage = task.progressStage;
+    return `状态=${task.state}（未执行完${extra}）`
+      + (stage === undefined || stage === '' ? '' : ` | 当前阶段：${oneLine(stage)}`);
   }
   if (task.state === 'completed') {
     return `状态=completed（已核实，${deliveryLabel(task.delivered)}） | 结论：${snapshotBody(task, bodyLimit)}${confirmClause(task)}`;
@@ -2170,6 +2278,8 @@ function sameTask(existing: LiveTaskRecord | undefined, next: LiveTaskRecord): b
     && existing.verbatim === next.verbatim
     && existing.needsConfirm === next.needsConfirm
     && existing.emotion === next.emotion
+    && existing.startedAt === next.startedAt
+    && existing.progressStage === next.progressStage
     && existing.delivered === next.delivered;
 }
 
