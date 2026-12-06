@@ -851,3 +851,136 @@ test(
     assert.equal(fsm.clearGeneration, 0, '销毁后 beginClear 必须吸收，不得递增 clearGeneration');
   },
 );
+
+test(
+  'S0.5a speakAnnounce 在 800ms 静默窗内返回 fallback 必须让路排回队首，不得漏出降级文字或外部 TTS',
+  { timeout: 10_000 },
+  async () => {
+    // 1. Pure Live（allowTtsFallback=false），复现 hold 解除后的 800ms 静默窗
+    const livePending = deferred<SpeakOutcome>();
+    let liveAttempts = 0;
+    const liveRig = makeRig({
+      allowTtsFallback: false,
+      speakAnnounce: async () => {
+        liveAttempts += 1;
+        return liveAttempts === 1 ? livePending.promise : 'spoken';
+      },
+    });
+    try {
+      liveRig.scheduler.enqueue({ speech: '静默窗不得漏文字', taskId: 'quiet-live-1' });
+      await advance(liveRig.clock, 0);
+      assert.equal(liveAttempts, 1);
+
+      liveRig.scheduler.setHold(true, 'pause');
+      liveRig.scheduler.noteUserSpeech(true);
+      liveRig.scheduler.setHold(false, 'next_utterance');
+      // 此时处于 hold 解除后的 800ms 静默窗内，前台仍在 listening
+      await advance(liveRig.clock, ANNOUNCE_QUIET_MS - 200);
+      livePending.resolve('fallback');
+      await advance(liveRig.clock, 0);
+
+      assert.equal(liveRig.emitted.length, 0, '静默窗内 fallback 不得落字');
+      assert.equal(liveRig.fallbacks.length, 0, '静默窗内 fallback 不得触发回退结算');
+      assert.equal(liveRig.scheduler.pendingCount, 1, '条目应排回队首等待静默窗结束');
+      assert.equal(liveRig.scheduler.phase, 'deferred');
+
+      // 静默窗与退避期满后正常重试出声
+      await advance(liveRig.clock, ANNOUNCE_QUIET_MS);
+      assert.equal(liveAttempts, 2);
+      assert.equal(liveRig.emitted.length, 0);
+      assert.equal(liveRig.scheduler.phase, 'empty');
+    } finally {
+      liveRig.scheduler.dispose();
+    }
+
+    // 2. Cascade（allowTtsFallback=true），无 hold 仅在静默窗内返回 fallback 同样让路
+    const cascadePending = deferred<SpeakOutcome>();
+    let cascadeAttempts = 0;
+    const cascadeRig = makeRig({
+      allowTtsFallback: true,
+      speakAnnounce: async () => {
+        cascadeAttempts += 1;
+        return cascadeAttempts === 1 ? cascadePending.promise : 'spoken';
+      },
+    });
+    try {
+      cascadeRig.scheduler.enqueue({ speech: '静默窗不得播外部 TTS', taskId: 'quiet-cascade-1' });
+      await advance(cascadeRig.clock, 0);
+      assert.equal(cascadeAttempts, 1);
+
+      cascadeRig.scheduler.noteUserSpeech(false);
+      await advance(cascadeRig.clock, 100);
+      cascadePending.resolve('fallback');
+      await advance(cascadeRig.clock, 0);
+
+      assert.equal(cascadeRig.canned.length, 0, '静默窗内 fallback 不得硬开外部 TTS');
+      assert.equal(cascadeRig.fallbacks.length, 0);
+      assert.equal(cascadeRig.scheduler.pendingCount, 1);
+      assert.equal(cascadeRig.scheduler.phase, 'deferred');
+
+      await advance(cascadeRig.clock, ANNOUNCE_QUIET_MS);
+      assert.equal(cascadeAttempts, 2);
+      assert.equal(cascadeRig.canned.length, 0);
+      assert.equal(cascadeRig.scheduler.phase, 'empty');
+    } finally {
+      cascadeRig.scheduler.dispose();
+    }
+  },
+);
+
+test(
+  'S0.5b hold 拦截播报时日志明确区分用户暂停而非前台正忙或用户说话',
+  { timeout: 10_000 },
+  async () => {
+    // 1. speakAnnounce 期间置 hold 并返回 defer
+    const pendingSpeak = deferred<SpeakOutcome>();
+    const deferRig = makeRig({
+      speakAnnounce: async () => pendingSpeak.promise,
+    });
+    try {
+      deferRig.scheduler.enqueue({ speech: '暂停日志测试 1', taskId: 'hold-log-1' });
+      await advance(deferRig.clock, 0);
+      deferRig.scheduler.setHold(true, 'pause');
+      pendingSpeak.resolve('defer');
+      await advance(deferRig.clock, 0);
+
+      assert.ok(
+        deferRig.logs.some((line) => line.includes('用户暂停')),
+        `应记录用户暂停，实际日志：${deferRig.logs.join(' | ')}`,
+      );
+      assert.equal(
+        deferRig.logs.some((line) => line.includes('前台车道正忙')),
+        false,
+        'hold 拦截不应误报前台车道正忙',
+      );
+    } finally {
+      deferRig.scheduler.dispose();
+    }
+
+    // 2. opening_mic 期间置 hold
+    const micReady = deferred<boolean>();
+    const micRig = makeRig({
+      mic: true,
+      awaitMicOpen: async () => micReady.promise,
+    });
+    try {
+      micRig.scheduler.enqueue({ speech: '暂停日志测试 2', taskId: 'hold-log-2' });
+      await advance(micRig.clock, 0);
+      micRig.scheduler.setHold(true, 'pause');
+      micReady.resolve(true);
+      await advance(micRig.clock, 0);
+
+      assert.ok(
+        micRig.logs.some((line) => line.includes('开麦期间用户暂停')),
+        `应记录开麦期间用户暂停，实际日志：${micRig.logs.join(' | ')}`,
+      );
+      assert.equal(
+        micRig.logs.some((line) => line.includes('开麦期间用户说了一句')),
+        false,
+        'hold 拦截不应误报开麦期间用户说了一句',
+      );
+    } finally {
+      micRig.scheduler.dispose();
+    }
+  },
+);

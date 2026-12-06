@@ -663,8 +663,9 @@ export class AnnounceScheduler {
             spoke = false;
             return;
           }
-          // `speakAnnounce` 异步返回 `'fallback'` 期间，前台 / 宠物 / 佩戴状态可能已变化：
-          // 此时必须让路排回队首，绝不在用户或宠物持麦时硬开外部 TTS / 降级文字。
+          // `speakAnnounce` 异步返回 `'fallback'` 期间，前台 / 宠物 / 佩戴 / 暂停 /
+          // 用户最近开口静默窗可能已变化：此时必须让路排回队首，绝不在用户刚说完
+          // 或持麦时硬开外部 TTS / 降级文字。
           if (
             viaFallback
             && (
@@ -672,6 +673,7 @@ export class AnnounceScheduler {
               || this.options.isFloorAvailable?.() === false
               || this.wearGateState() === 'not_wearing'
               || this.hold
+              || this.options.clock.now() - this.lastUserSpeechAt < ANNOUNCE_QUIET_MS
             )
           ) {
             deferred = true;
@@ -802,18 +804,26 @@ export class AnnounceScheduler {
           break;
         }
         if (deferred) {
-          // 排回**队首**：前台正忙，这条只是被推迟。不要记成出过声，
-          // `finishAnnounce` 看到队列非空会自己排 `ANNOUNCE_QUIET_MS` 后再试。
+          // 排回**队首**：前台正忙或用户暂停，这条只是被推迟。不要记成出过声，
+          // `finishAnnounce` 看到队列非空会按 hold / 空窗决定是否排重试。
           this.requeueAtHead(item);
           yielded = true;
-          this.options.log('  播报    前台车道正忙 → 排回队首，等空窗重试');
+          this.options.log(
+            this.hold
+              ? '  播报    用户暂停 → 排回队首，等待继续'
+              : '  播报    前台车道正忙 → 排回队首，等空窗重试',
+          );
           break;
         }
         if (mic !== undefined && !spoke) {
           // 排回**队首**：这条只是被推迟，不是被丢掉。
           this.requeueAtHead(item);
           yielded = true;
-          this.options.log('  播报    开麦期间用户说了一句 → 排回队首，等安静');
+          this.options.log(
+            this.hold
+              ? '  播报    开麦期间用户暂停 → 排回队首，等待继续'
+              : '  播报    开麦期间用户说了一句 → 排回队首，等安静',
+          );
           break;
         }
         spokeAny = true;
