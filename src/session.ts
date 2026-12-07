@@ -1124,6 +1124,17 @@ export class DshSession {
     const answer = this.router.readAssistantText().trim();
     const cancelled = cancelledThisAsk;
     const detached = detachedThisAsk;
+    // 宿主明确回报本轮错误时，即使错误前已经流出了半句正文，也不能当成功返回。
+    // 取消/放手是调用方主动结束的，不属于要透传的失败。
+    const turnError = this.router.readTurnError();
+    if (turnError !== null && !cancelled && !detached) {
+      const remoteCode = turnError.remoteCode ?? turnError.code;
+      throw new DshError(turnError.message, {
+        kind: 'turn_error',
+        ...(turnError.status === undefined ? {} : { status: turnError.status }),
+        ...(remoteCode === undefined ? {} : { remoteCode }),
+      });
+    }
     const toolReceipts = this.router.readToolReceipts();
     // 本轮 send_message 的 call/result 目标不一致：续作拿不到成功投递证据，
     // 由 `askContinuation` 按 unknown 交回（此处只记事实，不改回执）。
@@ -1398,6 +1409,7 @@ export class DshSession {
         frame.status,
         frame.sessionId,
         this.openSessionId,
+        frame,
       );
       this.applyTurnEffects(outcome.effects);
       // 只有「主会话、非吞尾、无放手租约歧义」的 idle，且仍然属于发起恢复的那一代，

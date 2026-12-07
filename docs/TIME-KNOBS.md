@@ -10,23 +10,24 @@
 
 ## 一、一级运行旋钮（.env 公开可调）
 
-共 13 项。扫描认 `envNumber` 与 `envNum`。
+共 14 项。扫描认 `envNumber` 与 `envNum`。
 
 | 参数 | 默认 | 时钟 | 持有者 | 被谁遮住 | 上限 |
 |:---|:---:|:---|:---|:---|:---|
-| `KEEPALIVE_MINUTES` | 180 | wall | `src/main.ts:465` | 无关首声（不在停嘴→出声路径上） | — |
+| `KEEPALIVE_MINUTES` | 180 | wall | `src/main.ts:471` | 无关首声（不在停嘴→出声路径上） | — |
 | `FAST_LANE_TIMEOUT_MS` | 1200 | wall | `src/runtime/pipeline-assembly.ts:457` | 模型段（它就是那一轮的上限） | FAST_LANE > 0 时固定；超时转 dsh |
-| `VOICE_COMMIT_MS` | 20（仅 手动端点） | wall（按上行包步进：眼镜 75 ms / 浏览器 20 ms） | `src/voice-config.ts:459` | 无 —— 它就是封段的那一刻，实际门槛被上行包长盖住 | 眼镜 mSBC + 手动端点下实际门槛 = 一整个上行包（75 ms）；浏览器 20 ms PCM 帧可按帧触发；服务端 VAD / 非手动端点 STT 归 0 |
-| `VOICE_STT_COMMIT_MS` | 150（glasses）/ 320（browser） | wall（按上行包步进：眼镜 75 ms / 浏览器 20 ms） | `src/voice-config.ts:460` | 无（150 ms 仍早于判停的 200–300 ms 静音门槛，解码与判停那一拍重叠） | — |
-| `VOICE_OPEN_QUIET_MS` | 300 | wall | `src/voice-config.ts:461` | ASR 已出句、等静音够了才开轮（**这段是纯等待**） | — |
-| `TURN_JUDGE_MAX_OPEN_SILENCE_MS` | 650 | wall | `src/voice-config.ts:465` | 无（它自己是上限） | — |
-| `TURN_JUDGE_EXTEND_MS` | 200 | wall | `src/voice-config.ts:492` | 模型段（模型 >200 ms 时几乎全遮住；模型变快后变成纯成本） | TURN_JUDGE_MAX_EXT=2 拍 / WAIT_BUDGET_MS=200（普通句一拍满即触顶，第 2 拍仅留给 <200 ms 静音闸门、语义 more 豁免或序列句）/ MAX_OPEN_SILENCE_MS |
-| `TURN_JUDGE_WAIT_BUDGET_MS` | 200 | wall | `src/voice-config.ts:509` | 同上 —— 200 是按「模型段 ~184 ms」定的，模型变慢要重算 | — |
-| `TURN_JUDGE_SEQUENCE_BUDGET_MS` | 1200 | wall | `src/voice-config.ts:513` | 模型段（只对数字/字母/「然后」这类句尾生效） | 声学静音受 TURN_JUDGE_MAX_OPEN_SILENCE_MS 封顶；语义 more 豁免后受 DEFAULT_GATE_HOLD_MS（2000 ms）封顶 |
-| `SEMANTIC_END_TAG_BUDGET_MS` | 400 | wall | `src/voice-config.ts:520` | 静候窗（`VOICE_OPEN_QUIET_MS` 200–300 ms）—— 判停请求在定稿时已发出，等不到就按「说完了」放行；同时作为超时上限（`semanticTimeoutMs` 与预算同一值）。Pure Live 默认关闭，`SEMANTIC_END_TAG=1` 才开 | — |
-| `MIAI_CONFIRM_TIMEOUT_MS` | DEFAULT_CONFIRM_TIMEOUT_MS | wall | `src/voice-config.ts:525` | 无关首声（不在停嘴→出声路径上） | — |
-| `MIAI_PHOTO_TIMEOUT_MS` | 60000 | wall | `src/voice-config.ts:536` | 无关首声（不在停嘴→出声路径上） | — |
-| `MIAI_IDLE_TIMEOUT_MS` | 45000 | wall | `src/voice-config.ts:537` | 无关首声（不在停嘴→出声路径上） | — |
+| `VOICE_COMMIT_MS` | 20（仅 手动端点） | wall（按上行包步进：眼镜 75 ms / 浏览器 20 ms） | `src/voice-config.ts:481` | 无 —— 它就是封段的那一刻，实际门槛被上行包长盖住 | 眼镜 mSBC + 手动端点下实际门槛 = 一整个上行包（75 ms）；浏览器 20 ms PCM 帧可按帧触发；服务端 VAD / 非手动端点 STT 归 0 |
+| `VOICE_STT_COMMIT_MS` | 150（glasses）/ 320（browser） | wall（按上行包步进：眼镜 75 ms / 浏览器 20 ms） | `src/voice-config.ts:482` | 无（150 ms 仍早于判停的 200–300 ms 静音门槛，解码与判停那一拍重叠） | — |
+| `VOICE_OPEN_QUIET_MS` | 300 | wall | `src/voice-config.ts:483` | ASR 已出句、等静音够了才开轮（**这段是纯等待**） | — |
+| `TURN_JUDGE_MAX_OPEN_SILENCE_MS` | 650 | wall | `src/voice-config.ts:487` | 无（它自己是上限） | — |
+| `TURN_JUDGE_EXTEND_MS` | 200 | wall | `src/voice-config.ts:514` | 模型段（模型 >200 ms 时几乎全遮住；模型变快后变成纯成本） | TURN_JUDGE_MAX_EXT=2 拍 / WAIT_BUDGET_MS=200（普通句一拍满即触顶，第 2 拍仅留给 <200 ms 静音闸门、语义 more 豁免或序列句）/ MAX_OPEN_SILENCE_MS |
+| `TURN_JUDGE_WAIT_BUDGET_MS` | 200 | wall | `src/voice-config.ts:531` | 同上 —— 200 是按「模型段 ~184 ms」定的，模型变慢要重算 | — |
+| `TURN_JUDGE_SEQUENCE_BUDGET_MS` | 1200 | wall | `src/voice-config.ts:535` | 模型段（只对数字/字母/「然后」这类句尾生效） | 声学静音受 TURN_JUDGE_MAX_OPEN_SILENCE_MS 封顶；语义 more 豁免后受 DEFAULT_GATE_HOLD_MS（2000 ms）封顶 |
+| `SEMANTIC_END_TAG_BUDGET_MS` | 400 | wall | `src/voice-config.ts:542` | 静候窗（`VOICE_OPEN_QUIET_MS` 200–300 ms）—— 判停请求在定稿时已发出，等不到就按「说完了」放行；同时作为超时上限（`semanticTimeoutMs` 与预算同一值）。Pure Live 默认关闭，`SEMANTIC_END_TAG=1` 才开 | — |
+| `MIAI_CONFIRM_TIMEOUT_MS` | DEFAULT_CONFIRM_TIMEOUT_MS | wall | `src/voice-config.ts:547` | 无关首声（不在停嘴→出声路径上） | — |
+| `MIAI_PHOTO_TIMEOUT_MS` | 60000 | wall | `src/voice-config.ts:558` | 无关首声（不在停嘴→出声路径上） | — |
+| `DSH_TURN_TIMEOUT_MS` | 120000 | wall | `src/voice-config.ts:559` | 模型段（它就是那一轮的上限；超时后取消在途轮并换代） | — |
+| `MIAI_IDLE_TIMEOUT_MS` | 45000 | wall | `src/voice-config.ts:560` | 无关首声（不在停嘴→出声路径上） | — |
 
 ## 二、路径布尔开关（会改变时刻或路径）
 
@@ -35,8 +36,8 @@
 | 参数 | 默认 | 时钟 | 持有者 | 被谁遮住 | 上限 |
 |:---|:---:|:---|:---|:---|:---|
 | `COSYVOICE_PREWARM` | 1 | —（开关） | `src/cosyvoice.ts:1562` | 直接省首声（Cascade 路径：定稿→开轮间提前建 TTS task，把建连/开流藏进判停等待；关掉首块多付冷开开销；Pure Live 不走 CosyVoice） | — |
-| `FAST_LANE_SPECULATE` | 1 | —（开关） | `src/main.ts:485` | 直接省首声（Cascade 路径：快模型与 dsh 并行投机，把委派轮的快车道判定藏进 dsh 首字里；关掉退回串行，委派轮白等一次判定；Pure Live 不走） | — |
-| `PET_PROACTIVE` | 0 | —（开关） | `src/main.ts:905` | 无关首声（控制宠物主动开口，不在用户停嘴→出声路径上） | — |
+| `FAST_LANE_SPECULATE` | 1 | —（开关） | `src/main.ts:491` | 直接省首声（Cascade 路径：快模型与 dsh 并行投机，把委派轮的快车道判定藏进 dsh 首字里；关掉退回串行，委派轮白等一次判定；Pure Live 不走） | — |
+| `PET_PROACTIVE` | 0 | —（开关） | `src/main.ts:911` | 无关首声（控制宠物主动开口，不在用户停嘴→出声路径上） | — |
 | `FAST_LANE_DELEGATE` | 0 | —（开关） | `src/runtime/pipeline-assembly.ts:439` | 直接改路径（Cascade 路径：0=纯聊天模型直答不委派；1=短句直答、复杂任务委派 dsh，开启后委派轮走慢车道；Pure Live 不走） | — |
 | `FAST_LANE_PREFETCH` | 1 | —（开关） | `src/runtime/pipeline-assembly.ts:461` | 直接省首声（Cascade 路径：ASR 定稿即提前起跑快模型，与判停静候窗重叠；关掉退回开轮才发请求，直接增加首声延迟；Pure Live 不走） | — |
 | `FAST_LANE_PARTIAL_SPECULATE` | 1 | —（开关） | `src/runtime/pipeline-assembly.ts:462` | 直接省首声（Cascade 路径：在 ASR 定稿前 100 ms 用中间结果提前发快模型，给提前合成音频腾窗口；关掉丢失这段重叠窗口；Pure Live 不走） | — |
@@ -92,9 +93,9 @@
 | `FIRST_WORD_BUDGET_MS` | 1200 | wall | `src/latency-report.ts:774` | 无（它是报警线，不约束任何环节） | — |
 | `SLOW_TURN_MS` | 1500 | —（统计判据） | `src/latency-report.ts:777` | 无（报告里的「慢轮」门槛） | — |
 | `RESOLUTION_MS` | 25 | wall | `src/loop-lag.ts:29` | 无关首声（不在停嘴→出声路径上） | — |
-| `DEFAULT_SENTENCE_SILENCE_MS` | 200 | audio（服务端） | `src/main.ts:208` | 仅旧 NLS 路径（`--stt aliyun`）：服务端判句纯静音等待；`qwen-realtime` 与 Pure Live 不用 | — |
-| `DEFAULT_PET_TICK_MS` | 3000 | wall | `src/main.ts:211` | 无关首声（不在停嘴→出声路径上） | — |
-| `DEFAULT_PET_MIC_OPEN_TIMEOUT_MS` | 1500 | wall | `src/main.ts:213` | 无关首声（不在停嘴→出声路径上） | — |
+| `DEFAULT_SENTENCE_SILENCE_MS` | 200 | audio（服务端） | `src/main.ts:209` | 仅旧 NLS 路径（`--stt aliyun`）：服务端判句纯静音等待；`qwen-realtime` 与 Pure Live 不用 | — |
+| `DEFAULT_PET_TICK_MS` | 3000 | wall | `src/main.ts:212` | 无关首声（不在停嘴→出声路径上） | — |
+| `DEFAULT_PET_MIC_OPEN_TIMEOUT_MS` | 1500 | wall | `src/main.ts:214` | 无关首声（不在停嘴→出声路径上） | — |
 | `ABANDON_TIMEOUT_MS` | 3000 | wall | `src/omni-tts.ts:142` | 无关首声（只在「上一条合成已作废」时出现；正常轮等到 done 就走，不进这个循环） | — |
 | `DEFAULT_CAPTURE_TIMEOUT_MS` | 20000 | wall | `src/photo-inbox.ts:38` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_CONFIRM_TIMEOUT_MS` | 40000 | wall | `src/photo-inbox.ts:45` | 无关首声（不在停嘴→出声路径上） | — |
@@ -139,11 +140,11 @@
 语义判停明确回 `more`（`unsureAteBudget()` 豁免）；
 序列句改走 `WAIT_BUDGET_SEQUENCE_MS=1200`。
 
-**3. 总表按三层旋钮 + 独立开关节共四张表组织（合计 78 项），双检口径对齐。**
+**3. 总表按三层旋钮 + 独立开关节共四张表组织（合计 79 项），双检口径对齐。**
 
 四张表是：一级 `.env` 公开可调的运行旋钮；路径布尔开关；
 二级热路径内部常量；三级看门狗、运维超时与离线诊断阈值。
-合计 78 项，这个数由扫描结果填上，不在文里写死。
+合计 79 项，这个数由扫描结果填上，不在文里写死。
 
 `validateVoiceTiming` 守全部单配置运行时不变量，非法组合进不了会话。
 `--check` 对齐同一套，并额外守跨模块源码默认值

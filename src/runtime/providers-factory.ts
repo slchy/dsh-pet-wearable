@@ -330,7 +330,15 @@ interface AgentBundle {
 /** `--agent dsh|echo|none|<path>` */
 export async function buildAgent(
   spec: string,
-  dsh: { workDir: string; useSdk: boolean; provider: string; model: string; log: (line: string) => void },
+  dsh: {
+    workDir: string;
+    useSdk: boolean;
+    provider: string;
+    model: string;
+    log: (line: string) => void;
+    /** 单轮等待上限（毫秒）；缺省不传，保持 `DshSession` 的 60 s 兼容默认。 */
+    timeoutMs?: number;
+  },
   outbox?: AnnouncementOutbox | null,
 ): Promise<AgentBundle> {
   if (spec === 'none' || spec === '') {
@@ -347,6 +355,7 @@ export async function buildAgent(
       patch: process.env['DSH_PATCH'],
       provider: dsh.provider,
       model: dsh.model,
+      ...(dsh.timeoutMs === undefined ? {} : { timeoutMs: dsh.timeoutMs }),
       log: (l: string) => { dsh.log(`  [session] ${l}`); },
     });
 

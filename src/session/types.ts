@@ -193,8 +193,15 @@ export interface SessionOptions {
  * - `disconnected`：SDK 子进程退出 / 传输断开（结果未知）
  * - `not_ready`：进程或 stdio 不可用，请求根本没发出去
  * - `empty_answer`：请求成功但没有任何文本
+ * - `turn_error`：宿主 `turn/end` / `session.status` 明确回报本轮错误
  */
-export type DshErrorKind = 'rpc' | 'timeout' | 'disconnected' | 'not_ready' | 'empty_answer';
+export type DshErrorKind =
+  | 'rpc'
+  | 'timeout'
+  | 'disconnected'
+  | 'not_ready'
+  | 'empty_answer'
+  | 'turn_error';
 
 /** 与 {@link DshErrorKind} 一一对应的稳定码，便于日志/跨进程比较。 */
 export type DshErrorCode =
@@ -202,7 +209,8 @@ export type DshErrorCode =
   | 'DSH_TIMEOUT'
   | 'DSH_DISCONNECTED'
   | 'DSH_NOT_READY'
-  | 'DSH_EMPTY_ANSWER';
+  | 'DSH_EMPTY_ANSWER'
+  | 'DSH_TURN_ERROR';
 
 const CODE_BY_KIND: Readonly<Record<DshErrorKind, DshErrorCode>> = {
   rpc: 'DSH_RPC_ERROR',
@@ -210,6 +218,7 @@ const CODE_BY_KIND: Readonly<Record<DshErrorKind, DshErrorCode>> = {
   disconnected: 'DSH_DISCONNECTED',
   not_ready: 'DSH_NOT_READY',
   empty_answer: 'DSH_EMPTY_ANSWER',
+  turn_error: 'DSH_TURN_ERROR',
 };
 
 export interface DshErrorOptions {
@@ -217,6 +226,10 @@ export interface DshErrorOptions {
   /** 不传时从 `kind` 推导；两者都传时以传进来的为准。 */
   readonly code?: DshErrorCode;
   readonly cause?: unknown;
+  /** 宿主 `turn/end` / `session.status` 错误里带的 HTTP / 业务状态码（若有）。 */
+  readonly status?: number;
+  /** 宿主错误里的远端错误码（若有；可能是字符串或数字）。 */
+  readonly remoteCode?: string | number;
 }
 
 /**
@@ -228,11 +241,15 @@ export interface DshErrorOptions {
 export class DshError extends Error {
   readonly kind: DshErrorKind | undefined;
   readonly code: DshErrorCode | undefined;
+  readonly status: number | undefined;
+  readonly remoteCode: string | number | undefined;
 
   constructor(message: string, options: DshErrorOptions = {}) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.kind = options.kind;
     this.code = options.code ?? (options.kind === undefined ? undefined : CODE_BY_KIND[options.kind]);
+    this.status = options.status;
+    this.remoteCode = options.remoteCode;
   }
 }
 
@@ -298,6 +315,10 @@ export interface SessionStatusFrame {
   readonly kind: 'status';
   readonly sessionId: unknown;
   readonly status: string;
+  /** 宿主回报的本轮结束原因（`{ kind: 'error', error }` 等），原样保留。 */
+  readonly reason?: unknown;
+  /** 宿主 `session.status` 直接携带的错误 payload（若有）。 */
+  readonly error?: unknown;
 }
 
 export interface SessionSubagentStartedFrame {
@@ -400,10 +421,14 @@ export function classifySessionFrame(note: JsonRpcNotice): SessionFrame | null {
   }
   if (note.method === 'session.status') {
     const status = note.params['status'];
+    const reason = note.params['reason'];
+    const error = note.params['error'];
     return {
       kind: 'status',
       sessionId: note.params['sessionId'],
       status: typeof status === 'string' ? status : '',
+      ...(reason === undefined ? {} : { reason }),
+      ...(error === undefined ? {} : { error }),
     };
   }
   return null;

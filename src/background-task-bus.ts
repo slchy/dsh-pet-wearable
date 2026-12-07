@@ -49,7 +49,12 @@ import {
   settleNativeCandidateToLedger,
   type AwaitingSpeechCandidate,
 } from './ledger-spontaneous-bridge.ts';
-import { parseTaskResultEnvelope, type TaskResultEnvelope } from './task-envelope.ts';
+import {
+  hasBareTaskEnvelopeHeader,
+  parseTaskResultEnvelope,
+  stripBareTaskEnvelopeForSpeech,
+  type TaskResultEnvelope,
+} from './task-envelope.ts';
 import type {
   HostCancelledEvent,
   HostProgressEvent,
@@ -1814,8 +1819,16 @@ export class BackgroundTaskBus {
     meta: AnnounceMeta | undefined,
   ): void {
     if (typeof rawText !== 'string') return;
+    // 裸 `taskId=/attemptId=` 头同样不能当阶段词转发：能拆出正文就只转正文，
+    // 拆不出（缺正文/夹带身份行）则整条仅审计，绝不让身份行进进度通道。
+    const bare = stripBareTaskEnvelopeForSpeech(rawText);
+    if (!bare.matched && hasBareTaskEnvelopeHeader(rawText)) {
+      this.writeLog('  后台    中间进度裸信封不合法，仅审计');
+      return;
+    }
+    const stageSource = bare.matched ? bare.body : rawText;
     const stage = clipSummary(
-      rawText
+      stageSource
         .replace(/^\uFEFF/u, '')
         .replace(/【\s*TASK_RESULT\s*】/gu, '')
         .replace(/\s+/gu, ' ')
@@ -1901,6 +1914,13 @@ export class BackgroundTaskBus {
     if (envelope === null
       && rawText.replace(/^\uFEFF/, '').trimStart().startsWith('【TASK_RESULT】')) {
       this.writeLog('  后台    任务结果信封不合法，仅审计');
+      return;
+    }
+    // 没有 `【TASK_RESULT】` 首行的裸头信封：即便能看出正文，也不拿它结算。
+    // 身份必须来自完整信封或宿主 meta；裸头里自报的 taskId/attemptId 不进账本、
+    // 不进出口播报，也不进 Outbox。
+    if (envelope === null && hasBareTaskEnvelopeHeader(rawText)) {
+      this.writeLog('  后台    裸任务结果信封缺少完整路由头，仅审计');
       return;
     }
     if (envelope !== null && !this.envelopeMetaMatches(meta, envelope)) {

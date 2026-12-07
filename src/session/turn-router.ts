@@ -141,6 +141,75 @@ function recordField(
   return value as Record<string, unknown>;
 }
 
+function errorCodeField(value: unknown): string | number | undefined {
+  if (typeof value === 'string') return value.trim() === '' ? undefined : value;
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  return undefined;
+}
+
+function errorStatusField(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/**
+ * 把宿主错误 payload 归一成 {@link TurnErrorInfo}。
+ *
+ * 支持 `{ message, code, status }` 对象、裸字符串，以及 `reason.message` 兜底；
+ * 没有可用 message 时返回 null，绝不把 `[object Object]` 当正文。
+ */
+function parseTurnError(value: unknown, fallbackMessage?: unknown): TurnErrorInfo | null {
+  if (typeof value === 'string') {
+    const message = value.trim();
+    return message === '' ? null : { message };
+  }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    const fallback = typeof fallbackMessage === 'string' ? fallbackMessage.trim() : '';
+    return fallback === '' ? null : { message: fallback };
+  }
+  const record = value as Record<string, unknown>;
+  const rawMessage = record['message'];
+  const message = typeof rawMessage === 'string' && rawMessage.trim() !== ''
+    ? rawMessage.trim()
+    : typeof fallbackMessage === 'string' && fallbackMessage.trim() !== ''
+      ? fallbackMessage.trim()
+      : '';
+  if (message === '') return null;
+  const code = errorCodeField(record['code']);
+  const remoteCode = errorCodeField(record['remoteCode']) ?? code;
+  const status = errorStatusField(record['status']);
+  return {
+    message,
+    ...(code === undefined ? {} : { code }),
+    ...(remoteCode === undefined ? {} : { remoteCode }),
+    ...(status === undefined ? {} : { status }),
+  };
+}
+
+/** `turn/end.data.reason = { kind: 'error', error | message }` → 错误信息。 */
+function turnErrorFromReason(
+  data: Record<string, unknown> | undefined,
+): TurnErrorInfo | null {
+  const reason = recordField(data, 'reason');
+  if (reason === undefined || reason['kind'] !== 'error') return null;
+  return parseTurnError(reason['error'] ?? reason['message'], reason['message']);
+}
+
+/** `session.status` 直接携带的 `reason` / `error` → 错误信息。 */
+function turnErrorFromStatusPayload(payload: {
+  readonly reason?: unknown;
+  readonly error?: unknown;
+} | undefined): TurnErrorInfo | null {
+  if (payload === undefined) return null;
+  const reason = payload.reason;
+  if (reason !== null && typeof reason === 'object' && !Array.isArray(reason)) {
+    const record = reason as Record<string, unknown>;
+    if (record['kind'] === 'error') {
+      return parseTurnError(record['error'] ?? record['message'], record['message']);
+    }
+  }
+  return payload.error === undefined ? null : parseTurnError(payload.error);
+}
+
 /** 宿主 `subagent-settled` 通知摘要里的中止措辞（短状态行，允许省略主语）。 */
 const CANCELLED_SUBAGENT_SUMMARY =
   /\b(?:(?:was\s+)?stopped\s+before\s+it\s+finished|was\s+(?:interrupted|cancelled|canceled|aborted))\b/iu;
@@ -297,6 +366,15 @@ export interface StatusOutcome {
   readonly settledIdle: boolean;
 }
 
+/** 宿主明确回报的本轮错误（`turn/end.reason` / `session.status` payload）。 */
+export interface TurnErrorInfo {
+  readonly message: string;
+  /** 远端错误码（与 `remoteCode` 同值，兼容两种读法）。 */
+  readonly code?: string | number;
+  readonly status?: number;
+  readonly remoteCode?: string | number;
+}
+
 export interface TurnView {
   readonly turnPhase: DshTurnPhase;
   readonly detachedLease: DetachedLease | null;
@@ -322,6 +400,8 @@ export function isMainSession(sessionId: unknown, openSessionId: string | null):
 
 export class TurnRouter {
   private assistantText = '';
+  /** 本轮宿主明确回报的错误；`askSdk` 在 idle 后优先看它。 */
+  private turnError: TurnErrorInfo | null = null;
   private turnStartedAt = 0;
   private firstTokenMs: number | null = null;
   private turnUsage: TokenUsage | null = null;
@@ -551,6 +631,31 @@ export class TurnRouter {
 
   readUsage(): TokenUsage | null {
     return this.turnUsage;
+  }
+
+  /** 本轮宿主明确回报的错误；`armForeground` / `noteTurnStart` / 清轮状态时归零。 */
+  readTurnError(): TurnErrorInfo | null {
+    return this.turnError;
+  }
+
+  /**
+   * 当前轮是否属于还在等结果的前台轮。
+   *
+   * 放手租约不记在这里：它的 `ask` 早已在 `detachTurn` 时放手，没有任何调用方
+   * 会读这个错误；若并发的新前台轮还在跑，记下来反而会把旧委派轮的错误算到
+   * 新轮头上。`armForeground` / `noteTurnStart` 会把上一轮的错误清零。
+   */
+  private turnOwnsError(turn: number | null): boolean {
+    const foreground = this.state.foreground;
+    if (foreground.kind !== 'armed' && foreground.kind !== 'ended') return false;
+    if (turn === null) return foreground.kind === 'armed' && foreground.turn === null;
+    return foreground.turn === turn;
+  }
+
+  /** 有前台轮在等 idle（含已收到 `turn/end`、只差 idle 的收尾段）。 */
+  private hasActiveForeground(): boolean {
+    const foreground = this.state.foreground;
+    return foreground.kind === 'armed' || foreground.kind === 'ended';
   }
 
   /** 发一条事件并同步自发轮的抑制态（有租约就按住）。 */
@@ -1205,6 +1310,9 @@ export class TurnRouter {
     if (!result.accepted) {
       throw new DshError('已有一个前台轮在等 idle，不能重复 arm', { kind: 'not_ready' });
     }
+    // 新前台轮开始：上一轮的错误绝不能读进这一轮。放在 accepted 之后，
+    // 重复 arm 被拒时不能顺手清掉仍在等 idle 的那一轮的错误。
+    this.turnError = null;
     this.state = result.state;
     this.syncSpontaneous();
     this.activeUserText = text;
@@ -1254,6 +1362,7 @@ export class TurnRouter {
    */
   clearTurnState(): void {
     this.state = initialTurnState();
+    this.turnError = null;
     this.assistantText = '';
     this.activeUserText = '';
     this.receiptCalls = [];
@@ -1531,6 +1640,8 @@ export class TurnRouter {
 
   /** `turn/start`：开到达窗口，并把轮号安到前台、放手租约或吞尾上，三处不会抢同一个号。 */
   noteTurnStart(turn: number | null, generation?: number): void {
+    // 新一轮开始：上一轮的错误（含对不上轮号的迟到错误）不能留到这一轮。
+    this.turnError = null;
     // 新一轮的来源还没到（`user/message` 随后写）；上一轮的证据不能留到这一轮。
     this.announceEvidences = [];
     // 不带 `turn` 的宿主事实/播报来源只能落在这个窗口里（真实宿主的事件不带 turn）。
@@ -1547,6 +1658,13 @@ export class TurnRouter {
     data: Record<string, unknown> | undefined,
     hasAnnounce: boolean,
   ): TurnEffect[] {
+    // 只把错误记到它真正所属的前台轮：旧轮迟到、已被新轮顶掉、放手租约都不能
+    // 污染下一轮。记账发生在 apply 之前，`turn_end` 一执行前台就变成 `ended`，
+    // 那时再判归属已经晚了。
+    if (this.turnOwnsError(turn)) {
+      const error = turnErrorFromReason(data);
+      if (error !== null) this.turnError = error;
+    }
     // 窗口先关：同一轮后续到达的宿主事实/播报来源不能再算进来。
     const result = this.apply({ type: 'turn_end', turn });
     const output = result.output;
@@ -1637,9 +1755,16 @@ export class TurnRouter {
     status: string,
     eventSessionId: unknown,
     openSessionId: string | null,
+    payload?: { readonly reason?: unknown; readonly error?: unknown },
   ): StatusOutcome {
     if (!isMainSession(eventSessionId, openSessionId)) {
       return { effects: [], swallowed: false, settledIdle: false };
+    }
+    // 有的宿主把本轮错误挂在 `session.status` 而不是 `turn/end.reason`：
+    // 前台轮还在等 idle 时同样要记下来，交给 `askSdk` 透传。
+    if (this.hasActiveForeground()) {
+      const error = turnErrorFromStatusPayload(payload);
+      if (error !== null) this.turnError = error;
     }
     if (status === 'idle') {
       const result = this.apply({ type: 'status_idle' });

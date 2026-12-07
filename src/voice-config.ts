@@ -106,6 +106,8 @@ export interface VoiceRuntimeOverrides {
   readonly archiveMaxMb?: number;
   readonly archiveKeep?: number;
   readonly photoTimeoutMs?: number;
+  /** `DshSession` 单轮等待上限（毫秒）；缺省读 `DSH_TURN_TIMEOUT_MS`。 */
+  readonly dshTurnTimeoutMs?: number;
 }
 
 export interface VoiceRuntimeInput {
@@ -182,6 +184,8 @@ export interface VoiceRuntimeConfig {
   readonly semanticTimeoutMs: number;
   readonly confirmTimeoutMs: number;
   readonly photoTimeoutMs: number;
+  /** `DshSession` 单轮等待上限（毫秒）。 */
+  readonly dshTurnTimeoutMs: number;
   readonly idleTimeoutMs: number;
   readonly archiveMaxMb: number;
   readonly archiveKeep: number;
@@ -251,6 +255,19 @@ function envNumberFrom(env: VoiceEnv, name: string, fallback: number): number {
   if (!raw) return fallback;
   const parsed = Number(raw);
   return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+/**
+ * CLI 在 `buildAgent` 之前就要拿到单轮超时（`DshSession` 在装配时构造），
+ * 而完整运行时配置要等 STT / 判停加载完才能建。这里只解析这一项，规则与
+ * {@link buildVoiceRuntimeConfig} 里的 `DSH_TURN_TIMEOUT_MS` 完全一致。
+ */
+export function resolveDshTurnTimeoutMs(env: VoiceEnv): number {
+  const value = envNumberFrom(env, 'DSH_TURN_TIMEOUT_MS', 120_000);
+  if (!(value > 0)) {
+    throw new RangeError(`DSH 单轮超时 DSH_TURN_TIMEOUT_MS=${value} 必须大于 0`);
+  }
+  return value;
 }
 
 function rejectTiming(message: string): never {
@@ -323,6 +340,11 @@ export function validateVoiceTiming(config: VoiceRuntimeConfig): void {
   if (!(config.idleTimeoutMs > 0)) {
     rejectTiming(
       `空闲超时 idleTimeoutMs=${config.idleTimeoutMs} 必须大于 0（MIAI_IDLE_TIMEOUT_MS）`,
+    );
+  }
+  if (!(config.dshTurnTimeoutMs > 0)) {
+    rejectTiming(
+      `DSH 单轮超时 dshTurnTimeoutMs=${config.dshTurnTimeoutMs} 必须大于 0（DSH_TURN_TIMEOUT_MS）`,
     );
   }
   if (!(config.playbackTailMs >= 0)) {
@@ -534,6 +556,7 @@ export function buildVoiceRuntimeConfig(input: VoiceRuntimeInput): VoiceRuntimeC
     confirmTimeoutMs,
     // 高清链路要等手机建 P2P + 设备写相册，20 s 不够（线上要 50 s+）。
     photoTimeoutMs: overrides.photoTimeoutMs ?? envNumber('MIAI_PHOTO_TIMEOUT_MS', 60_000),
+    dshTurnTimeoutMs: overrides.dshTurnTimeoutMs ?? envNumber('DSH_TURN_TIMEOUT_MS', 120_000),
     idleTimeoutMs: overrides.idleTimeoutMs ?? envNumber('MIAI_IDLE_TIMEOUT_MS', 45_000),
     archiveMaxMb: overrides.archiveMaxMb ?? envNumber('MIAI_ARCHIVE_MAX_MB', 80),
     archiveKeep: overrides.archiveKeep ?? envNumber('MIAI_ARCHIVE_KEEP', 20),

@@ -63,6 +63,7 @@ import {
   buildVoiceRuntimeConfig,
   DEFAULT_IMAGE_QUESTION,
   isManualEndpointStt,
+  resolveDshTurnTimeoutMs,
   resolveLiveApiKey,
 } from './voice-config.ts';
 import { runVoiceServer } from './voice-session.ts';
@@ -416,12 +417,17 @@ async function main(): Promise<void> {
    */
   const outbox: AnnouncementOutbox = taskLedger.outbox;
 
+  // dsh 的单轮超时必须在 `buildAgent` 构造 `DshSession` 时就能拿到；完整运行时
+  // 配置要等 STT / 判停加载完才建（见下面 `buildVoiceRuntimeConfig`），所以这里
+  // 用同一个解析函数先取这一项。两者读的是同一个 `DSH_TURN_TIMEOUT_MS`。
   try {
+    const dshTurnTimeoutMs = resolveDshTurnTimeoutMs(process.env);
     ({ agent, dsh: dshSession } = await buildAgent(agentSpec, {
       workDir,
       useSdk: argv.includes('--dsh-sdk'),
       provider: opt('--provider', 'deepseek-official'),
       model: opt('--model', 'deepseek-flash'),
+      timeoutMs: dshTurnTimeoutMs,
       log,
     }, outbox));
   } catch (error) {

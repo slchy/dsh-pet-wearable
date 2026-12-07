@@ -37,8 +37,10 @@ import type {
 import { cleanForSpeech, parseEmotion } from './emotion.ts';
 import type { TurnTicket } from './dialog-fsm.ts';
 import {
+  hasBareTaskEnvelopeHeader,
   parseTaskResultEnvelope,
   splitTrailingTaskResultBlock,
+  stripBareTaskEnvelopeForSpeech,
   type TaskResultEnvelope,
 } from './task-envelope.ts';
 import {
@@ -125,24 +127,74 @@ export function compactionNote(current: number | undefined, previous: number | u
 
 /** 剥离可选情绪标签和 `[原意: …]` 后是否还剩可朗读正文。 */
 function hasSubstantivePrefix(prefix: string): boolean {
-  const { rest } = parseEmotion(prefix);
-  const canonical = CANONICAL_USER_TAG.exec(rest);
-  const afterCanonical = canonical !== null ? rest.slice((canonical[0] ?? '').length) : rest;
-  const { rest: body } = parseEmotion(afterCanonical);
-  return cleanForSpeech(body) !== '';
+  return cleanForSpeech(splitLeadingSpeechHeader(prefix).body) !== '';
 }
 
 /**
- * 统一解析顶层或尾随附带的 `【TASK_RESULT】` 信封：
+ * 拆掉开头的情绪标签与 `[原意: …]`（两者顺序都可能），保留原样的头。
+ *
+ * 头必须原样拼回正文：`[原意: …]` 由上游抽 `canonicalUser`，情绪标签决定语气；
+ * 这里只负责找出「正文从哪开始」。
+ */
+function splitLeadingSpeechHeader(text: string): {
+  readonly header: string;
+  readonly body: string;
+} {
+  let header = '';
+  let body = text;
+  for (let round = 0; round < 2; round += 1) {
+    const emotion = parseEmotion(body);
+    if (emotion.rest !== body) {
+      const consumed = body.length - emotion.rest.length;
+      header += body.slice(0, consumed);
+      body = emotion.rest;
+      continue;
+    }
+    const canonical = CANONICAL_USER_TAG.exec(body);
+    const matched = canonical?.[0] ?? '';
+    if (matched !== '') {
+      header += matched;
+      body = body.slice(matched.length);
+      continue;
+    }
+    break;
+  }
+  return { header, body };
+}
+
+/**
+ * 前文是不是停在悬空系词 / 虚词 / 未完结标点上。
+ *
+ * 典型：`…新版是。`、`…答案是：`、`…因为，`。这类前缀看起来有正文，其实是
+ * 模型被截断后硬补的句号；后面尾随信封里的完整正文才是答案。
+ */
+const DANGLING_PREFIX_TAIL =
+  /(?:是|为|在|有|叫|由|给|的|把|被|和|跟|与|对|向|从|于|让|使|成|做|说|称|即|就|都|也|还|又|而|但|却|所以|因为|如果|虽然|但是|然后|以及|或者|还是)[。！？!?；;：:，,、…—]*$|[：:，,、；;…—]+[。！？!?]?$/u;
+
+function endsWithDanglingPrefix(text: string): boolean {
+  const trimmed = text.trimEnd();
+  if (trimmed === '') return false;
+  return DANGLING_PREFIX_TAIL.test(trimmed);
+}
+
+/**
+ * 统一解析顶层、裸头或尾随附带的 `【TASK_RESULT】` 信封：
  * - 首行是 `【TASK_RESULT】`：严格解析，畸形返回 `invalid`；
  * - 前文已有实质正文、后段另起一行附带 `【TASK_RESULT】`：保留前文正文并彻底剥除尾随信封块，
  *   不提取尾随块路由元信息（避免污染宿主 Phase B 归属），同时防止 UUID 泄漏到语音/账本；
- * - 前文仅有 `[原意: …]` / 情绪头、无实质正文：按严格信封解析尾段，合法则拼回前文头与正文，畸形返回 `invalid`。
+ *   若前文明显被截断（悬空系词/虚词/未完结标点）且尾随正文更长，则采用尾随信封的完整正文，
+ *   只保留前文开头的 `[原意: …]` / 情绪头；
+ * - 前文仅有 `[原意: …]` / 情绪头、无实质正文：按严格信封解析尾段，合法则拼回前文头与正文，畸形返回 `invalid`；
+ * - 没有 `【TASK_RESULT】` 首行的裸 `taskId=/attemptId=/body=` 块：合法则只返回正文；
+ *   裸头存在但正文缺失/为空/夹带保留身份行时 fail-closed。
  */
-function resolveTaskResultText(raw: string):
+function resolveTaskResultText(
+  raw: string,
+  opts: { readonly allowEmptyChildId?: boolean } = {},
+):
   | { readonly ok: true; readonly content: string; readonly envelope: TaskResultEnvelope | null; readonly rewritten: boolean }
   | { readonly ok: false } {
-  const top = parseTaskResultEnvelope(raw);
+  const top = parseTaskResultEnvelope(raw, opts);
   if (top !== null) {
     return { ok: true, content: top.body, envelope: top, rewritten: true };
   }
@@ -150,19 +202,41 @@ function resolveTaskResultText(raw: string):
     return { ok: false };
   }
   const trailing = splitTrailingTaskResultBlock(raw);
-  if (trailing === null) {
-    return { ok: true, content: raw, envelope: null, rewritten: false };
+  if (trailing !== null) {
+    const tailEnvelope = parseTaskResultEnvelope(trailing.tail, opts);
+    if (hasSubstantivePrefix(trailing.before)) {
+      const prefix = splitLeadingSpeechHeader(trailing.before);
+      const prefixText = cleanForSpeech(prefix.body);
+      const tailText = tailEnvelope === null ? '' : cleanForSpeech(tailEnvelope.body);
+      if (
+        tailEnvelope !== null
+        && endsWithDanglingPrefix(prefixText)
+        && [...tailText].length > [...prefixText].length
+      ) {
+        return {
+          ok: true,
+          content: `${prefix.header}${tailEnvelope.body}`,
+          envelope: null,
+          rewritten: true,
+        };
+      }
+      return { ok: true, content: trailing.before, envelope: null, rewritten: true };
+    }
+    if (tailEnvelope === null) {
+      return { ok: false };
+    }
+    const prefix = trailing.before.trim();
+    const content = prefix === '' ? tailEnvelope.body : `${prefix}\n${tailEnvelope.body}`;
+    return { ok: true, content, envelope: tailEnvelope, rewritten: true };
   }
-  if (hasSubstantivePrefix(trailing.before)) {
-    return { ok: true, content: trailing.before, envelope: null, rewritten: true };
+  const bare = stripBareTaskEnvelopeForSpeech(raw);
+  if (bare.matched) {
+    return { ok: true, content: bare.body, envelope: null, rewritten: true };
   }
-  const tailEnvelope = parseTaskResultEnvelope(trailing.tail);
-  if (tailEnvelope === null) {
+  if (hasBareTaskEnvelopeHeader(raw)) {
     return { ok: false };
   }
-  const prefix = trailing.before.trim();
-  const content = prefix === '' ? tailEnvelope.body : `${prefix}\n${tailEnvelope.body}`;
-  return { ok: true, content, envelope: tailEnvelope, rewritten: true };
+  return { ok: true, content: raw, envelope: null, rewritten: false };
 }
 
 export interface AgentReply extends AskResult {
@@ -232,7 +306,7 @@ export class VoiceAgent implements AgentProvider {
       // ADR-0005：child 必须回多行信封。信封只用于路由，正文才可播；
       // 标记在但形状不合法时整条丢弃，绝不把 taskId/attemptId 念给用户；
       // 模型在前文已写出实质结论、文末另起一行附带信封块时，只留前文结论并剥除尾随信封。
-      const resolved = resolveTaskResultText(text);
+      const resolved = resolveTaskResultText(text, { allowEmptyChildId: false });
       if (!resolved.ok) {
         this.log('  后台    任务结果信封不合法，丢弃');
         return;
@@ -471,7 +545,7 @@ export class VoiceAgent implements AgentProvider {
     // S2：同步回复也可能是顶层或尾随的任务结果信封（带 UUID 头）。必须先拆信封再清洗，
     // 否则 `taskId=` / `attemptId=` 会被当正文念出去、污染 summary 与账本。
     // 标记在但形状不合法 → fail-closed，绝不把畸形头泄漏到 speech / text。
-    const resolved = resolveTaskResultText(r.text);
+    const resolved = resolveTaskResultText(r.text, { allowEmptyChildId: true });
     if (!resolved.ok) {
       this.log('  dsh     任务结果信封不合法，拒绝输出');
       throw new Error('任务结果信封不合法');

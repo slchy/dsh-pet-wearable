@@ -65,6 +65,7 @@ CLOCK: dict[str, str] = {
     "TURN_JUDGE_MAX_OPEN_SILENCE_MS": "wall",
     "SEMANTIC_END_TAG_BUDGET_MS": "wall",
     "FAST_LANE_TIMEOUT_MS": "wall",
+    "DSH_TURN_TIMEOUT_MS": "wall",
     # 一级里的运维超时（仍是 .env，但不在停嘴→出声路径上）
     "MIAI_IDLE_TIMEOUT_MS": "wall",
     "MIAI_PHOTO_TIMEOUT_MS": "wall",
@@ -217,6 +218,7 @@ SHADED_BY: dict[str, str] = {
     ),
     "FIRST_WORD_BUDGET_MS": "无（它是报警线，不约束任何环节）",
     "FAST_LANE_TIMEOUT_MS": "模型段（它就是那一轮的上限）",
+    "DSH_TURN_TIMEOUT_MS": "模型段（它就是那一轮的上限；超时后取消在途轮并换代）",
     "DEFAULT_PLAYBACK_TAIL_MS": "无关首声（播完后等扬声器尾音散尽，防回声）",
     # 保活不产生延迟；超过服务端空闲才会让下一次请求打到已关的连接上
     "DEFAULT_KEEPALIVE_MS": "无关首声（不产生延迟，只在超过服务端空闲时导致连接失效）",
@@ -304,6 +306,7 @@ NOT_ON_PATH = {
     "TAIL_TTL_MS",
     "PARTIAL_PAUSE_PROMOTE_WINDOW_MS",
     "DEFAULT_PRIORITY_GATE_TTL_MS",
+    "DSH_TURN_TIMEOUT_MS",
     "SUPERSEDED_TTL_MS",
     "ANNOUNCE_QUIET_MS",
     "PRESENCE_GRACE_MS",
