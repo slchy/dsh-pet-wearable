@@ -10,6 +10,7 @@ import {
   type AdoptedAsyncHandoff, type BackgroundRetryDispatchInput,
 } from '../background-task-bus.ts';
 import type { BackgroundTaskLedgerV2, RecordResultV2Outcome } from '../background-task-ledger-v2.ts';
+import type { AsyncDispatchTarget } from '../session/types.ts';
 import { attemptRefKey, type AttemptRef } from '../task-identity.ts';
 import type {
   AgentAnnouncer, AgentImage, AgentProvider, AgentReplyView, AnnounceMeta,
@@ -30,8 +31,9 @@ interface DeliveryIdentity {
 }
 interface DeliveryItem extends DeliveryIdentity { readonly speech: string; readonly query?: string; }
 interface AsyncEvidence {
-  readonly asyncTargetId: string; readonly kind: 'job' | 'continuable_subagent';
+  readonly asyncTargetId?: string; readonly kind?: 'job' | 'continuable_subagent';
   readonly childId?: string; readonly parentSessionId?: string; readonly dshSessionId?: string;
+  readonly asyncDispatches?: readonly AsyncDispatchTarget[];
 }
 function describeError(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 
@@ -48,7 +50,15 @@ export class CascadeLedgerBridge {
     this.ledger = options.ledger; this.inner = options.inner; this.log = options.log ?? (() => {});
     this.bus = new BackgroundTaskBus({
       ledger: this.ledger,
-      runner: { execute: () => Promise.reject(new Error('CascadeLedgerBridge does not queue turns on BackgroundTaskBus')) },
+      runner: {
+        execute: () => Promise.reject(new Error('CascadeLedgerBridge does not queue turns on BackgroundTaskBus')),
+        cancelRunning: (_reason, target) => {
+          if (!target || typeof this.inner.cancelTargets !== 'function') return;
+          const id = (target.asyncChildId ?? target.asyncTargetId ?? '').trim();
+          if (id === '') return;
+          this.inner.cancelTargets(target.asyncKind === 'job' ? { cancelMain: false, jobIds: [id] } : { cancelMain: false, childIds: [id] });
+        },
+      },
       onReport: (report) => this.emitReport(report),
       maxAsyncPending: Number.MAX_SAFE_INTEGER, log: this.log,
     });
@@ -216,13 +226,33 @@ export class CascadeLedgerBridge {
 /** 异步移交的宿主证据：缺 target/kind（可续作还缺 child）一律不绑定。 */
 function asyncEvidence(reply: AgentReplyView, sessionId: string | null | undefined): AsyncEvidence | null {
   if (reply.asyncDispatched !== true) return null;
+  const dshSessionId = (sessionId ?? '').trim();
+  const parentHint = (reply.asyncParentSessionId ?? '').trim();
+  if (reply.asyncDispatches !== undefined && reply.asyncDispatches.length > 0) {
+    const dispatches: AsyncDispatchTarget[] = [];
+    const seen = new Set<string>();
+    for (const raw of reply.asyncDispatches) {
+      if (raw === null || typeof raw !== 'object') return null;
+      const rec = raw as unknown as Record<string, unknown>;
+      const targetId = typeof rec['targetId'] === 'string' ? rec['targetId'].trim() : '';
+      const kind = rec['kind'];
+      if (targetId === '' || (kind !== 'job' && kind !== 'continuable_subagent')) return null;
+      if (seen.has(targetId)) continue;
+      const childId = typeof rec['childId'] === 'string' ? rec['childId'].trim() : '';
+      const parent = (typeof rec['parentSessionId'] === 'string' ? rec['parentSessionId'].trim() : '') || parentHint || dshSessionId;
+      seen.add(targetId);
+      dispatches.push({ targetId, kind, ...(kind === 'continuable_subagent' ? { childId: childId || targetId } : {}), ...(parent ? { parentSessionId: parent } : {}) });
+    }
+    const first = dispatches[0];
+    if (first !== undefined) {
+      return { asyncTargetId: first.targetId, kind: first.kind, asyncDispatches: dispatches, ...(first.childId ? { childId: first.childId } : {}), ...(first.parentSessionId ? { parentSessionId: first.parentSessionId } : {}), ...(dshSessionId ? { dshSessionId } : {}) };
+    }
+  }
   const asyncTargetId = (reply.asyncTargetId ?? '').trim(); const kind = reply.asyncKind;
   if (asyncTargetId === '' || (kind !== 'job' && kind !== 'continuable_subagent')) return null;
   const childId = (reply.asyncChildId ?? '').trim();
   if (kind === 'continuable_subagent' && childId === '') return null;
-  const parentSessionId = (reply.asyncParentSessionId ?? '').trim(); const dshSessionId = (sessionId ?? '').trim();
-  return { asyncTargetId, kind, ...(kind === 'continuable_subagent' ? { childId } : {}),
-    ...(parentSessionId === '' ? {} : { parentSessionId }), ...(dshSessionId === '' ? {} : { dshSessionId }) };
+  return { asyncTargetId, kind, ...(kind === 'continuable_subagent' ? { childId } : {}), ...(parentHint ? { parentSessionId: parentHint } : {}), ...(dshSessionId ? { dshSessionId } : {}) };
 }
 /** 回复虽未构成完整证据但带目标时，用于精确清理该轮的暂存事件。 */
 function partialTargetHint(reply: AgentReplyView): { readonly kind?: 'job' | 'continuable_subagent'; readonly asyncTargetId?: string } | undefined {
@@ -232,11 +262,9 @@ function partialTargetHint(reply: AgentReplyView): { readonly kind?: 'job' | 'co
   return { asyncTargetId, ...(kind === undefined ? {} : { kind }) };
 }
 function adoptedHandoff(ref: AttemptRef, handoffToken: number | undefined, evidence: AsyncEvidence): AdoptedAsyncHandoff {
-  return { taskId: ref.taskId, attemptId: ref.attemptId, handoffToken,
-    asyncTargetId: evidence.asyncTargetId, asyncKind: evidence.kind,
-    ...(evidence.childId ? { asyncChildId: evidence.childId } : {}),
-    ...(evidence.parentSessionId ? { asyncParentSessionId: evidence.parentSessionId } : {}),
-    ...(evidence.dshSessionId ? { asyncDshSessionId: evidence.dshSessionId } : {}) };
+  return { taskId: ref.taskId, attemptId: ref.attemptId, handoffToken, asyncTargetId: evidence.asyncTargetId, asyncKind: evidence.kind,
+    ...(evidence.childId ? { asyncChildId: evidence.childId } : {}), ...(evidence.parentSessionId ? { asyncParentSessionId: evidence.parentSessionId } : {}),
+    ...(evidence.dshSessionId ? { asyncDshSessionId: evidence.dshSessionId } : {}), ...(evidence.asyncDispatches ? { asyncDispatches: evidence.asyncDispatches } : {}) };
 }
 function unknownOutcome(ref: AttemptRef, reason: string): BackgroundRetryOutcome { return { outcome: 'unknown', taskId: ref.taskId, attemptId: ref.attemptId, reason }; }
 function dispatchedOutcome(ref: AttemptRef): BackgroundRetryOutcome { return { outcome: 'dispatched', taskId: ref.taskId, attemptId: ref.attemptId }; }
@@ -244,22 +272,15 @@ function dispatchedOutcome(ref: AttemptRef): BackgroundRetryOutcome { return { o
 /** 直连 dsh 的 cascade 装配也要预生成身份；Proxy 只覆盖四个口，其余原样转发。 */
 export function wrapCascadeWithLedger(inner: AgentProvider, bridge: CascadeLedgerBridge): AgentProvider {
   const reply = async (userText: string, image?: AgentImage, note?: string, turn?: TurnContext): Promise<AgentReplyView> => {
-    // 宠物负票不是用户轮：不注入信封、不写账，原样交给 inner。
     if (turn?.ticket !== undefined && turn.ticket.no < 0) return inner.reply(userText, image, note, turn);
     const key = bridge.beginTurn();
     let promise: Promise<AgentReplyView>;
-    try {
-      promise = inner.reply(userText, image, bridge.noteFor(key, note), turn);
-    } catch (error) {
-      bridge.settleAsync(key, Promise.reject(error), userText);
-      throw error;
-    }
+    try { promise = inner.reply(userText, image, bridge.noteFor(key, note), turn); }
+    catch (error) { bridge.settleAsync(key, Promise.reject(error), userText); throw error; }
     bridge.settleAsync(key, promise, userText);
     return await promise;
   };
-  const setAnnouncer = (cb: AgentAnnouncer | null): void => {
-    bridge.setAnnouncer(cb);
-  };
+  const setAnnouncer = (cb: AgentAnnouncer | null): void => { bridge.setAnnouncer(cb); };
   return new Proxy(inner, {
     get(target, prop) {
       if (prop === 'reply') return reply;

@@ -231,13 +231,16 @@ export const LIVE_BACKEND_TASK_DIRECTIVE =
   + '【执行纪律】凡是需要调用工具、搜索、读写文件、执行命令或调研分析的任务，一律异步完成，不得阻塞主对话：'
   + '多步任务（搜索调研、读多文件、代码改动、验证分析等）一律调用 subagent（需要当前主对话历史时用 subagent_fork）异步执行；'
   + '单步命令任务一律调用 pwsh / bash 并显式传 run_in_background: true 启动后台 job，不得用 job_output(wait: true) 阻塞等待。'
+  + '外部查询、考据、业务检索类 mcp__* 工具一律异步交给 subagent 执行，不得在主对话同步调用；'
+  + '单轮包含多项独立查询时，同轮并发派发多个 subagent 扇出，别串行等。'
   + '派发工具返回 id 后立刻结束本轮，只输出 [ASYNC]（前台已经应声，不要在主对话里复述或等待）。'
   + '例外：'
-  + '1. 无需任何工具即可凭已有上下文直接回答的纯记忆/纯追问，直接输出简洁事实结论；'
+  + '1. 无需工具的纯记忆 / 纯追问仅限当前对话上文或 MEMORY.md 里已经明说的事实与简单闲聊，直接输出简洁事实结论；'
+  + '只要挂载了对应的 MCP 工具（mcp__*）且涉及外部事实、档案或业务查询，必须调用对应工具（外部查询走 subagent），严禁凭参数记忆跳过工具直接作答；'
   + '2. 后台 subagent / job 完成后系统自动唤醒的回调轮，直接汇总并输出最终简洁事实结论，不要再次派发；'
   + '若 subagent-settled 通知与刚播报过的 agent-message 内容重复、无新增结论，直接输出 [ASYNC] 不要复述；'
   + '3. 用户明确取消后台任务时，直接调用 interrupt_agent / job_kill 停掉。'
-  + '4. 本机设备、会话控制、记忆即时与轻量外部查询类 MCP 工具（mcp__*，如挂断 end_session、拍照 take_photo / take_photo_hq、记长期记忆 remember、搜历史对话 search_sessions，以及外部查询接口）直接在主对话同步调用并直接返回结果，不要派给 subagent，也不要只输出 [ASYNC]。'
+  + '4. 仅限本机即时设备、会话控制与记忆工具（end_session、take_photo、take_photo_hq、remember、search_sessions）直接在主对话同步调用并直接返回结果；其余一律异步派给 subagent，派发后只输出 [ASYNC]。'
   + '禁止只说「我查一下」「我看看」「我帮你改」而不调用工具——需要查证或操作时，必须在当前轮实际调用工具并基于返回结果回答。';
 
 /**
@@ -301,7 +304,7 @@ export function buildLiveReportPrompt(input: {
     const lines = [
       `先用「接着刚才说」自然开头，用一两句口语以${PERSONA_NAME}的身份把下面还没说完的剩余内容接着告诉哥。`,
       '只说下面列出的剩余内容，不要重复刚才已经说过的部分，不要调用任何工具，也不要把这段提示再念一遍。',
-      ...(input.verbatim === true ? ['结果里的精确数字、端口、路径或编号要念准确，其余用简洁口语概括。'] : []),
+      ...(input.verbatim === true ? ['结果里的精确日期、数字、专有名词、端口、路径或编号必须保留完整并念准确，其余用简洁口语概括。'] : []),
       `哥要办的事：${input.query}`,
       `剩余内容：${input.summary}`,
     ];
@@ -313,7 +316,7 @@ export function buildLiveReportPrompt(input: {
   const lines = [
     `用一两句口语，以${PERSONA_NAME}的身份直接告诉哥下面这件事的结果。`,
     '不要调用任何工具，也不要把这段提示再念一遍。',
-    ...(input.verbatim === true ? ['结果里的精确数字、端口、路径或编号要念准确，其余用简洁口语概括。'] : []),
+    ...(input.verbatim === true ? ['结果里的精确日期、数字、专有名词、端口、路径或编号必须保留完整并念准确，其余用简洁口语概括。'] : []),
     `哥要办的事：${input.query}`,
     `结果：${input.summary}`,
   ];

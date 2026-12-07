@@ -16,6 +16,7 @@ import type { AttemptRef } from './task-identity.ts';
 import type {
   AnnounceEvidence,
   AnnounceSourceKind,
+  AsyncDispatchTarget,
   HostCancelledEvent,
   HostProgressEvent,
   HostSettledEvent,
@@ -321,6 +322,8 @@ export interface AgentReplyView {
   readonly asyncChildId?: string;
   readonly asyncParentSessionId?: string;
   readonly asyncKind?: 'job' | 'continuable_subagent';
+  /** 本轮观测到的全部宿主侧异步派发目标（含单轮多 subagent 并发扇出）。 */
+  readonly asyncDispatches?: readonly AsyncDispatchTarget[];
   /** 本轮 dsh 实际执行过的结构化工具回执（用于日志与档案观测）。 */
   readonly toolReceipts?: readonly SessionToolReceipt[];
 }

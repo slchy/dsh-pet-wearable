@@ -39,6 +39,14 @@ export interface SpeechResidueResult {
 const SENTENCE_END = new Set(['。', '！', '？', '；']);
 /** 句子里必须至少有一个字母或数字，纯标点片段丢弃。 */
 const HAS_WORD = /[\p{L}\p{N}]/u;
+/** 短冒号导语：只剥离开头这一小段，正文仍保留原有标点。 */
+const COLON_LEAD = /^\s*[^，。！？；：:\n]{2,12}[：:]/u;
+/** 多从句保护：一个逗号从句至少要有这么多归一化码点才算实质从句。 */
+const SUBSTANTIVE_CLAUSE_MIN_CHARS = 4;
+/** 改写推进：前缀窗口内句 i 的 2-gram 覆盖率下界。 */
+const REWRITE_PREFIX_COVERAGE = 0.25;
+/** 改写推进：前缀窗口内句 i 的有序字符子序列覆盖率下界。 */
+const REWRITE_ORDERED_SUBSEQUENCE_COVERAGE = 0.55;
 
 /**
  * 按句末标点与换行切句，保留每句自己的句末标点并裁掉首尾空白。
@@ -185,14 +193,15 @@ export function clipTranscriptByPlayback(input: PlaybackClipInput): string {
   return chars.slice(0, allowed).join('');
 }
 
-/** 在码点数组里找子串的首次出现位置；找不到返回 -1。 */
+/** 在码点数组里从 from 起找子串的首次出现位置；找不到返回 -1。 */
 function indexOfCodePoints(
   haystack: readonly string[],
   needle: readonly string[],
+  from = 0,
 ): number {
   if (needle.length === 0) return 0;
   const last = haystack.length - needle.length;
-  for (let start = 0; start <= last; start += 1) {
+  for (let start = Math.max(0, from); start <= last; start += 1) {
     let matched = true;
     for (let offset = 0; offset < needle.length; offset += 1) {
       if (haystack[start + offset] !== needle[offset]) {
@@ -248,12 +257,177 @@ function scoreSentenceInWindow(
   return { coverage: hits / totalBigrams, furthestEnd };
 }
 
+interface SentenceMatch {
+  readonly coverage: number;
+  readonly furthestEnd: number;
+  readonly text: string;
+  readonly chars: readonly string[];
+}
+
+interface SentenceChunk {
+  readonly text: string;
+  readonly chars: readonly string[];
+}
+
+interface SentenceView {
+  readonly text: string;
+  readonly chars: readonly string[];
+  readonly body: SentenceChunk | null;
+}
+
+interface CommaClause extends SentenceChunk {
+  readonly start: number;
+  readonly substantive: boolean;
+}
+
+/** 剥掉短冒号导语；没有导语、或导语后没有实质正文时返回 null。 */
+function stripColonLead(sentence: string): string | null {
+  const match = COLON_LEAD.exec(sentence);
+  if (match === null) return null;
+  const body = sentence.slice(match[0].length).trim();
+  return body !== '' && HAS_WORD.test(body) ? body : null;
+}
+
+function toSentenceView(text: string): SentenceView {
+  const bodyText = stripColonLead(text);
+  return {
+    text,
+    chars: [...normalizeForCoverage(text)],
+    body: bodyText === null
+      ? null
+      : { text: bodyText, chars: [...normalizeForCoverage(bodyText)] },
+  };
+}
+
+/** 原句与去导语正文取覆盖率更高者；相同时保留原句命中。 */
+function bestSentenceMatch(view: SentenceView, windowChars: readonly string[]): SentenceMatch {
+  const originalScore = scoreSentenceInWindow(view.chars, windowChars);
+  let best: SentenceMatch = {
+    ...originalScore,
+    text: view.text,
+    chars: view.chars,
+  };
+  const body = view.body;
+  if (body !== null) {
+    const bodyScore = scoreSentenceInWindow(body.chars, windowChars);
+    if (bodyScore.coverage > best.coverage) {
+      best = {
+        ...bodyScore,
+        text: body.text,
+        chars: body.chars,
+      };
+    }
+  }
+  return best;
+}
+
+/**
+ * 本句命中窗口内若有更晚句覆盖率严格更高，则这段音频属于更晚句。
+ */
+function isDominatedByLater(
+  views: readonly SentenceView[],
+  sentenceIndex: number,
+  windowChars: readonly string[],
+  match: SentenceMatch,
+): boolean {
+  const matchedWindow = windowChars.slice(0, match.furthestEnd);
+  for (let j = sentenceIndex + 1; j < views.length; j += 1) {
+    if (bestSentenceMatch(views[j]!, matchedWindow).coverage > match.coverage) return true;
+  }
+  return false;
+}
+
+/** 按逗号切句内从句，保留每段自己的逗号/句末标点，并记录原文起点。 */
+function splitCommaClauses(text: string): readonly CommaClause[] {
+  const clauses: CommaClause[] = [];
+  let start = 0;
+  let offset = 0;
+  for (const ch of text) {
+    offset += ch.length;
+    if (ch !== '，' && ch !== ',') continue;
+    const segment = text.slice(start, offset);
+    const chars = [...normalizeForCoverage(segment)];
+    clauses.push({
+      text: segment,
+      chars,
+      start,
+      substantive: chars.length >= SUBSTANTIVE_CLAUSE_MIN_CHARS,
+    });
+    start = offset;
+  }
+  if (start < text.length) {
+    const segment = text.slice(start);
+    const chars = [...normalizeForCoverage(segment)];
+    clauses.push({
+      text: segment,
+      chars,
+      start,
+      substantive: chars.length >= SUBSTANTIVE_CLAUSE_MIN_CHARS,
+    });
+  }
+  return clauses;
+}
+
+/** 找后续句所有 2-gram 在窗口中的去重起始位置（升序）；单字句退化为逐字位置。 */
+function findBigramHitPositions(
+  sentenceChars: readonly string[],
+  windowChars: readonly string[],
+): readonly number[] {
+  if (sentenceChars.length === 0) return [];
+  const positions = new Set<number>();
+  if (sentenceChars.length === 1) {
+    for (let i = 0; i < windowChars.length; i += 1) {
+      if (windowChars[i] === sentenceChars[0]) positions.add(i);
+    }
+    return [...positions];
+  }
+  for (let i = 0; i < sentenceChars.length - 1; i += 1) {
+    const bigram: readonly [string, string] = [sentenceChars[i]!, sentenceChars[i + 1]!];
+    let from = 0;
+    let index = indexOfCodePoints(windowChars, bigram, from);
+    while (index >= 0) {
+      positions.add(index);
+      from = index + 1;
+      index = indexOfCodePoints(windowChars, bigram, from);
+    }
+  }
+  return [...positions].sort((a, b) => a - b);
+}
+
+/** 有序字符子序列覆盖率（LCS 比例）：允许口语改写跳过/替换中间虚词。 */
+function orderedSubsequenceCoverage(
+  sentenceChars: readonly string[],
+  windowChars: readonly string[],
+): number {
+  if (sentenceChars.length === 0 || windowChars.length === 0) return 0;
+  const cols = windowChars.length;
+  const dp = new Uint32Array(cols + 1);
+  for (let i = 0; i < sentenceChars.length; i += 1) {
+    const ch = sentenceChars[i];
+    let prevDiag = 0;
+    for (let j = 0; j < cols; j += 1) {
+      const saved = dp[j + 1]!;
+      if (ch === windowChars[j]) {
+        dp[j + 1] = prevDiag + 1;
+      } else if (dp[j]! > saved) {
+        dp[j + 1] = dp[j]!;
+      }
+      prevDiag = saved;
+    }
+  }
+  return dp[cols]! / sentenceChars.length;
+}
+
 /**
  * 计算一次被打断的后台播报真正还剩多少文本。
  *
  * 只消费**单调前缀句**：从第 0 句起逐句检验，维护归一化转写上的消费游标，
  * 绝不跳过未覆盖的句子去吃后面的相似句；若某段已听窗口更贴合后面的相似句
  * （覆盖率严格高于当前句），同样判定当前句未播，防止跳句误丢首句。
+ *
+ * 三处局部推进只服务于「已听内容确实是这一句」：短冒号导语可与正文分别计分；
+ * 多实质逗号从句在尾从句未播且未进入下句时只保留尾段；整句被口语改写时，
+ * 用下句起点之前的有序子序列证据判断当前句已播，绝不因后句独有转写而跳句。
  */
 export function computeSpeechResidue(input: SpeechResidueInput): SpeechResidueResult {
   const sentences = splitSpeechSentences(input.fullText);
@@ -286,35 +460,163 @@ export function computeSpeechResidue(input: SpeechResidueInput): SpeechResidueRe
     ...(input.totalMs === undefined ? {} : { totalMs: input.totalMs }),
   });
   const heardChars = [...normalizeForCoverage(effectiveHeardTranscript)];
-  const normalizedSentences = sentences.map((sentence) => [...normalizeForCoverage(sentence)]);
+  const sentenceViews = sentences.map(toSentenceView);
 
   let coveredSentenceCount = 0;
   let cursor = 0;
-  for (let i = 0; i < normalizedSentences.length; i += 1) {
-    const sentenceChars = normalizedSentences[i]!;
+  let clauseTailRemaining: string | undefined;
+  for (let i = 0; i < sentenceViews.length; i += 1) {
+    const view = sentenceViews[i]!;
     const remainingHeard = heardChars.slice(cursor);
-    const match = scoreSentenceInWindow(sentenceChars, remainingHeard);
-    if (match.coverage < SENTENCE_COVERAGE_THRESHOLD) break;
+    const match = bestSentenceMatch(view, remainingHeard);
+
+    if (match.coverage < SENTENCE_COVERAGE_THRESHOLD) {
+      // 口语改写的句子 2-gram 覆盖率会掉到阈值以下，但下句已清晰出现。
+      // 只有下句起点之前同时留下 2-gram 与有序子序列证据，才允许推进当前句。
+      if (i + 1 < sentenceViews.length) {
+        const nextView = sentenceViews[i + 1]!;
+        const fullNextCoverage = bestSentenceMatch(nextView, remainingHeard).coverage;
+        const candidateStarts = new Set<number>(
+          findBigramHitPositions(nextView.chars, remainingHeard),
+        );
+        if (nextView.body !== null) {
+          for (const position of findBigramHitPositions(nextView.body.chars, remainingHeard)) {
+            candidateStarts.add(position);
+          }
+        }
+        let advanced = false;
+        for (const nextStart of [...candidateStarts].sort((a, b) => a - b)) {
+          if (nextStart <= 0) continue;
+          const nextWindow = remainingHeard.slice(nextStart);
+          const nextMatch = bestSentenceMatch(nextView, nextWindow);
+          // 切掉前缀后下句覆盖率不得低于整窗覆盖率：否则说明前缀本就属于下句前半段
+          // （例如转写只含第二句、却从第二句中间某处硬切），绝不能借此抹掉未播的首句。
+          if (
+            nextMatch.coverage < SENTENCE_COVERAGE_THRESHOLD
+            || nextMatch.coverage + 1e-9 < fullNextCoverage
+            || isDominatedByLater(sentenceViews, i + 1, nextWindow, nextMatch)
+          ) {
+            continue;
+          }
+          const prefix = remainingHeard.slice(0, nextStart);
+          const prefixMatch = bestSentenceMatch(view, prefix);
+          const orderedCoverage = orderedSubsequenceCoverage(prefixMatch.chars, prefix);
+          let prefixDominated = false;
+          for (let j = i + 1; j < sentenceViews.length; j += 1) {
+            if (bestSentenceMatch(sentenceViews[j]!, prefix).coverage >= prefixMatch.coverage) {
+              prefixDominated = true;
+              break;
+            }
+          }
+          if (
+            prefixMatch.coverage < REWRITE_PREFIX_COVERAGE
+            || orderedCoverage < REWRITE_ORDERED_SUBSEQUENCE_COVERAGE
+            || prefixDominated
+          ) {
+            continue;
+          }
+          coveredSentenceCount += 1;
+          cursor += nextStart;
+          advanced = true;
+          break;
+        }
+        if (advanced) continue;
+      }
+      break;
+    }
 
     // 防止跳播后相似句的共享 2-gram 反向误命中当前未播句：
     // 在本句命中的同一前缀窗口内，若任一后续句覆盖率严格更高，则这段音频属于后续句。
-    const matchedWindow = remainingHeard.slice(0, match.furthestEnd);
-    let dominatedByLater = false;
-    for (let j = i + 1; j < normalizedSentences.length; j += 1) {
-      const laterScore = scoreSentenceInWindow(normalizedSentences[j]!, matchedWindow);
-      if (laterScore.coverage > match.coverage) {
-        dominatedByLater = true;
+    if (isDominatedByLater(sentenceViews, i, remainingHeard, match)) break;
+
+    // 多实质逗号从句：整句覆盖率达标，但播放可能恰停在最后一个尾从句之前。
+    // 只有尾从句未覆盖、且声音尚未进入下一句时，才把整句拆成「已播前缀 + 未播尾段」。
+    const clauseSource = view.body?.text ?? view.text;
+    const clauses = splitCommaClauses(clauseSource);
+    const substantiveClauses = clauses.filter((clause) => clause.substantive);
+    if (substantiveClauses.length >= 2) {
+      const lastClause = substantiveClauses[substantiveClauses.length - 1]!;
+      const lastClauseMatch = scoreSentenceInWindow(lastClause.chars, remainingHeard);
+      let nextSentenceClear = false;
+      if (i + 1 < sentenceViews.length) {
+        const nextView = sentenceViews[i + 1]!;
+        const fullNextCoverage = bestSentenceMatch(nextView, remainingHeard).coverage;
+        for (const nextStart of findBigramHitPositions(nextView.chars, remainingHeard)) {
+          if (nextStart <= 0) continue;
+          const nextWindow = remainingHeard.slice(nextStart);
+          const nextMatch = bestSentenceMatch(nextView, nextWindow);
+          if (
+            nextMatch.coverage < SENTENCE_COVERAGE_THRESHOLD
+            || nextMatch.coverage + 1e-9 < fullNextCoverage
+            || isDominatedByLater(sentenceViews, i + 1, nextWindow, nextMatch)
+          ) {
+            continue;
+          }
+          const prefix = remainingHeard.slice(0, nextStart);
+          const prefixMatch = bestSentenceMatch(view, prefix);
+          if (prefixMatch.coverage < REWRITE_PREFIX_COVERAGE) continue;
+          let prefixDominated = false;
+          for (let j = i + 1; j < sentenceViews.length; j += 1) {
+            if (bestSentenceMatch(sentenceViews[j]!, prefix).coverage >= prefixMatch.coverage) {
+              prefixDominated = true;
+              break;
+            }
+          }
+          if (prefixDominated) continue;
+          nextSentenceClear = true;
+          break;
+        }
+      }
+      if (lastClauseMatch.coverage < SENTENCE_COVERAGE_THRESHOLD && !nextSentenceClear) {
+        let firstUncovered = 0;
+        let clauseCursor = 0;
+        for (; firstUncovered < clauses.length; firstUncovered += 1) {
+          const clause = clauses[firstUncovered]!;
+          const clauseHeard = remainingHeard.slice(clauseCursor);
+          const clauseMatch = scoreSentenceInWindow(clause.chars, clauseHeard);
+          if (clauseMatch.coverage < SENTENCE_COVERAGE_THRESHOLD) break;
+
+          // 前置从句也必须在自己的命中窗口内不被更晚从句/更晚句压制。
+          const clauseWindow = clauseHeard.slice(0, clauseMatch.furthestEnd);
+          let dominated = false;
+          for (let k = firstUncovered + 1; k < clauses.length; k += 1) {
+            if (
+              scoreSentenceInWindow(clauses[k]!.chars, clauseWindow).coverage
+              > clauseMatch.coverage
+            ) {
+              dominated = true;
+              break;
+            }
+          }
+          if (!dominated) {
+            for (let j = i + 1; j < sentenceViews.length; j += 1) {
+              const laterClauseScore = bestSentenceMatch(sentenceViews[j]!, clauseWindow);
+              if (laterClauseScore.coverage > clauseMatch.coverage) {
+                dominated = true;
+                break;
+              }
+            }
+          }
+          if (dominated) break;
+          clauseCursor += clauseMatch.furthestEnd;
+        }
+
+        const uncoveredClause = clauses[firstUncovered];
+        if (firstUncovered === 0 || uncoveredClause === undefined) break;
+        const tailText = clauseSource.slice(uncoveredClause.start);
+        clauseTailRemaining = joinRemainingSentences([tailText, ...sentences.slice(i + 1)]);
         break;
       }
     }
-    if (dominatedByLater) break;
 
     coveredSentenceCount += 1;
     cursor += match.furthestEnd;
   }
 
   let remainingText: string;
-  if (coveredSentenceCount === 0) {
+  if (clauseTailRemaining !== undefined) {
+    remainingText = clauseTailRemaining;
+  } else if (coveredSentenceCount === 0) {
     remainingText = input.fullText;
   } else if (coveredSentenceCount >= sentences.length) {
     remainingText = '';

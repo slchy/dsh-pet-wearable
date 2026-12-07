@@ -56,6 +56,7 @@ import {
   type TaskResultEnvelope,
 } from './task-envelope.ts';
 import type {
+  AsyncDispatchTarget,
   HostCancelledEvent,
   HostProgressEvent,
   HostSettledEvent,
@@ -105,6 +106,14 @@ const ORDER_ID = /[A-Z]{1,4}\d{4,}/;
 const EXPLICIT_PORT = /(?:端口|port)\s*[:：=]?\s*\d{2,5}\b|:\d{4,5}\b/iu;
 /** semver：`v2.3.1`、`2.3.1`、`1.0.0-beta.1`。 */
 const SEMVER = /\bv?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?\b/u;
+/** 具体阿拉伯数字月日：`12月30日`、`4 月 16 日`、`6月13号`、`2020年8月20日`。 */
+const ARABIC_CALENDAR_DATE =
+  /(?:\d{2,4}\s*年\s*)?(?:1[0-2]|0?[1-9])\s*月\s*(?:3[01]|[12]\d|0?[1-9])\s*[日号]/u;
+/** 完整 ISO / 斜杠日期：`2020-08-20`、`2020/08/20`（也认不补零的 `2020-8-20`）。 */
+const NUMERIC_FULL_DATE = /\b\d{4}([-/])(?:0?[1-9]|1[0-2])\1(?:0?[1-9]|[12]\d|3[01])\b/u;
+/** 中文数字月日：`十二月三十日`、`四月十六日`、`六月十三日`。 */
+const CHINESE_CALENDAR_DATE =
+  /[一二三四五六七八九十]{1,2}\s*月\s*[一二三四五六七八九十]{1,3}\s*[日号]/u;
 const CODE_EXT = 'ts|tsx|js|jsx|mjs|cjs|py|yml|yaml|json|toml|md|go|rs|sh|java|kt|swift|css|html|vue|c|cpp|h';
 /** 至少含一个 `/` 或 `\` 的代码路径。单独的 `main.ts` 不算。 */
 const CODE_PATH = new RegExp(
@@ -125,6 +134,10 @@ export function needsVerbatimRead(text: string): boolean {
   if (ORDER_ID.test(text)) return true;
   if (EXPLICIT_PORT.test(text)) return true;
   if (SEMVER.test(text)) return true;
+  // 具体日历日期要逐字念准；纯年份、纯年月、钟点与温度不算。
+  if (ARABIC_CALENDAR_DATE.test(text)) return true;
+  if (NUMERIC_FULL_DATE.test(text)) return true;
+  if (CHINESE_CALENDAR_DATE.test(text)) return true;
   const trimmed = text.trim();
   // 码元数 ≤ 180 时码点数只可能更少，不必把字符串展开。
   if (trimmed.length <= 180) return false;
@@ -227,6 +240,8 @@ export interface AdoptedAsyncHandoff {
   readonly asyncParentSessionId?: string;
   readonly asyncDshSessionId?: string;
   readonly asyncKind?: 'job' | 'continuable_subagent';
+  /** 单轮并发派发多个异步目标时的全部目标列表。 */
+  readonly asyncDispatches?: readonly AsyncDispatchTarget[];
   /** 与 `beginExternalHandoff()` 配对的令牌，确保重叠外部移交乱序完成时各自按起始序号隔离。 */
   readonly handoffToken?: number;
 }
@@ -332,6 +347,8 @@ export interface BackgroundTaskRunner {
     readonly asyncDshSessionId?: string;
     /** 本次异步移交是 job 还是可续作 child。 */
     readonly asyncKind?: 'job' | 'continuable_subagent';
+    /** 单轮并发派发多个异步目标时的全部目标列表。 */
+    readonly asyncDispatches?: readonly AsyncDispatchTarget[];
   }>;
   /** 显式取消正在运行的底层 dsh 轮次/后台任务；带 `target` 时只停该条目标不误杀兄弟任务。 */
   cancelRunning?(reason: string, target?: BackgroundCancelTarget): void;
@@ -698,6 +715,67 @@ function readAsyncKind(result: unknown): 'job' | 'continuable_subagent' | undefi
   return value === 'job' || value === 'continuable_subagent' ? value : undefined;
 }
 
+/** 整组异步目标只做形状读取；逐项合法性由 {@link normalizeAsyncDispatchTargets} 复核。 */
+function readAsyncDispatches(result: unknown): readonly AsyncDispatchTarget[] | undefined {
+  if (typeof result !== 'object' || result === null) return undefined;
+  const value = (result as { asyncDispatches?: unknown }).asyncDispatches;
+  return Array.isArray(value) ? value as readonly AsyncDispatchTarget[] : undefined;
+}
+
+/**
+ * 一次异步移交归一成按首次出现顺序去重的目标数组。
+ *
+ * 优先采用宿主给出的 `asyncDispatches`（每条都要有非空 `targetId` 与合法 `kind`；
+ * 可续作目标的 `childId` 缺省回退到 target）。只有列表缺失或没有任何有效项时，
+ * 才回退调用方按旧单目标字段构造的 `fallback`，保证单目标行为一字不变。
+ */
+function normalizeAsyncDispatchTargets(
+  dispatches: readonly AsyncDispatchTarget[] | undefined,
+  fallback: AsyncDispatchTarget | undefined,
+  fallbackParentSessionId?: string,
+): readonly AsyncDispatchTarget[] {
+  const targets: AsyncDispatchTarget[] = [];
+  const seen = new Set<string>();
+  for (const raw of dispatches ?? []) {
+    const item = raw as unknown;
+    if (item === null || typeof item !== 'object') continue;
+    const record = item as Record<string, unknown>;
+    const rawTargetId = record['targetId'];
+    const targetId = typeof rawTargetId === 'string' ? rawTargetId.trim() : '';
+    if (targetId === '' || seen.has(targetId)) continue;
+    // 单目标兼容：整组列表里缺的辅助字段可以沿用旧单目标证据。
+    const rawKind = record['kind'];
+    const kind = rawKind ?? fallback?.kind;
+    if (kind !== 'job' && kind !== 'continuable_subagent') continue;
+    const rawChildId = record['childId'];
+    const rawChild = typeof rawChildId === 'string' ? rawChildId.trim() : '';
+    const childId = rawChild === ''
+      && kind === 'continuable_subagent'
+      && fallback?.kind === 'continuable_subagent'
+      ? (fallback?.childId ?? '')
+      : rawChild;
+    const rawParentSessionId = record['parentSessionId'];
+    const ownParentSessionId = typeof rawParentSessionId === 'string'
+      ? rawParentSessionId.trim()
+      : '';
+    const parentSessionId = ownParentSessionId
+      || (fallback?.parentSessionId ?? '')
+      || (fallbackParentSessionId ?? '');
+    seen.add(targetId);
+    targets.push({
+      targetId,
+      kind,
+      ...(kind === 'continuable_subagent'
+        ? { childId: childId === '' ? targetId : childId }
+        : {}),
+      ...(parentSessionId === '' ? {} : { parentSessionId }),
+    });
+  }
+  if (targets.length > 0) return targets;
+  if (fallback === undefined || fallback.targetId.trim() === '') return [];
+  return [fallback];
+}
+
 /** 合批播报时，查询按派发顺序去重后用 `；` 连起来。 */
 function combineQueryTexts(queries: readonly string[]): string {
   const seen = new Set<string>();
@@ -791,6 +869,24 @@ export class BackgroundTaskBus {
    * 按 phase/silent/turnNo/epoch 派生，不再维护第二套调度集合。
    */
   private readonly tasks = new Map<string, TaskRecord>();
+  /**
+   * 单轮多目标扇出的内存索引：`${父 taskId}:${父 attemptId}` → 兄弟 targetId →
+   * 兄弟 `(taskId, attemptId)`。
+   *
+   * 父任务按最早策略被 `expireAsync` 淘汰时**不得**连带清掉仍在跑的兄弟映射：
+   * 早到的兄弟信封仍带父身份，只能靠这张表确定性换路由，绝不按 FIFO 猜。
+   */
+  private readonly fanoutSiblings = new Map<string, Map<string, AttemptRef>>();
+  /**
+   * 正在同步创建扇出兄弟的父任务执行身份。
+   *
+   * `bindHandoff` 落盘会同步触发账本监听；从父绑定完成到全部兄弟 `bindHandoff`
+   * 完成之间的回调不能按「父目标不匹配」提前拒收，必须先按目标暂存，等创建
+   * 结束后的统一 drain + replay 确定性结算。
+   */
+  private readonly pendingFanoutParents = new Set<string>();
+  /** 当前是否正在重放未绑定事件：重放中的合批公告不得再次入箱。 */
+  private replayingUnbound = false;
   /** 每次 `resetSession()` 加一。去重只认当前这一代。 */
   private sessionEpoch: Epoch = asEpoch(0);
 
@@ -1036,7 +1132,7 @@ export class BackgroundTaskBus {
       if (
         outcome.matchCount === 0
         && !this.isReplayingNative('settled', event.kind, targetId)
-        && this.hasInFlightTurn()
+        && (this.hasInFlightTurn() || this.pendingFanoutParents.size > 0)
       ) {
         if (this.unboundInbox.stage({ type: 'settled', event })) {
           this.writeLog(
@@ -1182,11 +1278,14 @@ export class BackgroundTaskBus {
           return false;
         }
       }
+      const onlyPendingLocal = matches.length > 0
+        && candidates.length === 0
+        && matches.every((m) => this.findTaskByIdentity(m.task.taskId, m.attemptId)?.phase.kind === 'running_local');
       if (
-        matches.length === 0
+        (matches.length === 0 || onlyPendingLocal)
         && candidates.length === 0
         && !this.isReplayingNative('cancelled', event.kind, targetId)
-        && this.hasInFlightTurn()
+        && (this.hasInFlightTurn() || this.pendingFanoutParents.size > 0)
       ) {
         if (this.unboundInbox.stage({ type: 'cancelled', event })) {
           this.writeLog(
@@ -1332,12 +1431,17 @@ export class BackgroundTaskBus {
       return { ok: false, reason: '已释放，未收养重试移交' };
     }
     const afterSeq = this.peekExternalHandoffSeq(handoff.handoffToken, preassigned);
-    const asyncTargetId = handoff.asyncTargetId?.trim() ?? '';
-    const kind = handoff.asyncKind;
-    const childId = handoff.asyncChildId?.trim() || undefined;
+    const legacyTargetId = handoff.asyncTargetId?.trim() ?? '';
+    const legacyKind = handoff.asyncKind;
+    const legacyChildId = handoff.asyncChildId?.trim() || undefined;
+    const parentSessionId = handoff.asyncParentSessionId?.trim() || undefined;
+    const dshSessionId = handoff.asyncDshSessionId?.trim() || undefined;
+    const resolvedLegacyKind = legacyKind ?? 'job';
     const dropHint: ExternalHandoffDropHint = {
-      ...(asyncTargetId === '' ? {} : { asyncTargetId }),
-      ...(kind === 'job' || kind === 'continuable_subagent' ? { kind } : {}),
+      ...(legacyTargetId === '' ? {} : { asyncTargetId: legacyTargetId }),
+      ...(legacyKind === 'job' || legacyKind === 'continuable_subagent'
+        ? { kind: legacyKind }
+        : {}),
     };
     const rejectStaged = (reason: string): AdoptedRetryHandoffOutcome => {
       this.releaseExternalHandoff(handoff.handoffToken, preassigned);
@@ -1345,27 +1449,66 @@ export class BackgroundTaskBus {
       this.clearUnboundInboxIfIdle();
       return { ok: false, reason };
     };
-    if (asyncTargetId === '') {
+    const hasDispatchList = (handoff.asyncDispatches?.length ?? 0) > 0;
+    // 单目标旧行为原样保留：没有整组目标时仍按旧字段逐项校验。
+    if (!hasDispatchList) {
+      if (legacyTargetId === '') {
+        return rejectStaged('异步移交缺少宿主目标证据');
+      }
+      if (legacyKind !== 'job' && legacyKind !== 'continuable_subagent') {
+        return rejectStaged('异步移交类型不合法');
+      }
+      if (legacyKind === 'continuable_subagent' && legacyChildId === undefined) {
+        return rejectStaged('可续作子代理缺少 child 身份');
+      }
+    }
+    const fallbackTarget: AsyncDispatchTarget | undefined = legacyTargetId === ''
+      ? undefined
+      : {
+          targetId: legacyTargetId,
+          kind: resolvedLegacyKind,
+          ...(resolvedLegacyKind === 'continuable_subagent' && legacyChildId !== undefined
+            ? { childId: legacyChildId }
+            : {}),
+          ...(parentSessionId === undefined ? {} : { parentSessionId }),
+        };
+    const targets = normalizeAsyncDispatchTargets(
+      handoff.asyncDispatches,
+      fallbackTarget,
+      parentSessionId,
+    );
+    const primary = targets[0];
+    if (primary === undefined) {
       return rejectStaged('异步移交缺少宿主目标证据');
     }
-    if (kind !== 'job' && kind !== 'continuable_subagent') {
-      return rejectStaged('异步移交类型不合法');
-    }
-    if (kind === 'continuable_subagent' && childId === undefined) {
-      return rejectStaged('可续作子代理缺少 child 身份');
-    }
-    const parentSessionId = handoff.asyncParentSessionId?.trim() || undefined;
-    const dshSessionId = handoff.asyncDshSessionId?.trim() || undefined;
+    const siblingTargets = targets.slice(1);
+    const asyncTargetId = primary.targetId;
+    const kind = primary.kind;
+    const childId = primary.childId;
+    const primaryParentSessionId = primary.parentSessionId;
+    const cancelSiblings = (reason: string): void => {
+      for (const siblingTarget of siblingTargets) {
+        this.cancelOrphanedTarget(
+          input.taskId,
+          input.attemptId,
+          siblingTarget,
+          reason,
+        );
+      }
+    };
     const nextBinding: PersistedHandoffBinding = {
       kind,
       asyncTargetId,
       delegated: true,
       ...(kind === 'continuable_subagent' && childId !== undefined ? { childId } : {}),
-      ...(parentSessionId === undefined ? {} : { parentSessionId }),
+      ...(primaryParentSessionId === undefined
+        ? {}
+        : { parentSessionId: primaryParentSessionId }),
       ...(dshSessionId === undefined ? {} : { dshSessionId }),
     };
     const conflict = handoffConflict(input.previousHandoff, nextBinding);
     if (conflict !== null) {
+      cancelSiblings('retry_handoff_conflict');
       this.releaseExternalHandoff(handoff.handoffToken, preassigned);
       const dropped = this.unboundInbox.dropFor(
         {
@@ -1389,6 +1532,7 @@ export class BackgroundTaskBus {
     try {
       this.ledger.bindHandoff(input.taskId, input.attemptId, merged);
     } catch (err) {
+      cancelSiblings('retry_handoff_persist_failed');
       this.releaseExternalHandoff(handoff.handoffToken, preassigned);
       const dropped = this.unboundInbox.dropFor({
         taskId: input.taskId,
@@ -1409,19 +1553,21 @@ export class BackgroundTaskBus {
     try {
       identity = makeLedgerIdentity(input.taskId, input.attemptId);
     } catch (err) {
+      cancelSiblings('retry_handoff_identity_failed');
       this.releaseExternalHandoff(handoff.handoffToken, preassigned);
       this.clearUnboundInboxIfIdle();
       return { ok: false, reason: errorText(err) };
     }
     // 先把早到事件摘出来：随后的容量淘汰或令牌释放可能触发整箱清理，已摘出的条目不能再丢。
-    const drained = this.unboundInbox.drainFor({
-      taskId: input.taskId,
-      attemptId: input.attemptId,
-      kind: merged.kind,
-      targetId: merged.asyncTargetId,
-      ...(afterSeq === undefined ? {} : { afterSeq }),
-    });
-    this.releaseExternalHandoff(handoff.handoffToken, preassigned);
+    const drained: UnboundHostEvent[] = [
+      ...this.unboundInbox.drainFor({
+        taskId: input.taskId,
+        attemptId: input.attemptId,
+        kind: merged.kind,
+        targetId: merged.asyncTargetId,
+        ...(afterSeq === undefined ? {} : { afterSeq }),
+      }),
+    ];
     // 若 bindHandoff 同步订阅者已把该 attempt 推进到终态/unknown，绝不覆盖安装陈旧 handed_off 投影。
     let stillRunning = true;
     try {
@@ -1431,6 +1577,22 @@ export class BackgroundTaskBus {
     } catch {
       stillRunning = true;
     }
+    const siblingRefs: {
+      readonly ref: AttemptRef;
+      readonly target: AsyncDispatchTarget;
+    }[] = [];
+    const parentRecord: TaskRecord = {
+      identity,
+      taskId: identity.taskId,
+      query: input.query,
+      source: input.source,
+      silent: input.silent,
+      epoch: this.sessionEpoch,
+      phase: { kind: 'handed_off', asyncTargetId: merged.asyncTargetId },
+      controller: null,
+      ledgerStarted: true,
+      startedUnboundSeq: afterSeq ?? this.unboundInbox.currentSeq(),
+    };
     if (stillRunning) {
       // 与 adoptDispatched 同一套未决容量：超出时淘汰最早的已移交任务。
       while (this.handedOffCount() >= this.maxAsyncPending) {
@@ -1441,26 +1603,64 @@ export class BackgroundTaskBus {
         );
         this.expireAsync(oldest);
       }
-      const task: TaskRecord = {
-        identity,
-        taskId: identity.taskId,
-        query: input.query,
-        source: input.source,
-        silent: input.silent,
-        epoch: this.sessionEpoch,
-        phase: { kind: 'handed_off', asyncTargetId: merged.asyncTargetId },
-        controller: null,
-        ledgerStarted: true,
-        startedUnboundSeq: afterSeq ?? this.unboundInbox.currentSeq(),
-      };
-      this.tasks.set(taskKeyOf(task), task);
+      this.tasks.set(taskKeyOf(parentRecord), parentRecord);
       this.writeLog(
-        `  后台    重试移交 ${task.taskId}:${identity.attemptId}（等待 dsh 后台回调）`,
+        `  后台    重试移交 ${parentRecord.taskId}:${identity.attemptId}（等待 dsh 后台回调）`,
       );
-      this.armAsyncTimeout(task);
+      this.armAsyncTimeout(parentRecord);
     }
+    if (siblingTargets.length > 0) {
+      // 即使主目标在 `bindHandoff` 期间已被同步原生结算，同轮派出的兄弟目标
+      // 仍在运行，必须全部建账/登记并在窗口关闭后统一 drain + replay。
+      const fanoutKey = this.fanoutKey(parentRecord.taskId, identity.attemptId);
+      this.pendingFanoutParents.add(fanoutKey);
+      try {
+        for (const siblingTarget of siblingTargets) {
+          const fallbackParentSessionId = merged.parentSessionId;
+          const siblingForCreate: AsyncDispatchTarget =
+            siblingTarget.parentSessionId === undefined
+              && fallbackParentSessionId !== undefined
+              ? { ...siblingTarget, parentSessionId: fallbackParentSessionId }
+              : siblingTarget;
+          const ref = this.createFanoutSibling(
+            parentRecord,
+            siblingForCreate,
+            merged.dshSessionId ?? dshSessionId,
+          );
+          if (ref === undefined) continue;
+          siblingRefs.push({ ref, target: siblingTarget });
+        }
+      } finally {
+        this.pendingFanoutParents.delete(fanoutKey);
+      }
+      // 窗口内按父身份暂存的兄弟公告也要在窗口关闭后重新摘出。
+      drained.push(...this.unboundInbox.drainFor({
+        taskId: input.taskId,
+        attemptId: input.attemptId,
+        kind: merged.kind,
+        targetId: merged.asyncTargetId,
+        ...(afterSeq === undefined ? {} : { afterSeq }),
+      }));
+      for (const { ref, target: siblingTarget } of siblingRefs) {
+        drained.push(...this.unboundInbox.drainFor({
+          taskId: ref.taskId,
+          attemptId: ref.attemptId,
+          kind: siblingTarget.kind,
+          targetId: siblingTarget.targetId,
+          ...(afterSeq === undefined ? {} : { afterSeq }),
+        }));
+      }
+    }
+    this.releaseExternalHandoff(handoff.handoffToken, preassigned);
     this.clearUnboundInboxIfIdle();
-    this.replayUnboundEvents(drained);
+    this.replayUnboundEvents(
+      this.filterDuplicateSingleTargetEnvelopes(
+        drained,
+        input.taskId,
+        input.attemptId,
+        siblingTargets.length > 0,
+      ),
+    );
     return { ok: true };
   }
 
@@ -1473,7 +1673,14 @@ export class BackgroundTaskBus {
   private minInFlightUnboundSeq(): number | undefined {
     let minSeq: number | undefined;
     for (const task of this.tasks.values()) {
-      if (task.phase.kind !== 'running_local') continue;
+      // 扇出父任务可能已进入 unknown（容量淘汰），但它名下兄弟的早到事件仍按
+      // 父身份的起始序号暂存；不把父任务的起点算进来会误剪这些目标事件。
+      if (
+        task.phase.kind !== 'running_local'
+        && !this.hasFanoutSiblings(task.taskId, attemptIdOf(task))
+      ) {
+        continue;
+      }
       if (minSeq === undefined || task.startedUnboundSeq < minSeq) {
         minSeq = task.startedUnboundSeq;
       }
@@ -1489,7 +1696,9 @@ export class BackgroundTaskBus {
    * 命中的陈旧纯目标事件，防止复用 `targetId` 时阻塞新事件入箱。
    */
   private clearUnboundInboxIfIdle(): void {
-    if (!this.hasInFlightTurn()) {
+    // 扇出创建窗口内即使暂时没有 running_local / 外部令牌，暂存事件也必须
+    // 留到统一 drain；否则同步监听重入期间的一次清理会把兄弟回调丢掉。
+    if (!this.hasInFlightTurn() && this.pendingFanoutParents.size === 0) {
       this.unboundInbox.clear();
       return;
     }
@@ -1614,11 +1823,32 @@ export class BackgroundTaskBus {
       ? { taskId: preassignedTaskId, attemptId: preassignedAttemptId }
       : undefined;
     const afterSeq = this.peekExternalHandoffSeq(handoff.handoffToken, preassigned);
+    const legacyTarget = handoff.asyncTargetId?.trim() || undefined;
+    const legacyChildId = handoff.asyncChildId?.trim() || undefined;
+    // 单目标旧行为：显式 kind 优先；否则有非空 childId 才按可续作子代理。
+    const legacyKind = handoff.asyncKind
+      ?? (legacyChildId !== undefined ? 'continuable_subagent' : 'job');
+    const legacyResolvedChild = legacyChildId
+      ?? (legacyKind === 'continuable_subagent' ? legacyTarget : undefined);
+    const legacyParentSessionId = handoff.asyncParentSessionId?.trim() || undefined;
+    const fallbackTarget: AsyncDispatchTarget | undefined = legacyTarget === undefined
+      ? undefined
+      : {
+          targetId: legacyTarget,
+          kind: legacyKind,
+          ...(legacyResolvedChild === undefined ? {} : { childId: legacyResolvedChild }),
+          ...(legacyParentSessionId === undefined
+            ? {}
+            : { parentSessionId: legacyParentSessionId }),
+        };
+    const targets = normalizeAsyncDispatchTargets(
+      handoff.asyncDispatches,
+      fallbackTarget,
+      legacyParentSessionId,
+    );
+    const primary = targets[0];
     const dropHint: ExternalHandoffDropHint = {
-      ...(handoff.asyncTargetId === undefined
-        ? {}
-        : { asyncTargetId: handoff.asyncTargetId }),
-      ...(handoff.asyncKind === undefined ? {} : { kind: handoff.asyncKind }),
+      ...(primary === undefined ? {} : { asyncTargetId: primary.targetId, kind: primary.kind }),
     };
     let task: TaskRecord;
     try {
@@ -1672,8 +1902,7 @@ export class BackgroundTaskBus {
     this.advance(task, { type: 'start' });
     this.emitLifecycle({ type: 'running', ...this.taskLifecycle(task) });
 
-    const asyncTargetId = handoff.asyncTargetId?.trim() || undefined;
-    if (asyncTargetId === undefined) {
+    if (primary === undefined) {
       // fail-closed：外部说已移交，却没有宿主目标可绑定；账本收 unknown，
       // 本地也离开 running，绝不进入一个永远等不到回调的 handed_off。
       // 账本写失败时本地投影必须停在原相位（S25）。
@@ -1698,81 +1927,140 @@ export class BackgroundTaskBus {
       return this.toHandle(task, false);
     }
 
-    const asyncChildId = handoff.asyncChildId?.trim() || undefined;
-    // 显式 kind 优先；否则有非空 childId 才按可续作子代理，其余都是 job。
-    const kind = handoff.asyncKind
-      ?? (asyncChildId !== undefined ? 'continuable_subagent' : 'job');
-    // 可续作场景 childId 必须落盘；childId 缺省时回退到 target。
-    const childId = asyncChildId
-      ?? (kind === 'continuable_subagent' ? asyncTargetId : undefined);
-    const parentSessionId = handoff.asyncParentSessionId?.trim() || undefined;
+    const asyncTargetId = primary.targetId;
+    const kind = primary.kind;
+    // 可续作场景 childId 必须落盘；归一化已保证缺省时回退到 target。
+    const childId = primary.childId;
+    const parentSessionId = primary.parentSessionId;
     const dshSessionId = handoff.asyncDshSessionId?.trim() || undefined;
+    const fanoutKey = targets.length >= 2
+      ? this.fanoutKey(task.taskId, attemptId)
+      : undefined;
+    if (fanoutKey !== undefined) this.pendingFanoutParents.add(fanoutKey);
+    const siblingDrains: {
+      readonly ref: AttemptRef;
+      readonly target: AsyncDispatchTarget;
+    }[] = [];
     try {
-      ledger.bindHandoff(task.taskId, attemptId, {
-        kind,
-        asyncTargetId,
-        delegated: true,
-        ...(childId === undefined ? {} : { childId }),
-        ...(parentSessionId === undefined ? {} : { parentSessionId }),
-        ...(dshSessionId === undefined ? {} : { dshSessionId }),
-      });
-    } catch (err) {
-      this.writeLog(
-        `  后台    外部移交账本 handoff 写入失败 ${task.taskId}:${attemptId}：${errorText(err)}`,
-      );
-      this.releaseExternalHandoff(handoff.handoffToken, preassigned);
-      const dropped = this.unboundInbox.dropFor({
+      try {
+        ledger.bindHandoff(task.taskId, attemptId, {
+          kind,
+          asyncTargetId,
+          delegated: true,
+          ...(childId === undefined ? {} : { childId }),
+          ...(parentSessionId === undefined ? {} : { parentSessionId }),
+          ...(dshSessionId === undefined ? {} : { dshSessionId }),
+        });
+      } catch (err) {
+        this.writeLog(
+          `  后台    外部移交账本 handoff 写入失败 ${task.taskId}:${attemptId}：${errorText(err)}`,
+        );
+        this.releaseExternalHandoff(handoff.handoffToken, preassigned);
+        const dropped = this.unboundInbox.dropFor({
+          taskId: task.taskId,
+          attemptId,
+          kind,
+          targetId: asyncTargetId,
+          ...(afterSeq === undefined ? {} : { afterSeq }),
+        }, 'handoff_persist_failed');
+        if (dropped > 0) {
+          this.writeLog(
+            `  后台    外部移交 handoff 落盘失败，丢弃暂存 ${task.taskId}:${attemptId} ${dropped} 条`,
+          );
+        }
+        const reason = '外部异步移交目标落盘失败';
+        this.recordUnknown(
+          task,
+          attemptId,
+          reason,
+          '  后台    外部移交 handoff 失败后账本 unknown 写入失败',
+        );
+        for (const siblingTarget of targets.slice(1)) {
+          this.cancelOrphanedTarget(
+            task.taskId,
+            attemptId,
+            siblingTarget,
+            'primary_handoff_persist_failed',
+          );
+        }
+        this.clearUnboundInboxIfIdle();
+        return this.toHandle(task, false);
+      }
+
+      // 与 runner 异步移交同一套待决容量：超出时淘汰最早的已移交任务。
+      while (this.handedOffCount() >= this.maxAsyncPending) {
+        const oldest = this.firstHandedOff();
+        if (oldest === undefined) break;
+        this.writeLog(
+          `  后台    异步待决已满（${this.maxAsyncPending}），淘汰 ${oldest.taskId}`,
+        );
+        this.expireAsync(oldest);
+      }
+      if (!this.advance(task, { type: 'handoff', asyncTargetId })) {
+        this.writeLog(`  后台    外部移交相位推进失败 ${task.taskId}`);
+        for (const siblingTarget of targets.slice(1)) {
+          this.cancelOrphanedTarget(
+            task.taskId,
+            attemptId,
+            siblingTarget,
+            'primary_handoff_transition_failed',
+          );
+        }
+        this.releaseExternalHandoff(handoff.handoffToken, preassigned);
+        this.clearUnboundInboxIfIdle();
+        return this.toHandle(task, false);
+      }
+      // 一次性上限，不轮询、不重试；正常回调/取消会把它清掉。
+      this.armAsyncTimeout(task);
+      this.writeLog(`  后台    外部移交 ${task.taskId}（等待 dsh 后台回调）`);
+      if (targets.length >= 2) {
+        // 先重放主目标自己的目标级早到事件（不动带父信封的兄弟条目），避免
+        // `maxAsyncPending === 1` 在建兄弟时先把主任务淘汰成 unknown 而丢掉其原生结算。
+        const primaryTargetEvents = this.unboundInbox.drainFor({
+          kind,
+          targetId: asyncTargetId,
+          ...(afterSeq === undefined ? {} : { afterSeq }),
+        });
+        if (primaryTargetEvents.length > 0) this.replayUnboundEvents(primaryTargetEvents);
+      }
+      // S3.2：先把全部兄弟任务绑好，再统一 drain 早到事件；最后才释放外部令牌，
+      // 保证 create/start/bind 期间到达的兄弟信封仍会被暂存。
+      for (const siblingTarget of targets.slice(1)) {
+        const ref = this.createFanoutSibling(task, siblingTarget, dshSessionId);
+        if (ref === undefined) continue;
+        siblingDrains.push({ ref, target: siblingTarget });
+      }
+    } finally {
+      if (fanoutKey !== undefined) this.pendingFanoutParents.delete(fanoutKey);
+    }
+    const drained: UnboundHostEvent[] = [
+      ...this.unboundInbox.drainFor({
         taskId: task.taskId,
         attemptId,
         kind,
         targetId: asyncTargetId,
         ...(afterSeq === undefined ? {} : { afterSeq }),
-      }, 'handoff_persist_failed');
-      if (dropped > 0) {
-        this.writeLog(
-          `  后台    外部移交 handoff 落盘失败，丢弃暂存 ${task.taskId}:${attemptId} ${dropped} 条`,
-        );
-      }
-      const reason = '外部异步移交目标落盘失败';
-      this.recordUnknown(
-        task,
-        attemptId,
-        reason,
-        '  后台    外部移交 handoff 失败后账本 unknown 写入失败',
-      );
-      this.clearUnboundInboxIfIdle();
-      return this.toHandle(task, false);
+      }),
+    ];
+    for (const { ref, target: siblingTarget } of siblingDrains) {
+      drained.push(...this.unboundInbox.drainFor({
+        taskId: ref.taskId,
+        attemptId: ref.attemptId,
+        kind: siblingTarget.kind,
+        targetId: siblingTarget.targetId,
+        ...(afterSeq === undefined ? {} : { afterSeq }),
+      }));
     }
-
-    // 与 runner 异步移交同一套待决容量：超出时淘汰最早的已移交任务。
-    while (this.handedOffCount() >= this.maxAsyncPending) {
-      const oldest = this.firstHandedOff();
-      if (oldest === undefined) break;
-      this.writeLog(
-        `  后台    异步待决已满（${this.maxAsyncPending}），淘汰 ${oldest.taskId}`,
-      );
-      this.expireAsync(oldest);
-    }
-    if (!this.advance(task, { type: 'handoff', asyncTargetId })) {
-      this.writeLog(`  后台    外部移交相位推进失败 ${task.taskId}`);
-      this.releaseExternalHandoff(handoff.handoffToken, preassigned);
-      this.clearUnboundInboxIfIdle();
-      return this.toHandle(task, false);
-    }
-    // 一次性上限，不轮询、不重试；正常回调/取消会把它清掉。
-    this.armAsyncTimeout(task);
-    this.writeLog(`  后台    外部移交 ${task.taskId}（等待 dsh 后台回调）`);
-    // 落盘成功后按绑定精确取出早到事件，释放令牌并清掉无关残留，再按到达顺序重放。
-    const drained = this.unboundInbox.drainFor({
-      taskId: task.taskId,
-      attemptId,
-      kind,
-      targetId: asyncTargetId,
-      ...(afterSeq === undefined ? {} : { afterSeq }),
-    });
     this.releaseExternalHandoff(handoff.handoffToken, preassigned);
     this.clearUnboundInboxIfIdle();
-    this.replayUnboundEvents(drained);
+    this.replayUnboundEvents(
+      this.filterDuplicateSingleTargetEnvelopes(
+        drained,
+        task.taskId,
+        attemptId,
+        targets.length >= 2,
+      ),
+    );
     return this.toHandle(task, false);
   }
 
@@ -1936,12 +2224,15 @@ export class BackgroundTaskBus {
     }
     const terminal = collectTerminalEvidences(meta);
     // S7.3：同一自发轮的多条终局证据按 targetId 确定性合批结算，绝不猜。
-    if (envelope === null && terminal.targetIds.length >= 2) {
-      this.settleLedgerEvidenceBatch(body, emotion, query, terminal);
+    // 信封被拆进 meta 时身份已经明确，不能再走无信封合批，否则会绕过 S6 身份校验。
+    const hasMetaIdentity = (meta?.taskId ?? '').trim() !== ''
+      || (meta?.attemptId ?? '').trim() !== '';
+    if (envelope === null && !hasMetaIdentity && terminal.targetIds.length >= 2) {
+      this.settleLedgerEvidenceBatch(rawText, emotion, query, terminal, meta);
       return;
     }
-    const taskId = envelope?.taskId ?? meta?.taskId;
-    const attemptId = envelope?.attemptId ?? meta?.attemptId;
+    let taskId = envelope?.taskId ?? meta?.taskId;
+    let attemptId = envelope?.attemptId ?? meta?.attemptId;
     if (taskId === undefined || taskId === '' || attemptId === undefined || attemptId === '') {
       // S15.5 / R2-M4：无信封回调只保留受限兼容路径；身份不明的回调绝不按
       // target/FIFO 猜测（恢复路径更是如此）。
@@ -1967,9 +2258,45 @@ export class BackgroundTaskBus {
       this.writeLog('  后台    回调缺少 task/attempt 身份，仅审计（不按 target 猜测）');
       return;
     }
-    const task = ledger.get(taskId);
-    const attempt = task?.attempts.find((entry) => entry.attemptId === attemptId);
+    let task = ledger.get(taskId);
+    let attempt = task?.attempts.find((entry) => entry.attemptId === attemptId);
     const callbackTarget = (targetId ?? meta?.targetId ?? '').trim();
+    const callbackChild = envelope?.childId ?? meta?.childId;
+    // 父绑定完成到兄弟绑定完成之间，账本监听会同步重入本入口。此时兄弟索引尚未
+    // 登记完，带父身份、目标却是兄弟的回调不能按「target 不匹配」立即拒收，
+    // 必须先暂存，等创建结束后的统一 drain + replay 确定性路由。
+    if (this.shouldStageDuringFanoutWindow(
+      taskId,
+      attemptId,
+      callbackTarget,
+      callbackChild,
+    )) {
+      const stagedEvent: UnboundHostEvent = {
+        type: 'announcement',
+        taskId,
+        attemptId,
+        ...(callbackTarget === '' ? {} : { targetId: callbackTarget }),
+        rawText,
+        ...(emotion === undefined ? {} : { emotion }),
+        ...(query === undefined ? {} : { query }),
+        ...(meta === undefined ? {} : { meta }),
+      };
+      if (this.unboundInbox.stage(stagedEvent)) {
+        this.writeLog(`  后台    扇出创建窗口回调暂存 ${taskId}:${attemptId}`);
+      } else if (callbackTarget !== '' && this.unboundInbox.stage({
+        type: 'announcement',
+        targetId: callbackTarget,
+        rawText,
+        ...(emotion === undefined ? {} : { emotion }),
+        ...(query === undefined ? {} : { query }),
+        ...(meta === undefined ? {} : { meta }),
+      })) {
+        this.writeLog(
+          `  后台    扇出创建窗口回调按目标暂存 ${taskId}:${attemptId}@${callbackTarget}`,
+        );
+      }
+      return;
+    }
     // R6.2：Cascade 在 `inner.reply()` 之前就预分配了 `(taskId, attemptId)`；
     // 此时账本里还没有 task/attempt（或只有尚未确认 `delegated` 的重试副本），
     // 早到的信封/目标回调必须先按该身份暂存，等 adopt 落盘后重放。
@@ -1991,6 +2318,15 @@ export class BackgroundTaskBus {
       };
       if (this.unboundInbox.stage(stagedEvent)) {
         this.writeLog(`  后台    回调先于 handoff 到达，暂存 ${taskId}:${attemptId}`);
+      } else if (callbackTarget !== '' && this.unboundInbox.stage({
+        type: 'announcement',
+        targetId: callbackTarget,
+        rawText,
+        ...(emotion === undefined ? {} : { emotion }),
+        ...(query === undefined ? {} : { query }),
+        ...(meta === undefined ? {} : { meta }),
+      })) {
+        this.writeLog(`  后台    扇出兄弟早到回调按目标暂存 ${taskId}:${attemptId}@${callbackTarget}`);
       }
       return;
     }
@@ -2002,8 +2338,37 @@ export class BackgroundTaskBus {
       this.writeLog(`  后台    回调指向未知尝试 ${taskId}:${attemptId}，仅审计`);
       return;
     }
-    if (task.activeAttemptId !== attemptId) {
+    // S3.2：同父扇出的兄弟信封仍可能带父任务 `(taskId, attemptId)`。只有
+    // `fanoutSiblings`（或重启后按账本绑定的唯一精确匹配）按宿主 callbackTarget
+    // 命中的兄弟才换路由；未知/伪造 target/child 不改路由，继续按原身份严格校验。
+    // 先换路由再校验 activeAttempt：父任务重试后旧父 attempt 已失活，但仍在跑的
+    // 兄弟带旧父身份回调必须仍能命中兄弟自己的活动 attempt。
+    const siblingRef = this.routeFanoutSibling(
+      taskId,
+      attemptId,
+      callbackTarget,
+      callbackChild,
+      attempt.binding,
+    );
+    if (siblingRef !== undefined) {
+      taskId = siblingRef.taskId;
+      attemptId = siblingRef.attemptId;
+      task = ledger.get(taskId);
+      attempt = task?.attempts.find((entry) => entry.attemptId === attemptId);
+      if (task === undefined || attempt === undefined) {
+        this.writeLog(`  后台    扇出兄弟任务缺失 ${taskId}:${attemptId}，仅审计`);
+        return;
+      }
+      if (task.activeAttemptId !== attemptId) {
+        this.writeLog(`  后台    回调属于旧尝试 ${taskId}:${attemptId}，仅审计`);
+        return;
+      }
+    } else if (task.activeAttemptId !== attemptId) {
       this.writeLog(`  后台    回调属于旧尝试 ${taskId}:${attemptId}，仅审计`);
+      return;
+    }
+    if (task === undefined || attempt === undefined) {
+      this.writeLog(`  后台    回调缺少任务身份 ${taskId}:${attemptId}，仅审计`);
       return;
     }
     if (attempt.supersededBy !== undefined) {
@@ -2018,7 +2383,6 @@ export class BackgroundTaskBus {
       this.writeLog(`  后台    回调尝试状态 ${attempt.state} 不接受结果，仅审计`);
       return;
     }
-    const callbackChild = envelope?.childId ?? meta?.childId;
     const binding = attempt.binding;
     if (binding === undefined || (binding.delegated !== true && attempt.state === 'running')) {
       // S15.1 / R2-H6 / R6.4：回调可能早于 runner 返回与 bindHandoff 落盘（含重试副本
@@ -2042,6 +2406,15 @@ export class BackgroundTaskBus {
         };
         if (this.unboundInbox.stage(stagedEvent)) {
           this.writeLog(`  后台    早到回调暂存 ${taskId}:${attemptId}（等 handoff 落盘后复核）`);
+        } else if (callbackTarget !== '' && this.unboundInbox.stage({
+          type: 'announcement',
+          targetId: callbackTarget,
+          rawText,
+          ...(emotion === undefined ? {} : { emotion }),
+          ...(query === undefined ? {} : { query }),
+          ...(meta === undefined ? {} : { meta }),
+        })) {
+          this.writeLog(`  后台    扇出兄弟早到回调按目标暂存 ${taskId}:${attemptId}@${callbackTarget}`);
         }
         return;
       }
@@ -2089,7 +2462,10 @@ export class BackgroundTaskBus {
         this.writeLog(`  后台    回调 target 不匹配 ${taskId}:${attemptId}，仅审计`);
         return;
       }
-      this.settleNativeAwaitingSpeech(candidate, spoken, query, meta);
+      if (this.settleNativeAwaitingSpeech(candidate, spoken, query, meta)) {
+        // Phase B 正文已入队：兄弟路由索引到这里才可摘除。
+        this.dropFanoutSibling({ taskId, attemptId });
+      }
       return;
     }
     const status = resolveEvidenceStatus(meta, callbackTarget);
@@ -2121,6 +2497,8 @@ export class BackgroundTaskBus {
       this.writeLog(`  后台    回调结果暂存 ${taskId}:${attemptId}（取消待决，不播报）`);
       return;
     }
+    // 结果已落账且播报已入队（或静默按既定规则不播）：兄弟路由索引可及时清理。
+    this.dropFanoutSibling({ taskId, attemptId });
     const announcement = recorded.announcement;
     const local = this.findLocalAttempt(taskId, attemptId);
     if (local !== undefined) {
@@ -2229,6 +2607,7 @@ export class BackgroundTaskBus {
       this.writeLog('  后台    无信封回调缺少显式宿主目标，仅审计（不按文本重合或 FIFO 猜测）');
       return;
     }
+    const callbackChild = (meta?.childId ?? '').trim();
     const candidates = this.handedOffTasks().filter((task) => {
       const taskAttemptId = attemptIdOf(task);
       const persisted = ledger.get(task.taskId);
@@ -2236,6 +2615,14 @@ export class BackgroundTaskBus {
         (attempt) => attempt.attemptId === taskAttemptId,
       );
       if (entry?.binding?.asyncTargetId !== normalizedTarget) return false;
+      // meta 带了 child 时必须是同一条可续作绑定的 child；伪造/错配一律拒收。
+      if (
+        callbackChild !== ''
+        && entry?.binding?.kind === 'continuable_subagent'
+        && callbackChild !== entry?.binding?.childId
+      ) {
+        return false;
+      }
       return this.isCompatibleLedgerTask(task);
     });
     const extraRunning = this.countLedgerRunningForTarget(
@@ -2263,7 +2650,8 @@ export class BackgroundTaskBus {
         return;
       }
       // 早于 bindHandoff 落盘到达的无信封回调：在途轮次内先按目标暂存，绑定后重放。
-      if (!this.isReplayingTargetAnnouncement(normalizedTarget) && this.hasInFlightTurn()) {
+      if (!this.isReplayingTargetAnnouncement(normalizedTarget)
+        && (this.hasInFlightTurn() || this.pendingFanoutParents.size > 0)) {
         const stagedEvent: UnboundHostEvent = {
           type: 'announcement',
           targetId: normalizedTarget,
@@ -2422,13 +2810,14 @@ export class BackgroundTaskBus {
    * 原生候选不再写账；最后只产出一条带全部 sourceRefs 的 N:1 公告并只播报一次。
    */
   private settleLedgerEvidenceBatch(
-    body: string,
+    rawText: string,
     emotion: string | undefined,
     query: string | undefined,
     terminal: TerminalEvidences,
+    meta: AnnounceMeta | undefined,
   ): void {
     const ledger = this.ledger;
-    const spoken = speakable(body, undefined, emotion);
+    const spoken = speakable(rawText, undefined, emotion);
     if (spoken.clean.trim() === '') {
       this.writeLog('  后台    外部播报为空，忽略');
       return;
@@ -2436,6 +2825,10 @@ export class BackgroundTaskBus {
     const matches: BatchMatch[] = [];
     let silentSkipped = 0;
     const seenTasks = new Set<string>();
+    // 尚未绑定任何执行身份的目标先收集；整批暂存、整批返回，避免只结算一半。
+    const unboundTargets: string[] = [];
+    const canStageUnbound = !this.replayingUnbound
+      && (this.hasInFlightTurn() || this.pendingFanoutParents.size > 0);
     for (const targetId of terminal.targetIds) {
       const status = terminal.statuses.get(targetId) ?? 'completed';
       const running = this.handedOffTasks().filter((task) => {
@@ -2461,6 +2854,10 @@ export class BackgroundTaskBus {
         });
         if (silentNatives.length > 0) {
           silentSkipped += 1;
+          continue;
+        }
+        if (canStageUnbound) {
+          unboundTargets.push(targetId);
           continue;
         }
       }
@@ -2529,6 +2926,23 @@ export class BackgroundTaskBus {
         silent: native.silent,
         ...(local?.turnNo === undefined ? {} : { turnNo: local.turnNo }),
       });
+    }
+    // 绑定尚未落盘的合批公告必须整条按目标暂存：等全部目标绑定后由 replay 重新
+    // 走同一入口，避免先到的目标被单独结算、后到的目标丢失。
+    if (unboundTargets.length > 0) {
+      for (const targetId of unboundTargets) {
+        if (this.unboundInbox.stage({
+          type: 'announcement',
+          targetId,
+          rawText,
+          ...(emotion ? { emotion } : {}),
+          ...(query ? { query } : {}),
+          ...(meta ? { meta } : {}),
+        })) {
+          this.writeLog(`  后台    合批回调早于绑定到达，暂存 announcement:${targetId}`);
+        }
+      }
+      return;
     }
     if (matches.length + silentSkipped < 2) {
       this.writeLog('  后台    合批回调终局目标不足两条，仅审计');
@@ -2612,6 +3026,10 @@ export class BackgroundTaskBus {
       return;
     }
     if (announcement === undefined) return;
+    // 合批正文已入队（覆盖全部 settled 的 sourceRefs），Phase B 不再需要兄弟索引。
+    for (const match of settled) {
+      this.dropFanoutSibling({ taskId: match.taskId, attemptId: match.attemptId });
+    }
     const primary = settled[0];
     if (primary === undefined) return;
     const batchQuery = combinedQuery === '' ? primary.queryText : combinedQuery;
@@ -2782,6 +3200,9 @@ export class BackgroundTaskBus {
   /** 丢弃某条执行尝试的收件箱条目（只匹配信封身份，不碰按目标暂存的条目）。 */
   private dropUnboundForAttempt(task: TaskRecord, reason: string): void {
     const attemptId = attemptIdOf(task);
+    // 扇出父任务的早到兄弟信封也按父身份暂存；父任务自己超时/离开活跃态时
+    // 不能连带丢掉仍在跑的兄弟事件（兄弟映射还在，重放时仍能确定性路由）。
+    if (this.hasFanoutSiblings(task.taskId, attemptId)) return;
     const dropped = this.unboundInbox.dropFor(
       { taskId: task.taskId, attemptId },
       reason,
@@ -2838,6 +3259,7 @@ export class BackgroundTaskBus {
       ...events.filter((item) => item.type === 'announcement'),
     ];
     try {
+      this.replayingUnbound = true;
       for (const item of ordered) {
         if (this.isDisposed()) break;
         this.replayingEvent = item;
@@ -2859,6 +3281,7 @@ export class BackgroundTaskBus {
       }
     } finally {
       this.replayingEvent = previous;
+      this.replayingUnbound = false;
     }
   }
 
@@ -2965,6 +3388,298 @@ export class BackgroundTaskBus {
       if (task.phase.kind === 'handed_off') return task;
     }
     return undefined;
+  }
+
+  /** 扇出索引键：父任务的执行身份。 */
+  private fanoutKey(taskId: string, attemptId: string): string {
+    return `${taskId}:${attemptId}`;
+  }
+
+  /** 这条父任务是否仍有已登记的扇出兄弟（父任务自己离场时不清它们）。 */
+  private hasFanoutSiblings(taskId: string, attemptId: string): boolean {
+    const siblings = this.fanoutSiblings.get(this.fanoutKey(taskId, attemptId));
+    return siblings !== undefined && siblings.size > 0;
+  }
+
+  private registerFanoutSibling(
+    parent: TaskRecord,
+    targetId: string,
+    sibling: AttemptRef,
+  ): void {
+    const key = this.fanoutKey(parent.taskId, attemptIdOf(parent));
+    const siblings = this.fanoutSiblings.get(key) ?? new Map<string, AttemptRef>();
+    siblings.set(targetId, sibling);
+    this.fanoutSiblings.set(key, siblings);
+  }
+
+  /**
+   * 兄弟进入终态后摘掉自己的索引；父任务离场**不能**清兄弟映射，
+   * 否则早到信封会失去确定性路由依据。
+   */
+  private dropFanoutSibling(ref: AttemptRef): void {
+    for (const [key, siblings] of this.fanoutSiblings) {
+      for (const [targetId, sibling] of siblings) {
+        if (sibling.taskId !== ref.taskId || sibling.attemptId !== ref.attemptId) continue;
+        siblings.delete(targetId);
+      }
+      if (siblings.size === 0) this.fanoutSiblings.delete(key);
+    }
+  }
+
+  /**
+   * 是否仍处于「父绑定完成、兄弟尚未全部登记」的同步重入窗口。
+   *
+   * 回调目标等于已绑定的父目标、或已能确定性命中已登记兄弟时放行；其余带父
+   * 身份、目标却是尚未登记兄弟的回调必须先暂存，等窗口关闭后统一重放。
+   */
+  private shouldStageDuringFanoutWindow(
+    taskId: string,
+    attemptId: string,
+    callbackTarget: string,
+    callbackChild: string | undefined,
+  ): boolean {
+    if (callbackTarget === '') return false;
+    if (!this.pendingFanoutParents.has(this.fanoutKey(taskId, attemptId))) return false;
+    if (this.isReplayingEnvelope(taskId, attemptId)) return false;
+    const task = this.ledger.get(taskId);
+    const attempt = task?.attempts.find((entry) => entry.attemptId === attemptId);
+    const binding = attempt?.binding;
+    if (binding !== undefined && callbackTarget === binding.asyncTargetId) return false;
+    // 窗口内只认已经完成 handoff 登记的内存兄弟；账本回退扫描留给重启恢复，
+    // 不能在这里把「刚 bind 完、createFanoutSibling 还没推进完」的兄弟提前放行。
+    const sibling = this.fanoutSiblings
+      .get(this.fanoutKey(taskId, attemptId))
+      ?.get(callbackTarget);
+    const local = sibling === undefined
+      ? undefined
+      : this.findTaskByIdentity(sibling.taskId, sibling.attemptId);
+    const siblingReady = sibling !== undefined
+      && (local === undefined
+        || local.phase.kind === 'handed_off'
+        || local.phase.kind === 'unknown'
+        || isTerminalBusPhase(local.phase));
+    if (siblingReady) {
+      return this.routeFanoutSibling(
+        taskId,
+        attemptId,
+        callbackTarget,
+        callbackChild,
+        binding,
+        false,
+      ) === undefined;
+    }
+    return true;
+  }
+
+  /**
+   * 把仍带父任务 `(taskId, attemptId)` 的回调确定性换到同父兄弟任务。
+   *
+   * 只认索引表里以宿主 `callbackTarget` 精确命中的唯一兄弟，并复核账本活动
+   * attempt、绑定目标与（可续作）child；未知或伪造 target/child 一律不改路由，
+   * 交给后续严格校验 fail-closed。
+   *
+   * 仅信任当前进程明确同轮扇出登记的 `fanoutSiblings` 索引：绝不凭同 query / 同 session
+   * 跨任务猜测兄弟关系，避免重复提问时一条任务的回调误结另一条无关任务。
+   */
+  private routeFanoutSibling(
+    parentTaskId: string,
+    parentAttemptId: string,
+    callbackTarget: string,
+    callbackChild: string | undefined,
+    parentBinding: PersistedHandoffBinding | undefined,
+    _allowLedgerFallback = false,
+  ): AttemptRef | undefined {
+    if (callbackTarget === '' || parentBinding === undefined) return undefined;
+    if (callbackTarget === parentBinding.asyncTargetId) return undefined;
+    const sibling = this.fanoutSiblings
+      .get(this.fanoutKey(parentTaskId, parentAttemptId))
+      ?.get(callbackTarget);
+    if (sibling === undefined) return undefined;
+    const task = this.ledger.get(sibling.taskId);
+    const attempt = task?.attempts.find((entry) => entry.attemptId === sibling.attemptId);
+    if (task === undefined || attempt === undefined) return undefined;
+    if (task.activeAttemptId !== sibling.attemptId) return undefined;
+    const binding = attempt.binding;
+    if (binding === undefined || binding.asyncTargetId !== callbackTarget) return undefined;
+    if (binding.kind === 'continuable_subagent') {
+      if (callbackChild === undefined || callbackChild === '' || callbackChild !== binding.childId) {
+        return undefined;
+      }
+    }
+    return sibling;
+  }
+
+  /**
+   * 兄弟建账/绑定失败时定向收尾已启动的宿主目标，绝不无参全停误杀其他兄弟。
+   */
+  private cancelOrphanedTarget(
+    taskId: string,
+    attemptId: string | undefined,
+    target: AsyncDispatchTarget,
+    reason: string,
+  ): void {
+    try {
+      this.runner.cancelRunning?.(reason, {
+        taskId,
+        ...(attemptId ? { attemptId } : {}),
+        phase: 'handed_off',
+        asyncTargetId: target.targetId,
+        ...(target.childId ? { asyncChildId: target.childId } : {}),
+        asyncKind: target.kind,
+      });
+    } catch (err) {
+      this.writeLog(
+        `  后台    孤儿宿主目标取消失败 ${taskId}:${target.targetId}：${errorText(err)}`,
+      );
+    }
+  }
+
+  /**
+   * 为 `targets[1..N-1]` 建一条独立兄弟任务：`ledger.create → start → bindHandoff`
+   * 严格 1 task ↔ 1 attempt ↔ 1 target，再按既有容量/超时策略接进本地投影。
+   *
+   * 任何一步失败都只影响这条兄弟；已建好的父/其他兄弟保持原样。失败路径必须
+   * 定向取消已经启动的宿主目标，不能留下无人认领的孤儿任务。
+   */
+  private createFanoutSibling(
+    parent: TaskRecord,
+    target: AsyncDispatchTarget,
+    asyncDshSessionId: string | undefined,
+  ): AttemptRef | undefined {
+    if (this.cycle === 'disposed') {
+      this.cancelOrphanedTarget(
+        parent.taskId,
+        attemptIdOf(parent),
+        target,
+        'bus_disposed',
+      );
+      return undefined;
+    }
+    const req: BackgroundTaskRequest = {
+      ...(parent.turnNo === undefined ? {} : { turnNo: parent.turnNo }),
+      query: parent.query,
+      source: parent.source,
+      ...(parent.image === undefined ? {} : { image: parent.image }),
+      ...(parent.note === undefined ? {} : { note: parent.note }),
+      ...(parent.utterancePcm === undefined ? {} : { utterancePcm: parent.utterancePcm }),
+      ...(parent.asrContext === undefined ? {} : { asrContext: parent.asrContext }),
+      ...(parent.silent ? { silent: true } : {}),
+    };
+    let sibling: TaskRecord;
+    try {
+      sibling = this.create(req);
+    } catch (err) {
+      this.writeLog(`  后台    扇出兄弟创建失败（${target.targetId}）：${errorText(err)}`);
+      this.cancelOrphanedTarget(
+        parent.taskId,
+        attemptIdOf(parent),
+        target,
+        'async_sibling_create_failed',
+      );
+      return undefined;
+    }
+    const attemptId = attemptIdOf(sibling);
+    try {
+      this.ledger.start(sibling.taskId, attemptId);
+    } catch (err) {
+      this.writeLog(`  后台    扇出兄弟账本 start 失败 ${sibling.taskId}：${errorText(err)}`);
+      try {
+        this.ledger.markUnknown(sibling.taskId, attemptId, 'async_sibling_start_failed');
+      } catch (markErr) {
+        this.writeLog(
+          `  后台    扇出兄弟 start 失败后 unknown 写入失败 ${sibling.taskId}:${attemptId}：${errorText(markErr)}`,
+        );
+      }
+      this.cancelOrphanedTarget(
+        sibling.taskId,
+        attemptId,
+        target,
+        'async_sibling_start_failed',
+      );
+      return undefined;
+    }
+    this.tasks.set(taskKeyOf(sibling), sibling);
+    this.writeLog(
+      `  后台    扇出兄弟入队 ${sibling.taskId} ${sibling.source} target=${target.targetId}`,
+    );
+    this.emitLifecycle({ type: 'queued', ...this.taskLifecycle(sibling) });
+    if (!this.advance(sibling, { type: 'start' })) {
+      this.cancelOrphanedTarget(
+        sibling.taskId,
+        attemptId,
+        target,
+        'async_sibling_start_transition_failed',
+      );
+      return undefined;
+    }
+    this.emitLifecycle({ type: 'running', ...this.taskLifecycle(sibling) });
+    try {
+      this.ledger.bindHandoff(sibling.taskId, attemptId, {
+        kind: target.kind,
+        asyncTargetId: target.targetId,
+        delegated: true,
+        ...(target.kind === 'continuable_subagent' && target.childId !== undefined
+          ? { childId: target.childId }
+          : {}),
+        ...(target.parentSessionId === undefined
+          ? {}
+          : { parentSessionId: target.parentSessionId }),
+        ...(asyncDshSessionId === undefined ? {} : { dshSessionId: asyncDshSessionId }),
+      });
+    } catch (err) {
+      this.writeLog(
+        `  后台    扇出兄弟 handoff 落盘失败 ${sibling.taskId}:${attemptId}：${errorText(err)}`,
+      );
+      this.recordUnknown(
+        sibling,
+        attemptId,
+        'async_sibling_handoff_failed',
+        '  后台    扇出兄弟 handoff 失败后 unknown 写入失败',
+      );
+      this.cancelOrphanedTarget(
+        sibling.taskId,
+        attemptId,
+        target,
+        'async_sibling_handoff_failed',
+      );
+      return undefined;
+    }
+    // 先登记映射再跑容量淘汰：父任务可能在这一步被 expire，父身份下暂存的
+    // 兄弟信封不能被 `dropUnboundForAttempt` 连带清掉。
+    const ref = { taskId: sibling.taskId, attemptId };
+    this.registerFanoutSibling(parent, target.targetId, ref);
+    // 与父任务同一套未决容量：超出时按既定策略淘汰最早的已移交任务。
+    while (this.handedOffCount() >= this.maxAsyncPending) {
+      const oldest = this.firstHandedOff();
+      if (oldest === undefined) break;
+      this.writeLog(
+        `  后台    异步待决已满（${this.maxAsyncPending}），淘汰 ${oldest.taskId}`,
+      );
+      this.expireAsync(oldest);
+    }
+    if (this.isDisposed()) {
+      this.dropFanoutSibling(ref);
+      this.cancelOrphanedTarget(
+        sibling.taskId,
+        attemptId,
+        target,
+        'bus_disposed_during_sibling_handoff',
+      );
+      return undefined;
+    }
+    if (!this.advance(sibling, { type: 'handoff', asyncTargetId: target.targetId })) {
+      this.writeLog(`  后台    扇出兄弟相位推进失败 ${sibling.taskId}`);
+      this.dropFanoutSibling(ref);
+      this.cancelOrphanedTarget(
+        sibling.taskId,
+        attemptId,
+        target,
+        'async_sibling_handoff_transition_failed',
+      );
+      return undefined;
+    }
+    this.armAsyncTimeout(sibling);
+    return ref;
   }
 
   /**
@@ -3336,6 +4051,8 @@ export class BackgroundTaskBus {
     // confirmCancelled / rejectCancel，不写结果，也不 abort 在途执行；
     // 账本里的 attempt 保持原状态（running 由下次启动收为 unknown）。
     this.abandonTasksForDispose();
+    this.fanoutSiblings.clear();
+    this.pendingFanoutParents.clear();
     this.externalHandoffs.clear();
     this.unboundInbox.clear('dispose');
     this.writeLog('  后台    已释放');
@@ -3481,6 +4198,17 @@ export class BackgroundTaskBus {
     }
     if (!phaseHasLocalExecution(next)) task.controller = null;
     if (!phaseHasHandoff(next)) this.clearAsyncTimer(task);
+    // 兄弟进入终态后摘掉自己的索引；原生 settled 只是 Phase A，正文仍可能带着
+    // 父身份迟到，必须等待播正文真正入队后才摘。未知仍可被迟到回调结算，因此保留。
+    if (next.kind === 'cancelled'
+      || (isTerminalBusPhase(next)
+        && !isAttemptAwaitingSpeech(
+          this.ledger,
+          { taskId: task.taskId, attemptId: attemptIdOf(task) },
+          { includeSilent: true },
+        ))) {
+      this.dropFanoutSibling({ taskId: task.taskId, attemptId: attemptIdOf(task) });
+    }
   }
 
   private queuedCount(): number {
@@ -3605,6 +4333,7 @@ export class BackgroundTaskBus {
           readAsyncString(result, 'asyncParentSessionId'),
           readAsyncString(result, 'asyncDshSessionId'),
           readAsyncKind(result),
+          readAsyncDispatches(result),
         );
         return;
       }
@@ -3685,6 +4414,7 @@ export class BackgroundTaskBus {
     asyncParentSessionId?: string,
     asyncDshSessionId?: string,
     asyncKind?: 'job' | 'continuable_subagent',
+    asyncDispatches?: readonly AsyncDispatchTarget[],
   ): void {
     if (this.isDisposed() || task.phase.kind !== 'running_local') {
       this.dropUnboundForAttempt(task, 'left_running_before_handoff');
@@ -3693,7 +4423,34 @@ export class BackgroundTaskBus {
     }
     task.controller = null;
     const attemptId = attemptIdOf(task);
-    const target = asyncTargetId?.trim() ?? '';
+    const legacyTarget = asyncTargetId?.trim() ?? '';
+    const legacyKind = asyncKind
+      ?? (asyncChildId !== undefined && asyncChildId === legacyTarget
+        ? 'continuable_subagent'
+        : 'job');
+    // 单目标旧行为原样保留；有合法 `asyncDispatches` 时优先采用整组目标。
+    const fallbackTarget: AsyncDispatchTarget | undefined = legacyTarget === ''
+      ? undefined
+      : {
+          targetId: legacyTarget,
+          kind: legacyKind,
+          ...(legacyKind === 'continuable_subagent' && asyncChildId !== undefined
+            ? { childId: asyncChildId }
+            : {}),
+          ...(asyncParentSessionId === undefined
+            ? {}
+            : { parentSessionId: asyncParentSessionId }),
+        };
+    const targets = normalizeAsyncDispatchTargets(
+      asyncDispatches,
+      fallbackTarget,
+      asyncParentSessionId?.trim() || undefined,
+    );
+    const primary = targets[0];
+    const target = primary?.targetId ?? '';
+    const kind = primary?.kind ?? legacyKind;
+    const childId = primary?.childId;
+    const parentSessionId = primary?.parentSessionId;
     // R5 G3：缺少非空目标时，绝不能进入 handed_off 死等。账本先收
     // unknown，本地投影再跟着离开 running；不发 running 之外的假终态、不写 outbox。
     if (target === '') {
@@ -3710,140 +4467,311 @@ export class BackgroundTaskBus {
       this.clearUnboundInboxIfIdle();
       return;
     }
-    // 先持久化 handoff 目标，再把异步任务交给回调路由。bind 失败时宁可不收，
-    // 也不能让一个没有 durable 目标的 attempt 被迟到回调自动结算。
-    const kind = asyncKind
-      ?? (asyncChildId !== undefined && asyncChildId === target
-        ? 'continuable_subagent'
-        : 'job');
+    const fanoutKey = targets.length >= 2
+      ? this.fanoutKey(task.taskId, attemptId)
+      : undefined;
+    if (fanoutKey !== undefined) this.pendingFanoutParents.add(fanoutKey);
+    const siblingDrains: {
+      readonly ref: AttemptRef;
+      readonly target: AsyncDispatchTarget;
+    }[] = [];
     try {
-      this.ledger.bindHandoff(task.taskId, attemptId, {
-        kind,
-        asyncTargetId: target,
-        delegated: true,
-        ...(kind === 'continuable_subagent' && asyncChildId !== undefined
-          ? { childId: asyncChildId }
-          : {}),
-        ...(asyncParentSessionId === undefined
-          ? {}
-          : { parentSessionId: asyncParentSessionId }),
-        // S15.6：首次派发的可续作 handoff 必须同时落父会话与本轮 dsh 主会话，
-        // `canContinue` 才成立；缺一项就不能伪造。
-        ...(asyncDshSessionId === undefined
-          ? {}
-          : { dshSessionId: asyncDshSessionId }),
-      });
-    } catch (err) {
-      this.writeLog(`  后台    账本 handoff 写入失败 ${task.taskId}：${errorText(err)}`);
-      const dropped = this.unboundInbox.dropFor({
-        taskId: task.taskId,
-        attemptId,
-        kind,
-        targetId: target,
-      }, 'handoff_persist_failed');
-      if (dropped > 0) {
-        this.writeLog(
-          `  后台    handoff 落盘失败，丢弃暂存 ${task.taskId}:${attemptId} ${dropped} 条`,
+      // 先持久化 handoff 目标，再把异步任务交给回调路由。bind 失败时宁可不收，
+      // 也不能让一个没有 durable 目标的 attempt 被迟到回调自动结算。
+      try {
+        this.ledger.bindHandoff(task.taskId, attemptId, {
+          kind,
+          asyncTargetId: target,
+          delegated: true,
+          ...(kind === 'continuable_subagent' && childId !== undefined
+            ? { childId }
+            : {}),
+          ...(parentSessionId === undefined
+            ? {}
+            : { parentSessionId }),
+          // S15.6：首次派发的可续作 handoff 必须同时落父会话与本轮 dsh 主会话，
+          // `canContinue` 才成立；缺一项就不能伪造。
+          ...(asyncDshSessionId === undefined
+            ? {}
+            : { dshSessionId: asyncDshSessionId }),
+        });
+      } catch (err) {
+        this.writeLog(`  后台    账本 handoff 写入失败 ${task.taskId}：${errorText(err)}`);
+        const dropped = this.unboundInbox.dropFor({
+          taskId: task.taskId,
+          attemptId,
+          kind,
+          targetId: target,
+        }, 'handoff_persist_failed');
+        if (dropped > 0) {
+          this.writeLog(
+            `  后台    handoff 落盘失败，丢弃暂存 ${task.taskId}:${attemptId} ${dropped} 条`,
+          );
+        }
+        // S15.4 / R2-M3：markUnknown 成功时本地任务由已提交事件同步离开 running；
+        // 失败时也绝不伪造本地 unknown 投影（S25），只留审计。
+        this.recordUnknown(
+          task,
+          attemptId,
+          'handoff_persist_failed',
+          '  后台    handoff 失败后账本 unknown 写入失败',
+        );
+        for (const siblingTarget of targets.slice(1)) {
+          this.cancelOrphanedTarget(
+            task.taskId,
+            attemptId,
+            siblingTarget,
+            'primary_handoff_persist_failed',
+          );
+        }
+        this.clearUnboundInboxIfIdle();
+        return;
+      }
+      // 静默记忆写入不需要等外部播报回调结算，也不得占用播报任务的回调配对槽。
+      // 多目标时必须先把全部静默兄弟建账并登记，之后统一 drain / 结算，避免泄漏。
+      if (task.silent) {
+        for (const siblingTarget of targets.slice(1)) {
+          const ref = this.createFanoutSibling(task, siblingTarget, asyncDshSessionId);
+          if (ref === undefined) continue;
+          siblingDrains.push({ ref, target: siblingTarget });
+        }
+      } else {
+        // 防无限堆积：按容量淘汰最早的已移交任务。
+        while (this.handedOffCount() >= this.maxAsyncPending) {
+          const oldest = this.firstHandedOff();
+          if (oldest === undefined) break;
+          this.writeLog(
+            `  后台    异步待决已满（${this.maxAsyncPending}），淘汰 ${oldest.taskId}`,
+          );
+          this.expireAsync(oldest);
+        }
+        if (this.isDisposed() || task.phase.kind !== 'running_local') {
+          this.dropUnboundForAttempt(task, 'left_running_during_handoff');
+          for (const siblingTarget of targets.slice(1)) {
+            this.cancelOrphanedTarget(
+              task.taskId,
+              attemptId,
+              siblingTarget,
+              'left_running_during_handoff',
+            );
+          }
+          this.clearUnboundInboxIfIdle();
+          return;
+        }
+        if (!this.advance(task, { type: 'handoff', asyncTargetId: target })) {
+          this.dropUnboundForAttempt(task, 'handoff_transition_rejected');
+          for (const siblingTarget of targets.slice(1)) {
+            this.cancelOrphanedTarget(
+              task.taskId,
+              attemptId,
+              siblingTarget,
+              'handoff_transition_rejected',
+            );
+          }
+          this.clearUnboundInboxIfIdle();
+          return;
+        }
+        // 一次性上限，不轮询、不重试；正常回调/取消会把它清掉。
+        this.armAsyncTimeout(task);
+        this.writeLog(`  后台    异步移交 ${task.taskId}（等待 dsh 后台回调）`);
+        if (targets.length >= 2) {
+          // 先重放主目标自己的目标级早到事件（不动带父信封的条目），防止
+          // `maxAsyncPending === 1` 在建兄弟时先把主任务淘汰成 unknown 而丢掉其原生结算。
+          const primaryTargetEvents = this.unboundInbox.drainFor({
+            kind,
+            targetId: target,
+            afterSeq: task.startedUnboundSeq,
+          });
+          if (primaryTargetEvents.length > 0) this.replayUnboundEvents(primaryTargetEvents);
+        }
+        // S3.2：先把全部兄弟任务建好、绑好并挂上限，再统一 drain/重放早到事件。
+        // 早到的兄弟信封常带父 `(taskId, attemptId)`，必须等 `fanoutSiblings` 全部
+        // 登记后才能确定性换路由，绝不按 FIFO 猜目标。
+        for (const siblingTarget of targets.slice(1)) {
+          const ref = this.createFanoutSibling(task, siblingTarget, asyncDshSessionId);
+          if (ref === undefined) continue;
+          siblingDrains.push({ ref, target: siblingTarget });
+        }
+      }
+    } finally {
+      if (fanoutKey !== undefined) this.pendingFanoutParents.delete(fanoutKey);
+    }
+    if (task.silent) {
+      // 先统一 drain 全部目标，再逐条结算：父任务收尾会触发在途归零清理，
+      // 不能把尚未摘出的兄弟早到事件留在收件箱里被一并清掉。
+      const silentTargets: {
+        readonly task: TaskRecord;
+        readonly targetId: string;
+        readonly drained: readonly UnboundHostEvent[];
+      }[] = [
+        {
+          task,
+          targetId: target,
+          drained: this.unboundInbox.drainFor({
+            taskId: task.taskId,
+            attemptId,
+            kind,
+            targetId: target,
+            afterSeq: task.startedUnboundSeq,
+          }),
+        },
+      ];
+      for (const { ref, target: siblingTarget } of siblingDrains) {
+        const siblingTask = this.findTaskByIdentity(ref.taskId, ref.attemptId);
+        if (siblingTask === undefined) {
+          this.writeLog(
+            `  后台    静默扇出兄弟缺失 ${ref.taskId}:${ref.attemptId}，仅审计`,
+          );
+          continue;
+        }
+        silentTargets.push({
+          task: siblingTask,
+          targetId: siblingTarget.targetId,
+          drained: this.unboundInbox.drainFor({
+            taskId: ref.taskId,
+            attemptId: ref.attemptId,
+            kind: siblingTarget.kind,
+            targetId: siblingTarget.targetId,
+            afterSeq: task.startedUnboundSeq,
+          }),
+        });
+      }
+      for (const silentTarget of silentTargets) {
+        this.settleSilentHandoff(
+          silentTarget.task,
+          silentTarget.targetId,
+          silentTarget.drained,
         );
       }
-      // S15.4 / R2-M3：markUnknown 成功时本地任务由已提交事件同步离开 running；
-      // 失败时也绝不伪造本地 unknown 投影（S25），只留审计。
-      this.recordUnknown(
-        task,
-        attemptId,
-        'handoff_persist_failed',
-        '  后台    handoff 失败后账本 unknown 写入失败',
-      );
-      this.clearUnboundInboxIfIdle();
       return;
     }
-    // 静默记忆写入不需要等外部播报回调结算，也不得占用播报任务的回调配对槽。
-    // 若在 handoff 落盘前已到达原生取消或原生终局结算（含失败），须按到达顺序重放真实终态。
-    if (task.silent) {
-      const drained = this.unboundInbox.drainFor({
+    // 先 drain 主任务，再逐兄弟 drain；重放统一放到最后，避免早到信封在绑定
+    // 完成前被丢弃。
+    const drained: UnboundHostEvent[] = [
+      ...this.unboundInbox.drainFor({
         taskId: task.taskId,
         attemptId,
         kind,
         targetId: target,
         afterSeq: task.startedUnboundSeq,
-      });
-      const nativeTerminal = drained.find(
-        (item): item is
-          | { readonly type: 'cancelled'; readonly event: HostCancelledEvent }
-          | { readonly type: 'settled'; readonly event: HostSettledEvent } =>
-          item.type === 'cancelled' || item.type === 'settled',
-      );
-      for (const item of drained) {
-        if (item.type !== 'announcement') continue;
-        this.writeLog(
-          `  后台    静默移交丢弃暂存 ${describeUnboundHostEvent(item)}（silent_handoff）`,
-        );
+      }),
+    ];
+    for (const { ref, target: siblingTarget } of siblingDrains) {
+      drained.push(...this.unboundInbox.drainFor({
+        taskId: ref.taskId,
+        attemptId: ref.attemptId,
+        kind: siblingTarget.kind,
+        targetId: siblingTarget.targetId,
+        afterSeq: task.startedUnboundSeq,
+      }));
+    }
+    this.clearUnboundInboxIfIdle();
+    this.replayUnboundEvents(
+      this.filterDuplicateSingleTargetEnvelopes(
+        drained,
+        task.taskId,
+        attemptId,
+        targets.length >= 2,
+      ),
+    );
+  }
+
+  /**
+   * S15.1 首份胜出守卫：多目标扇出时允许按 target 补暂存同一父 `(taskId, attemptId)`
+   * 下的第二份早到兄弟信封；但若该轮最终只是单目标移交（无扇出），补暂存的同身份
+   * 第二份信封仍属于重复回调，必须在重放前丢弃，绝不绕过首份复核结果。
+   */
+  private filterDuplicateSingleTargetEnvelopes(
+    events: readonly UnboundHostEvent[],
+    taskId: string,
+    attemptId: string,
+    isFanout: boolean,
+  ): readonly UnboundHostEvent[] {
+    if (isFanout) return events;
+    return events.filter((event) => {
+      if (event.type !== 'announcement') return true;
+      if ((event.taskId ?? '').trim() !== '' || (event.attemptId ?? '').trim() !== '') return true;
+      const envelope = parseTaskResultEnvelope(event.rawText);
+      const envTaskId = envelope?.taskId ?? event.meta?.taskId;
+      const envAttemptId = envelope?.attemptId ?? event.meta?.attemptId;
+      if (envTaskId === taskId && envAttemptId === attemptId) {
+        this.writeLog(`  后台    单目标移交忽略重复早到信封 ${taskId}:${attemptId}`);
+        return false;
       }
-      if (nativeTerminal !== undefined) {
-        if (this.advance(task, { type: 'handoff', asyncTargetId: target })) {
+      return true;
+    });
+  }
+
+  /**
+   * 静默移交（含多目标兄弟）的收尾：有原生终态就按到达顺序重放，否则直接落空结果。
+   *
+   * 父任务还在 `running_local` 时需要先推进 handoff；兄弟由 `createFanoutSibling`
+   * 建好时已在 `handed_off`，只需重放原生终态或落完成。
+   */
+  private settleSilentHandoff(
+    task: TaskRecord,
+    targetId: string,
+    drained: readonly UnboundHostEvent[],
+  ): void {
+    if (this.isDisposed()) return;
+    const nativeTerminal = drained.find(
+      (item): item is
+        | { readonly type: 'cancelled'; readonly event: HostCancelledEvent }
+        | { readonly type: 'settled'; readonly event: HostSettledEvent } =>
+        item.type === 'cancelled' || item.type === 'settled',
+    );
+    for (const item of drained) {
+      if (item.type !== 'announcement') continue;
+      this.writeLog(
+        `  后台    静默移交丢弃暂存 ${describeUnboundHostEvent(item)}（silent_handoff）`,
+      );
+    }
+    if (nativeTerminal !== undefined) {
+      if (task.phase.kind === 'running_local') {
+        if (this.advance(task, { type: 'handoff', asyncTargetId: targetId })) {
           // 静默分支没有播报结算可依赖：先挂上限，重放失败/被拒也受超时保护；
           // 重放若成功结算或取消，对应处理器会清掉计时器。
           this.armAsyncTimeout(task);
+        } else {
           this.clearUnboundInboxIfIdle();
-          this.replayUnboundEvents(
-            drained.filter((item) => item.type !== 'announcement'),
-          );
           return;
         }
+      } else if (task.phase.kind !== 'handed_off') {
         this.clearUnboundInboxIfIdle();
         return;
       }
-      const outcome = this.recordLedgerResult(task, 'completed', {
-        clean: '',
-        emotion: DEFAULT_EMOTION,
-        verbatim: false,
-      });
-      if (outcome.outcome !== 'recorded') {
-        this.clearUnboundInboxIfIdle();
-        return;
-      }
-      if (!this.advance(task, { type: 'complete' })) {
-        this.clearUnboundInboxIfIdle();
-        return;
-      }
-      this.dropTurn(task);
-      this.writeLog(`  后台    静默异步移交完成 ${task.taskId}`);
-      this.emitLifecycle({ type: 'completed', ...this.taskLifecycle(task) });
       this.clearUnboundInboxIfIdle();
-      return;
-    }
-    // 防无限堆积：按容量淘汰最早的已移交任务。
-    while (this.handedOffCount() >= this.maxAsyncPending) {
-      const oldest = this.firstHandedOff();
-      if (oldest === undefined) break;
-      this.writeLog(
-        `  后台    异步待决已满（${this.maxAsyncPending}），淘汰 ${oldest.taskId}`,
+      this.replayUnboundEvents(
+        drained.filter((item) => item.type !== 'announcement'),
       );
-      this.expireAsync(oldest);
-    }
-    if (this.isDisposed() || task.phase.kind !== 'running_local') {
-      this.dropUnboundForAttempt(task, 'left_running_during_handoff');
-      this.clearUnboundInboxIfIdle();
+      // 静默任务没有 Phase B 正文，原生终态结算后索引不再需要。
+      if (isTerminalBusPhase(task.phase)) {
+        this.dropFanoutSibling({
+          taskId: task.taskId,
+          attemptId: attemptIdOf(task),
+        });
+      }
       return;
     }
-    if (!this.advance(task, { type: 'handoff', asyncTargetId: target })) {
-      this.dropUnboundForAttempt(task, 'handoff_transition_rejected');
-      this.clearUnboundInboxIfIdle();
-      return;
-    }
-    // 一次性上限，不轮询、不重试；正常回调/取消会把它清掉。
-    this.armAsyncTimeout(task);
-    this.writeLog(`  后台    异步移交 ${task.taskId}（等待 dsh 后台回调）`);
-    // 落盘成功后按绑定取出早到事件，清掉与本轮无关的残留，再按到达顺序重放。
-    const drained = this.unboundInbox.drainFor({
-      taskId: task.taskId,
-      attemptId,
-      kind,
-      targetId: target,
-      afterSeq: task.startedUnboundSeq,
+    const outcome = this.recordLedgerResult(task, 'completed', {
+      clean: '',
+      emotion: DEFAULT_EMOTION,
+      verbatim: false,
     });
+    if (outcome.outcome !== 'recorded') {
+      this.clearUnboundInboxIfIdle();
+      return;
+    }
+    if (!this.advance(task, { type: 'complete' })) {
+      this.clearUnboundInboxIfIdle();
+      return;
+    }
+    // 静默任务永远不会有正文回调，完成即摘除兄弟路由索引。
+    this.dropFanoutSibling({ taskId: task.taskId, attemptId: attemptIdOf(task) });
+    this.dropTurn(task);
+    this.writeLog(`  后台    静默异步移交完成 ${task.taskId}`);
+    this.emitLifecycle({ type: 'completed', ...this.taskLifecycle(task) });
     this.clearUnboundInboxIfIdle();
-    this.replayUnboundEvents(drained);
   }
 
   private hasRunningLocalTasks(): boolean {

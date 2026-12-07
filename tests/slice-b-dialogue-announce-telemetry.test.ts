@@ -431,21 +431,36 @@ test('S3 personaPrefix 要求查办当轮调工具并同步使用轻业务查询
     assert.match(rule, /(?:不许|不得|不能|禁止|不要|严禁)[\s\S]*(?:不|没|未)(?:实际)?\s*(?:调用|调)[^。\n]*工具/u);
     assert.match(rule, /(?:必须|务必|一定要)[\s\S]*(?:当前轮|本轮|当轮|这一轮)[\s\S]*(?:调用|调)[^。\n]*工具[^。\n]*(?:结果|返回)[^。\n]*(?:回答|答复|回复)/u);
   });
-  await t.test('轻业务或查询 MCP 工具在主对话同步调用', () => {
-    const exception = workRules.match(/^\s*4[.、]\s+([^\n]*(?:\n[ \t]+[^\n]+)*)/mu)?.[1];
-    assert.ok(exception, '应在工作规则的第四条例外中明确同步工具');
-    assert.match(exception, /轻量[^。\n]*(?:外部|查询)|(?:外部|查询)[^。\n]*轻量/u);
-    assert.match(exception, /mcp__\*/u);
-    assert.match(exception, /主对话[\s\S]*(?:同步调用|同步调)[\s\S]*(?:直接给|直接返回)[\s\S]*结果/u);
-    assert.doesNotMatch(exception, /订单|物流|账单/u);
+  await t.test('外部查询 MCP 工具异步交给 subagent', () => {
+    const policy = workRules.split(/例外[：:]/u)[0]!.replace(/[\x60]/gu, '').replace(/\*\*/gu, '');
+    assert.match(policy, /(?:外部查询|外部事实|外部检索)[^。\n]*mcp__\*[^。\n]*(?:异步[^。\n]*subagent|subagent[^。\n]*异步)/iu);
+    assert.match(policy, /考据/u);
+    assert.match(policy, /业务(?:检索|查询)/u);
+    assert.match(policy, /(?:同轮|单轮|本轮)[^。\n]*(?:独立|并发)[^。\n]*(?:多个|多项|多条)[^。\n]*subagent|(?:多个|多项|多条)[^。\n]*独立[^。\n]*(?:并发|扇出)[^。\n]*subagent/u);
+    assert.match(policy, /(?:派发|返回)[^。\n]*id[^。\n]*(?:立刻|立即)[^。\n]*只输出\s*\[ASYNC\]/iu);
+    const yamlExc1 = workRules.match(/^\s*1[.、]\s+([^\n]*(?:\n[ \t]+[^\n]+)*)/mu)?.[1] ?? '';
+    assert.match(yamlExc1, /挂载[^。\n]*(?:MCP|mcp__\*)[^。\n]*(?:必须|务必|一律)[^。\n]*调用/iu);
+    assert.match(yamlExc1, /(?:严禁|禁止|不得|不许)[^。\n]*参数记忆/u);
+    const yamlExc4 = workRules.match(/^\s*4[.、]\s+([^\n]*(?:\n[ \t]+[^\n]+)*)/mu)?.[1] ?? '';
+    assert.doesNotMatch(yamlExc4, /轻量[^。\n]*(?:外部|查询)|外部(?:查询|检索|接口)/u);
+    for (const tool of ['end_session', 'take_photo', 'take_photo_hq', 'remember', 'search_sessions']) {
+      assert.match(yamlExc4, new RegExp(`\\b${tool}\\b`, 'u'));
+    }
+    const directive = LIVE_BACKEND_TASK_DIRECTIVE;
+    assert.match(directive, /外部查询[^。]*mcp__\*[^。]*(?:异步[^。]*subagent|subagent[^。]*异步)/u);
+    assert.match(directive, /(?:多项|多个|多条)[^。]*独立[^。]*(?:并发|扇出)[^。]*subagent/u);
+    assert.match(directive, /派发[^。]*id[^。]*(?:立刻|立即)[^。]*只输出\s*\[ASYNC\]/iu);
   });
-  await t.test('LIVE_BACKEND_TASK_DIRECTIVE 的例外 4 同步轻量外部查询', () => {
+  await t.test('LIVE_BACKEND_TASK_DIRECTIVE 的例外 4 仅同步设备、会话和记忆工具', () => {
     const exception = LIVE_BACKEND_TASK_DIRECTIVE.match(/例外：[\s\S]*?4[.、]\s*([\s\S]*)/u)?.[1];
     assert.ok(exception, '后台任务指令应包含第四条例外');
-    assert.match(exception, /轻量[^。\n]*(?:外部|查询)|(?:外部|查询)[^。\n]*轻量/u);
-    assert.match(exception, /mcp__\*/u);
+    assert.doesNotMatch(exception, /轻量[^。\n]*(?:外部|查询)|外部(?:查询|检索|接口)/u);
+    assert.match(exception, /\bend_session\b/u);
+    assert.match(exception, /\btake_photo\b/u);
+    assert.match(exception, /\btake_photo_hq\b/u);
+    assert.match(exception, /\bremember\b/u);
+    assert.match(exception, /\bsearch_sessions\b/u);
     assert.match(exception, /主对话[\s\S]*(?:同步调用|同步调)[\s\S]*(?:直接给|直接返回)[\s\S]*结果/u);
-    assert.doesNotMatch(exception, /订单|物流|账单/u);
     assert.match(LIVE_BACKEND_TASK_DIRECTIVE, /(?:禁止|不许|不得|严禁)[\s\S]*(?:空口说|只说)[\s\S]*我查一下[\s\S]*我看看[\s\S]*我帮你改[\s\S]*(?:而不调工具|不调工具|不调用工具)/u);
   });
 });

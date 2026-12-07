@@ -77,6 +77,7 @@ import type { TokenUsage } from './session/usage.ts';
 export type {
   AnnounceEvidence,
   AskResult,
+  AsyncDispatchTarget,
   DshTurnPhase,
   HostCancelledEvent,
   HostProgressEvent,
@@ -1153,7 +1154,18 @@ export class DshSession {
     }
 
     const firstTokenMs = this.router.readFirstToken();
-    const asyncDispatch = this.router.readAsyncDispatch(this.sdk.generation);
+    const rawDispatches = this.router.readAsyncDispatches(this.sdk.generation);
+    const asyncDispatches = rawDispatches.map((dispatch) => ({
+      targetId: dispatch.targetId,
+      ...(dispatch.childId === undefined ? {} : { childId: dispatch.childId }),
+      ...(dispatch.kind === 'continuable_subagent' && sessionId !== null
+        ? { parentSessionId: sessionId }
+        : {}),
+      kind: dispatch.kind,
+    }));
+    // 只有唯一目标才继续填旧单目标字段：多目标扇出时旧调用方不能拿到一条
+    // 冒充全部身份的单一目标。
+    const asyncDispatch = asyncDispatches.length === 1 ? asyncDispatches[0] : undefined;
     return {
       text: answer,
       sessionId,
@@ -1163,6 +1175,7 @@ export class DshSession {
       toolReceipts,
       ...(firstTokenMs === null ? {} : { firstTokenMs }),
       ...(detached ? { detached: true } : {}),
+      ...(asyncDispatches.length >= 1 ? { asyncDispatches } : {}),
       ...(asyncDispatch === undefined
         ? {}
         : {

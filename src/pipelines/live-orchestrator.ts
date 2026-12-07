@@ -847,12 +847,22 @@ export class LiveOrchestrator implements AgentProvider {
           let reply: AgentReplyView;
           try {
             reply = await this.inner.reply(query, req.image, note);
+          } catch (err) {
+            // 中止轮里 agent 可能已观测到宿主异步目标，但正文清洗为空而抛错；
+            // 错误对象上带着只读目标证据时同样要定向收尾，不能留下孤儿任务。
+            if (execSignal.aborted && err !== null && typeof err === 'object') {
+              this.reapAbortedHandoff(err as AgentReplyView);
+            }
+            throw err;
           } finally {
             if (this.activeLocalTaskId === req.taskId) this.activeLocalTaskId = null;
           }
           // 若主轮在 `inner.reply` 在途期间被取消，但宿主仍刚拉起了一个异步子代理/作业，
           // 必须立刻按精准目标收尾，避免产生无人认领的孤儿后台任务。
-          if (execSignal.aborted && reply.asyncDispatched === true) {
+          if (execSignal.aborted
+            && (reply.asyncDispatched === true
+              || (reply.asyncDispatches?.length ?? 0) > 0
+              || (reply.asyncTargetId ?? '').trim() !== '')) {
             this.reapAbortedHandoff(reply);
             return { text: '', speech: '' };
           }
@@ -864,6 +874,9 @@ export class LiveOrchestrator implements AgentProvider {
             speech: reply.speech,
             emotion: reply.emotion,
             ...(reply.asyncDispatched === true ? { asyncDispatched: true } : {}),
+            ...(reply.asyncDispatches === undefined || reply.asyncDispatches.length === 0
+              ? {}
+              : { asyncDispatches: reply.asyncDispatches }),
             ...(reply.asyncTargetId !== undefined && reply.asyncTargetId !== ''
               ? { asyncTargetId: reply.asyncTargetId }
               : {}),
@@ -1349,19 +1362,39 @@ export class LiveOrchestrator implements AgentProvider {
   /** 主轮在 `inner.reply` 在途被取消，但宿主刚拉起异步子代理/作业时立刻定向收尾。 */
   private reapAbortedHandoff(reply: AgentReplyView): void {
     if (typeof this.inner.cancelTargets !== 'function') return;
-    const childId = reply.asyncChildId?.trim()
-      || (reply.asyncKind === 'continuable_subagent' ? reply.asyncTargetId?.trim() : '')
-      || '';
-    const jobId = childId === '' && reply.asyncKind === 'job'
-      ? (reply.asyncTargetId?.trim() ?? '')
-      : '';
-    if (childId === '' && jobId === '') return;
+    const childIds = new Set<string>();
+    const jobIds = new Set<string>();
+    const add = (ids: Set<string>, raw: string | undefined): void => {
+      const id = raw?.trim() ?? '';
+      if (id !== '') ids.add(id);
+    };
+    const dispatches = reply.asyncDispatches;
+    if (dispatches !== undefined && dispatches.length > 0) {
+      // 多目标扇出：一次把整组兄弟都交给宿主，绝不留孤儿。
+      for (const dispatch of dispatches) {
+        if (dispatch.kind === 'job') {
+          add(jobIds, dispatch.targetId);
+          continue;
+        }
+        add(childIds, dispatch.childId ?? dispatch.targetId);
+      }
+    } else {
+      const childId = reply.asyncChildId?.trim()
+        || (reply.asyncKind === 'continuable_subagent' ? reply.asyncTargetId?.trim() : '')
+        || '';
+      const jobId = childId === '' && reply.asyncKind === 'job'
+        ? (reply.asyncTargetId?.trim() ?? '')
+        : '';
+      add(childIds, childId);
+      add(jobIds, jobId);
+    }
+    if (childIds.size === 0 && jobIds.size === 0) return;
     try {
-      this.inner.cancelTargets(
-        childId !== ''
-          ? { cancelMain: false, childIds: [childId] }
-          : { cancelMain: false, jobIds: [jobId] },
-      );
+      this.inner.cancelTargets({
+        cancelMain: false,
+        ...(childIds.size === 0 ? {} : { childIds: [...childIds] }),
+        ...(jobIds.size === 0 ? {} : { jobIds: [...jobIds] }),
+      });
     } catch (error) {
       this.writeLog(`  后台    收尾已中止异步移交失败（${describeError(error)}）`);
     }
@@ -3215,6 +3248,9 @@ export class LiveOrchestrator implements AgentProvider {
           },
           {
             handoffToken,
+            ...(reply.asyncDispatches === undefined || reply.asyncDispatches.length === 0
+              ? {}
+              : { asyncDispatches: reply.asyncDispatches }),
             ...(reply.asyncTargetId === undefined ? {} : { asyncTargetId: reply.asyncTargetId }),
             ...(reply.asyncChildId === undefined ? {} : { asyncChildId: reply.asyncChildId }),
             ...(reply.asyncParentSessionId === undefined

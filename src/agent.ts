@@ -19,6 +19,7 @@
 import type {
   AnnounceEvidence,
   AskResult,
+  AsyncDispatchTarget,
   HostCancelledEvent,
   HostProgressEvent,
   HostSettledEvent,
@@ -256,8 +257,9 @@ export interface AgentReply extends AskResult {
   asyncChildId?: string;
   /** child 所属的主会话 id，用于续作时核对 resume 结果。 */
   asyncParentSessionId?: string;
-  /** 本次异步移交的是后台 job 还是可续作 child。 */
-  asyncKind?: 'job' | 'continuable_subagent';
+  readonly asyncKind?: 'job' | 'continuable_subagent';
+  /** 本轮观测到的全部宿主侧异步派发目标（含单轮多 subagent 并发扇出）。 */
+  readonly asyncDispatches?: readonly AsyncDispatchTarget[];
 }
 
 export class VoiceAgent implements AgentProvider {
@@ -548,7 +550,7 @@ export class VoiceAgent implements AgentProvider {
     const resolved = resolveTaskResultText(r.text, { allowEmptyChildId: true });
     if (!resolved.ok) {
       this.log('  dsh     任务结果信封不合法，拒绝输出');
-      throw new Error('任务结果信封不合法');
+      throw this.attachObservedAsyncTargets(new Error('任务结果信封不合法'), r);
     }
     const envelope = resolved.envelope;
     const content = resolved.content;
@@ -570,6 +572,7 @@ export class VoiceAgent implements AgentProvider {
         readonly asyncChildId?: string;
         readonly asyncParentSessionId?: string;
         readonly asyncKind?: 'job' | 'continuable_subagent';
+        readonly asyncDispatches?: readonly AsyncDispatchTarget[];
       };
       return {
         ...r,
@@ -579,6 +582,9 @@ export class VoiceAgent implements AgentProvider {
         path: 'dsh',
         toolReceipts: receipts,
         asyncDispatched: true,
+        ...(asyncMeta.asyncDispatches === undefined || asyncMeta.asyncDispatches.length === 0
+          ? {}
+          : { asyncDispatches: asyncMeta.asyncDispatches }),
         ...(asyncMeta.asyncTargetId === undefined ? {} : { asyncTargetId: asyncMeta.asyncTargetId }),
         ...(asyncMeta.asyncChildId === undefined ? {} : { asyncChildId: asyncMeta.asyncChildId }),
         ...(asyncMeta.asyncParentSessionId === undefined
@@ -614,7 +620,7 @@ export class VoiceAgent implements AgentProvider {
           path: 'dsh',
         };
       }
-      throw new Error('清洗后没有可朗读的内容');
+      throw this.attachObservedAsyncTargets(new Error('清洗后没有可朗读的内容'), r);
     }
     const out = canonicalPrefix !== '' ? `${canonicalPrefix.trimEnd()}\n${speech}` : speech;
     const usage = r.usage;
@@ -641,6 +647,31 @@ export class VoiceAgent implements AgentProvider {
       path: 'dsh',
       toolReceipts: receipts,
     };
+  }
+
+  /** 把本轮已观测到的异步宿主目标附到异常上，便于中止路径定向收尾已派发子代理/作业。 */
+  private attachObservedAsyncTargets(error: Error, r: AskResult): Error {
+    const asyncMeta = r as AskResult & {
+      readonly asyncTargetId?: string;
+      readonly asyncChildId?: string;
+      readonly asyncParentSessionId?: string;
+      readonly asyncKind?: 'job' | 'continuable_subagent';
+      readonly asyncDispatches?: readonly AsyncDispatchTarget[];
+    };
+    const asyncDispatches = asyncMeta.asyncDispatches;
+    const asyncTargetId = (asyncMeta.asyncTargetId ?? '').trim();
+    if ((asyncDispatches?.length ?? 0) === 0 && asyncTargetId === '') return error;
+    return Object.assign(error, {
+      ...(asyncDispatches === undefined || asyncDispatches.length === 0 ? {} : { asyncDispatches }),
+      ...(asyncTargetId === '' ? {} : { asyncTargetId }),
+      ...(asyncMeta.asyncChildId === undefined || asyncMeta.asyncChildId === ''
+        ? {}
+        : { asyncChildId: asyncMeta.asyncChildId }),
+      ...(asyncMeta.asyncParentSessionId === undefined || asyncMeta.asyncParentSessionId === ''
+        ? {}
+        : { asyncParentSessionId: asyncMeta.asyncParentSessionId }),
+      ...(asyncMeta.asyncKind === undefined ? {} : { asyncKind: asyncMeta.asyncKind }),
+    });
   }
 
   /**

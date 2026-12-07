@@ -31,6 +31,7 @@ import { parseTaskResultEnvelope, splitTrailingTaskResultBlock } from '../task-e
 import {
   DshError,
   type AnnounceEvidence,
+  type AsyncDispatchTarget,
   type CancelDecision,
   type DshTurnPhase,
   type HostCancelledEvent,
@@ -416,8 +417,8 @@ export class TurnRouter {
   /**
    * 本轮宿主观察到的异步目标。`subagent/catalog` 的 child、`job/registered` 的 job
    * 各自一个集合；`send_message` 的目标不再从 tool/call 直接采信，改由
-   * {@link readAsyncDispatch} 从**本轮配对成功的 call/result** 推出。
-   * 只有唯一目标才敢用作 handoff 绑定；多个候选说明归属不明。
+   * {@link readAsyncDispatches} 从**本轮配对成功的 call/result** 推出。
+   * 同类别多个目标是单轮并发扇出；child 与 job 混用仍判归属不明。
    */
   private catalogChildren = new Set<string>();
   private registeredJobs = new Set<string>();
@@ -876,7 +877,8 @@ export class TurnRouter {
    * 并作为宿主原生终局事件返回；它通常在空闲期到达，因此不受前台轮窗口限制，
    * 但仍要求本 SDK 代次、`owner` 是当前主会话（{@link recordSettledJob}）。
    *
-   * 多候选/跨类别由 {@link readAsyncDispatch} 判为归属不明，绝不用信封字段补位。
+   * 同类别多目标由 {@link readAsyncDispatches} 作为扇出返回；child 与 job 跨类别
+   * 混用仍判归属不明，绝不用信封字段补位。
    * 旧 SDK 代次的帧更早一步在 `SdkProcess` 的每代 stdout 守卫处被丢弃；代次变化时
    * `clearTurnState` 会关窗并清空候选，不会把旧代事实带进新代（R2 S14.2）。
    */
@@ -1222,6 +1224,51 @@ export class TurnRouter {
   }
 
   /**
+   * 本轮观测到的全部宿主侧异步派发目标（供单轮多目标并发扇出使用）。
+   *
+   * 按首次出现顺序去重；`send_message` 的成功投递证据优先于 catalog（后者可能是
+   * 快照重放）。同类别多目标可以构成扇出，但 child 证据与 job 证据混用仍属归属
+   * 不明；任一 `send_message` 配对目标冲突时整轮 fail-closed 返回空数组。
+   */
+  readAsyncDispatches(_generation?: number): readonly AsyncDispatchTarget[] {
+    const pairs = this.pairToolObservations();
+    const sendTargets = new Set<string>();
+    for (const pair of pairs) {
+      if (pair.call.name !== 'send_message') continue;
+      // 两侧目标冲突：整轮归属不明，调用侧目标不能顶替结果侧。
+      if (pair.targetConflict) return [];
+      if (pair.result === undefined) continue;
+      if (pair.result.isError === true || pair.result.accepted === false) continue;
+      if (pair.targetId !== undefined) {
+        sendTargets.add(pair.targetId);
+      }
+    }
+    if (sendTargets.size > 0) {
+      if (this.registeredJobs.size > 0) return [];
+      return [...sendTargets].map((targetId) => ({
+        targetId,
+        childId: targetId,
+        kind: 'continuable_subagent' as const,
+      }));
+    }
+    if (this.catalogChildren.size > 0) {
+      if (this.registeredJobs.size > 0) return [];
+      return [...this.catalogChildren].map((targetId) => ({
+        targetId,
+        childId: targetId,
+        kind: 'continuable_subagent' as const,
+      }));
+    }
+    if (this.registeredJobs.size > 0) {
+      return [...this.registeredJobs].map((targetId) => ({
+        targetId,
+        kind: 'job' as const,
+      }));
+    }
+    return [];
+  }
+
+  /**
    * 本轮 `[ASYNC]` 的宿主侧目标。只有唯一候选才返回；多个候选属于归属不明，
    * 调用方不得用信封自报字段补位。
    *
@@ -1229,45 +1276,9 @@ export class TurnRouter {
    * 仅有 call、无 result、result 为 error 或 `accepted:false` 都不产生目标。
    * call 与 result 两侧目标不同时按归属冲突处理，不产生任何身份（R2 S14.4）。
    */
-  readAsyncDispatch(_generation?: number): {
-    readonly targetId: string;
-    readonly childId?: string;
-    readonly kind: 'job' | 'continuable_subagent';
-  } | undefined {
-    const pairs = this.pairToolObservations();
-    const registeredJobs = new Set(this.registeredJobs);
-    const sendTargets = new Set<string>();
-    for (const pair of pairs) {
-      if (pair.call.name !== 'send_message') continue;
-      // 两侧目标冲突：整轮归属不明，调用侧目标不能顶替结果侧。
-      if (pair.targetConflict) return undefined;
-      if (pair.result === undefined) continue;
-      if (pair.result.isError === true || pair.result.accepted === false) continue;
-      if (pair.targetId !== undefined) {
-        sendTargets.add(pair.targetId);
-      }
-    }
-    // `send_message` 的显式投递证据优先于 catalog（后者可能是快照重放）。
-    // 同类别多个目标、或 child 证据与 job 同时出现，都判归属不明，不绑 handoff。
-    if (sendTargets.size > 0) {
-      if (sendTargets.size !== 1 || registeredJobs.size > 0) return undefined;
-      const targetId = sendTargets.values().next().value;
-      if (targetId !== undefined) {
-        return { targetId, childId: targetId, kind: 'continuable_subagent' };
-      }
-    }
-    if (this.catalogChildren.size > 0) {
-      if (this.catalogChildren.size !== 1 || registeredJobs.size > 0) return undefined;
-      const targetId = this.catalogChildren.values().next().value;
-      if (targetId !== undefined) {
-        return { targetId, childId: targetId, kind: 'continuable_subagent' };
-      }
-    }
-    if (registeredJobs.size === 1) {
-      const targetId = registeredJobs.values().next().value;
-      if (targetId !== undefined) return { targetId, kind: 'job' };
-    }
-    return undefined;
+  readAsyncDispatch(_generation?: number): AsyncDispatchTarget | undefined {
+    const dispatches = this.readAsyncDispatches(_generation);
+    return dispatches.length === 1 ? dispatches[0] : undefined;
   }
 
   /** `askSdk` 发 prompt 之前清本轮文本、用量和首 token 时刻。 */
@@ -1716,7 +1727,7 @@ export class TurnRouter {
       if (
         this.spontaneous.isActive
         || this.foregroundNoticeSplicedAfterText
-        || (hasResolvedTaskEnvelope(this.assistantText) && this.readAsyncDispatch() === undefined)
+        || (hasResolvedTaskEnvelope(this.assistantText) && this.readAsyncDispatches().length === 0)
       ) {
         return true;
       }

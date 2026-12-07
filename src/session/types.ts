@@ -100,6 +100,14 @@ export interface HostAsyncTarget {
 /** 自发播报轮带的宿主证据：这条结果对应哪个 child / job。 */
 export type AnnounceEvidence = HostAsyncTarget;
 
+/** 单条宿主侧异步派发目标（来自本轮可核验的 subagent / job 宿主事件）。 */
+export interface AsyncDispatchTarget {
+  readonly targetId: string;
+  readonly childId?: string;
+  readonly parentSessionId?: string;
+  readonly kind: 'job' | 'continuable_subagent';
+}
+
 export interface AskResult {
   text: string;
   toolReceipts?: readonly SessionToolReceipt[];
@@ -130,6 +138,8 @@ export interface AskResult {
   asyncChildId?: string;
   asyncParentSessionId?: string;
   asyncKind?: 'job' | 'continuable_subagent';
+  /** 本轮观测到的全部宿主侧异步派发目标（含单轮多 subagent 并发扇出）。 */
+  readonly asyncDispatches?: readonly AsyncDispatchTarget[];
 }
 
 /**
