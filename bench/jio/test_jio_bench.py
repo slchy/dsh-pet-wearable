@@ -611,6 +611,101 @@ class ScoreTest(unittest.TestCase):
         self.assertEqual(result["delivered_results"], len(dates))
         self.assertTrue(result["result_completion"])
 
+    def test_normalize_equivalent_clock_times(self):
+        for variants in (
+            ("5 点半", "五点半", "5:30", "05:30", "5点30分", "五点三十分"),
+            ("14:05", "14 点 05 分", "14 点 5 分", "十四点零五分"),
+            ("12:00", "12 点整", "十二点整", "12点00分"),
+        ):
+            expected = score.normalize(variants[0])
+            for variant in variants[1:]:
+                with self.subTest(variant=variant):
+                    self.assertEqual(score.normalize(variant), expected)
+
+    def test_normalize_does_not_falsely_match_invalid_or_partial_clock_times(self):
+        for invalid, valid in (
+            ("25:30", "1:30"),
+            ("12:60", "12:00"),
+            ("1:5", "1:05"),
+            ("12:30:45", "12点30分45"),
+            ("5 点", "5点00分"),
+            ("5:30", "5:31"),
+        ):
+            with self.subTest(invalid=invalid, valid=valid):
+                self.assertNotEqual(score.normalize(invalid), score.normalize(valid))
+
+    def test_normalize_equivalent_chinese_numbers_with_units_and_ranges(self):
+        for canonical, variant in (
+            ("2 个月", "两个月"),
+            ("3 天", "三天"),
+            ("3 台", "三台"),
+            ("47 岁", "四十七岁"),
+            ("2 年后", "两年后"),
+            ("2 小时", "两小时"),
+            ("5 座", "五座"),
+            ("107 分钟", "一百零七分钟"),
+            ("204 厘米", "两百零四厘米"),
+            ("115 公斤", "一百一十五公斤"),
+            ("500 万册", "五百万册"),
+            ("87500 艘", "八万七千五百艘"),
+            ("次年 3 月", "次年三月"),
+            ("第 1 期", "第一期"),
+            ("第 83 话", "第八十三话"),
+            ("1993 年", "一九九三年"),
+            ("1993 年 12 月", "一九九三年十二月"),
+            ("2020 年 8 月 20 日", "二零二零年八月二十日"),
+            ("1 到 4 级", "一到四级"),
+            ("15 到 21 卷", "十五到二十一卷"),
+            ("第 5 到第 8 集", "第五到第八集"),
+            ("第 73 到 78 号", "第七十三到七十八号"),
+        ):
+            with self.subTest(canonical=canonical, variant=variant):
+                self.assertEqual(score.normalize(canonical), score.normalize(variant))
+
+    def test_normalize_preserves_distinct_values_and_nonquantifier_phrases(self):
+        for left, right in (("两个月", "3 个月"), ("三天", "4 天")):
+            with self.subTest(left=left, right=right):
+                self.assertNotEqual(score.normalize(left), score.normalize(right))
+        for text in ("三体", "一般", "二次元"):
+            with self.subTest(text=text):
+                self.assertEqual(score.normalize(text), text)
+
+    def test_score_case_matches_clock_time_anchor_from_numeric_time(self):
+        artifact = make_artifact(
+            tools=[_tool("clock", "5 点半")], calls=[_call("clock", 10, 50)],
+            segments=[{"start_ms": 100, "text": "时钟被调到5:30，比平时快了半小时。"}],
+        )
+        result = score_case(artifact)
+        self.assertTrue(result["valid"], result["validity_problems"])
+        self.assertEqual(result["delivered_anchors"], ["5 点半"])
+        self.assertTrue(result["result_completion"])
+
+    def test_score_case_matches_chinese_quantity_tails_and_slash_date(self):
+        points = [
+            {"anchor": "多米尼克", "tail": "2 个月"},
+            {"anchor": "6 月 13 日", "tail": "3 天"},
+        ]
+        artifact = make_artifact(
+            tools=[_tool("lotgh", points[0]["anchor"])],
+            calls=[_call("lotgh", 10, 50)], points=points,
+            segments=[{"start_ms": 100, "text": "多米尼克被拘两个月后释放，他06/13自尽，引发的大火烧了三天。"}],
+        )
+        result = score_case(artifact)
+        self.assertTrue(result["valid"], result["validity_problems"])
+        self.assertCountEqual(result["delivered_anchors"], ["多米尼克", "6 月 13 日"])
+        self.assertEqual(result["delivered_results"], 2)
+        self.assertTrue(result["result_completion"])
+
+    def test_score_case_matches_chinese_robot_count(self):
+        artifact = make_artifact(
+            tools=[_tool("sw", "3 台")], calls=[_call("sw", 10, 50)],
+            segments=[{"start_ms": 100, "text": "取芯片用了三台宇航技工机器人。"}],
+        )
+        result = score_case(artifact)
+        self.assertTrue(result["valid"], result["validity_problems"])
+        self.assertEqual(result["delivered_anchors"], ["3 台"])
+        self.assertTrue(result["result_completion"])
+
     def test_true_silence_is_valid_but_asr_failure_and_skipped_health_are_not(self):
         artifact = make_artifact(tools=[_tool("t", "身高")],
                                  segments=[{"start_ms": 1, "end_ms": 501, "silent": True, "text": ""}])

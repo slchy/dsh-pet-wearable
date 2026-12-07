@@ -81,21 +81,132 @@ def _month_day_zh(match: re.Match[str]) -> str:
     return f"{month}月{day}日"
 
 
+def _year_month_zh(match: re.Match[str]) -> str:
+    return f"{int(match.group('year'))}年{_CN_NUMERALS[match.group('month')]}月"
+
+
+_CN_YEAR_DIGITS = "零〇一二三四五六七八九"
+_CN_YEAR_VALUES = {
+    "零": "0", "〇": "0", "一": "1", "二": "2", "三": "3", "四": "4",
+    "五": "5", "六": "6", "七": "7", "八": "8", "九": "9",
+}
+_CN_YEAR = re.compile(rf"(?<![{_CN_YEAR_DIGITS}])[{_CN_YEAR_DIGITS}]{{4}}(?=\s*年)")
+_DATE_YM_CN_ZH = re.compile(
+    rf"(?<!\d)(?P<year>{_YEAR})\s*年\s*(?P<month>{_CN_MONTHS})\s*月"
+    rf"(?!\s*(?:[一二三四五六七八九十]|[日号]))"
+)
+_CN_NUMBER_CHARS = "零〇一二三四五六七八九两"
+_CN_NUMERAL = rf"[{_CN_NUMBER_CHARS}十][{_CN_NUMBER_CHARS}十百千万]*"
+_CN_UNITS = (
+    "个月|小时|分钟|厘米|毫米|公里|千米|公斤|千克|年|月|天|日|周|秒|岁|"
+    "台|架|艘|辆|座|名|人|位|个|条|项|次(?!元)|倍|册|卷|话|集|期|号|页|级|阶|米|克|斤|吨|元|度"
+)
+_CN_RANGE = re.compile(
+    rf"(?P<before>第?)(?P<low>{_CN_NUMERAL})\s*到\s*"
+    rf"(?P<after>第?)(?P<high>{_CN_NUMERAL})\s*(?P<unit>{_CN_UNITS})"
+)
+_CN_WAN_CLASSIFIER = re.compile(
+    rf"(?<![\d{_CN_NUMBER_CHARS}十百千万])(?P<number>[{_CN_NUMBER_CHARS}十百千]+)"
+    rf"万(?P<unit>册|艘|元|人|个|次)"
+)
+_CN_QUANTITY = re.compile(rf"(?P<number>{_CN_NUMERAL})(?P<unit>{_CN_UNITS})")
+_CLOCK_COLON = re.compile(r"(?<![\d:])(?P<hour>\d{1,2}):(?P<minute>\d{2})(?![\d:])")
+_CLOCK_HALF = re.compile(rf"(?<!\d)(?P<hour>{_CN_NUMERAL}|\d{{1,2}})\s*点半")
+_CLOCK_EXACT = re.compile(rf"(?<!\d)(?P<hour>{_CN_NUMERAL}|\d{{1,2}})\s*点整")
+_CLOCK_MINUTE = re.compile(
+    rf"(?<!\d)(?P<hour>{_CN_NUMERAL}|\d{{1,2}})\s*点\s*"
+    rf"(?P<minute>{_CN_NUMERAL}|\d{{1,2}})\s*分"
+)
+_CN_DIGIT_VALUES = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "两": 2,
+}
+_CN_SMALL_UNITS = {"十": 10, "百": 100, "千": 1000}
+
 _DATE_PATTERNS = (
     (_DATE_YMD_CN, _with_year),
     (_DATE_YMD_SEP, _with_year),
     (_DATE_YM_CN, _year_month),
     (_DATE_YM_SEP, _year_month),
+    (_DATE_YM_CN_ZH, _year_month_zh),
     (_DATE_MD_CN, _month_day),
     (_DATE_MD_SEP, _month_day),
     (_DATE_MD_ZH, _month_day_zh),
 )
 
 
+def _parse_cn_int(text: str) -> int:
+    total = section = 0
+    number = None
+    for char in text:
+        if char in _CN_DIGIT_VALUES:
+            number = _CN_DIGIT_VALUES[char]
+        elif char in _CN_SMALL_UNITS:
+            section += (number if number is not None else 1) * _CN_SMALL_UNITS[char]
+            number = None
+        elif char == "万":
+            section += number or 0
+            total += (section or 1) * 10000
+            section = 0
+            number = None
+    return total + section + (number or 0)
+
+
+def _number(text: str) -> int:
+    return int(text) if text.isdigit() else _parse_cn_int(text)
+
+
+def _clock(hour_text: str, minute: int) -> Optional[str]:
+    hour = _number(hour_text)
+    return f"{hour}点{minute:02d}分" if 0 <= hour <= 23 and 0 <= minute <= 59 else None
+
+
+def _colon_clock(match: re.Match[str]) -> str:
+    hour, minute = int(match.group("hour")), int(match.group("minute"))
+    return f"{hour}点{minute:02d}分" if hour <= 23 and minute <= 59 else match.group(0)
+
+
+def _half_clock(match: re.Match[str]) -> str:
+    return _clock(match.group("hour"), 30) or match.group(0)
+
+
+def _exact_clock(match: re.Match[str]) -> str:
+    return _clock(match.group("hour"), 0) or match.group(0)
+
+
+def _minute_clock(match: re.Match[str]) -> str:
+    return _clock(match.group("hour"), _number(match.group("minute"))) or match.group(0)
+
+
+def _chinese_year(match: re.Match[str]) -> str:
+    return "".join(_CN_YEAR_VALUES[char] for char in match.group(0))
+
+
+def _chinese_range(match: re.Match[str]) -> str:
+    return (f"{match.group('before')}{_parse_cn_int(match.group('low'))}到"
+            f"{match.group('after')}{_parse_cn_int(match.group('high'))}{match.group('unit')}")
+
+
+def _chinese_wan_unit(match: re.Match[str]) -> str:
+    return f"{_parse_cn_int(match.group('number'))}万{match.group('unit')}"
+
+
+def _chinese_quantity(match: re.Match[str]) -> str:
+    return f"{_parse_cn_int(match.group('number'))}{match.group('unit')}"
+
+
 def normalize(text: str) -> str:
     text = unicodedata.normalize("NFKC", text or "").lower()
+    text = _CN_YEAR.sub(_chinese_year, text)
+    text = _CLOCK_COLON.sub(_colon_clock, text)
+    text = _CLOCK_HALF.sub(_half_clock, text)
+    text = _CLOCK_EXACT.sub(_exact_clock, text)
+    text = _CLOCK_MINUTE.sub(_minute_clock, text)
     for pattern, replacement in _DATE_PATTERNS:
         text = pattern.sub(replacement, text)
+    text = _CN_RANGE.sub(_chinese_range, text)
+    text = _CN_WAN_CLASSIFIER.sub(_chinese_wan_unit, text)
+    text = _CN_QUANTITY.sub(_chinese_quantity, text)
     return "".join(ch for ch in text if not ch.isspace() and not unicodedata.category(ch).startswith("P"))
 
 
