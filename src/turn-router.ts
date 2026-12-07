@@ -493,6 +493,9 @@ const RESUME_PHRASE_SET: ReadonlySet<string> = new Set(RESUME_PHRASES);
 
 const CANCEL_PREFIX_SOFTENERS: readonly string[] = [
   '那就', '帮我', '行了', '好了', '请', '先', '那', '哎', '诶', '唉',
+  '没关系', '没事了', '可以了', '知道了', '明白了',
+  '没事', '好啊', '好的', '好呀', '好吧', '行吧', '行啊', '行呀', '可以',
+  '好', '行', '嗯', '哦',
 ].sort((a, b) => b.length - a.length);
 
 const CANCEL_TRAILING_PARTICLES = new Set(['了', '吧', '啊', '呀', '嘛', '呗', '哈', '啦']);
