@@ -147,15 +147,15 @@ def _scene(spec) -> tuple[Case, ...]:
                                added_tool=add.name)),
         Case(id=f"{key}-6", kind="pause_resume", title=f"{domain}·暂停恢复", domain=domain,
              requests=(Request(brief_req, brief.name),), tools=(brief,), points=pts,
-             interventions=(Intervention("pause", "等一下，先停一下。", "played", offset_ms=3500.0),
+             interventions=(Intervention("pause", "等一下，先停一下。", "played", offset_ms=7000.0),
                            Intervention("resume", "好了，继续说吧。", "tool", offset_s=0.0)),
              expected=Expected(required=tuple(p.anchor for p in pts), expected_results=5,
-                               delivered_before=2)),
+                               delivered_before=1)),
         Case(id=f"{key}-7", kind="inquiry_resume", title=f"{domain}·追问恢复", domain=domain,
              requests=(Request(brief_req, brief.name),), tools=(brief,), points=pts,
-             interventions=(Intervention("inquiry", inq_text, "played", offset_ms=3500.0),),
+             interventions=(Intervention("inquiry", inq_text, "played", offset_ms=7000.0),),
              expected=Expected(required=tuple(p.anchor for p in pts), expected_results=5,
-                               delivered_before=2)),
+                               delivered_before=1)),
     )
 
 

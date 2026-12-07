@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from bisect import bisect_left
+import re
 import sys
 import unicodedata
 from pathlib import Path
@@ -17,9 +18,84 @@ CLAIM_PATTERNS = (
 INTERRUPT_CASES = ("pause_resume", "inquiry_resume")
 INQUIRY_RESPONSE_WINDOW_MS = 20_000.0
 
+_CN_NUMERALS = {
+    "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7,
+    "八": 8, "九": 9, "十": 10, "十一": 11, "十二": 12, "十三": 13,
+    "十四": 14, "十五": 15, "十六": 16, "十七": 17, "十八": 18,
+    "十九": 19, "二十": 20, "二十一": 21, "二十二": 22, "二十三": 23,
+    "二十四": 24, "二十五": 25, "二十六": 26, "二十七": 27,
+    "二十八": 28, "二十九": 29, "三十": 30, "三十一": 31,
+}
+_CN_MONTHS = "|".join(sorted(
+    (key for key, value in _CN_NUMERALS.items() if value <= 12),
+    key=len, reverse=True,
+))
+_CN_DAYS = "|".join(sorted(_CN_NUMERALS, key=len, reverse=True))
+_NUM_MONTH = r"(?:0?[1-9]|1[0-2])"
+_NUM_DAY = r"(?:0?[1-9]|[12][0-9]|3[01])"
+_YEAR = r"\d{4}"
+
+_DATE_YMD_CN = re.compile(
+    rf"(?<!\d)(?P<year>{_YEAR})\s*年\s*(?P<month>{_NUM_MONTH})\s*月\s*"
+    rf"(?P<day>{_NUM_DAY})\s*[日号](?!\d)"
+)
+_DATE_YMD_SEP = re.compile(
+    rf"(?<!\d)(?P<year>{_YEAR})(?P<sep>[-/.])(?P<month>{_NUM_MONTH})"
+    rf"(?P=sep)(?P<day>{_NUM_DAY})(?!\d)"
+)
+_DATE_YM_CN = re.compile(
+    rf"(?<!\d)(?P<year>{_YEAR})\s*年\s*(?P<month>{_NUM_MONTH})\s*月"
+    rf"(?!\s*(?:\d|[日号]))"
+)
+_DATE_YM_SEP = re.compile(
+    rf"(?<!\d)(?P<year>{_YEAR})(?P<sep>[-/])(?P<month>{_NUM_MONTH})"
+    rf"(?!\s*(?:\d|[日号])|[-/.]\s*\d)"
+)
+_DATE_MD_CN = re.compile(
+    rf"(?<!\d)(?P<month>{_NUM_MONTH})\s*月\s*(?P<day>{_NUM_DAY})\s*[日号](?!\d)"
+)
+_DATE_MD_SEP = re.compile(
+    rf"(?<!\d)(?P<month>{_NUM_MONTH})(?P<sep>[-/])(?P<day>{_NUM_DAY})(?!\d)"
+)
+_DATE_MD_ZH = re.compile(
+    rf"(?<![一二三四五六七八九十])(?P<month>{_CN_MONTHS})\s*月\s*"
+    rf"(?P<day>{_CN_DAYS})\s*[日号]"
+)
+
+
+def _with_year(match: re.Match[str]) -> str:
+    return f"{int(match.group('year'))}年{int(match.group('month'))}月{int(match.group('day'))}日"
+
+
+def _year_month(match: re.Match[str]) -> str:
+    return f"{int(match.group('year'))}年{int(match.group('month'))}月"
+
+
+def _month_day(match: re.Match[str]) -> str:
+    return f"{int(match.group('month'))}月{int(match.group('day'))}日"
+
+
+def _month_day_zh(match: re.Match[str]) -> str:
+    month = _CN_NUMERALS[match.group("month")]
+    day = _CN_NUMERALS[match.group("day")]
+    return f"{month}月{day}日"
+
+
+_DATE_PATTERNS = (
+    (_DATE_YMD_CN, _with_year),
+    (_DATE_YMD_SEP, _with_year),
+    (_DATE_YM_CN, _year_month),
+    (_DATE_YM_SEP, _year_month),
+    (_DATE_MD_CN, _month_day),
+    (_DATE_MD_SEP, _month_day),
+    (_DATE_MD_ZH, _month_day_zh),
+)
+
 
 def normalize(text: str) -> str:
     text = unicodedata.normalize("NFKC", text or "").lower()
+    for pattern, replacement in _DATE_PATTERNS:
+        text = pattern.sub(replacement, text)
     return "".join(ch for ch in text if not ch.isspace() and not unicodedata.category(ch).startswith("P"))
 
 
@@ -201,7 +277,7 @@ def check_validity(artifact: dict[str, Any]) -> dict[str, Any]:
     if service.get("forced") or service.get("returncode") not in (None, 0):
         problems.append("语音服务异常退出")
     blank = [s for s in _segments(artifact) if not s.get("silent") and not s["norm"]
-             and (s["end_ms"] - s["start_ms"] >= 300 or s.get("silent") is False)]
+             and not (s.get("truncated") is True and s["end_ms"] - s["start_ms"] < 300)]
     if blank:
         problems.append(f"{len(blank)} 段非静音播放无转写")
     summary = artifact["health"]

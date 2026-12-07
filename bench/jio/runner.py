@@ -132,7 +132,8 @@ class CaseRun:
                 self._try("后置 ASR", self._transcribe)
                 paths = self.artifact["paths"]
                 summary = self._try("健康检查", lambda: health_mod.health_summary(
-                    Path(paths["ledger"]), Path(paths["archive"]), node=self.cfg.node))
+                    Path(paths["ledger"]), Path(paths["archive"]), node=self.cfg.node,
+                    allow_absent_ledger=(len(self.artifact.get("tool_trace") or []) == 0)))
                 if summary is not None:
                     self.artifact["health"] = summary
                     if not summary["ok"] and self.status == "ok":

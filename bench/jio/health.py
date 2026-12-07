@@ -27,13 +27,18 @@ def _check(args: list[str], node: Optional[str], timeout: float) -> subprocess.C
     )
 
 
-def inspect_ledger(path: Path, *, node: Optional[str] = None, timeout: float = 60) -> dict[str, Any]:
+def inspect_ledger(path: Path, *, node: Optional[str] = None, timeout: float = 60,
+                   allow_absent: bool = False) -> dict[str, Any]:
     out: dict[str, Any] = {
         "path": str(path), "exists": path.is_file(), "ok": False, "pending": None,
         "truncated_tail": None, "error": None, "findings": [],
+        "absent_allowed": bool(allow_absent),
     }
     if not out["exists"]:
-        out["error"] = "账本文件不存在"
+        if allow_absent:
+            out.update(ok=True, pending=0, truncated_tail=False, findings=[])
+        else:
+            out["error"] = "账本文件不存在"
         return out
     try:
         proc = _check(["--input-type=module", "-e", LEDGER_CHECK, str(path.resolve())], node, timeout)
@@ -76,8 +81,10 @@ def inspect_fsm(archive_dir: Path, *, timeout: float = 60, node: Optional[str] =
 
 
 def health_summary(ledger_path: Optional[Path], archive_dir: Optional[Path], *,
-                   node: Optional[str] = None) -> dict[str, Any]:
-    ledger = inspect_ledger(Path(ledger_path), node=node) if ledger_path else None
+                   node: Optional[str] = None,
+                   allow_absent_ledger: bool = False) -> dict[str, Any]:
+    ledger = (inspect_ledger(Path(ledger_path), node=node, allow_absent=allow_absent_ledger)
+              if ledger_path else None)
     fsm = inspect_fsm(Path(archive_dir), node=node) if archive_dir else None
     ledger_ok = bool(ledger and ledger["ok"])
     fsm_ok = bool(fsm and fsm["checked"] and not fsm["skipped"] and fsm["exit_code"] == 0

@@ -139,15 +139,20 @@ class HarnessProcess:
 
     def _wait_listening(self) -> None:
         assert self.proc is not None
+        # 服务跑在 singleConnection 模式：TCP 探活会消耗唯一连接位导致服务直接退出。
+        # 改为轮询 service.log 中的 `监听 tcp://127.0.0.1:<port>` 就绪行。
+        marker = f":{self.port}（"
         deadline = time.monotonic() + self.startup_timeout_s
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 raise RuntimeError(f"语音服务提前退出（code={self.proc.returncode}）：\n{self._tail()}")
             try:
-                with socket.create_connection(("127.0.0.1", self.port), timeout=1.0):
+                text = self.log_path.read_text(encoding="utf-8", errors="replace")
+                if "监听 " in text and marker in text:
                     return
             except OSError:
-                time.sleep(1.0)
+                pass
+            time.sleep(0.2)
         raise RuntimeError(f"{self.startup_timeout_s:.0f}s 内没监听 {self.port}：\n{self._tail()}")
 
     def _tail(self, limit: int = 1500) -> str:

@@ -24,12 +24,37 @@ import hashlib
 import io
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 import uuid
 import wave
 from pathlib import Path
 from typing import Any, Optional
+
+RETRYABLE_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+def _urlopen_bytes(request: Any, *, timeout: float, attempts: int = 3,
+                   backoff_s: float = 1.5) -> tuple[bytes, dict[str, str]]:
+    """带有限退避重试的 HTTP 读取：仅重试瞬时网络/超时/429/5xx，4xx 立刻失败。"""
+    last_exc: Optional[BaseException] = None
+    for attempt in range(max(1, attempts)):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                headers = {k.lower(): v for k, v in response.headers.items()}
+                return response.read(), headers
+        except urllib.error.HTTPError as exc:
+            if exc.code not in RETRYABLE_HTTP_CODES or attempt + 1 >= attempts:
+                raise
+            last_exc = exc
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            if attempt + 1 >= attempts:
+                raise
+            last_exc = exc
+        time.sleep(backoff_s * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DASHSCOPE_API = "https://dashscope.aliyuncs.com/api/v1"
@@ -202,20 +227,20 @@ class UserVoice:
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
             method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                payload = json.loads(response.read().decode("utf-8", "replace"))
+            raw, _ = _urlopen_bytes(request, timeout=60)
+            payload = json.loads(raw.decode("utf-8", "replace"))
         except urllib.error.HTTPError as exc:
             detail = exc.read()[:300].decode("utf-8", "replace")
             raise AudioUnavailable(f"DashScope TTS {exc.code}：{detail}") from None
-        except urllib.error.URLError as exc:
-            raise AudioUnavailable(f"DashScope TTS 连不上：{exc.reason}") from None
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise AudioUnavailable(f"DashScope TTS 连不上：{reason}") from None
         url = ((payload.get("output") or {}).get("audio") or {}).get("url")
         if not url:
             raise AudioUnavailable(f"DashScope TTS 没给音频 URL：{str(payload)[:300]}")
         try:
-            with urllib.request.urlopen(url, timeout=60) as response:
-                audio = response.read()
-        except (urllib.error.URLError, ValueError) as exc:
+            audio, _ = _urlopen_bytes(url, timeout=60)
+        except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError) as exc:
             raise AudioUnavailable(f"下载 TTS 音频失败：{exc}") from None
         import tempfile
 
@@ -257,14 +282,14 @@ class UserVoice:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                content_type = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                audio = response.read()
+            audio, headers = _urlopen_bytes(request, timeout=60)
+            content_type = headers.get("content-type", "").split(";")[0].strip().lower()
         except urllib.error.HTTPError as exc:
             detail = exc.read()[:300].decode("utf-8", "replace")
             raise AudioUnavailable(f"TTS 接口 {exc.code}：{detail}") from None
-        except urllib.error.URLError as exc:
-            raise AudioUnavailable(f"TTS 连不上 {self.base_url}：{exc.reason}") from None
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise AudioUnavailable(f"TTS 连不上 {self.base_url}：{reason}") from None
         if not audio:
             raise AudioUnavailable("TTS 返回空音频")
         # 把 404/401 的错误页当 PCM 缓存下来，会在 ASR 阶段报一个完全无关的错
@@ -339,13 +364,14 @@ class PlayedAsr:
     def _post(self, url: str, body: bytes, headers: dict[str, str]) -> Any:
         request = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=120) as response:
-                return json.loads(response.read().decode("utf-8", "replace"))
+            raw, _ = _urlopen_bytes(request, timeout=120)
+            return json.loads(raw.decode("utf-8", "replace"))
         except urllib.error.HTTPError as exc:
             detail = exc.read()[:300].decode("utf-8", "replace")
             raise AudioUnavailable(f"ASR 接口 {exc.code}：{detail}") from None
-        except urllib.error.URLError as exc:
-            raise AudioUnavailable(f"ASR 连不上 {self.base_url}：{exc.reason}") from None
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise AudioUnavailable(f"ASR 连不上 {self.base_url}：{reason}") from None
         except json.JSONDecodeError:
             raise AudioUnavailable("ASR 返回的不是 JSON") from None
 

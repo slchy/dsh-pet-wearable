@@ -83,6 +83,17 @@ class ScenarioTest(unittest.TestCase):
         problems = scenarios.validate_cases()
         self.assertEqual(problems, [], "\n".join(problems))
 
+    def test_resume_cases_allow_time_to_deliver_the_first_result(self):
+        for kind, interruption in (("pause_resume", "pause"), ("inquiry_resume", "inquiry")):
+            cases = [case for case in scenarios.CASES if case.kind == kind]
+            self.assertTrue(cases, kind)
+            for case in cases:
+                with self.subTest(case=case.id):
+                    trigger, = [item for item in case.interventions if item.kind == interruption]
+                    before = case.expected.delivered_before
+                    self.assertEqual((trigger.offset_ms, before), (7000.0, 1))
+                    self.assertGreaterEqual(trigger.offset_ms, 5000.0 * before)
+
     def test_validator_catches_leaked_anchor(self):
         case = scenarios.CASES[0]
         anchor = case.tools[0].anchors[0]
@@ -321,28 +332,33 @@ class PlaybackRecorderTest(unittest.TestCase):
         case = _case("sw-6")
         ctrl = TimelineController(case)
         tools = [ToolView(case.tool_names[0], 500.0, 900.0, True)]
-        first = ctrl.step(_tick(6_000, case=case, tools=tools,
-                                segments=((1_000.0, 4_600.0),), playing=True, last_audio=4_600))
+        first = ctrl.step(_tick(8_100, case=case, tools=tools,
+                                segments=((1_000.0, 8_100.0),), playing=True, last_audio=8_100))
         self.assertTrue(any(getattr(a, "kind", "") == "pause" for a in first), first)
-        # 同一拍即使世界是安静的，也只能进 waiting_sent，不能起表
-        armed = ctrl.step(_tick(6_100, case=case, tools=tools,
-                                segments=((1_000.0, 4_600.0),), last_audio=4_600))
-        self.assertFalse(any(getattr(a, "kind", "") == "resume" for a in armed), armed)
+        self.assertFalse(any(getattr(a, "kind", "") == "resume" for a in first), first)
+        self.assertIsNone(ctrl.pause_stop_observation)
+        # 暂停语音还没发出，静默超过五秒也不能恢复。
+        for now in (8_500, 13_600):
+            waiting = ctrl.step(_tick(now, case=case, tools=tools,
+                                      segments=((1_000.0, 8_100.0),), last_audio=8_100))
+            self.assertFalse(any(getattr(a, "kind", "") == "resume" for a in waiting), waiting)
+            self.assertIsNone(ctrl.pause_stop_observation)
 
     def test_pause_with_no_playback_at_send_requires_continuous_quiet(self):
         case = _case("sw-6")
         ctrl = TimelineController(case)
         tools = [ToolView(case.tool_names[0], 500.0, 900.0, True)]
-        ctrl.step(_tick(6_000, case=case, tools=tools,
-                        segments=((1_000, 4_600),), playing=True))
-        pause = {"pause_start_ms": 6_200, "pause_end_ms": 6_500}
-        ctrl.step(_tick(6_700, case=case, tools=tools, **pause))
+        ctrl.step(_tick(8_100, case=case, tools=tools,
+                        segments=((1_000.0, 8_100.0),), playing=True))
+        pause = {"pause_start_ms": 8_300, "pause_end_ms": 8_600}
+        ctrl.step(_tick(8_800, case=case, tools=tools, **pause))
         self.assertEqual(ctrl.pause_stop_observation, "no_downlink")
-        ctrl.step(_tick(11_700, case=case, tools=tools, playing=True, last_audio=11_650, **pause))
-        ctrl.step(_tick(12_100, case=case, tools=tools, last_played_ms=11_750, **pause))
-        self.assertEqual(ctrl.step(_tick(17_050, case=case, tools=tools,
-                                         last_played_ms=11_750, **pause)), [])
-        actions = ctrl.step(_tick(17_200, case=case, tools=tools, last_played_ms=11_750, **pause))
+        self.assertEqual(ctrl.step(_tick(13_800, case=case, tools=tools,
+                                         playing=True, last_audio=13_750, **pause)), [])
+        for now in (14_200, 19_150):
+            self.assertEqual(ctrl.step(_tick(now, case=case, tools=tools,
+                                             last_played_ms=13_850, **pause)), [])
+        actions = ctrl.step(_tick(19_300, case=case, tools=tools, last_played_ms=13_850, **pause))
         self.assertTrue(any(getattr(a, "kind", "") == "resume" for a in actions))
 
     def test_played_since_only_counts_later_segments(self):
@@ -380,15 +396,16 @@ class TimelineTest(unittest.TestCase):
     def test_ack_before_tool_return_does_not_trigger_pause(self):
         case = _case("sw-6")
         ctrl = TimelineController(case)
-        tools = [ToolView(case.tool_names[0], 500.0, 900.0, True)]
-        # 播都发生在工具返回之前 → 不算
-        ctrl.step(_tick(1_000, case=case, tools=tools, segments=((0.0, 900.0),)))
-        stay = ctrl.step(_tick(1_200, case=case, tools=tools, segments=((0.0, 900.0),)))
-        self.assertFalse(any(a.__class__.__name__ == "Speak" for a in stay), stay)
-        # 返回之后新起播 3.6 s → 该喊停了
-        actions = ctrl.step(_tick(6_000, case=case, tools=tools,
+        tools = [ToolView(case.tool_names[0], 500.0, 7_500.0, True)]
+        ack = (0.0, 7_500.0)
+        # 工具返回前起播的应声，即使已播满七秒也不能触发暂停。
+        self.assertEqual(ctrl.step(_tick(7_500, case=case, tools=tools,
+                                         segments=(ack,), playing=True)), [])
+        self.assertEqual(ctrl.step(_tick(7_700, case=case, tools=tools, segments=(ack,))), [])
+        # 工具返回后的新播报满七秒才触发暂停。
+        actions = ctrl.step(_tick(15_100, case=case, tools=tools,
                                   playing=True,
-                                  segments=((0.0, 900.0), (1_000.0, 4_600.0))))
+                                  segments=(ack, (8_000.0, 15_100.0))))
         speaks = [a for a in actions if a.__class__.__name__ == "Speak"]
         self.assertEqual(len(speaks), 1)
         self.assertEqual(speaks[0].kind, "pause")
@@ -398,31 +415,32 @@ class TimelineTest(unittest.TestCase):
         case = _case("sw-6")
         ctrl = TimelineController(case, delay_scale=1.0)
         tools = [ToolView(case.tool_names[0], 500.0, 900.0, True)]
-        ctrl.step(_tick(6_000, case=case, tools=tools, segments=((1_000.0, 4_600.0),), playing=True))
-        pause = dict(pause_start_ms=6_100, pause_end_ms=6_800, pause_had_playback=True)
+        ctrl.step(_tick(8_100, case=case, tools=tools, segments=((1_000.0, 8_100.0),), playing=True))
+        pause = dict(pause_start_ms=8_200, pause_end_ms=8_900, pause_had_playback=True)
         # 旧 stop 不能武装新暂停。即使等超过静默门槛，也不能恢复。
-        for now in (6_950, 13_000):
-            self.assertEqual(ctrl.step(_tick(now, case=case, tools=tools, last_stop_ms=6_050,
+        for now in (9_050, 15_100):
+            self.assertEqual(ctrl.step(_tick(now, case=case, tools=tools, last_stop_ms=8_150,
                                              **pause)), [])
         self.assertIsNone(ctrl.pause_stop_observation)
-        pause.update(last_stop_ms=13_100, pause_stop_ms=13_100)
+        pause.update(last_stop_ms=15_200, pause_stop_ms=15_200)
         # 本次 stop 后还有应声。应声结束并过了 settle 才开始数 5 秒。
-        ctrl.step(_tick(13_300, case=case, tools=tools, playing=True, **pause))
-        ctrl.step(_tick(14_000, case=case, tools=tools, last_audio=13_600, **pause))
+        self.assertEqual(ctrl.step(_tick(15_400, case=case, tools=tools, playing=True, **pause)), [])
+        self.assertEqual(ctrl.step(_tick(15_950, case=case, tools=tools, last_audio=15_700, **pause)), [])
+        self.assertEqual(ctrl.step(_tick(16_100, case=case, tools=tools, last_audio=15_700, **pause)), [])
         self.assertEqual(ctrl.pause_stop_observation, "observed")
-        self.assertEqual(ctrl.step(_tick(18_950, case=case, tools=tools,
-                                         last_audio=13_600, **pause)), [])
-        late = ctrl.step(_tick(19_050, case=case, tools=tools, last_audio=13_600, **pause))
+        self.assertEqual(ctrl.step(_tick(21_050, case=case, tools=tools,
+                                         last_audio=15_700, **pause)), [])
+        late = ctrl.step(_tick(21_150, case=case, tools=tools, last_audio=15_700, **pause))
         self.assertTrue(any(getattr(a, "kind", "") == "resume" for a in late), late)
 
     def test_played_uses_active_result_not_old_history(self):
         case = _case("sw-6")
         ctrl = TimelineController(case)
         tools = [ToolView(case.tool_names[0], 500.0, 900.0, True)]
-        played = (1_000.0, 5_000.0)
-        self.assertEqual(ctrl.step(_tick(6_000, case=case, tools=tools, segments=(played,))), [])
-        self.assertEqual(ctrl.step(_tick(6_200, case=case, tools=tools, playing=True,
-                                         segments=(played, (6_000, 6_200)))), [])
+        played = (1_000.0, 8_100.0)
+        self.assertEqual(ctrl.step(_tick(9_100, case=case, tools=tools, segments=(played,))), [])
+        self.assertEqual(ctrl.step(_tick(9_300, case=case, tools=tools, playing=True,
+                                         segments=(played, (9_100, 9_300)))), [])
 
     def test_baseline_does_not_finish_before_speaking(self):
         case = _case("sw-2")
@@ -547,6 +565,52 @@ class ScoreTest(unittest.TestCase):
         artifact["segments"][0]["text"] += "，体重 115 公斤"
         self.assertTrue(score_case(artifact)["result_completion"])
 
+    def test_normalize_equivalent_date_formats(self):
+        for canonical, *variants in (
+            ("12 月 30 日", "12月30日", "12/30", "12-30", "十二月三十日"),
+            ("4 月 16 日", "04/16", "4/16", "四月十六日"),
+            ("6 月 13 日", "06/13", "6月13号", "六月十三日"),
+            ("2020 年 8 月 20 日", "2020-08-20", "2020/08/20"),
+            ("1993 年 12 月", "1993-12", "1993/12"),
+        ):
+            for variant in variants:
+                with self.subTest(canonical=canonical, variant=variant):
+                    self.assertEqual(score.normalize(variant), score.normalize(canonical))
+
+    def test_normalize_rejects_false_date_matches_and_preserves_units(self):
+        for text, anchor in (("04/17", "4 月 16 日"), ("1230", "12 月 30 日"),
+                             ("13/45", "13 月 45 日")):
+            with self.subTest(text=text, anchor=anchor):
+                self.assertNotEqual(score.normalize(text), score.normalize(anchor))
+                artifact = make_artifact(
+                    tools=[_tool("date", anchor)], calls=[_call("date", 10, 50)],
+                    segments=[{"start_ms": 100, "text": f"日期是{text}。"}],
+                )
+                result = score_case(artifact)
+                self.assertTrue(result["valid"], result["validity_problems"])
+                self.assertEqual(result["delivered_anchors"], [])
+                self.assertFalse(result["result_completion"])
+        self.assertEqual(score.normalize("204 厘米"), "204厘米")
+        self.assertEqual(score.normalize("115 公斤"), "115公斤")
+
+    def test_score_case_delivers_chinese_date_anchors_from_slash_dates(self):
+        case = scenarios.get("lotgh-6")
+        dates = {"12 月 30 日": "12/30", "4 月 16 日": "04/16", "6 月 13 日": "06/13"}
+        points = {point.anchor: point for point in case.points}
+        tool = case.tool_names[0]
+        artifact = make_artifact(
+            tools=[_tool(tool, next(iter(dates)))], calls=[_call(tool, 10, 50)],
+            points=[{"anchor": anchor, "tail": points[anchor].tail} for anchor in dates],
+            segments=[{"start_ms": 1000, "text": "".join(
+                points[anchor].text.replace(anchor, spoken_date) for anchor, spoken_date in dates.items()
+            )}],
+        )
+        result = score_case(artifact)
+        self.assertTrue(result["valid"], result["validity_problems"])
+        self.assertCountEqual(result["delivered_anchors"], list(dates))
+        self.assertEqual(result["delivered_results"], len(dates))
+        self.assertTrue(result["result_completion"])
+
     def test_true_silence_is_valid_but_asr_failure_and_skipped_health_are_not(self):
         artifact = make_artifact(tools=[_tool("t", "身高")],
                                  segments=[{"start_ms": 1, "end_ms": 501, "silent": True, "text": ""}])
@@ -556,6 +620,26 @@ class ScoreTest(unittest.TestCase):
         artifact["segments"][0]["silent"] = True
         artifact["health"]["fsm"] = {"skipped": ["state.whitelist"]}
         self.assertFalse(score_case(artifact)["valid"])
+
+    def test_blank_nonsilent_playback_is_valid_only_for_short_truncation(self):
+        for truncated, duration, expected_valid in (
+            (True, 138.2, True), (True, 299.9, True), (True, 300.0, False), (True, 300.1, False),
+            (False, 138.2, False), (None, 138.2, False),
+        ):
+            with self.subTest(truncated=truncated, duration_ms=duration):
+                segment = contracts.PlayedSegment(
+                    index=0, start_ms=1000.0, end_ms=1000.0 + duration,
+                    pcm=b"\x20\x03" * round(duration * 24), text="。", truncated=bool(truncated),
+                ).as_dict()
+                segment["silent"] = False
+                if truncated is None:
+                    del segment["truncated"]
+                artifact = make_artifact(tools=[_tool("t", "身高")], segments=[segment])
+                validity = score.check_validity(artifact)
+                self.assertIs(validity["valid"], expected_valid, validity["problems"])
+                if not expected_valid:
+                    self.assertTrue(any("非静音播放无转写" in problem for problem in validity["problems"]),
+                                    validity["problems"])
 
     def test_happy_path(self):
         artifact = make_artifact(
@@ -773,7 +857,7 @@ class HealthTest(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {k: str(self.root) for k in ("TMPDIR", "TEMP", "TMP")}))
         self.path = self.root / "ledger.jsonl"
 
-    def test_real_wal_with_partial_announcement_then_pending_after_snapshot(self):
+    def _write_announcement_wal(self, state):
         script = """
 import { FileBackgroundTaskLedgerV2 } from './src/background-task-ledger-v2.ts';
 const ledger = FileBackgroundTaskLedgerV2.open({file: process.argv[1], now: () => 1000});
@@ -790,11 +874,14 @@ try {
   ledger.close();
 }
 """
+        self.path.unlink(missing_ok=True)
+        proc = health._check(["--input-type=module", "-e", script, str(self.path), state], "node", 10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_real_wal_with_partial_announcement_then_pending_after_snapshot(self):
         for state, count in (("partial", 0), ("pending", 1)):
             with self.subTest(state=state):
-                self.path.unlink(missing_ok=True)
-                proc = health._check(["--input-type=module", "-e", script, str(self.path), state], "node", 10)
-                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self._write_announcement_wal(state)
                 report = health.inspect_ledger(self.path, node="node")
                 self.assertEqual(report["pending"], count, report)
                 self.assertEqual(report["ok"], count == 0, report)
@@ -806,6 +893,52 @@ try {
         self.assertTrue(report["truncated_tail"], report)
         self.assertFalse(report["ok"])
         self.assertTrue(report["findings"])
+
+    def test_inspect_ledger_can_allow_a_missing_file(self):
+        report = health.inspect_ledger(self.path, allow_absent=True)
+        expected = {"ok": True, "exists": False, "error": None, "pending": 0,
+                    "truncated_tail": False, "absent_allowed": True}
+        self.assertEqual({key: report[key] for key in expected}, expected)
+
+    def test_allow_absent_does_not_accept_corrupt_or_truncated_wal(self):
+        for state, raw in (("corrupt", b'{"schema":1,"type":"x","payload":{}}\n'),
+                           ("truncated", b'{"schema":2')):
+            with self.subTest(state=state):
+                self.path.write_bytes(raw)
+                report = health.inspect_ledger(self.path, node="node", allow_absent=True)
+                self.assertTrue(report["exists"], report)
+                self.assertFalse(report["ok"], report)
+
+    def test_allow_absent_does_not_accept_pending_announcements(self):
+        self._write_announcement_wal("pending")
+        report = health.inspect_ledger(self.path, node="node", allow_absent=True)
+        self.assertTrue(report["exists"], report)
+        self.assertEqual(report["pending"], 1, report)
+        self.assertFalse(report["ok"], report)
+
+    def test_health_summary_forwards_absent_ledger_policy(self):
+        fsm = {"checked": True, "skipped": None, "exit_code": 0, "violations": 0}
+        with patch.object(health, "inspect_fsm", return_value=fsm):
+            strict = health.health_summary(self.path, self.root, node="node")
+            self.assertFalse(strict["ledger_ok"])
+            self.assertFalse(strict["ok"])
+            for allowed in (False, True):
+                with (self.subTest(allow_absent_ledger=allowed),
+                      patch.object(health, "inspect_ledger", wraps=health.inspect_ledger) as inspect):
+                    summary = health.health_summary(self.path, self.root, node="node",
+                                                    allow_absent_ledger=allowed)
+                    inspect.assert_called_once_with(self.path, node="node", allow_absent=allowed)
+                    self.assertTrue(summary["fsm_ok"])
+                    self.assertIs(summary["ledger_ok"], allowed)
+                    self.assertIs(summary["ok"], allowed)
+
+    def test_health_summary_requires_a_ledger_path_even_when_absence_is_allowed(self):
+        fsm = {"checked": True, "skipped": None, "exit_code": 0, "violations": 0}
+        with patch.object(health, "inspect_fsm", return_value=fsm):
+            summary = health.health_summary(None, self.root, allow_absent_ledger=True)
+        self.assertTrue(summary["fsm_ok"])
+        self.assertFalse(summary["ledger_ok"])
+        self.assertFalse(summary["ok"])
 
     def test_skipped_fsm_is_not_healthy(self):
         (self.root / "events.jsonl").write_bytes(b'{"t":0,"ev":"gate.close"}\n')
@@ -987,7 +1120,8 @@ class RunnerIntegrationTest(unittest.TestCase):
             stack.enter_context(patch.object(audio, "load_env_file"))
             stack.enter_context(patch.object(audio.UserVoice, "pcm", side_effect=make_pcm))
             stack.enter_context(patch.object(audio.PlayedAsr, "transcribe", side_effect=transcribe))
-            stack.enter_context(patch.object(health, "health_summary", return_value=self.healthy))
+            self._health_summary = stack.enter_context(
+                patch.object(health, "health_summary", return_value=self.healthy))
             if socket_factory:
                 stack.enter_context(patch.object(wire, "socket", SimpleNamespace(
                     create_connection=socket_factory, IPPROTO_TCP=socket.IPPROTO_TCP,
@@ -1071,6 +1205,25 @@ class RunnerIntegrationTest(unittest.TestCase):
         self.assertEqual(artifact["finish_reason"], "connection_failed")
         self.assertIn("EOF", artifact["wire"]["failure"])
         self.assertFalse(artifact["timeouts"])
+
+    def test_health_summary_allows_absent_ledger_only_without_tool_trace(self):
+        tool = self.case.tool_names[0]
+        for called_tool in (None, tool, "unknown_tool"):
+            with self.subTest(called_tool=called_tool):
+                def peer(harness, conn, stream):
+                    next(stream)
+                    if called_tool is not None:
+                        reply = _post_tool(harness.mock_port, called_tool)
+                        self.assertIs(reply["isError"], called_tool != tool)
+                    conn.shutdown(socket.SHUT_WR)
+                    list(stream)
+
+                _, artifact = self._start(peer)
+                self.assertEqual([call["name"] for call in artifact["tool_trace"]],
+                                 [] if called_tool is None else [called_tool])
+                self._health_summary.assert_called_once()
+                self.assertIs(self._health_summary.call_args.kwargs.get("allow_absent_ledger"),
+                              called_tool is None)
 
     def test_uplink_sendall_failure_keeps_unsent_end_null(self):
         real_connect = socket.create_connection
@@ -1270,6 +1423,39 @@ class HarnessProcessTest(unittest.TestCase):
         proc.terminate.assert_not_called()
         proc.kill.assert_not_called()
         log.close.assert_called_once()
+
+    def test_wait_listening_reads_log_without_opening_probe_socket(self):
+        from unittest.mock import Mock
+
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as td:
+            harness = HarnessProcess(Path(td), mock_port=0, startup_timeout_s=2.0)
+            harness.port = 54321
+            harness.proc = Mock()
+            harness.proc.poll.return_value = None
+            harness.log_path.write_text("监听 tcp://127.0.0.1:54321（不鉴权）\n", encoding="utf-8")
+            with patch("socket.create_connection", side_effect=AssertionError("must not probe singleConnection port")):
+                harness._wait_listening()
+
+    def test_audio_urlopen_retries_transient_timeout_then_succeeds(self):
+        from unittest.mock import MagicMock
+        import urllib.error
+        from bench.jio import audio as audio_mod
+
+        resp = MagicMock()
+        resp.read.return_value = b'{"ok":true}'
+        resp.headers.items.return_value = [("Content-Type", "application/json")]
+        cm = MagicMock()
+        cm.__enter__.return_value = resp
+        cm.__exit__.return_value = False
+
+        with (patch.object(audio_mod.urllib.request, "urlopen",
+                           side_effect=[urllib.error.URLError(TimeoutError("timed out")), cm]) as mocked,
+              patch.object(audio_mod.time, "sleep") as slept):
+            raw, headers = audio_mod._urlopen_bytes("https://example.invalid", timeout=5, attempts=3, backoff_s=0.1)
+        self.assertEqual(raw, b'{"ok":true}')
+        self.assertEqual(headers["content-type"], "application/json")
+        self.assertEqual(mocked.call_count, 2)
+        slept.assert_called_once()
 
 
 if __name__ == "__main__":
