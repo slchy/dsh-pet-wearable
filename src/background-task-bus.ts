@@ -2203,12 +2203,17 @@ export class BackgroundTaskBus {
     const withoutBom = rawText.replace(/^\uFEFF/u, '');
     if (withoutBom.trimStart().startsWith('【TASK_RESULT】')) {
       const envelope = parseTaskResultEnvelope(rawText);
-      if (envelope === null) {
-        this.writeLog('  后台    中间进度任务结果信封不合法，仅审计');
-        return;
+      if (envelope !== null) {
+        envelopeIdentity = { taskId: envelope.taskId, attemptId: envelope.attemptId };
+        stageSource = envelope.body;
+      } else {
+        const afterMarker = withoutBom.replace(/【\s*TASK_RESULT\s*】/gu, '');
+        if (hasBareTaskEnvelopeHeader(afterMarker) || /(?:^|\r?\n)\s*(?:taskId|attemptId|childId|body)\s*=/iu.test(afterMarker)) {
+          this.writeLog('  后台    中间进度任务结果信封不合法，仅审计');
+          return;
+        }
+        stageSource = afterMarker;
       }
-      envelopeIdentity = { taskId: envelope.taskId, attemptId: envelope.attemptId };
-      stageSource = envelope.body;
     } else {
       const bare = stripBareTaskEnvelopeForSpeech(rawText);
       if (!bare.matched && hasBareTaskEnvelopeHeader(rawText)) {
