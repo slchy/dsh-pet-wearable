@@ -163,3 +163,11 @@
     personaSuffix: |-
       输出前自检：这句话能直接念出来吗？不要出现 markdown、列表、表格、代码块、表情符号。
       端口号、路径、命令这类技术词汇逐字符念，别按数值读。
+
+- insert:
+    - id: mcp-subagent-guard
+      name: './mcp-subagent-guard.mjs'
+      config:
+        allowedServers:
+          - camera
+          - session
