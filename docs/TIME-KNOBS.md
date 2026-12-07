@@ -44,12 +44,13 @@
 
 ## 三、二级热路径内部常量（写死代码，受不变量约束）
 
-共 19 项。写死在代码里，不进 `.env`；单配置关系由 `validateVoiceTiming` 守，`--check` 对齐同一套并补上跨模块默认值。
+共 20 项。写死在代码里，不进 `.env`；单配置关系由 `validateVoiceTiming` 守，`--check` 对齐同一套并补上跨模块默认值。
 
 | 参数 | 默认 | 时钟 | 持有者 | 被谁遮住 | 上限 |
 |:---|:---:|:---|:---|:---|:---|
 | `SEMANTIC_MORE_MIN_WAIT_MS` | 350 | wall | `src/assembler/semantic-gate.ts:58` | 普通静音上限下语义 `more` 的单拍下限（受 `TURN_JUDGE_MAX_OPEN_SILENCE_MS - quietNow` 与短碎片上限夹住） | — |
 | `SEMANTIC_MORE_SEQUENCE_WAIT_MS` | 550 | wall | `src/assembler/semantic-gate.ts:64` | 序列预算大于普通静音上限时语义 `more` 的单拍等待（受 `TURN_JUDGE_SEQUENCE_BUDGET_MS - quietNow` 夹住） | — |
+| `DEFAULT_NATIVE_SPEECH_FALLBACK_MS` | 2500 | wall | `src/background-task-bus.ts:89` | 无关首声（原生终局落账后等主会话自发轮正文的宽限；自发轮先到即拆掉，超时则回退播报缓存进度或原生 detail） | — |
 | `PREWARM_TTL_MS` | 3000 | wall | `src/cosyvoice.ts:501` | 定稿→开轮之间（正常 0–600 ms，用不完） | — |
 | `DEFAULT_RING_MS` | 150 | audio | `src/omni/protocol.ts:60` | 无（Omni 影子旁路静音期环形预卷长度，防软起音被裁，不加延迟） | — |
 | `VAD_FRAME_MS` | 32 | audio | `src/uplink-pipeline.ts:16` | 无（神经 VAD 的帧长，时间戳按它倒推，不加额外等待） | — |
@@ -140,11 +141,11 @@
 语义判停明确回 `more`（`unsureAteBudget()` 豁免）；
 序列句改走 `WAIT_BUDGET_SEQUENCE_MS=1200`。
 
-**3. 总表按三层旋钮 + 独立开关节共四张表组织（合计 79 项），双检口径对齐。**
+**3. 总表按三层旋钮 + 独立开关节共四张表组织（合计 80 项），双检口径对齐。**
 
 四张表是：一级 `.env` 公开可调的运行旋钮；路径布尔开关；
 二级热路径内部常量；三级看门狗、运维超时与离线诊断阈值。
-合计 79 项，这个数由扫描结果填上，不在文里写死。
+合计 80 项，这个数由扫描结果填上，不在文里写死。
 
 `validateVoiceTiming` 守全部单配置运行时不变量，非法组合进不了会话。
 `--check` 对齐同一套，并额外守跨模块源码默认值

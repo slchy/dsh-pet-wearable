@@ -179,6 +179,17 @@ function appendHostClockNote(
   return `${note}\n${clockNote}`;
 }
 
+/**
+ * S8.2a：宿主已经观察到异步派发目标，即使回复没有 `asyncDispatched: true`。
+ *
+ * 只要目标列表非空或单目标 id 非空，就必须收编进总线/账本；否则已创建的子代理
+ * 或后台作业会成为没人认领的孤儿。
+ */
+function hasObservedAsyncDispatches(reply: AgentReplyView): boolean {
+  return (reply.asyncDispatches?.length ?? 0) > 0
+    || (reply.asyncTargetId ?? '').trim() !== '';
+}
+
 export interface LiveOrchestratorOptions {
   /** 后台执行器（dsh） */
   readonly inner: AgentProvider;
@@ -3339,7 +3350,7 @@ export class LiveOrchestrator implements AgentProvider {
       if (signal.aborted) return;
       // S15.2：异步移交先于 yield meta 同步登记进总线/账本，避免生成器挂起期间
       // 宿主回调早到而找不到绑定的 attempt。
-      if (reply.asyncDispatched === true) {
+      if (reply.asyncDispatched === true || hasObservedAsyncDispatches(reply)) {
         const dshSessionId = this.inner.sessionId;
         this.bus.adoptDispatched(
           {

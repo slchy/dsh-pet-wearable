@@ -44,6 +44,7 @@ import {
   isAttemptAwaitingSpeech,
   isUniqueChildTargetForCancel,
   isUniqueChildTargetInLedger,
+  outboxHasSourceRef,
   recordResultWithConflictScope,
   resolveEvidenceStatus,
   settleNativeCandidateToLedger,
@@ -82,6 +83,10 @@ import type {
 const SUMMARY_LIMIT = 160;
 const DEFAULT_MAX_QUEUE = 16;
 const DEFAULT_MAX_ASYNC_PENDING = 32;
+/** 缓存原生进度完整正文的容量；超出时按 Map 插入顺序淘汰最早一条。 */
+const NATIVE_PROGRESS_SPEECH_CAPACITY = 64;
+/** 原生终局事件（`subagent.finished` / `job/settled`）落账后等待主会话自发轮正文的默认宽限（毫秒）。 */
+export const DEFAULT_NATIVE_SPEECH_FALLBACK_MS = 2_500;
 /** 外部同步调用同时最多保留的移交令牌数；超出时淘汰最早的预登记。 */
 const EXTERNAL_HANDOFF_CAPACITY = 64;
 const FAILURE_SUMMARY = '刚才那个任务没跑成，稍后可以再让我试一次。';
@@ -475,6 +480,11 @@ export interface BackgroundTaskBusOptions {
   readonly maxQueue?: number;
   /** 未决异步移交任务上限（默认 32）；超限时淘汰并超时结算最早的一条。 */
   readonly maxAsyncPending?: number;
+  /**
+   * 原生终局事件（`subagent.finished` / `job/settled`）落账后等待主会话自发轮正文的宽限（毫秒）。
+   * 缺省 `DEFAULT_NATIVE_SPEECH_FALLBACK_MS`（2500 ms）；传 `<= 0` 或非有限值时显式关闭定时回退。
+   */
+  readonly nativeSpeechFallbackMs?: number;
 }
 
 interface TaskRecord {
@@ -723,6 +733,15 @@ function readAsyncDispatches(result: unknown): readonly AsyncDispatchTarget[] | 
 }
 
 /**
+ * S8.2b：宿主已观察到异步目标，即便本轮没有 `asyncDispatched: true` 标记。
+ * 有目标就必须走 handoff，绝不能把已创建的子代理/后台作业当成同步完成句丢掉。
+ */
+function hasObservedAsyncTargets(result: unknown): boolean {
+  return (readAsyncDispatches(result)?.length ?? 0) > 0
+    || (readAsyncTargetId(result) ?? '') !== '';
+}
+
+/**
  * 一次异步移交归一成按首次出现顺序去重的目标数组。
  *
  * 优先采用宿主给出的 `asyncDispatches`（每条都要有非空 `targetId` 与合法 `kind`；
@@ -833,6 +852,12 @@ export class BackgroundTaskBus {
   private readonly maxAsyncPending: number;
   /** 只有显式有限正值才挂计时器；`undefined` = 不设硬上限。 */
   private readonly asyncTimeoutMs: number | undefined;
+  /** 原生终局落账后等待自发轮正文的宽限；`undefined` = 关闭定时回退。 */
+  private readonly nativeSpeechFallbackMs: number | undefined;
+  /** 原生终局等待期间缓存的完整（未截断）进度正文，键 `${taskId}:${attemptId}`。 */
+  private readonly nativeProgressSpeech = new Map<string, Spoken>();
+  /** 每个执行身份至多一条一次性原生终局回退计时器。 */
+  private readonly nativeSpeechFallbackTimers = new Map<string, Cancel>();
   /**
    * 统一未绑定宿主事件收件箱：早于 `bindHandoff` 落盘到达的 `settled` /
    * `cancelled` / 无信封公告先收在这里，绑定成功后按到达顺序重放。
@@ -937,6 +962,12 @@ export class BackgroundTaskBus {
       && requestedAsyncTimeout > 0
       ? requestedAsyncTimeout
       : undefined;
+    const requestedNativeFallback = options.nativeSpeechFallbackMs;
+    this.nativeSpeechFallbackMs = requestedNativeFallback === undefined
+      ? DEFAULT_NATIVE_SPEECH_FALLBACK_MS
+      : Number.isFinite(requestedNativeFallback) && requestedNativeFallback > 0
+        ? Math.floor(requestedNativeFallback)
+        : undefined;
     this.unsubscribeLedger = this.ledger.subscribe((events) => {
       this.onLedgerEvents(events);
     });
@@ -1061,9 +1092,20 @@ export class BackgroundTaskBus {
     const targetId = typeof event.targetId === 'string' ? event.targetId.trim() : '';
     const stage = typeof event.stage === 'string' ? event.stage.trim() : '';
     if (targetId === '' || stage === '') return false;
+    const resolved = this.resolveNativeProgressTarget(targetId);
+    if (resolved === undefined) return false;
+    const toolName = typeof event.toolName === 'string' ? event.toolName.trim() : '';
+    this.emitNativeProgress(resolved, stage, toolName === '' ? undefined : toolName);
+    return true;
+  }
 
-    // 按 taskId 去重：本地投影与账本可能同时命中同一任务，只允许一个候选。
-    // 任何一条别的任务也能命中同一个 target 时都算歧义，绝不猜。
+  /**
+   * 按宿主 `targetId` 在本地投影与账本里唯一命中的活跃非终态 attempt。
+   *
+   * 本地投影与账本可能同时命中同一任务，只允许一个候选；任何一条别的任务
+   * 也能命中同一个 target 时都算歧义，绝不猜。
+   */
+  private resolveNativeProgressTarget(targetId: string): AttemptRef | undefined {
     const matches = new Map<string, string>();
     for (const task of this.tasks.values()) {
       if (task.phase.kind !== 'handed_off') continue;
@@ -1076,7 +1118,7 @@ export class BackgroundTaskBus {
       persisted = ledger.list();
     } catch (err) {
       this.writeLog(`  后台    进度匹配读取账本失败 ${targetId}：${errorText(err)}`);
-      return false;
+      return undefined;
     }
     for (const task of persisted) {
       const attempt = task.attempts.find((entry) => entry.attemptId === task.activeAttemptId);
@@ -1087,26 +1129,58 @@ export class BackgroundTaskBus {
       if (binding.asyncTargetId !== targetId && binding.childId !== targetId) continue;
       if (!matches.has(task.taskId)) matches.set(task.taskId, attempt.attemptId);
     }
-    if (matches.size !== 1) return false;
+    if (matches.size !== 1) return undefined;
     let taskId = '';
     let attemptId = '';
     for (const [id, attempt] of matches) {
       taskId = id;
       attemptId = attempt;
     }
-    if (taskId === '') return false;
-    const toolName = typeof event.toolName === 'string' ? event.toolName.trim() : '';
+    if (taskId === '' || attemptId === '') return undefined;
+    return { taskId, attemptId };
+  }
+
+  private emitNativeProgress(
+    ref: AttemptRef,
+    stage: string,
+    toolName: string | undefined,
+  ): void {
     try {
       this.onProgress?.({
-        taskId,
-        ...(attemptId === '' ? {} : { attemptId }),
+        taskId: ref.taskId,
+        attemptId: ref.attemptId,
         stage,
-        ...(toolName === '' ? {} : { toolName }),
+        ...(toolName === undefined ? {} : { toolName }),
       });
     } catch (err) {
-      this.writeLog(`  后台    进度回调异常 ${taskId}：${errorText(err)}`);
+      this.writeLog(`  后台    进度回调异常 ${ref.taskId}：${errorText(err)}`);
     }
-    return true;
+  }
+
+  /** 显式 `meta.taskId` 指向的活跃非终态 attempt；本地投影优先，其次读账本。 */
+  private resolveActiveNativeAttempt(taskId: string): AttemptRef | undefined {
+    const local = this.tasks.get(taskId);
+    if (local !== undefined && !isTerminalBusPhase(local.phase)) {
+      return { taskId, attemptId: attemptIdOf(local) };
+    }
+    try {
+      const persisted = this.ledger.get(taskId);
+      const active = persisted === undefined
+        ? undefined
+        : persisted.attempts.find((entry) => entry.attemptId === persisted.activeAttemptId);
+      if (
+        active !== undefined
+        && active.supersededBy === undefined
+        && active.state !== 'completed'
+        && active.state !== 'failed'
+        && active.state !== 'cancelled'
+      ) {
+        return { taskId, attemptId: active.attemptId };
+      }
+    } catch (err) {
+      this.writeLog(`  后台    中间进度读取任务 ${taskId} 失败：${errorText(err)}`);
+    }
+    return undefined;
   }
 
   /**
@@ -1192,6 +1266,12 @@ export class BackgroundTaskBus {
       this.writeLog(
         `  后台    原生结算（总线外续作重试）${persisted.taskId}:${attemptId} → ${event.status}（等待自发轮正文播报）`,
       );
+      this.scheduleNativeSpeechFallback(
+        persisted.taskId,
+        attemptId,
+        persisted.silent,
+        event.detail,
+      );
       return true;
     }
     this.clearAsyncTimer(task);
@@ -1217,6 +1297,12 @@ export class BackgroundTaskBus {
     }
     this.writeLog(
       `  后台    原生结算 ${persisted.taskId}:${attemptId} → ${event.status}（等待自发轮正文播报）`,
+    );
+    this.scheduleNativeSpeechFallback(
+      persisted.taskId,
+      attemptId,
+      persisted.silent,
+      event.detail,
     );
     return true;
   }
@@ -1361,6 +1447,7 @@ export class BackgroundTaskBus {
     }
     // 本地任务由已提交的 attempt.cancelled 经 onLedgerEvents 同步收尾；
     // 总线外续作由 LiveOrchestrator 的账本订阅同步收尾，这里不再手工改相位。
+    this.clearNativeFallback(persisted.taskId, attemptId);
     this.writeLog(`  后台    原生取消 ${persisted.taskId}:${attemptId}（${reason}）`);
     return true;
   }
@@ -2091,7 +2178,7 @@ export class BackgroundTaskBus {
     }
     // S7.2：中间进度不是终局证据，任何一条路径都不得结算账本 attempt 或运行中任务。
     if (isProgressOnlyAnnouncement(meta)) {
-      this.forwardProgressAnnouncement(rawText, targetId, meta);
+      this.forwardProgressAnnouncement(rawText, targetId, meta, emotion);
       return;
     }
     this.ingestLedgerAnnouncement(rawText, emotion, query, targetId, meta);
@@ -2100,33 +2187,41 @@ export class BackgroundTaskBus {
   /**
    * 中间进度只做单行阶段词转发：不结算、不写账、不改任何任务相位。
    * 先按宿主 targetId 汇聚；没有可匹配目标时才用显式 meta.taskId 找唯一活跃任务。
+   * 同时缓存完整未截断正文，供原生终局后的有界回退使用（S8.1a）。
    */
   private forwardProgressAnnouncement(
     rawText: string,
     targetId: string | undefined,
     meta: AnnounceMeta | undefined,
+    emotion: string | undefined,
   ): void {
     if (typeof rawText !== 'string') return;
-    // 裸 `taskId=/attemptId=` 头同样不能当阶段词转发：能拆出正文就只转正文，
-    // 拆不出（缺正文/夹带身份行）则整条仅审计，绝不让身份行进进度通道。
-    const bare = stripBareTaskEnvelopeForSpeech(rawText);
-    if (!bare.matched && hasBareTaskEnvelopeHeader(rawText)) {
-      this.writeLog('  后台    中间进度裸信封不合法，仅审计');
-      return;
+    // 结构化 `【TASK_RESULT】` 与裸 `taskId=/attemptId=` 头同样必须先校验再放行：
+    // 合法信封还需与解析到的 `(taskId, attemptId)` 一致，畸形或跨尝试信封 fail-closed 整条仅审计（S8.3）。
+    let stageSource: string;
+    let envelopeIdentity: AttemptRef | undefined;
+    const withoutBom = rawText.replace(/^\uFEFF/u, '');
+    if (withoutBom.trimStart().startsWith('【TASK_RESULT】')) {
+      const envelope = parseTaskResultEnvelope(rawText);
+      if (envelope === null) {
+        this.writeLog('  后台    中间进度任务结果信封不合法，仅审计');
+        return;
+      }
+      envelopeIdentity = { taskId: envelope.taskId, attemptId: envelope.attemptId };
+      stageSource = envelope.body;
+    } else {
+      const bare = stripBareTaskEnvelopeForSpeech(rawText);
+      if (!bare.matched && hasBareTaskEnvelopeHeader(rawText)) {
+        this.writeLog('  后台    中间进度裸信封不合法，仅审计');
+        return;
+      }
+      stageSource = bare.matched ? bare.body : rawText;
     }
-    const stageSource = bare.matched ? bare.body : rawText;
+    const speechSource = stageSource.replace(/^\uFEFF/u, '');
     const stage = clipSummary(
-      stageSource
-        .replace(/^\uFEFF/u, '')
-        .replace(/【\s*TASK_RESULT\s*】/gu, '')
-        .replace(/\s+/gu, ' ')
-        .trim(),
+      speechSource.replace(/\s+/gu, ' ').trim(),
       24,
     ).trim();
-    if (stage === '') {
-      this.writeLog('  后台    中间进度正文为空，不转发');
-      return;
-    }
     const explicitTarget = typeof targetId === 'string' ? targetId.trim() : '';
     const metaTarget = typeof meta?.targetId === 'string' ? meta.targetId.trim() : '';
     const firstEvidence = meta?.evidences?.[0];
@@ -2134,50 +2229,85 @@ export class BackgroundTaskBus {
       ? firstEvidence.targetId.trim()
       : '';
     const resolvedTarget = metaTarget !== '' ? metaTarget : explicitTarget !== '' ? explicitTarget : evidenceTarget;
-    if (resolvedTarget !== '' && this.reportNativeProgress({ targetId: resolvedTarget, stage })) {
-      this.writeLog(`  后台    中间进度 ${resolvedTarget} → ${stage}`);
+    const targetRef = resolvedTarget === ''
+      ? undefined
+      : this.resolveNativeProgressTarget(resolvedTarget);
+    if (targetRef !== undefined) {
+      if (
+        envelopeIdentity !== undefined
+        && (envelopeIdentity.taskId !== targetRef.taskId || envelopeIdentity.attemptId !== targetRef.attemptId)
+      ) {
+        this.writeLog(
+          `  后台    中间进度信封身份不匹配 ${envelopeIdentity.taskId}:${envelopeIdentity.attemptId}，仅审计`,
+        );
+        return;
+      }
+      if (stage !== '') {
+        this.emitNativeProgress(targetRef, stage, undefined);
+        this.writeLog(`  后台    中间进度 ${resolvedTarget} → ${stage}`);
+      }
+      this.cacheNativeProgressSpeech(targetRef, speechSource, emotion, meta);
       return;
     }
 
     const taskId = typeof meta?.taskId === 'string' ? meta.taskId.trim() : '';
     if (taskId === '') {
-      this.writeLog('  后台    中间进度无目标可归属，仅审计');
+      this.writeLog(stage === ''
+        ? '  后台    中间进度正文为空，不转发'
+        : '  后台    中间进度无目标可归属，仅审计');
       return;
     }
-    let attemptId: string | undefined;
-    const local = this.tasks.get(taskId);
-    if (local !== undefined && !isTerminalBusPhase(local.phase)) {
-      attemptId = attemptIdOf(local);
-    } else {
-      try {
-        const persisted = this.ledger.get(taskId);
-        const active = persisted === undefined
-          ? undefined
-          : persisted.attempts.find((entry) => entry.attemptId === persisted.activeAttemptId);
-        if (
-          active !== undefined
-          && active.supersededBy === undefined
-          && active.state !== 'completed'
-          && active.state !== 'failed'
-          && active.state !== 'cancelled'
-        ) {
-          attemptId = active.attemptId;
-        }
-      } catch (err) {
-        this.writeLog(`  后台    中间进度读取任务 ${taskId} 失败：${errorText(err)}`);
-        return;
-      }
-    }
-    if (attemptId === undefined) {
+    const taskRef = this.resolveActiveNativeAttempt(taskId);
+    if (taskRef === undefined) {
       this.writeLog(`  后台    中间进度任务 ${taskId} 不是活跃非终态，仅审计`);
       return;
     }
-    try {
-      this.onProgress?.({ taskId, attemptId, stage });
-      this.writeLog(`  后台    中间进度 ${taskId}:${attemptId} → ${stage}`);
-    } catch (err) {
-      this.writeLog(`  后台    进度回调异常 ${taskId}：${errorText(err)}`);
+    if (
+      envelopeIdentity !== undefined
+      && (envelopeIdentity.taskId !== taskRef.taskId || envelopeIdentity.attemptId !== taskRef.attemptId)
+    ) {
+      this.writeLog(
+        `  后台    中间进度信封身份不匹配 ${envelopeIdentity.taskId}:${envelopeIdentity.attemptId}，仅审计`,
+      );
+      return;
     }
+    if (stage !== '') {
+      this.emitNativeProgress(taskRef, stage, undefined);
+      this.writeLog(`  后台    中间进度 ${taskId}:${taskRef.attemptId} → ${stage}`);
+    }
+    this.cacheNativeProgressSpeech(taskRef, speechSource, emotion, meta);
+  }
+
+  /**
+   * S8.1a：缓存完整（未截断）进度正文，供原生终局后的定时回退使用。
+   *
+   * 多目标进度不能绑定到任何单一目标；同一 attempt 的新正文直接覆盖旧值，
+   * 新 attempt 超出容量时按 Map 插入顺序淘汰最早一条。这里只写内存缓存，
+   * 绝不碰账本、相位或 Outbox（保留 S7.2）。
+   */
+  private cacheNativeProgressSpeech(
+    ref: AttemptRef,
+    speechSource: string,
+    emotion: string | undefined,
+    meta: AnnounceMeta | undefined,
+  ): void {
+    const targetIds = new Set<string>();
+    for (const evidence of meta?.evidences ?? []) {
+      const evidenceTarget = typeof evidence.targetId === 'string'
+        ? evidence.targetId.trim()
+        : '';
+      if (evidenceTarget !== '') targetIds.add(evidenceTarget);
+    }
+    if (targetIds.size >= 2) return;
+    const spoken = speakable(speechSource, undefined, emotion);
+    if (spoken.clean.trim() === '') return;
+    const key = `${ref.taskId}:${ref.attemptId}`;
+    if (!this.nativeProgressSpeech.has(key)
+      && this.nativeProgressSpeech.size >= NATIVE_PROGRESS_SPEECH_CAPACITY) {
+      const oldest = this.nativeProgressSpeech.keys().next().value;
+      if (oldest !== undefined) this.nativeProgressSpeech.delete(oldest);
+    }
+    this.nativeProgressSpeech.set(key, spoken);
   }
 
   /**
@@ -2803,6 +2933,37 @@ export class BackgroundTaskBus {
   }
 
   /**
+   * S8.1c：该目标是否已有一条未被取代的 completed/failed attempt，且正文已消费
+   * （不再等待播报）。用于在合批里跳过已由定时回退或更早 Phase B 播过的目标。
+   */
+  private hasAnnouncedTerminalForTarget(targetId: string): boolean {
+    let persisted: ReturnType<BackgroundTaskLedgerV2['list']> = [];
+    try {
+      persisted = this.ledger.list();
+    } catch (err) {
+      this.writeLog(`  后台    合批回调读取已播目标失败 ${targetId}：${errorText(err)}`);
+      return false;
+    }
+    for (const task of persisted) {
+      for (const attempt of task.attempts) {
+        if (task.activeAttemptId !== attempt.attemptId) continue;
+        if (attempt.supersededBy !== undefined) continue;
+        if (attempt.state !== 'completed' && attempt.state !== 'failed') continue;
+        const binding = attempt.binding;
+        if (binding === undefined || binding.delegated !== true) continue;
+        if (binding.asyncTargetId !== targetId && binding.childId !== targetId) continue;
+        if (outboxHasSourceRef(
+          this.ledger.outbox,
+          { taskId: task.taskId, attemptId: attempt.attemptId },
+        )) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
    * S7.3 / S16.3：同一自发轮的多条终局 evidences 按 targetId 确定性合批结算。
    *
    * 每个 targetId 先找唯一 running 匹配；没有 running 时再找账本里已完成 Phase A、
@@ -2824,6 +2985,7 @@ export class BackgroundTaskBus {
     }
     const matches: BatchMatch[] = [];
     let silentSkipped = 0;
+    let alreadyAnnouncedSkipped = 0;
     const seenTasks = new Set<string>();
     // 尚未绑定任何执行身份的目标先收集；整批暂存、整批返回，避免只结算一半。
     const unboundTargets: string[] = [];
@@ -2854,6 +3016,12 @@ export class BackgroundTaskBus {
         });
         if (silentNatives.length > 0) {
           silentSkipped += 1;
+          continue;
+        }
+        // S8.1c：该目标已由更早的 Phase B / 定时回退播报过。跳过它并保留
+        // 同批其余待播目标，避免一条已播目标把整批结算拖死。
+        if (this.hasAnnouncedTerminalForTarget(targetId)) {
+          alreadyAnnouncedSkipped += 1;
           continue;
         }
         if (canStageUnbound) {
@@ -2944,7 +3112,7 @@ export class BackgroundTaskBus {
       }
       return;
     }
-    if (matches.length + silentSkipped < 2) {
+    if (matches.length + silentSkipped + alreadyAnnouncedSkipped < 2) {
       this.writeLog('  后台    合批回调终局目标不足两条，仅审计');
       return;
     }
@@ -3001,7 +3169,11 @@ export class BackgroundTaskBus {
       return;
     }
     const combinedQuery = combineQueryTexts(settled.map((match) => match.queryText));
-    const enqueueKey = partialBatch ? undefined : terminal.batchKey;
+    // 已播目标被跳过时不能沿用完整合批幂等键：那条键对应的公告并不存在，
+    // 沿用会与「上一次完整合批」冲突并吞掉本批剩余目标。
+    const enqueueKey = partialBatch || alreadyAnnouncedSkipped > 0
+      ? undefined
+      : terminal.batchKey;
     let announcement: PersistedAnnouncement | undefined;
     try {
       announcement = enqueueWithConflictScope(ledger.outbox, {
@@ -3028,6 +3200,7 @@ export class BackgroundTaskBus {
     if (announcement === undefined) return;
     // 合批正文已入队（覆盖全部 settled 的 sourceRefs），Phase B 不再需要兄弟索引。
     for (const match of settled) {
+      this.clearNativeFallback(match.taskId, match.attemptId);
       this.dropFanoutSibling({ taskId: match.taskId, attemptId: match.attemptId });
     }
     const primary = settled[0];
@@ -3173,6 +3346,9 @@ export class BackgroundTaskBus {
       );
       return false;
     }
+    // Phase B 已消费这条 attempt：回退定时器与缓存进度都必须同步摘掉，
+    // 否则迟到的定时器会对同一条已播 attempt 二次开口。
+    this.clearNativeFallback(entry.taskId, entry.attemptId);
     const report = this.toReport(
       entry.taskId,
       local?.source ?? entry.task.source,
@@ -3190,6 +3366,101 @@ export class BackgroundTaskBus {
     );
     this.deliver(report);
     return true;
+  }
+
+  /**
+   * S8.1b：原生终局落账后挂一条有界回退计时器，等主会话自发轮正文。
+   *
+   * 正文优先级：缓存中的完整进度 > 原生 `detail`（先按信封 fail-closed 清理）。
+   * 静默任务、回退关闭、正文为空或畸形时一律不挂计时器，绝不合成占位词。
+   */
+  private scheduleNativeSpeechFallback(
+    taskId: string,
+    attemptId: string,
+    silent: boolean,
+    detail: string | undefined,
+  ): void {
+    const fallbackMs = this.nativeSpeechFallbackMs;
+    if (silent || fallbackMs === undefined || this.cycle === 'disposed') {
+      this.clearNativeFallback(taskId, attemptId);
+      return;
+    }
+    const fallbackSpoken = this.resolveNativeFallbackSpeech(taskId, attemptId, detail);
+    if (fallbackSpoken === undefined) {
+      this.clearNativeFallback(taskId, attemptId);
+      return;
+    }
+    const key = `${taskId}:${attemptId}`;
+    const existing = this.nativeSpeechFallbackTimers.get(key);
+    if (existing !== undefined) {
+      this.nativeSpeechFallbackTimers.delete(key);
+      try {
+        existing();
+      } catch (err) {
+        this.writeLog(`  后台    原生回退计时器取消失败 ${key}：${errorText(err)}`);
+      }
+    }
+    let fired = false;
+    let timer: Cancel | undefined;
+    timer = this.clock.after(fallbackMs, () => {
+      if (fired) return;
+      if (timer !== undefined && this.nativeSpeechFallbackTimers.get(key) !== timer) return;
+      fired = true;
+      if (timer !== undefined) this.nativeSpeechFallbackTimers.delete(key);
+      this.nativeProgressSpeech.delete(key);
+      if (this.cycle === 'disposed') return;
+      // Phase B 可能已经入队、attempt 可能已被取代/取消；只认账本里仍待播的那条。
+      const candidate = findAwaitingSpeechCandidates(this.ledger, { includeSilent: false })
+        .find((entry) => entry.taskId === taskId && entry.attemptId === attemptId);
+      if (candidate === undefined) return;
+      if (this.settleNativeAwaitingSpeech(candidate, fallbackSpoken, undefined, undefined)) {
+        this.dropFanoutSibling({ taskId, attemptId });
+      }
+    });
+    if (!fired) {
+      this.nativeSpeechFallbackTimers.set(key, timer);
+    }
+  }
+
+  /** 解析原生终局回退正文；畸形信封 fail-closed，返回 `undefined`。 */
+  private resolveNativeFallbackSpeech(
+    taskId: string,
+    attemptId: string,
+    detail: string | undefined,
+  ): Spoken | undefined {
+    const cached = this.nativeProgressSpeech.get(`${taskId}:${attemptId}`);
+    if (cached !== undefined && cached.clean.trim() !== '') return cached;
+    if (typeof detail !== 'string' || detail.trim() === '') return undefined;
+    let body: string;
+    const withoutBom = detail.replace(/^\uFEFF/u, '');
+    if (withoutBom.trimStart().startsWith('【TASK_RESULT】')) {
+      const envelope = parseTaskResultEnvelope(detail);
+      if (envelope === null || envelope.taskId !== taskId || envelope.attemptId !== attemptId) {
+        return undefined;
+      }
+      body = envelope.body;
+    } else {
+      const bare = stripBareTaskEnvelopeForSpeech(detail);
+      if (!bare.matched && hasBareTaskEnvelopeHeader(detail)) return undefined;
+      body = bare.matched ? bare.body : detail;
+    }
+    const spoken = speakable(body, undefined, undefined);
+    return spoken.clean.trim() === '' ? undefined : spoken;
+  }
+
+  /** 取消某条执行身份的回退计时器并删除缓存进度；幂等。 */
+  private clearNativeFallback(taskId: string, attemptId: string): void {
+    const key = `${taskId}:${attemptId}`;
+    const timer = this.nativeSpeechFallbackTimers.get(key);
+    if (timer !== undefined) {
+      this.nativeSpeechFallbackTimers.delete(key);
+      try {
+        timer();
+      } catch (err) {
+        this.writeLog(`  后台    原生回退计时器取消失败 ${key}：${errorText(err)}`);
+      }
+    }
+    this.nativeProgressSpeech.delete(key);
   }
 
   /** 原生 settled 已由账本确认终态，本地相位按同一次事件推进。 */
@@ -4055,6 +4326,16 @@ export class BackgroundTaskBus {
     this.pendingFanoutParents.clear();
     this.externalHandoffs.clear();
     this.unboundInbox.clear('dispose');
+    // S8.3：释放只清内存里的回退计时器与缓存进度，不写账本、不改 attempt 状态。
+    for (const [key, cancel] of this.nativeSpeechFallbackTimers) {
+      try {
+        cancel();
+      } catch (err) {
+        this.writeLog(`  后台    原生回退计时器取消失败 ${key}：${errorText(err)}`);
+      }
+    }
+    this.nativeSpeechFallbackTimers.clear();
+    this.nativeProgressSpeech.clear();
     this.writeLog('  后台    已释放');
   }
 
@@ -4325,7 +4606,7 @@ export class BackgroundTaskBus {
         ...(task.asrContext === undefined ? {} : { asrContext: task.asrContext }),
         signal: controller.signal,
       });
-      if (readAsyncDispatched(result)) {
+      if (readAsyncDispatched(result) || hasObservedAsyncTargets(result)) {
         this.handoffAsync(
           task,
           readAsyncTargetId(result),
@@ -4997,6 +5278,7 @@ export class BackgroundTaskBus {
    */
   private finishCancelled(task: TaskRecord, reason: string): void {
     if (this.cycle === 'disposed') return;
+    this.clearNativeFallback(task.taskId, attemptIdOf(task));
     switch (task.phase.kind) {
       case 'queued':
         if (!this.advance(task, { type: 'cancel_queued' })) return;
@@ -5039,6 +5321,9 @@ export class BackgroundTaskBus {
       }
       if (event.type !== 'attempt.cancelled') continue;
       if (event.taskId === undefined || event.attemptId === undefined) continue;
+      // S8.3：取消落账后回退计时器与缓存进度都必须立即失效，
+      // 不管本地是否还保留这条任务的投影。
+      this.clearNativeFallback(event.taskId, event.attemptId);
       const task = this.findTaskByIdentity(event.taskId, event.attemptId);
       if (task !== undefined) {
         this.finishCancelled(
