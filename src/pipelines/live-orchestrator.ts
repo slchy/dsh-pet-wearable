@@ -119,8 +119,6 @@ const BUSY_TOOL_OUTPUT = JSON.stringify({
 });
 /** 冻结精转上下文的码点上限。热词 600 + 已核实实体 240 之外不再加长。 */
 const ASR_CONTEXT_MAX_CHARS = 900;
-/** 同一轮最多列几条预提交候选：候选按 `commitSeq` 绑定，通常只有一条。 */
-const MAX_ASR_CANDIDATE_LINES = 4;
 /**
  * 同一句暂停指令的 `partial` 先触发普通打断、紧随其后的 `sentence`/`utterance`
  * 才识别为显式暂停时，允许补升格为 `partially_delivered` 的最大时间窗（ms）。
@@ -493,6 +491,11 @@ export interface LiveTurnFacts {
   readonly entityAlreadyVerified?: boolean;
   /** 本轮存在同 `commitSeq` 的显著 pre-commit partial / final 分歧。 */
   readonly hasAsrDivergence?: boolean;
+  /**
+   * 同一轮的分歧不是「单候选覆盖单句」：多句合并、多个候选或候选覆盖率过低。
+   * 这种分歧不能靠一句确认问清，直接整轮守后台，原话与全部候选一起派发。
+   */
+  readonly hasMultiSentenceDivergence?: boolean;
   /** 最新一条已播报的后台任务正在等用户补充信息或确认（见 `hasAwaitingBackendReply`）。 */
   readonly awaitingBackendReply?: boolean;
   /** 最新一条已完成但尚在待播队列的后台追问，且本轮用户主动给出了实质补参。 */
@@ -544,6 +547,47 @@ export function isSubstantivePendingFollowUp(text: string): boolean {
   return core.length >= 6;
 }
 
+/** 分句标点：多句分歧与候选覆盖率的归一化口径。 */
+const ASR_SENTENCE_BREAK = /[。！？!?；;\n]/u;
+/** 去掉标点与空白，保留 `+` 这类符号：符号也是用户实际说出的内容。 */
+const ASR_NON_CONTENT = /[\s\p{P}]+/gu;
+
+function asrContentLength(text: string): number {
+  return [...text.replace(ASR_NON_CONTENT, '')].length;
+}
+
+/**
+ * 只有「单候选覆盖单句」的同号分歧才值得让 Omni 回头确认。
+ *
+ * 多句合并、同句多候选、候选只覆盖一部分，都不是一句「是 A 还是 B」能问清的：
+ * 真按 `confirm_asr` 走，未覆盖的部分会在确认里整个蒸发。这些情况返回 `false`，
+ * 由 {@link decideLiveTurn} 改走守卫轮，把整句原话与全部候选交给后台。
+ *
+ * 判定顺序与代价无关：候选数、实质句数、候选覆盖率，任一不满足就放后台。
+ * 覆盖率按**去标点空白后的码点**比较，刚好六成仍算覆盖（`>= 0.6` 才确认）。
+ */
+export function shouldConfirmAsrDivergence(
+  text: string,
+  candidates: readonly AsrCommitCandidate[] | undefined,
+): boolean {
+  if (candidates === undefined || candidates.length === 0) return false;
+  // 一条候选对应一句；多于一条说明这一轮合并了多个提交。
+  if (candidates.length > 1) return false;
+  // 只数「实质句」：`好！`这种短应声不构成第二个句子。
+  const substantiveSentences = text
+    .split(ASR_SENTENCE_BREAK)
+    .map(asrContentLength)
+    .filter((length) => length >= 4);
+  if (substantiveSentences.length >= 2) return false;
+  const first = candidates[0];
+  if (first === undefined) return false;
+  const textLength = asrContentLength(text);
+  // 空转写没有可确认的内容，也不该让 Omni 回头追问。
+  if (textLength === 0) return false;
+  const finalLength = asrContentLength(first.finalSentence);
+  return finalLength * 10 >= textLength * 6;
+}
+
 export function decideLiveTurn(facts: LiveTurnFacts): LiveTurnDecision {
   if (facts.cancelActive) return 'cancel_bg';
   // 有 >= 2 条活跃可汇报任务、且这句是带指代的选择性取消：只停指定子集，
@@ -575,7 +619,7 @@ export function decideLiveTurn(facts: LiveTurnFacts): LiveTurnDecision {
     || facts.pendingBackendQuestion === true
     || entityGuard;
   if (facts.willServe || facts.canTryText) {
-    if (guard) return 'live_with_bg_guard';
+    if (guard || facts.hasMultiSentenceDivergence === true) return 'live_with_bg_guard';
     // 只有「原本就直答」的轮次才被 ASR 分歧改道：要动手、要查实时事实的轮次
     // 已经在守卫轮里，不能因为一次听岔把主查询换成 partial。
     return facts.hasAsrDivergence === true ? 'confirm_asr' : 'live_direct';
@@ -636,7 +680,7 @@ function appendPreCommitCandidates(
 ): string | undefined {
   if (candidates === undefined || candidates.length === 0) return note;
   const lines = ['【流式预提交候选】'];
-  for (const candidate of candidates.slice(0, MAX_ASR_CANDIDATE_LINES)) {
+  for (const candidate of candidates) {
     lines.push(
       `- commit#${candidate.commitSeq}：预提交「${candidate.preCommitPartial}」 / 定稿「${candidate.finalSentence}」`,
     );
@@ -3034,12 +3078,16 @@ export class LiveOrchestrator implements AgentProvider {
    *
    * 优先走 `lane.enqueueSpeech`（在 `discard()` 刚发 cancel 还在等 `response.done`
    * 时自动排进 FIFO 队列）；测试假车道只实现 `speakFromText` 时兼容走它。
+   *
+   * `suppressZeroAudioText` 为真时，整段确认零 PCM 就不外放 transcript：
+   * 避免空 `done` 之前把澄清文本泄进前台事件流。缺省 `false` 保持旧调用不变。
    */
   private async *speakViaOmni(
     prompt: string,
     signal: AbortSignal,
     kind: 'ack' | 'announce',
     query?: string,
+    suppressZeroAudioText = false,
   ): AsyncGenerator<EngineEvent, { readonly spokenBytes: number; readonly spokenText: string }> {
     if (signal.aborted || prompt.trim() === '') {
       return { spokenBytes: 0, spokenText: '' };
@@ -3086,16 +3134,23 @@ export class LiveOrchestrator implements AgentProvider {
         };
         const text = answer.transcript();
         if (text.length > said) {
-          const delta = text.slice(said);
-          said = text.length;
-          yield { type: 'text', delta };
+          // 零字节确认不把澄清文本当前台增量泄出去；后续真有音频时再补全量。
+          if (!suppressZeroAudioText || spokenBytes > 0) {
+            const delta = text.slice(said);
+            said = text.length;
+            yield { type: 'text', delta };
+          }
         }
       }
     } finally {
       gate.cancel();
     }
     const finalText = answer.transcript();
-    if (finalText.length > said && !signal.aborted) {
+    if (
+      finalText.length > said
+      && !signal.aborted
+      && !(suppressZeroAudioText && spokenBytes === 0)
+    ) {
       yield { type: 'text', delta: finalText.slice(said) };
     }
     return { spokenBytes, spokenText: finalText };
@@ -3726,6 +3781,9 @@ export class LiveOrchestrator implements AgentProvider {
       || priorityMatch.kind === 'ambiguous';
     // 同 `commitSeq` 的显著分歧只看第一条：候选列表本来按句绑定，跨号不配对。
     const divergence = turn.asrCandidates?.[0];
+    // 单候选覆盖单句才值得确认；多句、多候选或覆盖率过低改走守卫轮，
+    // 否则确认问句会把未覆盖的那部分整轮吞掉。
+    const confirmableDivergence = shouldConfirmAsrDivergence(turn.text, turn.asrCandidates);
     const decision = decideLiveTurn({
       text: turn.text,
       hasImage: turn.hasImage && turn.image !== undefined,
@@ -3741,7 +3799,8 @@ export class LiveOrchestrator implements AgentProvider {
       canTryText: typeof lane?.answerFromText === 'function',
       awaitingBackendReply,
       pendingBackendQuestion,
-      hasAsrDivergence: divergence !== undefined,
+      hasAsrDivergence: confirmableDivergence,
+      hasMultiSentenceDivergence: (turn.asrCandidates?.length ?? 0) > 0 && !confirmableDivergence,
       ...(entityAlreadyVerified ? { entityAlreadyVerified: true } : {}),
     });
     this.emitAudit(EVENTS.agentLane, {
@@ -3941,13 +4000,32 @@ export class LiveOrchestrator implements AgentProvider {
         this.writeLog('  直播    同 commitSeq 分歧，丢弃推测直答并让 Omni 向哥确认');
         yield { type: 'meta', path: 'omni' };
         const prompt = buildAsrConfirmPrompt(divergence.finalSentence, divergence.preCommitPartial);
-        const confirm = yield* this.speakViaOmni(prompt, turnSignal, 'ack', turn.text);
+        const confirm = yield* this.speakViaOmni(prompt, turnSignal, 'ack', turn.text, true);
         if (turnSignal.aborted) return;
         // 账本记定稿：绝不静默把 `turn.text` 换成未经验证的 partial。
         const said = confirm.spokenText.trim();
-        if (said === '' && confirm.spokenBytes === 0) {
-          this.writeLog('  直播    Omni 确认未出声，降级同步交给 dsh 并带双候选');
-          yield* this.fallbackDsh(turn, turnSignal, { type: 'meta', path: 'dsh' });
+        if (confirm.spokenBytes === 0) {
+          // 确认一个字都没出去（空转写或只有文本、没有 PCM）：绝不再同步问 dsh，
+          // 那会把整轮前台卡在十几秒的等待里。原话与全部候选异步交给后台，
+          // 前台当场收轮；后台结论仍走同一条播报总线回来。
+          this.writeLog('  直播    Omni 确认零字节，改为异步委派并立即结束前台');
+          // `yield meta` 挂起期间车道可能被 `attachAudioLane(null)` 解绑：
+          // 这时异步补派没有播报出口，改走同步兜底，绝不丢请求。
+          if (!this.photoCanHandOff()) {
+            this.writeLog('  直播    零字节确认后车道已不可用，同步交回 dsh 兜底');
+            yield* this.fallbackDsh(turn, turnSignal, { type: 'meta', path: 'dsh' });
+            return;
+          }
+          const early = this.dispatchEarly(turn);
+          if (early === null) {
+            // 队列满时绝不能回退同步 `fallbackDsh`：否则会把零字节确认重新卡死在
+            // 同步 `inner.reply` 上，违背前台立收契约。与钟点早派拒收保持同一策略。
+            this.writeLog('  直播    零字节确认补派被队列拒绝，不写账本也不同步阻塞');
+            yield { type: 'done', fullText: '', speech: '' };
+            return;
+          }
+          this.writeLog(`  直播    零字节确认已转后台任务 ${early.taskId}`);
+          yield { type: 'done', fullText: '', speech: '' };
           return;
         }
         this.remember(turn, said, 'live');

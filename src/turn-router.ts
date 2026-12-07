@@ -48,6 +48,13 @@ const ACTION_CUES =
   /(记一下|记下来|提醒我|定个|订一下|预约|开个|打开|关掉|关闭|删除|删掉|清掉|发个|发一条|查一下|搜一下|查查|搜搜|读一下|念一下|去看看|帮我看|帮我查|帮我找|检查一下|核实一下|确认一下|查查看|搜一搜|找一下|跑一下|运行一下|执行一下|编译一下|构建一下|测试一下|提交一下|推送一下|改一下|修一下|写一个|写一下|新建一个|创建一个|分析一下|总结一下|翻译一下|挂断|挂了吧|挂电话|挂机|退出对话|退出语音|结束对话|结束语音|结束通话|不聊了|关掉语音|拍张照|拍一张|拍照|拍个照|拍高清|看看前面|看看这是什么|帮我认一下|你查吧|去查吧|帮我办|办一下|处理一下)/u;
 
 /**
+ * 显式核对 / 查证动作词（独立于 `ACTION_CUES`，便于单独做情绪抱怨过滤，
+ * 避免「核对这个清单好累」误派单，同时不干扰「挂断吧我太累了」这类设备/会话控制指令）。
+ */
+const VERIFICATION_ACTION_CUES =
+  /(核对一下|帮我核对|按顺序核对|逐项核对|逐条核对|核对这|查证一下|去查证|顺便查)/u;
+
+/**
  * 叙述/评论里也会出现「关掉」「打开」。
  * 真机「电影里主角把门关掉那段真紧张」被 `关掉` 错派 dsh。
  * 这些记号在、且没有对助手的请求前缀时，动作表让开。
@@ -112,9 +119,19 @@ function isPastStatement(clause: string): boolean {
 }
 
 function matchesActionClause(clause: string): boolean {
-  return ACTION_CUES.test(clause)
+  if (
+    ACTION_CUES.test(clause)
     || BUSINESS_WRITE_CUES.test(clause)
-    || OBJECT_FIRST_WRITE.test(clause);
+    || OBJECT_FIRST_WRITE.test(clause)
+  ) {
+    return true;
+  }
+  // 情绪抱怨里的核对词不是指令：「核对这个清单好累」不该派单；
+  // 同一从句带「帮我 / 给我 / 请」等明确请求前缀时仍是动作请求。
+  if (MOOD_COMPLAINT.test(clause) && !ASSISTANT_REQUEST.test(clause)) {
+    return false;
+  }
+  return VERIFICATION_ACTION_CUES.test(clause);
 }
 
 /** 这句是不是「有副作用」的动作请求。路由与早规则竞速共用这一份动词表 */
@@ -225,6 +242,46 @@ const TECH_PARAM_CUES =
 const MOOD_COMPLAINT =
   /(好累|太累|累死|好烦|太烦|烦死|好难|难受|崩溃|心累|好困|好慢|太慢|好卡|太卡)/u;
 
+/**
+ * 多项考据 / 档案 / 资料清单的核对请求。
+ *
+ * 这类句子的共同形状是「核对类动词 + 多项量词/清单词」，或「按顺序/逐项 + 核对类动词」，
+ * 或明确点名的「冷门考据 / 档案 / 资料」。它们不是问一个事实，而是让后台逐项查表，
+ * Live 没有工具，凭印象列清单只会编。单项闲聊与进度问句（「查好没」「核对好了吗」）
+ * 没有多项标记，仍走原路径。
+ */
+const MULTI_ITEM_VERIFICATION =
+  /(?:核对|核实|查证|考据|核查).{0,20}(?:项|条|个|点|清单|考据|档案|资料)/u;
+
+const ORDERED_VERIFICATION =
+  /(?:按顺序|逐项|逐条|分别)(?:核对|核实|查证|核查|列出|考据)/u;
+
+const NICHE_RESEARCH =
+  /(?:查|搜|核对|核实|查证|核查|列|汇总|整理|帮|提供|找|给|考证|有哪些|有什么|哪些|什么).{0,16}冷门(?:考据|档案|资料)|冷门(?:考据|档案|资料).{0,10}(?:核对|核实|查证|核查|查|列|清单|出处|来源|考证)/u;
+
+/** 看法 / 兴趣闲聊（「你觉得核对清单有意思吗？」「你喜欢冷门档案吗？」）不是查证请求。 */
+const OPINION_CHAT_CUES =
+  /(?:你觉得|你认为|你喜欢|你爱|有意思吗|好玩吗|有趣吗|讨厌)/u;
+
+function hasFreshVerificationClause(text: string): boolean {
+  if (NARRATIVE_CONTEXT.test(text) && !ASSISTANT_REQUEST.test(text)) {
+    return false;
+  }
+  const clauses = text
+    .split(/[，,；;。！？!?\n]+/u)
+    .map((clause) => clause.trim())
+    .filter((clause) => clause !== '');
+  return clauses.some((clause) => {
+    if (isPastStatement(clause)) return false;
+    if (PROGRESS_STATUS_CUE.test(clause) && !ASSISTANT_REQUEST.test(clause)) return false;
+    if (OPINION_CHAT_CUES.test(clause) && !ASSISTANT_REQUEST.test(clause)) return false;
+    if (MOOD_COMPLAINT.test(clause) && !ASSISTANT_REQUEST.test(clause)) return false;
+    return MULTI_ITEM_VERIFICATION.test(clause)
+      || ORDERED_VERIFICATION.test(clause)
+      || NICHE_RESEARCH.test(clause);
+  });
+}
+
 /** 提问或请求的语气。只有配上「工作/本机」实词才算查证请求 */
 const QUERY_TONE =
   /[？?]|帮|查|搜|看下|看一下|看看|找|核实|确认|列|哪些|哪个|在哪|什么|多少|怎么|如何|有没有|是否|谁|能不能|可不可以|可以|给我|跑|运行|执行|编译|构建|测试|提交|推送|改|修|写|新建|创建|翻译|分析|总结|说说|讲/u;
@@ -249,6 +306,11 @@ export function needsBackendVerification(text: string): boolean {
   if (t === '') {
     return false;
   }
+  // 进度询问问的是已在跑的任务，不是让后台再核对一遍：
+  // 「核对资料的任务好了吗？」必须留给 Live 读快照。
+  if (isProgressInquiry(t)) {
+    return false;
+  }
   if (CORRECTION_CUES.test(t) || NEGATED_CORRECTION.test(t)) {
     return true;
   }
@@ -256,6 +318,11 @@ export function needsBackendVerification(text: string): boolean {
     return true;
   }
   if (TECH_PARAM_CUES.test(t)) {
+    return true;
+  }
+  // 多项资料清单 / 逐项考据：Live 只能凭印象列，必须交后台逐项核对。
+  // 叙述句、过去陈述、看法闲聊、纯进度询问与情绪抱怨从句均自动排除。
+  if (hasFreshVerificationClause(t)) {
     return true;
   }
   return LOCAL_WORK_OBJECTS.test(t)
@@ -598,7 +665,7 @@ export function looksLikeFollowUp(text: string): boolean {
  * 家常话（「饭好了吗」「电影怎么样了」），交给 Live 当闲聊答才对。
  */
 const EXPLICIT_PROGRESS_CUES =
-  /(?:查好了吗|查好了|查好没|查到了吗|查到了|查到没|搜好了吗|搜好了|搜好没|搜到了吗|搜到了|找好了吗|找到了吗|跑完了吗|跑完没|执行完了|办好了吗|办好没|弄好了吗|搞好了吗|做好了吗|还没好吗|还没好|还在跑吗|还在查吗|还在搜吗|还在弄吗|还在找吗|进度怎么样|进展怎么样|什么进度|到哪一步|到哪步|到哪了|还要多久|还得多久)/u;
+  /(?:查好了吗|查好了|查好没|查到了吗|查到了|查到没|搜好了吗|搜好了|搜好没|搜到了吗|搜到了|找好了吗|找到了吗|跑完了吗|跑完没|执行完了|办好了吗|办好没|弄好了吗|搞好了吗|做好了吗|还没好吗|还没好|还在跑吗|还在查吗|还在搜吗|还在弄吗|还在找吗|进度怎么样|进展怎么样|什么进度|到哪一步|到哪步|到哪了|还要多久|还得多久|(?:核对|核实|查证|核查)[^，。！？,.!?]{0,6}(?:好了吗|好没|好了没|好了没有|完了吗|完没|有结果了吗|有结果没|出结果了吗|出结果没))/u;
 
 /** 指代前文任务的说法；单独出现不行，必须同时有进度状态词。 */
 const PROGRESS_REFERENCE_CUE =
@@ -639,7 +706,14 @@ export function isProgressInquiry(text: string): boolean {
   ) {
     return false;
   }
-  if (PROGRESS_NEW_ACTION.test(t) || PROGRESS_PAST_STATEMENT.test(t)) return false;
+  if (
+    PROGRESS_NEW_ACTION.test(t)
+    || PROGRESS_PAST_STATEMENT.test(t)
+    || hasFreshVerificationClause(t)
+    || (!EXPLICIT_PROGRESS_CUES.test(t) && VERIFICATION_ACTION_CUES.test(t))
+  ) {
+    return false;
+  }
   return EXPLICIT_PROGRESS_CUES.test(t)
     || (PROGRESS_REFERENCE_CUE.test(t) && PROGRESS_STATUS_CUE.test(t));
 }
