@@ -39,14 +39,38 @@ export interface SpeechResidueResult {
 const SENTENCE_END = new Set(['。', '！', '？', '；']);
 /** 句子里必须至少有一个字母或数字，纯标点片段丢弃。 */
 const HAS_WORD = /[\p{L}\p{N}]/u;
-/** 短冒号导语：只剥离开头这一小段，正文仍保留原有标点。 */
+/** 短冒号导语（无逗号，≤12 字）：只剥离开头这一小段，正文仍保留原有标点。 */
 const COLON_LEAD = /^\s*[^，。！？；：:\n]{2,12}[：:]/u;
+/** 含逗号的泛化列表冒号导语（≤18 字，禁止数字与具体事实前缀）：如「按顺序核对，五项都能对上：」。 */
+const COMMA_COLON_LEAD = /^\s*([^。！？；：:\n]{2,18})[：:]/u;
+const COMMA_COLON_LEAD_CUE = /(?:按顺序|逐项|逐条|顺序|清单|核对|查询|检查|汇总|整理|结论|结果|都能对上|都对上了|如下|列出)/u;
 /** 多从句保护：一个逗号从句至少要有这么多归一化码点才算实质从句。 */
 const SUBSTANTIVE_CLAUSE_MIN_CHARS = 4;
 /** 改写推进：前缀窗口内句 i 的 2-gram 覆盖率下界。 */
 const REWRITE_PREFIX_COVERAGE = 0.25;
 /** 改写推进：前缀窗口内句 i 的有序字符子序列覆盖率下界。 */
 const REWRITE_ORDERED_SUBSEQUENCE_COVERAGE = 0.55;
+/** 泛化列表导语的最大码点数：再长就不像「简短开场」而是正文了。 */
+const GENERIC_LIST_MAX_CHARS = 22;
+/** 第 1 句首个命中必须落在已听窗口开头这么多码点内，才认它是紧接着的开场正文。 */
+const GENERIC_LIST_MAX_LEAD_CHARS = 16;
+/**
+ * 严格的**非事实泛化列表导语**：只认「核对/查询/以下 N 项 + 结果如下 / 都能对上」
+ * 这类不携带具体事实的短开场。具体事实句（「北京海拔105米。」「第一点，…」）
+ * 绝不命中，保证跳播后第二句独有转写抹不掉未播首句。
+ */
+const GENERIC_LIST_PREAMBLE =
+  /^(?:(?:(?:按顺序|逐项|逐条|依次|全部|已经)?(?:核对|查询|检查|确认|整理|汇总)(?:一下|完毕|完成|好了)?)[，,]?)?(?:(?:以上|以下|这|那)?(?:(?:[一二三四五六七八九十两\d]{1,2})(?:项|条|个|点)|全部|所有)?(?:考据|档案|记录|问题|要点|内容|信息|结论|结果)?)?(?:结果如下|如下|都能对上|都对上了|核对如下|整理如下|列出来|列出如下|结果出来了|都核对好了|全对上了)[。！？；]?$/u;
+/** 泛化导语不得夹带书名号/引号/冒号正文。 */
+const GENERIC_LIST_FORBIDDEN = /[《》「」『』“”"':：]/u;
+
+/** 判断一句是否只是「列表结果马上来了」的泛化开场，而不是一条具体事实。 */
+function isGenericListPreamble(sentence: string): boolean {
+  const trimmed = sentence.trim();
+  if (trimmed === '' || [...trimmed].length > GENERIC_LIST_MAX_CHARS) return false;
+  if (GENERIC_LIST_FORBIDDEN.test(trimmed)) return false;
+  return GENERIC_LIST_PREAMBLE.test(trimmed);
+}
 
 /**
  * 按句末标点与换行切句，保留每句自己的句末标点并裁掉首尾空白。
@@ -280,11 +304,18 @@ interface CommaClause extends SentenceChunk {
   readonly substantive: boolean;
 }
 
-/** 剥掉短冒号导语；没有导语、或导语后没有实质正文时返回 null。 */
+/** 剥掉短冒号导语；没有导语、含逗号的事实前缀或导语后没有实质正文时返回 null。 */
 function stripColonLead(sentence: string): string | null {
-  const match = COLON_LEAD.exec(sentence);
-  if (match === null) return null;
-  const body = sentence.slice(match[0].length).trim();
+  const plain = COLON_LEAD.exec(sentence);
+  if (plain !== null) {
+    const body = sentence.slice(plain[0].length).trim();
+    return body !== '' && HAS_WORD.test(body) ? body : null;
+  }
+  const withComma = COMMA_COLON_LEAD.exec(sentence);
+  if (withComma === null) return null;
+  const prefix = withComma[1] ?? '';
+  if (/\d/u.test(prefix) || !COMMA_COLON_LEAD_CUE.test(prefix)) return null;
+  const body = sentence.slice(withComma[0].length).trim();
   return body !== '' && HAS_WORD.test(body) ? body : null;
 }
 
@@ -471,6 +502,36 @@ export function computeSpeechResidue(input: SpeechResidueInput): SpeechResidueRe
     const match = bestSentenceMatch(view, remainingHeard);
 
     if (match.coverage < SENTENCE_COVERAGE_THRESHOLD) {
+      // 第 0 句只是「结果马上来了」的泛化开场、真正第 1 句已清晰出现时，
+      // 允许把开场当作已被 Omni 改写掉（「哥，结果出来了。」），从第 1 句正文续算。
+      if (i === 0 && sentenceViews.length >= 2 && isGenericListPreamble(view.text)) {
+        const nextView = sentenceViews[1]!;
+        const nextMatch = bestSentenceMatch(nextView, remainingHeard);
+        if (
+          nextMatch.chars.length >= 2
+          && nextMatch.coverage >= SENTENCE_COVERAGE_THRESHOLD
+          && !isDominatedByLater(sentenceViews, 1, remainingHeard, nextMatch)
+        ) {
+          const starts = new Set<number>(
+            nextView.chars.length >= 2 ? findBigramHitPositions(nextView.chars, remainingHeard) : [],
+          );
+          if (nextView.body !== null && nextView.body.chars.length >= 2) {
+            for (const position of findBigramHitPositions(nextView.body.chars, remainingHeard)) {
+              starts.add(position);
+            }
+          }
+          let earliestStart = -1;
+          for (const start of starts) {
+            if (earliestStart < 0 || start < earliestStart) earliestStart = start;
+          }
+          if (earliestStart >= 0 && earliestStart <= GENERIC_LIST_MAX_LEAD_CHARS) {
+            coveredSentenceCount += 1;
+            cursor += earliestStart;
+            // 第 1 句留到下一轮正常消费（含逗号从句与后续句推进）。
+            continue;
+          }
+        }
+      }
       // 口语改写的句子 2-gram 覆盖率会掉到阈值以下，但下句已清晰出现。
       // 只有下句起点之前同时留下 2-gram 与有序子序列证据，才允许推进当前句。
       if (i + 1 < sentenceViews.length) {
@@ -492,7 +553,8 @@ export function computeSpeechResidue(input: SpeechResidueInput): SpeechResidueRe
           // 切掉前缀后下句覆盖率不得低于整窗覆盖率：否则说明前缀本就属于下句前半段
           // （例如转写只含第二句、却从第二句中间某处硬切），绝不能借此抹掉未播的首句。
           if (
-            nextMatch.coverage < SENTENCE_COVERAGE_THRESHOLD
+            nextMatch.chars.length < 2
+            || nextMatch.coverage < SENTENCE_COVERAGE_THRESHOLD
             || nextMatch.coverage + 1e-9 < fullNextCoverage
             || isDominatedByLater(sentenceViews, i + 1, nextWindow, nextMatch)
           ) {
@@ -546,7 +608,8 @@ export function computeSpeechResidue(input: SpeechResidueInput): SpeechResidueRe
           const nextWindow = remainingHeard.slice(nextStart);
           const nextMatch = bestSentenceMatch(nextView, nextWindow);
           if (
-            nextMatch.coverage < SENTENCE_COVERAGE_THRESHOLD
+            nextMatch.chars.length < 2
+            || nextMatch.coverage < SENTENCE_COVERAGE_THRESHOLD
             || nextMatch.coverage + 1e-9 < fullNextCoverage
             || isDominatedByLater(sentenceViews, i + 1, nextWindow, nextMatch)
           ) {

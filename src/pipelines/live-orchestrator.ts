@@ -76,6 +76,7 @@ import type {
 } from '../providers.ts';
 import type { AsrRefiner } from '../runtime/asr-refine.ts';
 import {
+  foregroundCoveredRemaining,
   foregroundCoveredReport,
   hasAwaitingBackendReply,
   hasPendingBackendQuestion,
@@ -411,6 +412,7 @@ interface RecordedExtra {
   readonly omniAssistantItemIds?: readonly string[];
   readonly toolCallId?: string | null;
   readonly taskId?: string;
+  readonly audioConfirmed?: boolean;
 }
 
 type MetaEvent = Extract<EngineEvent, { type: 'meta' }>;
@@ -744,16 +746,24 @@ export class LiveOrchestrator implements AgentProvider {
 
   /** 当前是否真有一段后台播报占着车道（`playAudio` 在途）。 */
   private backgroundSpeechActive = false;
+  /** 当前正在播放/结算中的后台公告 ID；在途期间绝不被前台代播抢先核销。 */
+  private activeBackgroundAnnounceId: string | null = null;
   /**
    * 在途后台播报被显式暂停：下一次结算必须写 `explicitPause`，直落
    * `partially_delivered` 而不是回到 800ms 自动重试环。
    */
   private explicitPauseInFlight = false;
   /**
-   * 在途显式暂停尚未 settle 时用户已紧接着说出「继续」：暂停落地成
-   * `partially_delivered` 后必须立刻补执行一次续播，避免公告滞留。
+   * 在途播报尚未 settle 时收到的续播意图：暂停/追问先收尾，待
+   * `speakBackgroundReport` 落盘成 `partially_delivered` 后立即接手迁回 `pending`。
+   * 显式续播优先级高于追问后的 `auto`。
    */
-  private resumeRequestedDuringPause = false;
+  private pendingResumeAfterSettle: {
+    readonly mode: 'explicit' | 'auto';
+    readonly reason: string;
+  } | null = null;
+  /** 最近一次 `remember` 真实记入的前台正文；Outbox 代播核销按它判断剩余正文。 */
+  private lastRecordedForegroundSpoken = '';
   /**
    * 最近一次由普通打断（例如暂停句的 ASR `partial` 抢跑）早退回 `pending` 的
    * 在途播报快照；若同一句的 `sentence`/`utterance` 随后确认是显式暂停，
@@ -1169,7 +1179,8 @@ export class LiveOrchestrator implements AgentProvider {
     // 旧连接上的汇报失败值只能留在旧代际，不能借补投泄进新车道。
     this.pendingReports.clear();
     this.lastCancelledInFlight = null;
-    this.resumeRequestedDuringPause = false;
+    this.activeBackgroundAnnounceId = null;
+    this.pendingResumeAfterSettle = null;
     // 换车道不是丢弃：`lane.replaced` 不再改动任何 `pending` 投递。
     this.apply({ type: 'lane.replaced' });
     // `lane.replaced` 自己产生的快照变更已经走了 `sendSnapshot`；只有它没变
@@ -1665,182 +1676,195 @@ export class LiveOrchestrator implements AgentProvider {
       auditOutcome('defer_busy', 0, false, false);
       return 'defer';
     }
-    const { res, explicitPause, resumeRequested } = await this.playBackgroundAudio(playAudio, answer);
-    // 车道在播放过程中被用户开口/封段取消：`OmniShadow.seal()` / `restart()`
-    // 会 cancel 当前回复，`playAudio` 可能既没字节也没报 `interrupted`。
-    // 这是取消导致的 0 字节，必须走重排，不能当成播放失败吞掉。
-    const cancelledByLane = answer.wasCancelled?.() === true;
-    const interrupted = res.interrupted || cancelledByLane;
-    if (res.spokenBytes === 0 && !interrupted) {
-      // 0 字节且未被打断是播放失败，不是「已说完」；保持 pending 让调度器重试。
-      auditOutcome('fallback_zero_bytes', 0, false, false);
-      return this.state.disposed ? 'defer' : 'fallback';
-    }
-
-    if (interrupted) {
-      // 打断分级只认媒体时间（发送字节 / 采样率、播放器回报的总时长），
-      // 不再比较「转述字数」与「原文 payload 字数」——转述本就会压缩或改述。
-      const sentMs = pcm16DurationMs(res.spokenBytes, answer.sampleRate);
-      const spokenMs = typeof res.spokenMs === 'number'
-        && Number.isFinite(res.spokenMs)
-        && res.spokenMs >= 0
-        ? res.spokenMs
-        : sentMs;
-      const speechChars = [...textToSpeak].length;
-      const estimatedMs = speechChars > 0
-        ? Math.max(1, Math.round((speechChars / TTS_CHARS_PER_SEC) * 1000))
-        : undefined;
-      const totalMs = typeof res.totalMs === 'number'
-        && Number.isFinite(res.totalMs)
-        && res.totalMs > 0
-        ? res.totalMs
-        : (estimatedMs ?? (sentMs > 0 ? sentMs : undefined));
-      const progress = classifyInterruptProgress({
-        audioConfirmed: res.spokenBytes > 0,
-        spokenMs,
-        ...(totalMs === undefined ? {} : { totalMs }),
-      });
-      // 0 字节说明生成端转写一个音都没发出去，不能当成「已听内容」去裁剪待补正文。
-      const residue = computeSpeechResidue({
-        fullText: textToSpeak,
-        transcript: res.transcript,
-        spokenBytes: res.spokenBytes,
-        spokenMs,
-        ...(totalMs === undefined ? {} : { totalMs }),
-      });
-      const effectiveSpokenText = res.spokenBytes > 0 ? res.transcript : '';
-      // 绝不向 Outbox 写空串：全句已覆盖但尾音被打断时，保守保留最后一句。
-      const remainingText = res.spokenBytes > 0
-        ? (residue.remainingText !== ''
-          ? residue.remainingText
-          : (splitSpeechSentences(textToSpeak).at(-1) ?? textToSpeak))
-        : textToSpeak;
-      if (announcement !== undefined) {
-        let updated = announcement;
-        let recordFailed = false;
-        try {
-          updated = this.announcementOutbox.recordAttempt(announcement.announceId, {
-            kind: 'interrupted',
-            progress,
-            spokenText: effectiveSpokenText,
-            remainingText,
-            ...(explicitPause ? { explicitPause: true } : {}),
-          });
-        } catch (error) {
-          recordFailed = true;
-          this.writeLog(
-            `  播报    记录打断失败 ${announcement.announceId}（${describeError(error)}）`,
-          );
-        }
-        this.syncPartialNotes();
-        if (updated.status === 'pending') {
-          if (recordFailed) {
-            const retries = this.unbackedCancelRetries.get(item) ?? 0;
-            if (retries >= 1) {
-              this.projectAnnouncementSettlement(item, announcement, 'interrupted');
-              auditOutcome('interrupted_settled', res.spokenBytes, true, cancelledByLane);
-              return 'spoken';
-            }
-            this.unbackedCancelRetries.set(item, retries + 1);
-          } else if (!explicitPause) {
-            // 记录早段普通打断：同一句话的 `sentence`/`utterance` 若紧跟着确认是
-            // 显式暂停，可据此补写 `explicitPause: true` 而不丢失已播句与暂停语义。
-            this.lastCancelledInFlight = {
-              announceId: announcement.announceId,
-              atMs: this.now(),
+    let res: BackgroundPlaybackResult;
+    let explicitPause = false;
+    let pendingResume: { readonly mode: 'explicit' | 'auto'; readonly reason: string } | null = null;
+    let settledOutcome: 'spoken' | 'defer' | 'fallback' | null = null;
+    this.lastCancelledInFlight = null;
+    this.backgroundSpeechActive = true;
+    this.activeBackgroundAnnounceId = announcement?.announceId ?? null;
+    this.explicitPauseInFlight = false;
+    this.pendingResumeAfterSettle = null;
+    try {
+      res = await playAudio(answer);
+      explicitPause = res.explicitPause === true || this.explicitPauseInFlight;
+      // 车道在播放过程中被用户开口/封段取消：`OmniShadow.seal()` / `restart()`
+      // 会 cancel 当前回复，`playAudio` 可能既没字节也没报 `interrupted`。
+      // 这是取消导致的 0 字节，必须走重排，不能当成播放失败吞掉。
+      const cancelledByLane = answer.wasCancelled?.() === true;
+      const interrupted = res.interrupted || cancelledByLane;
+      if (res.spokenBytes === 0 && !interrupted) {
+        // 0 字节且未被打断是播放失败，不是「已说完」；保持 pending 让调度器重试。
+        auditOutcome('fallback_zero_bytes', 0, false, false);
+        settledOutcome = this.state.disposed ? 'defer' : 'fallback';
+      } else if (interrupted) {
+        // 打断分级只认媒体时间（发送字节 / 采样率、播放器回报的总时长），
+        // 不再比较「转述字数」与「原文 payload 字数」——转述本就会压缩或改述。
+        const sentMs = pcm16DurationMs(res.spokenBytes, answer.sampleRate);
+        const spokenMs = typeof res.spokenMs === 'number'
+          && Number.isFinite(res.spokenMs)
+          && res.spokenMs >= 0
+          ? res.spokenMs
+          : sentMs;
+        const speechChars = [...textToSpeak].length;
+        const estimatedMs = speechChars > 0
+          ? Math.max(1, Math.round((speechChars / TTS_CHARS_PER_SEC) * 1000))
+          : undefined;
+        const totalMs = typeof res.totalMs === 'number'
+          && Number.isFinite(res.totalMs)
+          && res.totalMs > 0
+          ? res.totalMs
+          : (estimatedMs ?? (sentMs > 0 ? sentMs : undefined));
+        const progress = classifyInterruptProgress({
+          audioConfirmed: res.spokenBytes > 0,
+          spokenMs,
+          ...(totalMs === undefined ? {} : { totalMs }),
+        });
+        // 0 字节说明生成端转写一个音都没发出去，不能当成「已听内容」去裁剪待补正文。
+        const residue = computeSpeechResidue({
+          fullText: textToSpeak,
+          transcript: res.transcript,
+          spokenBytes: res.spokenBytes,
+          spokenMs,
+          ...(totalMs === undefined ? {} : { totalMs }),
+        });
+        const effectiveSpokenText = res.spokenBytes > 0 ? res.transcript : '';
+        // 绝不向 Outbox 写空串：全句已覆盖但尾音被打断时，保守保留最后一句。
+        const remainingText = res.spokenBytes > 0
+          ? (residue.remainingText !== ''
+            ? residue.remainingText
+            : (splitSpeechSentences(textToSpeak).at(-1) ?? textToSpeak))
+          : textToSpeak;
+        if (announcement !== undefined) {
+          let updated = announcement;
+          let recordFailed = false;
+          try {
+            updated = this.announcementOutbox.recordAttempt(announcement.announceId, {
+              kind: 'interrupted',
               progress,
               spokenText: effectiveSpokenText,
               remainingText,
-              item,
-            };
+              ...(explicitPause ? { explicitPause: true } : {}),
+            });
+          } catch (error) {
+            recordFailed = true;
+            this.writeLog(
+              `  播报    记录打断失败 ${announcement.announceId}（${describeError(error)}）`,
+            );
           }
-          // 早段打断且未超重试上限：投影保持 pending，调度器排回队首等安静窗。
-          auditOutcome(
-            cancelledByLane ? 'defer_cancelled' : 'defer_interrupted',
-            res.spokenBytes,
-            true,
-            cancelledByLane,
-          );
-          return 'defer';
-        }
-        auditOutcome('interrupted_settled', res.spokenBytes, true, cancelledByLane);
-        if (updated.status === 'partially_delivered') {
-          this.projectAnnouncementSettlement(item, updated, 'interrupted');
-          if (resumeRequested) {
-            this.resumePartialAnnouncement('user_resume');
+          this.syncPartialNotes();
+          if (updated.status === 'pending') {
+            if (recordFailed) {
+              const retries = this.unbackedCancelRetries.get(item) ?? 0;
+              if (retries >= 1) {
+                this.projectAnnouncementSettlement(item, announcement, 'interrupted');
+                auditOutcome('interrupted_settled', res.spokenBytes, true, cancelledByLane);
+                settledOutcome = 'spoken';
+              } else {
+                this.unbackedCancelRetries.set(item, retries + 1);
+                auditOutcome(
+                  cancelledByLane ? 'defer_cancelled' : 'defer_interrupted',
+                  res.spokenBytes,
+                  true,
+                  cancelledByLane,
+                );
+                settledOutcome = 'defer';
+              }
+            } else {
+              if (!explicitPause) {
+                // 记录早段普通打断：同一句话的 `sentence`/`utterance` 若紧跟着确认是
+                // 显式暂停，可据此补写 `explicitPause: true` 而不丢失已播句与暂停语义。
+                this.lastCancelledInFlight = {
+                  announceId: announcement.announceId,
+                  atMs: this.now(),
+                  progress,
+                  spokenText: effectiveSpokenText,
+                  remainingText,
+                  item,
+                };
+              }
+              // 早段打断且未超重试上限：投影保持 pending，调度器排回队首等安静窗。
+              auditOutcome(
+                cancelledByLane ? 'defer_cancelled' : 'defer_interrupted',
+                res.spokenBytes,
+                true,
+                cancelledByLane,
+              );
+              settledOutcome = 'defer';
+            }
+          } else {
+            auditOutcome('interrupted_settled', res.spokenBytes, true, cancelledByLane);
+            if (updated.status === 'partially_delivered') {
+              this.projectAnnouncementSettlement(item, updated, 'interrupted');
+              pendingResume = this.takePendingResumeAfterSettle();
+            }
+            settledOutcome = 'spoken';
           }
-          return 'spoken';
+        } else if (res.spokenBytes === 0 && cancelledByLane) {
+          const retries = this.unbackedCancelRetries.get(item) ?? 0;
+          if (retries < 1) {
+            this.unbackedCancelRetries.set(item, retries + 1);
+            auditOutcome('defer_cancelled', 0, true, true);
+            settledOutcome = 'defer';
+          } else {
+            this.projectAnnouncementSettlement(item, announcement, 'interrupted');
+            auditOutcome('interrupted_settled', res.spokenBytes, true, cancelledByLane);
+            settledOutcome = 'spoken';
+          }
+        } else {
+          this.projectAnnouncementSettlement(item, announcement, 'interrupted');
+          auditOutcome('interrupted_settled', res.spokenBytes, true, cancelledByLane);
+          settledOutcome = 'spoken';
         }
-        return 'spoken';
-      }
-      if (res.spokenBytes === 0 && cancelledByLane) {
-        const retries = this.unbackedCancelRetries.get(item) ?? 0;
-        if (retries < 1) {
-          this.unbackedCancelRetries.set(item, retries + 1);
-          auditOutcome('defer_cancelled', 0, true, true);
-          return 'defer';
+      } else {
+        let outboxRecorded = announcement === undefined;
+        if (announcement !== undefined) {
+          try {
+            const updated = this.announcementOutbox.recordAttempt(announcement.announceId, {
+              kind: 'spoken',
+              spokenText: res.transcript,
+            });
+            outboxRecorded = updated.status !== 'pending';
+          } catch (error) {
+            this.writeLog(
+              `  播报    记录已完成失败 ${announcement.announceId}（${describeError(error)}）`,
+            );
+          }
+          this.syncPartialNotes();
+        }
+        if (!outboxRecorded) {
+          auditOutcome('defer_outbox_pending', res.spokenBytes, false, false);
+          settledOutcome = 'defer';
+        } else {
+          auditOutcome('spoken', res.spokenBytes, false, false);
+          this.projectAnnouncementSettlement(item, announcement, 'spoken');
+          settledOutcome = 'spoken';
         }
       }
-      this.projectAnnouncementSettlement(item, announcement, 'interrupted');
-      auditOutcome('interrupted_settled', res.spokenBytes, true, cancelledByLane);
-      return 'spoken';
-    }
-
-    let outboxRecorded = announcement === undefined;
-    if (announcement !== undefined) {
-      try {
-        const updated = this.announcementOutbox.recordAttempt(announcement.announceId, {
-          kind: 'spoken',
-          spokenText: res.transcript,
-        });
-        outboxRecorded = updated.status !== 'pending';
-      } catch (error) {
-        this.writeLog(
-          `  播报    记录已完成失败 ${announcement.announceId}（${describeError(error)}）`,
-        );
-      }
-      this.syncPartialNotes();
-    }
-    if (!outboxRecorded) {
-      auditOutcome('defer_outbox_pending', res.spokenBytes, false, false);
-      return 'defer';
-    }
-    auditOutcome('spoken', res.spokenBytes, false, false);
-    this.projectAnnouncementSettlement(item, announcement, 'spoken');
-    return 'spoken';
-  }
-
-  /**
-   * 播放在途标记：显式暂停要能区分「用户主动叫停」与普通插话/自动打断。
-   *
-   * 必须在真正开始 `playAudio` 之前立起 `backgroundSpeechActive`，否则
-   * `pauseBackgroundSpeech()` 与播放启动的竞态会漏标。无论播放成功、被打断
-   * 还是抛错，`finally` 都要复位两个标记，避免下一次播报被误判为暂停。
-   */
-  private async playBackgroundAudio(
-    playAudio: (answer: AgentAudioAnswer) => Promise<BackgroundPlaybackResult>,
-    answer: AgentAudioAnswer,
-  ): Promise<{
-    readonly res: BackgroundPlaybackResult;
-    readonly explicitPause: boolean;
-    readonly resumeRequested: boolean;
-  }> {
-    this.lastCancelledInFlight = null;
-    this.backgroundSpeechActive = true;
-    this.explicitPauseInFlight = false;
-    this.resumeRequestedDuringPause = false;
-    try {
-      const res = await playAudio(answer);
-      return {
-        res,
-        explicitPause: res.explicitPause === true || this.explicitPauseInFlight,
-        resumeRequested: this.resumeRequestedDuringPause,
-      };
     } finally {
       this.backgroundSpeechActive = false;
+      this.activeBackgroundAnnounceId = null;
       this.explicitPauseInFlight = false;
-      this.resumeRequestedDuringPause = false;
+      this.pendingResumeAfterSettle = null;
     }
+    // 在途标记释放后再执行挂起的续播，避免微任务空窗漏挂或被未清标记挡住。
+    if (
+      pendingResume !== null
+      && (pendingResume.mode === 'explicit' || !explicitPause)
+    ) {
+      this.resumeAnnouncement(pendingResume.mode, pendingResume.reason);
+    }
+    return settledOutcome ?? 'spoken';
+  }
+
+  /** 读取并清空在途播报期间挂起的续播意图（避免 TS 在同函数 `await` 后误缩窄成 `null`）。 */
+  private takePendingResumeAfterSettle(): {
+    readonly mode: 'explicit' | 'auto';
+    readonly reason: string;
+  } | null {
+    const next = this.pendingResumeAfterSettle;
+    this.pendingResumeAfterSettle = null;
+    return next;
   }
 
   /**
@@ -2089,7 +2113,8 @@ export class LiveOrchestrator implements AgentProvider {
 
   /** 显式暂停当前在途后台播报：绕过 50% 阈值直落 `partially_delivered`。 */
   pauseBackgroundSpeech(): void {
-    this.resumeRequestedDuringPause = false;
+    // 新的显式暂停必须覆盖之前尚未落地的任何挂起续播请求（含「暂停→继续→再暂停」）。
+    this.pendingResumeAfterSettle = null;
     // 先立标记再取消：`cancelBackgroundSpeech()` 可能同步 settle `playAudio`，
     // 晚一步标记就会退化成普通打断、回到 800ms 自动重试环。
     if (this.backgroundSpeechActive) {
@@ -2191,12 +2216,29 @@ export class LiveOrchestrator implements AgentProvider {
   ): PersistedAnnouncement | null {
     if (this.state.disposed) return null;
     this.lastCancelledInFlight = null;
+    // 在途播报尚未落盘成 `partially_delivered` 时，追问自动续播直接挂起给当前在途项，
+    // 避免被更早一条历史部分播报抢走并导致本次被打断的公告滞留。
+    if (mode === 'auto' && this.backgroundSpeechActive && !this.explicitPauseInFlight) {
+      if (this.pendingResumeAfterSettle === null) {
+        this.pendingResumeAfterSettle = { mode, reason };
+      }
+      return null;
+    }
     const target = this.pickResumablePartial(mode);
     if (target === undefined) {
-      // 上一句显式暂停还在异步收尾、尚未落盘成 `partially_delivered`：挂起一次
-      // 续播意图，待 `speakBackgroundReport` 落盘后立即接手迁回 `pending`。
-      if (mode === 'explicit' && this.backgroundSpeechActive && this.explicitPauseInFlight) {
-        this.resumeRequestedDuringPause = true;
+      // 在途播报尚未落盘成 `partially_delivered`：挂起一次续播意图。
+      // - 显式暂停中的「继续」必须等暂停落地后执行（显式优先级最高）；
+      // - 追问先收尾时，只有非显式暂停才挂 `auto`，且已有显式挂起时不覆盖。
+      if (this.backgroundSpeechActive) {
+        if (mode === 'explicit' && this.explicitPauseInFlight) {
+          this.pendingResumeAfterSettle = { mode, reason };
+        } else if (
+          mode === 'auto'
+          && !this.explicitPauseInFlight
+          && this.pendingResumeAfterSettle === null
+        ) {
+          this.pendingResumeAfterSettle = { mode, reason };
+        }
       }
       return null;
     }
@@ -2259,7 +2301,7 @@ export class LiveOrchestrator implements AgentProvider {
     this.foregroundActive = false;
     this.activeForegroundTicket = null;
     this.lastCancelledInFlight = null;
-    this.resumeRequestedDuringPause = false;
+    this.pendingResumeAfterSettle = null;
     // 播报优先级门控只属于本会话，绝不跨会话泄漏。
     this.priorityController = null;
     // 宿主槽是进程级的：dispose 后迟到的回调必须断在总线之外，不能把
@@ -2349,7 +2391,33 @@ export class LiveOrchestrator implements AgentProvider {
     legacyCovered?: readonly { readonly taskId: string; readonly announceId?: string }[],
     coveredAnnounceIds?: readonly string[],
   ): void {
+    const spoken = this.lastRecordedForegroundSpoken;
+    // 带剩余正文的待播/部分播报公告必须由剩余正文判据结算：整份报告判据
+    // （`foregroundCoveredReport`）会被单项追问的 20-bigram 原样回答骗过。
+    let allAnnouncements: readonly PersistedAnnouncement[] | null = null;
+    if (reason === 'foreground_covered') {
+      try {
+        allAnnouncements = this.announcementOutbox.listAll();
+      } catch (error) {
+        this.writeLog(`  播报    读取代播公告失败（${describeError(error)}）`);
+        return;
+      }
+    }
+    const remainingBlocksRef = (ref: AttemptRef): boolean => {
+      const announcements = allAnnouncements;
+      if (announcements === null) return false;
+      return announcements.some((announcement) => {
+        if (announcement.status !== 'pending' && announcement.status !== 'partially_delivered') {
+          return false;
+        }
+        if (!announcement.sourceRefs.some((source) => sameAttemptRef(source, ref))) return false;
+        if (announcement.announceId === this.activeBackgroundAnnounceId) return true;
+        const remaining = announcement.remainingText?.trim() ?? '';
+        return remaining !== '' && !foregroundCoveredRemaining(spoken, remaining);
+      });
+    };
     for (const ref of refs) {
+      if (remainingBlocksRef(ref)) continue;
       let changed: readonly PersistedAnnouncement[] = [];
       try {
         changed = this.announcementOutbox.markSourceCovered(ref, reason);
@@ -2377,6 +2445,9 @@ export class LiveOrchestrator implements AgentProvider {
         ? this.announcementOutbox.get(legacy.announceId)
         : this.findAnnouncementFor({ taskId: legacy.taskId });
       if (existing === undefined || existing.status !== 'pending') continue;
+      if (reason === 'foreground_covered' && existing.announceId === this.activeBackgroundAnnounceId) continue;
+      const remaining = existing.remainingText?.trim() ?? '';
+      if (remaining !== '' && !foregroundCoveredRemaining(spoken, remaining)) continue;
       try {
         this.announcementOutbox.recordAttempt(existing.announceId, { kind: 'spoken' });
       } catch (error) {
@@ -2389,6 +2460,11 @@ export class LiveOrchestrator implements AgentProvider {
         const current = this.announcementOutbox.get(announceId);
         if (current === undefined) continue;
         if (current.status !== 'pending' && current.status !== 'partially_delivered') continue;
+        if (reason === 'foreground_covered') {
+          if (current.announceId === this.activeBackgroundAnnounceId) continue;
+          const remaining = current.remainingText?.trim() ?? '';
+          if (remaining !== '' && !foregroundCoveredRemaining(spoken, remaining)) continue;
+        }
         const updated = this.announcementOutbox.recordAttempt(announceId, {
           kind: 'covered_foreground',
           reason,
@@ -2753,7 +2829,7 @@ export class LiveOrchestrator implements AgentProvider {
   } {
     return this.withDeferredPriorityRelease(() => {
       this.lastCancelledInFlight = null;
-      this.resumeRequestedDuringPause = false;
+      this.pendingResumeAfterSettle = null;
       const beforeActive = this.activeCancelCandidates();
       const cancelled = this.bus.cancelAll('user_cancel');
       const hostBusy = this.inner.hasActiveBackgroundWork?.() === true;
@@ -3031,6 +3107,10 @@ export class LiveOrchestrator implements AgentProvider {
     extra?: RecordedExtra,
   ): void {
     const ticket = turn.ticket;
+    const audioConfirmed = extra?.audioConfirmed !== false;
+    // reducer 的 `turn.recorded` 会同步产生 `mark_source_covered` 并立刻进入
+    // `coverSources`；必须在 apply 之前记下这一轮实际播出的正文（零音频轮留空）。
+    this.lastRecordedForegroundSpoken = audioConfirmed ? speech : '';
     this.apply({
       type: 'turn.recorded',
       turnNo: turn.no,
@@ -3043,8 +3123,11 @@ export class LiveOrchestrator implements AgentProvider {
       ...(extra?.omniAssistantItemIds !== undefined ? { omniAssistantItemIds: extra.omniAssistantItemIds } : {}),
       ...(extra?.toolCallId !== undefined ? { toolCallId: extra.toolCallId } : {}),
       ...(extra?.taskId !== undefined ? { taskId: extra.taskId } : {}),
+      ...(audioConfirmed ? {} : { audioConfirmed: false }),
     });
-    this.coverPendingUnkeyedAnnouncements(speech);
+    if (audioConfirmed) {
+      this.coverPendingUnkeyedAnnouncements(speech);
+    }
   }
 
   /**
@@ -3061,14 +3144,33 @@ export class LiveOrchestrator implements AgentProvider {
       return;
     }
     const coveredIds: string[] = [];
+    const coveredRefs: AttemptRef[] = [];
+    const seenRefKeys = new Set<string>();
     for (const announcement of pending) {
-      if (announcement.sourceRefs.length > 0) continue;
-      const text = (announcement.remainingText ?? announcement.payload.speech).trim();
-      if (text === '' || !foregroundCoveredReport(speech, text)) continue;
+      if (announcement.announceId === this.activeBackgroundAnnounceId) continue;
+      const remaining = announcement.remainingText?.trim() ?? '';
+      if (announcement.sourceRefs.length > 0) {
+        // 带来源的早段/续播 `pending` 公告若只剩较短尾段且前台完整念完该尾段，
+        // 即便未达整份原报告门槛也应主动核销，防止随后双播。
+        if (remaining === '' || !foregroundCoveredRemaining(speech, remaining)) continue;
+        for (const ref of announcement.sourceRefs) {
+          const key = `${ref.taskId}\0${ref.attemptId}`;
+          if (seenRefKeys.has(key)) continue;
+          seenRefKeys.add(key);
+          coveredRefs.push(ref);
+        }
+        continue;
+      }
+      // 带剩余正文的公告是「被打断后还没播完的尾段」，必须按整段剩余判据核销；
+      // 短侧子集回退会把「只答了其中一项」的追问回答误当成已播完整剩余内容。
+      const covered = remaining !== ''
+        ? foregroundCoveredRemaining(speech, remaining)
+        : foregroundCoveredReport(speech, announcement.payload.speech.trim());
+      if (!covered) continue;
       coveredIds.push(announcement.announceId);
     }
-    if (coveredIds.length > 0) {
-      this.coverSources([], 'foreground_covered', undefined, coveredIds);
+    if (coveredRefs.length > 0 || coveredIds.length > 0) {
+      this.coverSources(coveredRefs, 'foreground_covered', undefined, coveredIds);
     }
   }
 
@@ -3285,12 +3387,22 @@ export class LiveOrchestrator implements AgentProvider {
       return;
     }
     // Pure Live 禁止调用外部 TTS：车道若已恢复则尝试让 omni 自己说，否则仅下发文本收尾。
+    let spoken: { readonly spokenBytes: number; readonly spokenText: string } = {
+      spokenBytes: 0,
+      spokenText: '',
+    };
     if (reply.speech.trim() !== '') {
       const prompt = buildLiveReportPrompt({ query: turn.text, summary: reply.speech });
-      yield* this.speakViaOmni(prompt, signal, 'announce', turn.text);
+      spoken = yield* this.speakViaOmni(prompt, signal, 'announce', turn.text);
     }
     if (signal.aborted) return;
-    this.remember(turn, reply.speech, 'dsh');
+    // 零字节（无音频车道或 Omni 未输出音频）说明哥一个字也没听到：照常记入对话账本
+    // 与 `lastAnsweredLane = 'dsh'`，但显式标 `audioConfirmed: false`，绝不触发代播核销。
+    if (spoken.spokenBytes > 0) {
+      this.remember(turn, spoken.spokenText.trim() || reply.speech, 'dsh');
+    } else {
+      this.remember(turn, reply.speech, 'dsh', { audioConfirmed: false });
+    }
     yield { type: 'done', fullText: reply.text, speech: reply.speech };
   }
 

@@ -17,6 +17,7 @@ import {
   type TicketCoordinate,
 } from '../causal.ts';
 import type { BackgroundTaskReport, BackgroundTaskSource } from '../providers.ts';
+import { normalizeForCoverage, splitSpeechSentences } from '../speech-residue.ts';
 import {
   readAttemptRef,
   sameAttemptRef,
@@ -154,6 +155,8 @@ export type LiveSessionEvent =
     readonly omniAssistantItemIds?: readonly string[];
     readonly toolCallId?: string | null;
     readonly taskId?: string;
+    /** 为 `false` 表示纯文本收尾未实际播音：记入对话与 `lastAnsweredLane`，但绝不触发前台代播核销。 */
+    readonly audioConfirmed?: boolean;
   }
   | {
     readonly type: 'turn.reconciled';
@@ -435,7 +438,8 @@ export function listUnspokenReports(state: LiveSessionState): readonly LiveTaskR
  * 「还在查，等下。」）先被 8 字门槛挡住，进度敷衍再被低重叠挡住。
  *
  * 长报告被 Omni 浓缩复述时命中率会掉到 30% 以下，所以还有第二条宽松路径：
- * 至少命中 6 个 2-gram，并且占**短侧**（复述或总结哪边更短）四分之一以上。
+ * 至少命中 20 个 2-gram，并且占**短侧**（复述或总结哪边更短）一半以上。
+ * 短侧回退只服务「整份浓缩复述」；单项追问的 14–25 字回答不足以核销五项报告。
  */
 export function foregroundCoveredReport(assistantSpoken: string, summary: string): boolean {
   const spokenCompact = compactOverlapText(assistantSpoken);
@@ -450,7 +454,49 @@ export function foregroundCoveredReport(assistantSpoken: string, summary: string
   }
   if (hits < 3) return false;
   if (hits / summaryBigrams.size >= 0.30) return true;
-  return hits >= 6 && hits / Math.min(summaryBigrams.size, spokenBigrams.size) >= 0.25;
+  return hits >= 20 && hits / Math.min(summaryBigrams.size, spokenBigrams.size) >= 0.50;
+}
+
+/**
+ * 前台这一轮是不是已经把被打断公告的剩余正文讲完。
+ *
+ * 与整份报告代播口径区分：剩余正文包含多句未播条目时，单项追问回答不得误判覆盖。
+ * 两侧都走 {@link normalizeForCoverage}（中文数字/阿拉伯数字、全半角对称归一），
+ * 再做**整段** 2-gram 召回；**绝不走短侧子集回退** —— 那会把「只答了其中一项」
+ * 的短回答误判成整段剩余正文。剩余正文实际有多句时，还要求多数实质句逐句达标。
+ */
+export function foregroundCoveredRemaining(assistantSpoken: string, remainingText: string): boolean {
+  const spokenNorm = normalizeForCoverage(assistantSpoken);
+  const remainingNorm = normalizeForCoverage(remainingText);
+  if (codePointLength(spokenNorm) < 8 || remainingNorm === '') return false;
+  const remainingBigrams = bigramsOf(remainingNorm);
+  if (remainingBigrams.size === 0) return false;
+  const spokenBigrams = bigramsOf(spokenNorm);
+  let hits = 0;
+  for (const gram of remainingBigrams) {
+    if (spokenBigrams.has(gram)) hits += 1;
+  }
+  if (hits < 3 || hits / remainingBigrams.size < 0.50) return false;
+  const substantive = splitSpeechSentences(remainingText)
+    .filter((sentence) => codePointLength(normalizeForCoverage(sentence)) >= 4);
+  if (substantive.length >= 2) {
+    let coveredCount = 0;
+    for (const sentence of substantive) {
+      const sentenceBigrams = bigramsOf(normalizeForCoverage(sentence));
+      if (sentenceBigrams.size === 0) continue;
+      let sentenceHits = 0;
+      for (const gram of sentenceBigrams) {
+        if (spokenBigrams.has(gram)) sentenceHits += 1;
+      }
+      if (sentenceHits / sentenceBigrams.size >= 0.35) coveredCount += 1;
+    }
+    if (substantive.length === 2) {
+      if (coveredCount !== substantive.length) return false;
+    } else if (coveredCount < Math.ceil(substantive.length * 0.60)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function compactOverlapText(text: string): string {
@@ -647,7 +693,10 @@ function applyRecorded(
   // 前台已经把结论讲出来时，后台任务不必再进空窗播报队列（否则就是双讲）。
   // 有 AttemptRef 的任务只发 `mark_source_covered` 意图，由解释器先写 Outbox
   // 再结算投影；reducer 自己绝不把 `pending` 改成 `spoken`。
-  const covered = markForegroundCoveredTasks(state, turn, seq);
+  // 零音频纯文本收尾（`audioConfirmed === false`）用户并未听见，严禁代播核销。
+  const covered = event.audioConfirmed === false
+    ? { tasks: state.tasks, refs: [], legacyCovered: [], coveredAnnounceIds: [] }
+    : markForegroundCoveredTasks(state, turn, seq);
   const tasks = covered.tasks;
   const turnChanged = current === undefined || !sameTurn(current, turn);
   const effects: LiveSessionEffect[] = covered.refs.length === 0
@@ -713,12 +762,23 @@ function markForegroundCoveredTasks(
   let tasks: Record<string, LiveTaskRecord> | null = null;
   const refs: AttemptRef[] = [];
   const legacyCovered: Array<{ readonly taskId: string; readonly announceId?: string }> = [];
+  // 已进入部分播报注记的任务只能由剩余正文判据结算；整份报告判据会把
+  // 「只答了其中一项」的追问误当成已播完整内容，绝不能让 state.tasks 抢先核销。
+  const partialRefKeys = new Set<string>();
+  for (const note of state.partialNotes ?? []) {
+    for (const raw of note.sourceRefs) {
+      const partialRef = readAttemptRef(raw);
+      if (partialRef !== null) partialRefKeys.add(attemptRefKey(partialRef));
+    }
+  }
   if (turn.lane === 'live') {
     for (const taskId of state.taskOrder) {
       const task = state.tasks[taskId];
       if (task === undefined || task.epoch !== state.epoch || isSilentTask(task)) continue;
       if (task.state !== 'completed' && task.state !== 'failed') continue;
       if (task.delivered !== 'pending') continue;
+      const ref = readAttemptRef(task);
+      if (ref !== null && partialRefKeys.has(attemptRefKey(ref))) continue;
       // 完整核实稿也在比对范围内：Omni 念的是长报告的后半段时，160 字 summary
       // 根本覆盖不到，只比 summary 会把已经讲过的任务又排进播报队列（双讲）。
       const summary = task.summary?.trim() ?? '';
@@ -726,7 +786,6 @@ function markForegroundCoveredTasks(
       const isCovered = (summary !== '' && foregroundCoveredReport(turn.assistantSpoken, summary))
         || (verbatim !== '' && foregroundCoveredReport(turn.assistantSpoken, verbatim));
       if (!isCovered) continue;
-      const ref = readAttemptRef(task);
       if (ref !== null) {
         refs.push(ref);
         continue;
@@ -745,7 +804,7 @@ function markForegroundCoveredTasks(
   const refKeys = new Set(refs.map((ref) => attemptRefKey(ref)));
   const seenAnnounceIds = new Set<string>();
   for (const note of state.partialNotes ?? []) {
-    if (!foregroundCoveredReport(turn.assistantSpoken, note.remainingText)) continue;
+    if (!foregroundCoveredRemaining(turn.assistantSpoken, note.remainingText)) continue;
     if (note.sourceRefs.length > 0) {
       for (const raw of note.sourceRefs) {
         const ref = readAttemptRef(raw);
