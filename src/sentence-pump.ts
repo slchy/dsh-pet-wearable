@@ -101,13 +101,16 @@ export class SentencePump {
       await this.chain;
       return;
     }
-    const { sentences } = takeSentences(finalSpeech);
+    const { sentences, rest } = takeSentences(finalSpeech);
+    // 无标点尾句也要念：清洗后非空就追加到末尾；纯空白/纯标签尾不追加，
+    // 既不产生空合成，也不会把 spoken 前缀比对顶成「对不上」。
+    const expected = this.options.clean(rest) === '' ? sentences : [...sentences, rest];
     let i = 0;
-    while (i < this.spoken.length && i < sentences.length) {
-      if (this.options.clean(sentences[i] ?? '') !== this.spoken[i]) break;
+    while (i < this.spoken.length && i < expected.length) {
+      if (this.options.clean(expected[i] ?? '') !== this.spoken[i]) break;
       i += 1;
     }
-    for (const sentence of sentences.slice(i)) {
+    for (const sentence of expected.slice(i)) {
       this.enqueue(sentence);
     }
     if (i < this.spoken.length) {

@@ -5004,6 +5004,18 @@ export class BackgroundTaskBus {
       emotion: DEFAULT_EMOTION,
       verbatim: false,
     });
+    if (outcome.outcome === 'failed') {
+      // S11.1：静默分支写失败时同样补一次 unknown；本地相位只由已提交
+      // attempt.unknown 经 onLedgerEvents 驱动，不在这里本地推进。
+      this.recordUnknown(
+        task,
+        attemptIdOf(task),
+        'result_record_failed',
+        '  后台    账本结果写入失败后 markUnknown 失败',
+      );
+      this.clearUnboundInboxIfIdle();
+      return;
+    }
     if (outcome.outcome !== 'recorded') {
       this.clearUnboundInboxIfIdle();
       return;
@@ -5178,7 +5190,17 @@ export class BackgroundTaskBus {
       this.writeLog(`  后台    结果暂存 ${task.taskId}（取消待决，不播报）`);
       return;
     }
-    if (outcome.outcome === 'failed') return;
+    if (outcome.outcome === 'failed') {
+      // S11.1：瞬时写失败时补一次 unknown，本地相位仍只由已提交
+      // attempt.unknown 经 onLedgerEvents 驱动；补写也失败则本地投影不动。
+      this.recordUnknown(
+        task,
+        attemptId,
+        'result_record_failed',
+        '  后台    账本结果写入失败后 markUnknown 失败',
+      );
+      return;
+    }
     const announcement = outcome.announcement;
     if (!this.advance(task, { type: 'complete' })) return;
     this.clearUnboundInboxIfIdle();
@@ -5353,7 +5375,18 @@ export class BackgroundTaskBus {
       this.writeLog(`  后台    失败暂存 ${task.taskId}（取消待决，不播报）`);
       return;
     }
-    if (outcome.outcome === 'failed') return;
+    if (outcome.outcome === 'failed') {
+      // S11.1：失败结果同样不能把任务永久卡在运行态；补写 unknown 后
+      // 由账本事件收敛，补写失败则严格遵守 S25 保持本地投影不动。
+      const attemptId = attemptIdOf(task);
+      this.recordUnknown(
+        task,
+        attemptId,
+        'result_record_failed',
+        '  后台    账本结果写入失败后 markUnknown 失败',
+      );
+      return;
+    }
     const announcement = outcome.announcement;
     if (!this.advance(task, { type: 'fail' })) return;
     this.clearUnboundInboxIfIdle();
@@ -5679,7 +5712,15 @@ export class BackgroundTaskBus {
       rejected = ledger.rejectCancel(task.taskId, identity.attemptId, code);
     } catch (err) {
       this.writeLog(`  后台    账本取消拒绝结算失败 ${task.taskId}：${errorText(err)}`);
-      this.advance(task, { type: 'cancel_rejected' });
+      // S11.2：WAL 仍是取消待决，绝不能本地推进到 cancel_rejected
+      // （否则本地跑、WAL 停，后续回调永远 deferred）。补写 unknown：
+      // 成功由账本事件收敛到 unknown；失败则保持 cancelling 与 WAL 一致。
+      this.recordUnknown(
+        task,
+        identity.attemptId,
+        'cancel_reject_failed',
+        '  后台    账本取消拒绝失败后 markUnknown 失败',
+      );
       return;
     }
     if (rejected?.result !== undefined) {

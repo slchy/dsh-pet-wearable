@@ -1811,10 +1811,23 @@ export class LiveOrchestrator implements AgentProvider {
               ...(explicitPause ? { explicitPause: true } : {}),
             });
           } catch (error) {
-            recordFailed = true;
-            this.writeLog(
-              `  播报    记录打断失败 ${announcement.announceId}（${describeError(error)}）`,
-            );
+            // 写入差错的判定以 Outbox 当前态为准：在途期间该条可能已被
+            // `cancelReportable` 取消或已交付。终态说明打断无需再记，
+            // 直接以终态结算，不再退回 pending / defer 拖住播报队列。
+            let latest: PersistedAnnouncement | undefined;
+            try {
+              latest = this.announcementOutbox.get(announcement.announceId);
+            } catch {
+              latest = undefined;
+            }
+            if (latest !== undefined && (latest.status === 'dismissed' || latest.status === 'delivered')) {
+              updated = latest;
+            } else {
+              recordFailed = true;
+              this.writeLog(
+                `  播报    记录打断失败 ${announcement.announceId}（${describeError(error)}）`,
+              );
+            }
           }
           this.syncPartialNotes();
           if (updated.status === 'pending') {

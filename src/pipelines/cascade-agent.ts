@@ -282,7 +282,18 @@ export class CascadeAgent implements AgentProvider {
     return this.ledger.recent(this.ledger.size);
   }
 
-  attachLiveSink(sink: ((text: string) => void) | null): void {
+  /**
+   * 引擎每轮装上本轮的 `liveSink`，结束时传 `null` 解绑。
+   *
+   * 带 `expected` 的 `null` 是**属主校验解绑**（S10.2）：弱网重连 / 并发交错下，
+   * 旧轮的 `finally` 可能晚到 —— 它的 `null` 绝不能摘掉新轮的 sink，也不该清
+   * `innerMode`、`buffered` 或转手给 inner。单参数调用保持原有无条件解绑语义。
+   */
+  attachLiveSink(
+    sink: ((text: string) => void) | null,
+    expected?: ((text: string) => void) | null,
+  ): void {
+    if (sink === null && expected !== undefined && this.sink !== expected) return;
     this.sink = sink;
     if (sink === null) {
       this.innerMode = 'pass';
@@ -400,8 +411,12 @@ export class CascadeAgent implements AgentProvider {
   /**
    * 引擎在调用 `reply()` 之前把本轮的 `AbortSignal` 绑上，结束时传 `null` 解绑。
    * 文本入口不走这里。
+   *
+   * 带 `expected` 的 `null` 是属主校验解绑（S10.2）：只有当前绑的仍是本轮信号才清，
+   * 旧轮迟到的 `finally` 不得摘掉新轮的中止信号。
    */
-  bindTurnAbort(signal: AbortSignal | null): void {
+  bindTurnAbort(signal: AbortSignal | null, expected?: AbortSignal | null): void {
+    if (signal === null && expected !== undefined && this.turnAbort !== expected) return;
     this.turnAbort = signal;
   }
 
@@ -1125,7 +1140,7 @@ class CascadeTurnEngine implements FastVoiceEngine {
         else tokens.push(chunk);
       };
 
-      this.agent.attachLiveSink((delta) => {
+      const liveSink = (delta: string): void => {
         if (signal.aborted || delta === '') return;
         if (streamGuard.mode === 'suppressed') return;
         if (streamGuard.mode === 'passthrough') {
@@ -1146,7 +1161,9 @@ class CascadeTurnEngine implements FastVoiceEngine {
         const flushed = streamGuard.buf;
         streamGuard.buf = '';
         emitDelta(flushed);
-      });
+      };
+
+      this.agent.attachLiveSink(liveSink);
 
       let streamFailed = false;
       const streaming = (async (): Promise<void> => {
@@ -1172,8 +1189,9 @@ class CascadeTurnEngine implements FastVoiceEngine {
         this.log(`  级联    ✗ ${(error as Error).message}`);
         reply = null;
       } finally {
-        this.agent.bindTurnAbort(null);
-        this.agent.attachLiveSink(null);
+        // 属主校验解绑（S10.3）：旧轮 `finally` 晚到时不得摘掉新轮的 sink / signal。
+        this.agent.bindTurnAbort(null, signal);
+        this.agent.attachLiveSink(null, liveSink);
         if (reply !== null && !signal.aborted && streamGuard.mode === 'pending' && streamGuard.buf !== '') {
           streamGuard.mode = 'passthrough';
           const flushed = streamGuard.buf;

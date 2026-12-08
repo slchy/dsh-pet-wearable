@@ -218,10 +218,22 @@ export function transition(state: TurnRouterState, event: TurnEvent): TurnTransi
     case 'detach': {
       const foreground = state.foreground;
       if (foreground.kind !== 'armed') return rejected(state);
-      const turn = foreground.turn ?? state.currentTurn;
+      // R4-6：Q2 还没拿到自己的 turn/start，而 currentTurn 与 bound 租约都属于 Q1 ——
+      // 此时把 currentTurn 绑给 Q2 就是盗用，改为先建未绑定租约并把 Q1 标为旧尾。
+      // 多次 detach 时租约已是 unbound，归属已收进旧尾屏障（awaiting_old_idle）。
+      const currentOwnedByOldTurn = foreground.turn === null
+        && state.currentTurn !== null
+        && (
+          (state.lease.kind === 'bound' && state.lease.turn === state.currentTurn)
+          || (state.tail.kind === 'awaiting_old_idle' && state.tail.turn === state.currentTurn)
+        );
+      const turn = currentOwnedByOldTurn ? null : (foreground.turn ?? state.currentTurn);
       const lease: LeaseState = turn === null
         ? { kind: 'unbound', userText: event.userText, text: event.text }
         : { kind: 'bound', turn, userText: event.userText, text: event.text };
+      const tail: TailState = currentOwnedByOldTurn
+        ? { kind: 'awaiting_old_idle', turn: state.currentTurn }
+        : state.tail;
       return accepted({
         ...state,
         foreground: {
@@ -230,6 +242,7 @@ export function transition(state: TurnRouterState, event: TurnEvent): TurnTransi
           cancel: foreground.cancel,
         },
         lease,
+        tail,
       });
     }
 
@@ -318,10 +331,20 @@ export function transition(state: TurnRouterState, event: TurnEvent): TurnTransi
       }
 
       // ⑤ 只有自己的 turn/end 才结算租约；newer 时不武装会吞掉新轮 idle 的尾巴。
+      // 旧尾 Q1 的 turn/end 不属于尚未绑定的 Q2 租约，不能借它结算。
+      const isOldTailTurn = state.tail.kind === 'awaiting_old_idle'
+        && turn !== null
+        && state.tail.turn === turn;
       let lease = state.lease;
       let tail = state.tail;
       let output: TurnOutput | undefined;
-      if (lease.kind !== 'none' && (lease.kind === 'unbound' || lease.turn === turn)) {
+      if (
+        lease.kind !== 'none'
+        && (
+          (lease.kind === 'unbound' && !isOldTailTurn)
+          || (lease.kind === 'bound' && lease.turn === turn)
+        )
+      ) {
         const settled: LeaseData = { userText: lease.userText, text: lease.text };
         lease = { kind: 'none' };
         if (newer) {
