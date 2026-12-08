@@ -35,7 +35,7 @@ import type {
   DelegateReason,
   RollbackOutcome,
 } from './providers.ts';
-import { cleanForSpeech, parseEmotion } from './emotion.ts';
+import { cleanForSpeech, parseEmotion, stripEmotionTags } from './emotion.ts';
 import type { TurnTicket } from './dialog-fsm.ts';
 import {
   hasBareTaskEnvelopeHeader,
@@ -179,6 +179,45 @@ function endsWithDanglingPrefix(text: string): boolean {
 }
 
 /**
+ * 比较尾随信封正文是否扩展了前文的归一（S10.2）：NFKC + 小写 + 去空白与
+ * Unicode 标点/符号。只用于包含判断，不用于输出。
+ */
+function normalizeForSubsumption(text: string): string {
+  return text.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]/gu, '');
+}
+
+/**
+ * 尾随信封正文（原始码点与归一后均更长）是否严格扩展了前文。空前文或纯标点差异不算扩展。
+ */
+function tailSubsumesPrefix(prefixText: string, tailText: string): boolean {
+  if ([...tailText].length <= [...prefixText].length) return false;
+  const normPrefix = normalizeForSubsumption(prefixText);
+  if (normPrefix === '') return false;
+  const normTail = normalizeForSubsumption(tailText);
+  return [...normTail].length > [...normPrefix].length && normTail.includes(normPrefix);
+}
+
+/**
+ * 前文头里已有情绪标签时，剥掉尾随信封正文开头（或 `[原意: …]` 之后）重复的那个（如 `[平静]`）。
+ *
+ * 只剥确实属于情绪表的前导标签：`[笑]` 这类自造标签或普通方括号正文原样保留。
+ */
+function stripDuplicateLeadingEmotion(header: string, body: string): string {
+  if (stripEmotionTags(header) === header) return body;
+  const canonical = CANONICAL_USER_TAG.exec(body);
+  const canonicalPrefix = canonical?.[0] ?? '';
+  let rest = canonicalPrefix !== '' ? body.slice(canonicalPrefix.length) : body;
+  for (let round = 0; round < 2; round += 1) {
+    const leading = parseEmotion(rest);
+    if (leading.rest === rest) break;
+    const consumed = rest.slice(0, rest.length - leading.rest.length);
+    if (stripEmotionTags(consumed).trim() !== '') break;
+    rest = leading.rest;
+  }
+  return `${canonicalPrefix}${rest}`;
+}
+
+/**
  * 统一解析顶层、裸头或尾随附带的 `【TASK_RESULT】` 信封：
  * - 首行是 `【TASK_RESULT】`：严格解析，畸形返回 `invalid`；
  * - 前文已有实质正文、后段另起一行附带 `【TASK_RESULT】`：保留前文正文并彻底剥除尾随信封块，
@@ -204,29 +243,36 @@ function resolveTaskResultText(
   }
   const trailing = splitTrailingTaskResultBlock(raw);
   if (trailing !== null) {
+    const bareBefore = stripBareTaskEnvelopeForSpeech(trailing.before);
+    if (!bareBefore.matched && hasBareTaskEnvelopeHeader(trailing.before)) {
+      return { ok: false };
+    }
+    const cleanBefore = bareBefore.matched ? bareBefore.body : trailing.before;
     const tailEnvelope = parseTaskResultEnvelope(trailing.tail, opts);
-    if (hasSubstantivePrefix(trailing.before)) {
-      const prefix = splitLeadingSpeechHeader(trailing.before);
+    if (hasSubstantivePrefix(cleanBefore)) {
+      const prefix = splitLeadingSpeechHeader(cleanBefore);
       const prefixText = cleanForSpeech(prefix.body);
       const tailText = tailEnvelope === null ? '' : cleanForSpeech(tailEnvelope.body);
       if (
         tailEnvelope !== null
-        && endsWithDanglingPrefix(prefixText)
-        && [...tailText].length > [...prefixText].length
+        && (
+          (endsWithDanglingPrefix(prefixText) && [...tailText].length > [...prefixText].length)
+          || tailSubsumesPrefix(prefixText, tailText)
+        )
       ) {
         return {
           ok: true,
-          content: `${prefix.header}${tailEnvelope.body}`,
+          content: `${prefix.header}${stripDuplicateLeadingEmotion(prefix.header, tailEnvelope.body)}`,
           envelope: null,
           rewritten: true,
         };
       }
-      return { ok: true, content: trailing.before, envelope: null, rewritten: true };
+      return { ok: true, content: cleanBefore, envelope: null, rewritten: true };
     }
     if (tailEnvelope === null) {
       return { ok: false };
     }
-    const prefix = trailing.before.trim();
+    const prefix = cleanBefore.trim();
     const content = prefix === '' ? tailEnvelope.body : `${prefix}\n${tailEnvelope.body}`;
     return { ok: true, content, envelope: tailEnvelope, rewritten: true };
   }

@@ -27,7 +27,13 @@ import { cleanForSpeech, parseEmotion, stripEmotionTags } from '../emotion.ts';
 import { extractBackgroundJobIdsFromNotice } from '../host-notice-parser.ts';
 import { SpontaneousTurn } from '../spontaneous.ts';
 import type { SessionToolReceipt } from '../subagent-continuation.ts';
-import { parseTaskResultEnvelope, splitTrailingTaskResultBlock } from '../task-envelope.ts';
+import {
+  hasBareTaskEnvelopeHeader,
+  parseTaskResultEnvelope,
+  splitTrailingTaskResultBlock,
+  stripBareTaskEnvelopeForSpeech,
+  type TaskResultEnvelope,
+} from '../task-envelope.ts';
 import {
   DshError,
   type AnnounceEvidence,
@@ -330,6 +336,256 @@ function hasResolvedTaskEnvelope(raw: string): boolean {
   if (trailing === null) return false;
   if (hasSubstantivePrefix(trailing.before)) return false;
   return parseTaskResultEnvelope(trailing.tail) !== null;
+}
+
+/** 自发多步合并时的前导头：拆分情绪标签与 `[原意: …]`，便于互补合并时不丢任一头。 */
+interface SpontaneousStepParts {
+  readonly header: string;
+  readonly emotionHeader: string;
+  readonly canonicalHeader: string;
+  readonly body: string;
+}
+
+/** 单步自发正文的清洗结果；`invalid` 表示畸形顶层信封 / 裸信封头，必须 fail-closed。 */
+type SpontaneousStep =
+  | { readonly invalid: true }
+  | {
+      readonly invalid: false;
+      readonly clean: string;
+      readonly topLevelEnvelope: TaskResultEnvelope | null;
+    };
+
+/** 与 `agent.ts` 的 `DANGLING_PREFIX_TAIL` 同口径：前缀停在系词/虚词/未完结标点上。 */
+const SPONTANEOUS_DANGLING_TAIL =
+  /(?:是|为|在|有|叫|由|给|的|把|被|和|跟|与|对|向|从|于|让|使|成|做|说|称|即|就|都|也|还|又|而|但|却|所以|因为|如果|虽然|但是|然后|以及|或者|还是)[。！？!?；;：:，,、…—]*$|[：:，,、；;…—]+[。！？!?]?$/u;
+
+/**
+ * 合并比较用的归一：NFKC、小写、剥掉情绪标签 / `[原意: …]`、去空白与 Unicode 标点/符号。
+ *
+ * 与 `agent.ts` 的 `normalizeForSubsumption` 同一口径；两个模块不能互相 import
+ * （`agent → session → turn-router` 会成环），所以这里保留一份本地实现。
+ */
+function normalizeSpontaneousBody(text: string): string {
+  return stripEmotionTags(text)
+    .replace(CANONICAL_USER_TAG, '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]/gu, '');
+}
+
+/** 前文是否停在悬空系词 / 未完结标点上（用于判断尾随信封是不是被截断答案的补全）。 */
+function endsWithDanglingStepPrefix(text: string): boolean {
+  const trimmed = text.trimEnd();
+  if (trimmed === '') return false;
+  return SPONTANEOUS_DANGLING_TAIL.test(trimmed);
+}
+
+/** 尾随信封正文（原始码点与归一后均更长）是否严格扩展了前文；空前文或纯标点差异不算扩展。 */
+function tailSubsumesSpontaneousPrefix(prefixText: string, tailText: string): boolean {
+  if ([...tailText].length <= [...prefixText].length) return false;
+  const normPrefix = normalizeSpontaneousBody(prefixText);
+  if (normPrefix === '') return false;
+  const normTail = normalizeSpontaneousBody(tailText);
+  return [...normTail].length > [...normPrefix].length && normTail.includes(normPrefix);
+}
+
+/** 拆开开头最多两轮的情绪标签 / `[原意: …]` 头；按类型分别记录以便合并互补头。 */
+function splitSpontaneousStepHeader(text: string): SpontaneousStepParts {
+  let header = '';
+  let emotionHeader = '';
+  let canonicalHeader = '';
+  let body = text;
+  for (let round = 0; round < 2; round += 1) {
+    const emotion = parseEmotion(body);
+    if (emotion.rest !== body) {
+      const consumed = body.length - emotion.rest.length;
+      const chunk = body.slice(0, consumed);
+      header += chunk;
+      if (emotionHeader === '') emotionHeader = chunk;
+      body = emotion.rest;
+      continue;
+    }
+    const canonical = CANONICAL_USER_TAG.exec(body);
+    const matched = canonical?.[0] ?? '';
+    if (matched !== '') {
+      header += matched;
+      if (canonicalHeader === '') canonicalHeader = matched;
+      body = body.slice(matched.length);
+      continue;
+    }
+    break;
+  }
+  return { header, emotionHeader, canonicalHeader, body };
+}
+
+/** 合并两步的互补前导头：同类型优先保留 `primary`，其缺失时继承 `secondary` 独有的头。 */
+function combineSpontaneousHeaders(
+  primary: SpontaneousStepParts,
+  secondary: SpontaneousStepParts,
+): string {
+  const emotion = primary.emotionHeader !== '' ? primary.emotionHeader : secondary.emotionHeader;
+  const canonical = primary.canonicalHeader !== '' ? primary.canonicalHeader : secondary.canonicalHeader;
+  if (primary.emotionHeader !== '' && primary.canonicalHeader !== '') return primary.header;
+  if (emotion === '' && canonical === '') return '';
+  if (emotion !== '' && canonical === '') return emotion;
+  if (emotion === '' && canonical !== '') return canonical;
+  return `${emotion}${canonical}`;
+}
+
+/** 头部已带情绪标签时，剥掉尾随信封正文开头（或 `[原意: …]` 之后）重复的那个（如 `[平静]`）。 */
+function stripDuplicateLeadingEmotion(header: string, body: string): string {
+  if (stripEmotionTags(header) === header) return body;
+  const canonical = CANONICAL_USER_TAG.exec(body);
+  const canonicalPrefix = canonical?.[0] ?? '';
+  let rest = canonicalPrefix !== '' ? body.slice(canonicalPrefix.length) : body;
+  for (let round = 0; round < 2; round += 1) {
+    const leading = parseEmotion(rest);
+    if (leading.rest === rest) break;
+    const consumed = rest.slice(0, rest.length - leading.rest.length);
+    if (stripEmotionTags(consumed).trim() !== '') break;
+    rest = leading.rest;
+  }
+  return `${canonicalPrefix}${rest}`;
+}
+
+/** 纯「已报过 / 无新增结论」元话术（归一后整句匹配，不做包含判断；相对时间词与「过」可选）。 */
+const NO_OP_META_REMARK =
+  /^(?:(?:结果|结论)?(?:已经|已)?(?:(?:在)?(?:上一轮|上一回|前一轮|此前|之前|前面))?(?:已经|已)?(?:报过|汇报过|报告过|播报过|说过|提过|汇报|报告|播报|报)(?:了)?)(?:(?:无|没有|暂无)?(?:新增|新的|新)(?:结论|信息|发现|结果|内容))?$|^(?:无|没有|暂无)(?:新增|新的|新)(?:结论|信息|发现|结果|内容)$/u;
+
+/** `next` 清洗后的正文是不是一句纯「已报过」的元话术：是则整条忽略。 */
+function isNoOpMetaRemark(clean: string): boolean {
+  const norm = normalizeSpontaneousBody(splitSpontaneousStepHeader(clean).body);
+  return norm !== '' && NO_OP_META_REMARK.test(norm);
+}
+
+/** 把合并正文重新封回同一个严格顶层 `【TASK_RESULT】` 信封，确保账本归属不丢。 */
+function formatStrictTaskEnvelope(envelope: TaskResultEnvelope, body: string): string {
+  return [
+    '【TASK_RESULT】',
+    `taskId=${envelope.taskId}`,
+    `attemptId=${envelope.attemptId}`,
+    `childId=${envelope.childId}`,
+    `body=${body}`,
+  ].join('\n');
+}
+
+function sameEnvelopeIdentity(a: TaskResultEnvelope, b: TaskResultEnvelope): boolean {
+  return a.taskId === b.taskId && a.attemptId === b.attemptId && a.childId === b.childId;
+}
+
+/**
+ * 从单步自发正文里提取可朗读正文（S10.1b）：
+ * - 顶层 `【TASK_RESULT】` → 与 `VoiceAgent.onAnnounce` 同口径严格解析（`allowEmptyChildId: false`）；
+ * - 尾随 `【TASK_RESULT】` → 先对前文做裸信封校验（畸形 fail-closed）；前文有实质正文时
+ *   按 S10.2 同口径决定是否用合法信封正文补全，否则只保留前文；前文只有头部时拼回头部与信封正文；
+ * - 裸 `taskId=/attemptId=` 头 → 合法取正文，畸形则 fail-closed；
+ * - 其它普通正文原样返回。
+ */
+function extractSpontaneousStep(raw: string): SpontaneousStep {
+  const withoutBom = raw.replace(/^\uFEFF/, '');
+  if (withoutBom.trimStart().startsWith('【TASK_RESULT】')) {
+    const envelope = parseTaskResultEnvelope(raw, { allowEmptyChildId: false });
+    return envelope === null
+      ? { invalid: true }
+      : { invalid: false, clean: envelope.body, topLevelEnvelope: envelope };
+  }
+
+  const trailing = splitTrailingTaskResultBlock(raw);
+  if (trailing !== null) {
+    const bareBefore = stripBareTaskEnvelopeForSpeech(trailing.before);
+    if (!bareBefore.matched && hasBareTaskEnvelopeHeader(trailing.before)) {
+      return { invalid: true };
+    }
+    const cleanBefore = bareBefore.matched ? bareBefore.body : trailing.before;
+    const tailEnvelope = parseTaskResultEnvelope(trailing.tail, { allowEmptyChildId: false });
+    if (hasSubstantivePrefix(cleanBefore)) {
+      const prefix = splitSpontaneousStepHeader(cleanBefore);
+      if (tailEnvelope !== null) {
+        const prefixText = cleanForSpeech(prefix.body);
+        const tailText = cleanForSpeech(tailEnvelope.body);
+        if (
+          (endsWithDanglingStepPrefix(prefixText) && [...tailText].length > [...prefixText].length)
+          || tailSubsumesSpontaneousPrefix(prefixText, tailText)
+        ) {
+          return {
+            invalid: false,
+            clean: `${prefix.header}${stripDuplicateLeadingEmotion(prefix.header, tailEnvelope.body)}`,
+            topLevelEnvelope: null,
+          };
+        }
+      }
+      // 尾随信封不合法 / 更短 / 不包含前文：只留前文，所有尾随块一并剥掉。
+      return { invalid: false, clean: cleanBefore, topLevelEnvelope: null };
+    }
+    if (tailEnvelope === null) return { invalid: true };
+    const prefix = cleanBefore.trim();
+    return {
+      invalid: false,
+      clean: prefix === '' ? tailEnvelope.body : `${prefix}\n${tailEnvelope.body}`,
+      topLevelEnvelope: null,
+    };
+  }
+
+  const bare = stripBareTaskEnvelopeForSpeech(raw);
+  if (bare.matched) return { invalid: false, clean: bare.body, topLevelEnvelope: null };
+  if (hasBareTaskEnvelopeHeader(raw)) return { invalid: true };
+  return { invalid: false, clean: raw, topLevelEnvelope: null };
+}
+
+/**
+ * 自发轮多步 `assistant/message` 合并（S10.1b）。
+ *
+ * 返回 `null` 表示**保留原 `assistantText`**：首步/第二步畸形、第二步只是
+ * 「已报过 / 无新增结论」元话术、两条不同严格顶层信封碰撞（绝不剥掉归属头变成无源公告）、
+ * 或首步已是合法顶层信封且去重保留首步时，都不得覆盖或丢失原有信封身份。
+ */
+function mergeSpontaneousAssistantText(prevRaw: string, nextRaw: string): string | null {
+  const prev = extractSpontaneousStep(prevRaw);
+  // 首步就是畸形信封：保留原始文本，让 VoiceAgent 在播报口继续 fail-closed 丢弃。
+  if (prev.invalid) return null;
+  const next = extractSpontaneousStep(nextRaw);
+  // 畸形第二步不能损坏合法首步：忽略它，保留首步原文。
+  if (next.invalid) return null;
+  // 纯「已报过 / 无新增结论」不是新结论，不能追加成第二条播报。
+  if (isNoOpMetaRemark(next.clean)) return null;
+
+  // 严格顶层信封保护：两个不同账本身份的顶层信封绝不能剥掉信封头拼成普通正文，
+  // 否则离线 VoiceAgent 会绕过归属校验写入无 sourceRefs 的普通 Outbox。
+  const prevEnv = prev.topLevelEnvelope;
+  const nextEnv = next.topLevelEnvelope;
+  if (prevEnv !== null && nextEnv !== null && !sameEnvelopeIdentity(prevEnv, nextEnv)) {
+    return null;
+  }
+  const strictEnvelope = prevEnv ?? nextEnv;
+
+  const prevParts = splitSpontaneousStepHeader(prev.clean);
+  const nextParts = splitSpontaneousStepHeader(next.clean);
+  const prevNorm = normalizeSpontaneousBody(prevParts.body);
+  const nextNorm = normalizeSpontaneousBody(nextParts.body);
+
+  let mergedBody: string;
+  // 相同或首步已包含第二步：首步若本身是合法顶层信封则原样保留（不丢 taskId/attemptId）；
+  // 否则返回清洗后的首步（尾随信封已剥掉）。
+  if (prevNorm !== '' && (nextNorm === prevNorm || prevNorm.includes(nextNorm))) {
+    if (prevEnv !== null) return null;
+    mergedBody = `${prevParts.header}${prevParts.body}`;
+  } else if (prevNorm !== '' && nextNorm.includes(prevNorm)) {
+    // 第二步是首步的严格扩展：以扩展步头优先，仅补回首步独有的互补头。
+    const combinedHeader = combineSpontaneousHeaders(nextParts, prevParts);
+    mergedBody = `${combinedHeader}${nextParts.body}`;
+  } else {
+    // 互补的多步结论：两段都要，第二段只带正文，互补前导头统一收在最前面。
+    const combinedHeader = combineSpontaneousHeaders(prevParts, nextParts);
+    mergedBody = `${combinedHeader}${prevParts.body}\n${nextParts.body}`;
+  }
+
+  if (strictEnvelope !== null) {
+    const wrapped = formatStrictTaskEnvelope(strictEnvelope, mergedBody);
+    return parseTaskResultEnvelope(wrapped, { allowEmptyChildId: false }) === null
+      ? null
+      : wrapped;
+  }
+  return mergedBody;
 }
 
 /** 前台“当前这一轮”的轮号：armed 或 ended 且已绑轮，其余 null。 */
@@ -1731,6 +1987,17 @@ export class TurnRouter {
       ) {
         return true;
       }
+    }
+    // S10.1b：自发轮的多条 assistant/message 是同一轮的多步结论，不能后一条
+    // 覆盖前一条。只在这个分支做合并；前台轮与单步自发轮的原有语义不变。
+    if (
+      this.spontaneous.isActive
+      && hasSubstantiveText(this.assistantText)
+      && hasSubstantiveText(text)
+    ) {
+      const merged = mergeSpontaneousAssistantText(this.assistantText, text);
+      if (merged !== null) this.assistantText = merged;
+      return true;
     }
     this.assistantText = text;
     return true;

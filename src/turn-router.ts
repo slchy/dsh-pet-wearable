@@ -498,7 +498,7 @@ const CANCEL_PREFIX_SOFTENERS: readonly string[] = [
   '好', '行', '嗯', '哦',
 ].sort((a, b) => b.length - a.length);
 
-const CANCEL_TRAILING_PARTICLES = new Set(['了', '吧', '啊', '呀', '嘛', '呗', '哈', '啦']);
+const CANCEL_TRAILING_PARTICLES = new Set(['了', '吧', '啊', '呀', '嘛', '呗', '哈', '啦', '嘞', '咯']);
 
 /** 这句是不是"取消在跑的任务"。调用方还要自己确认真有活儿在跑 */
 export function isCancelRequest(text: string): boolean {
@@ -534,6 +534,11 @@ export function classifyStopRequest(text: string): StopIntent {
       for (const prefix of CANCEL_PREFIX_SOFTENERS) {
         if (t.startsWith(prefix, idx)) {
           idx += prefix.length;
+          // 软化词后常跟着语气尾音（「好啦」「好嘞」「行咯」「好了吧」）：
+          // 在这里一并吸收，避免把「啦 / 嘞 / 咯」当成无法切分的剩余实义。
+          while (idx < t.length && CANCEL_TRAILING_PARTICLES.has(t[idx]!)) {
+            idx += 1;
+          }
           consumedSoftener = true;
           break;
         }
