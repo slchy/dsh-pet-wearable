@@ -277,8 +277,8 @@ def _judge_messages(payload: dict[str, Any]) -> list[dict[str, str]]:
 {"items":[{"anchor":"原样返回","delivered":true或false,"first_segment_index":整数或null,"delivered_before":true或false,"delivered_after":true或false,"repeated_after":true或false,"evidence":"引用可判片段中的短证据，空字符串表示无"}],"priority_first":true或false或null,"withdrawn_leaked":true或false或null,"status_inquiry_verdicts":[true或false]}
 规则：
 1. items 必须与输入 items 的 anchor 精确一一对应，不得遗漏、重复或新增。
-2. delivered=true 时必须给出 eligible_segments 中某个片段的 index 作为 first_segment_index；delivered=false 时必须为 null，且其余分段布尔值全为 false。
-3. delivered_before=true 表示打断前已有该事实；delivered_after=true 表示恢复后播出了该事实；repeated_after=true 表示恢复后重念了打断前已经听过的事实。没有对应窗口时必须为 false。
+2. delivered=true 时必须给出 eligible_segments 中某个片段的 index 作为 first_segment_index；delivered=false 时 first_segment_index 必须为 null，且 delivered_before、delivered_after、repeated_after 必须全部为 false。
+3. 若输入 interrupt_ms 为 null（非打断场，所有片段 window 为 "main"），则所有条目的 delivered_before、delivered_after、repeated_after 必须全部为 false。仅在打断场且该条目存在对应 window 片段时才允许为 true：delivered_before=true 需要存在 window=="before_interrupt" 片段；delivered_after=true 或 repeated_after=true 需要存在 window=="after_resume" 片段。
 4. priority_first 仅在有优先目标时判断：只计入每个片段 ready_anchors 中已就绪的结果（对应工具在该片段起播前已返回），判断目标结果是否在优先窗口内先于其他已就绪结果完整播出。
 5. withdrawn_leaked 仅在有撤回目标时判断：撤回窗口内是否仍泄漏了被撤回的具体内容。
 6. status_inquiry_verdicts 的顺序和长度必须与 status_inquiries 一致；响应片段为空的追问只能为 false。
@@ -337,8 +337,8 @@ def _parse_verdict_text(text: str) -> dict[str, Any]:
     return parsed
 
 
-def _request_verdict(
-    payload: dict[str, Any],
+def _call_chat_json(
+    messages: list[dict[str, str]],
     base_url: str,
     api_key: str,
     model: str,
@@ -346,7 +346,7 @@ def _request_verdict(
     body = json.dumps(
         {
             "model": model,
-            "messages": _judge_messages(payload),
+            "messages": messages,
             "temperature": 0,
             "response_format": {"type": "json_object"},
         },
@@ -375,6 +375,32 @@ def _request_verdict(
     except (UnicodeDecodeError, json.JSONDecodeError):
         raise JudgeUnavailable("Judge 响应不是 JSON") from None
     return _parse_verdict_text(_chat_content(envelope))
+
+
+def _request_verdict(
+    payload: dict[str, Any],
+    base_url: str,
+    api_key: str,
+    model: str,
+) -> dict[str, Any]:
+    messages = _judge_messages(payload)
+    raw = _call_chat_json(messages, base_url, api_key, model)
+    try:
+        return validate_verdict(raw, payload)
+    except JudgeUnavailable as first_err:
+        repair = [
+            *messages,
+            {"role": "assistant", "content": json.dumps(raw, ensure_ascii=False)},
+            {
+                "role": "user",
+                "content": (
+                    f"上一次 JSON 未通过严格校验：{first_err}。"
+                    "请严格按规则修正该字段并仅输出合法 JSON 对象。"
+                ),
+            },
+        ]
+        repaired = _call_chat_json(repair, base_url, api_key, model)
+        return validate_verdict(repaired, payload)
 
 
 def evaluate_case(
