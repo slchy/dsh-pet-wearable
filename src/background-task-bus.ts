@@ -34,6 +34,7 @@ import {
   type BusTaskPhase,
 } from './background-task-state.ts';
 import { asEpoch, nextEpoch, type Epoch } from './causal.ts';
+import { isAsyncDispatchTag, parseCanonicalUserTag } from './control-tags.ts';
 import { asEmotion, DEFAULT_EMOTION, parseEmotion } from './emotion.ts';
 import {
   buildBatchIdempotencyKey,
@@ -79,6 +80,8 @@ import type {
   BackgroundTaskSource,
 } from './providers.ts';
 
+export { isAsyncDispatchTag, parseCanonicalUserTag };
+
 /** 给前台的逐字稿超过这个长度时，`summary` 只留这么多码点，全文在 `verbatim`。 */
 const SUMMARY_LIMIT = 160;
 const DEFAULT_MAX_QUEUE = 16;
@@ -92,14 +95,6 @@ const EXTERNAL_HANDOFF_CAPACITY = 64;
 const FAILURE_SUMMARY = '刚才那个任务没跑成，稍后可以再让我试一次。';
 
 const VERBATIM_TAG = /[\[【]\s*VERBATIM\s*[\]】]/;
-/**
- * 首行原意标签。只认文本开头那一个，标签本身必须在同一行。
- *
- * 括号、冒号中英文都行，标签内外允许空白。后面的一个换行或空格是分隔，
- * 不算进正文。内容 trim 后为空则当作没有原意。
- */
-const CANONICAL_USER_TAG =
-  /^\s*[\[【][^\S\r\n]*原意[^\S\r\n]*[:：][^\S\r\n]*([^\r\n\]】]*?)[^\S\r\n]*[\]】][^\S\r\n]*(?:\r?\n)?/u;
 const LONG_DIGITS = /\d{5,}/;
 const IPV4 = /\b\d{1,3}(?:\.\d{1,3}){3}\b/;
 /** 订单号一类：1–4 个大写字母接至少 4 位数字，例如 `W8665881`、`AB1234`。 */
@@ -152,41 +147,6 @@ export function needsVerbatimRead(text: string): boolean {
 /** 去掉 `[VERBATIM]` / `【VERBATIM】`，其余字符原样留下。 */
 export function stripVerbatimTag(text: string): string {
   return text.replace(/[\[【]\s*VERBATIM\s*[\]】]/g, '');
-}
-
-/** dsh 异步移交后只回这一行：`[ASYNC]` / `【ASYNC】`。 */
-const ASYNC_DISPATCH_TAG = /^\s*[\[【]\s*ASYNC\s*[\]】]\s*$/iu;
-
-/**
- * 文本剥掉可选情绪标签后是不是纯异步移交标记。
- *
- * `[ASYNC]` 有 5 个字，`parseEmotion` 的标签括号只认 1–4 个字，不会把它当情绪；
- * 但 `[开心][ASYNC]` 会先剥掉 `[开心]`。这里按剥完的结果判断。
- */
-export function isAsyncDispatchTag(text: string): boolean {
-  if (typeof text !== 'string') return false;
-  const { rest } = parseEmotion(text);
-  return ASYNC_DISPATCH_TAG.test(rest.trim());
-}
-
-/**
- * 剥掉开头的 `[原意: …]` / `【原意：…】`。
- *
- * 没有这个标签时原样返回 `{ body: text }`。标签里的字 trim 后为空，
- * 就只剥标签、不带 `canonicalUser`。
- */
-export function parseCanonicalUserTag(text: string): {
-  readonly canonicalUser?: string;
-  readonly body: string;
-} {
-  const match = CANONICAL_USER_TAG.exec(text);
-  if (match === null) return { body: text };
-  const matched = match[0] ?? '';
-  if (matched === '') return { body: text };
-  const canonicalUser = (match[1] ?? '').trim();
-  const body = text.slice(matched.length);
-  if (canonicalUser === '') return { body };
-  return { canonicalUser, body };
 }
 
 /** 按码点截断。没超过上限时返回原字符串。 */

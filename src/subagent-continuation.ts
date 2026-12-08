@@ -5,7 +5,7 @@
  * `askContinuation` 让模型调用 `send_message`。接受证据只认本轮结构化
  * `tool/result`，不从 assistant 文本猜工具名、目标或错误。
  */
-import { parseEmotion } from './emotion.ts';
+import { isAsyncDispatchTag } from './control-tags.ts';
 import { DshError } from './session/types.ts';
 
 export interface SessionToolReceipt {
@@ -53,18 +53,6 @@ export interface ContinuationResult {
   readonly outcome: 'accepted' | 'rejected' | 'unknown';
   readonly targetId?: string;
   readonly reason?: string;
-}
-
-/**
- * 与 `isAsyncDispatchTag` 同一判定口径：剥掉可选情绪标签后，整段文本只有异步
- * 移交标记。这里不 import background-task-bus：continuation 是会话层契约，
- * 反向依赖会把 agent/session 拖进运行时环；情绪解析本身没有依赖。
- */
-const ASYNC_ONLY = /^\s*[\[【]\s*ASYNC\s*[\]】]\s*$/iu;
-
-function isAsyncOnly(text: string): boolean {
-  const { rest } = parseEmotion(text);
-  return ASYNC_ONLY.test(rest.trim());
 }
 
 /** timeout / 断线 / 未分类的宿主异常都是结果未知；明确 RPC 拒绝或未发出才是拒绝。 */
@@ -156,7 +144,7 @@ export class SubagentContinuationAdapter {
         && item.accepted !== false
         && item.targetId === input.childId);
 
-      if (!isAsyncOnly(asked.text)) return { outcome: 'rejected' };
+      if (!isAsyncDispatchTag(asked.text)) return { outcome: 'rejected' };
       return delivered
         ? { outcome: 'accepted', targetId: input.childId }
         : { outcome: 'rejected' };

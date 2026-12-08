@@ -1147,14 +1147,22 @@ export class DshSession {
       this.sdk.takeExitError();
       throw new DshError(exitReason, { kind: 'disconnected' });
     }
+    const firstTokenMs = this.router.readFirstToken();
+    // 宿主已观测到的异步派发必须和空答复一起返回：真实 SDK 可能只发派发事件、
+    // 不给 `assistant/message` 文本，这种轮次不是失败。
+    const rawDispatches = this.router.readAsyncDispatches(this.sdk.generation);
     // 被主动取消或放手的一轮可以没有文本。除此之外空答复是失败。
     // 归属冲突的续作要保留到 `askContinuation` 判 unknown，不能先被空答复截成 rejected。
-    if (answer === '' && !cancelled && !detached && guard?.attributionConflict !== true) {
+    // 有宿主异步派发时同理：空正文由 `asyncDispatches` 承认真实发生了移交。
+    if (
+      answer === ''
+      && !cancelled
+      && !detached
+      && guard?.attributionConflict !== true
+      && rawDispatches.length === 0
+    ) {
       throw new DshError('sdk 没有返回任何文本', { kind: 'empty_answer' });
     }
-
-    const firstTokenMs = this.router.readFirstToken();
-    const rawDispatches = this.router.readAsyncDispatches(this.sdk.generation);
     const asyncDispatches = rawDispatches.map((dispatch) => ({
       targetId: dispatch.targetId,
       ...(dispatch.childId === undefined ? {} : { childId: dispatch.childId }),

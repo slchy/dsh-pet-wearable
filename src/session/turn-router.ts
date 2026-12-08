@@ -22,8 +22,17 @@
  *
  * 旧 `procGen` 不碰新进程是传输层的事，不在这台机器里。
  */
+import {
+  endsWithDanglingPrefix,
+  hasSubstantivePrefix,
+  isAsyncDispatchTag,
+  normalizeForSubsumption,
+  splitLeadingControlTags,
+  stripDuplicateLeadingEmotion,
+  tailSubsumesPrefix,
+} from '../control-tags.ts';
 import type { TurnTicket } from '../dialog-fsm.ts';
-import { cleanForSpeech, EMOTION_LABELS, parseEmotion, stripEmotionTags } from '../emotion.ts';
+import { cleanForSpeech, EMOTION_LABELS } from '../emotion.ts';
 import { extractBackgroundJobIdsFromNotice } from '../host-notice-parser.ts';
 import { SpontaneousTurn } from '../spontaneous.ts';
 import type { SessionToolReceipt } from '../subagent-continuation.ts';
@@ -377,32 +386,9 @@ function sendMessageTargetId(data: Record<string, unknown> | undefined): string 
   return argumentString(toolArguments(data), ['agent_id']);
 }
 
-/**
- * 剥掉可选情绪标签与 `[原意: …]` 后是否只剩异步移交标记（`[ASYNC]` / `【ASYNC】`）。
- *
- * S12.1：`[原意: …]` 可能单独挡在 `[ASYNC]` 前面（`[原意: …]\n[ASYNC]`）。只剥情绪
- * 标签会把这一行当成实质正文，覆盖掉本轮已经说出口的结论，所以两种头都要先剥。
- */
-function isAsyncOnlyText(text: string): boolean {
-  return /^\s*[\[【]\s*ASYNC\s*[\]】]\s*$/iu.test(splitSpontaneousStepHeader(text).body);
-}
-
 /** 是否已有可播的实质正文（不是空白，也不是只有 `[ASYNC]`）。 */
 function hasSubstantiveText(text: string): boolean {
-  return text.trim() !== '' && !isAsyncOnlyText(text);
-}
-
-/** `[原意: …]` 头与 agent.ts 的 `CANONICAL_USER_TAG` 同形，只用于判断前缀有没有正文。 */
-const CANONICAL_USER_TAG =
-  /^\s*[\[【][^\S\r\n]*原意[^\S\r\n]*[:：][^\S\r\n]*([^\r\n\]】]*?)[^\S\r\n]*[\]】][^\S\r\n]*(?:\r?\n)?/u;
-
-/** 前文除情绪标签 / `[原意: …]` 之外是否还有可朗读正文。 */
-function hasSubstantivePrefix(prefix: string): boolean {
-  const { rest } = parseEmotion(prefix);
-  const canonical = CANONICAL_USER_TAG.exec(rest);
-  const afterCanonical = canonical !== null ? rest.slice((canonical[0] ?? '').length) : rest;
-  const { rest: body } = parseEmotion(afterCanonical);
-  return cleanForSpeech(body) !== '';
+  return text.trim() !== '' && !isAsyncDispatchTag(text);
 }
 
 /**
@@ -437,69 +423,6 @@ type SpontaneousStep =
       readonly topLevelEnvelope: TaskResultEnvelope | null;
     };
 
-/** 与 `agent.ts` 的 `DANGLING_PREFIX_TAIL` 同口径：前缀停在系词/虚词/未完结标点上。 */
-const SPONTANEOUS_DANGLING_TAIL =
-  /(?:是|为|在|有|叫|由|给|的|把|被|和|跟|与|对|向|从|于|让|使|成|做|说|称|即|就|都|也|还|又|而|但|却|所以|因为|如果|虽然|但是|然后|以及|或者|还是)[。！？!?；;：:，,、…—]*$|[：:，,、；;…—]+[。！？!?]?$/u;
-
-/**
- * 合并比较用的归一：NFKC、小写、剥掉情绪标签 / `[原意: …]`、去空白与 Unicode 标点/符号。
- *
- * 与 `agent.ts` 的 `normalizeForSubsumption` 同一口径；两个模块不能互相 import
- * （`agent → session → turn-router` 会成环），所以这里保留一份本地实现。
- */
-function normalizeSpontaneousBody(text: string): string {
-  return stripEmotionTags(text)
-    .replace(CANONICAL_USER_TAG, '')
-    .normalize('NFKC')
-    .toLowerCase()
-    .replace(/[\s\p{P}\p{S}]/gu, '');
-}
-
-/** 前文是否停在悬空系词 / 未完结标点上（用于判断尾随信封是不是被截断答案的补全）。 */
-function endsWithDanglingStepPrefix(text: string): boolean {
-  const trimmed = text.trimEnd();
-  if (trimmed === '') return false;
-  return SPONTANEOUS_DANGLING_TAIL.test(trimmed);
-}
-
-/** 尾随信封正文（原始码点与归一后均更长）是否严格扩展了前文；空前文或纯标点差异不算扩展。 */
-function tailSubsumesSpontaneousPrefix(prefixText: string, tailText: string): boolean {
-  if ([...tailText].length <= [...prefixText].length) return false;
-  const normPrefix = normalizeSpontaneousBody(prefixText);
-  if (normPrefix === '') return false;
-  const normTail = normalizeSpontaneousBody(tailText);
-  return [...normTail].length > [...normPrefix].length && normTail.includes(normPrefix);
-}
-
-/** 拆开开头最多两轮的情绪标签 / `[原意: …]` 头；按类型分别记录以便合并互补头。 */
-function splitSpontaneousStepHeader(text: string): SpontaneousStepParts {
-  let header = '';
-  let emotionHeader = '';
-  let canonicalHeader = '';
-  let body = text;
-  for (let round = 0; round < 2; round += 1) {
-    const emotion = parseEmotion(body);
-    if (emotion.rest !== body) {
-      const consumed = body.length - emotion.rest.length;
-      const chunk = body.slice(0, consumed);
-      header += chunk;
-      if (emotionHeader === '') emotionHeader = chunk;
-      body = emotion.rest;
-      continue;
-    }
-    const canonical = CANONICAL_USER_TAG.exec(body);
-    const matched = canonical?.[0] ?? '';
-    if (matched !== '') {
-      header += matched;
-      if (canonicalHeader === '') canonicalHeader = matched;
-      body = body.slice(matched.length);
-      continue;
-    }
-    break;
-  }
-  return { header, emotionHeader, canonicalHeader, body };
-}
-
 /** 合并两步的互补前导头：同类型优先保留 `primary`，其缺失时继承 `secondary` 独有的头。 */
 function combineSpontaneousHeaders(
   primary: SpontaneousStepParts,
@@ -512,22 +435,6 @@ function combineSpontaneousHeaders(
   if (emotion !== '' && canonical === '') return emotion;
   if (emotion === '' && canonical !== '') return canonical;
   return `${emotion}${canonical}`;
-}
-
-/** 头部已带情绪标签时，剥掉尾随信封正文开头（或 `[原意: …]` 之后）重复的那个（如 `[平静]`）。 */
-function stripDuplicateLeadingEmotion(header: string, body: string): string {
-  if (stripEmotionTags(header) === header) return body;
-  const canonical = CANONICAL_USER_TAG.exec(body);
-  const canonicalPrefix = canonical?.[0] ?? '';
-  let rest = canonicalPrefix !== '' ? body.slice(canonicalPrefix.length) : body;
-  for (let round = 0; round < 2; round += 1) {
-    const leading = parseEmotion(rest);
-    if (leading.rest === rest) break;
-    const consumed = rest.slice(0, rest.length - leading.rest.length);
-    if (stripEmotionTags(consumed).trim() !== '') break;
-    rest = leading.rest;
-  }
-  return `${canonicalPrefix}${rest}`;
 }
 
 /** 把合并正文重新封回同一个严格顶层 `【TASK_RESULT】` 信封，确保账本归属不丢。 */
@@ -571,13 +478,13 @@ function extractSpontaneousStep(raw: string): SpontaneousStep {
     const cleanBefore = bareBefore.matched ? bareBefore.body : trailing.before;
     const tailEnvelope = parseTaskResultEnvelope(trailing.tail, { allowEmptyChildId: false });
     if (hasSubstantivePrefix(cleanBefore)) {
-      const prefix = splitSpontaneousStepHeader(cleanBefore);
+      const prefix = splitLeadingControlTags(cleanBefore);
       if (tailEnvelope !== null) {
         const prefixText = cleanForSpeech(prefix.body);
         const tailText = cleanForSpeech(tailEnvelope.body);
         if (
-          (endsWithDanglingStepPrefix(prefixText) && [...tailText].length > [...prefixText].length)
-          || tailSubsumesSpontaneousPrefix(prefixText, tailText)
+          (endsWithDanglingPrefix(prefixText) && [...tailText].length > [...prefixText].length)
+          || tailSubsumesPrefix(prefixText, tailText)
         ) {
           return {
             invalid: false,
@@ -628,10 +535,10 @@ function mergeSpontaneousAssistantText(prevRaw: string, nextRaw: string): string
   }
   const strictEnvelope = prevEnv ?? nextEnv;
 
-  const prevParts = splitSpontaneousStepHeader(prev.clean);
-  const nextParts = splitSpontaneousStepHeader(next.clean);
-  const prevNorm = normalizeSpontaneousBody(prevParts.body);
-  const nextNorm = normalizeSpontaneousBody(nextParts.body);
+  const prevParts = splitLeadingControlTags(prev.clean);
+  const nextParts = splitLeadingControlTags(next.clean);
+  const prevNorm = normalizeForSubsumption(prevParts.body);
+  const nextNorm = normalizeForSubsumption(nextParts.body);
 
   let mergedBody: string;
   // 相同 / 首步已包含第二步：首步若本身是合法顶层信封则原样保留（不丢
@@ -2221,7 +2128,7 @@ export class TurnRouter {
     // - 前台轮：宿主通知被拼在正文之后（S4），或正文是合法任务信封且本轮没有
     //   新的异步派发目标（S4 条件 3）；
     // - 其余前台轮保持既有覆盖语义（含「先说话、后回 [ASYNC]」触发异步移交）。
-    if (hasSubstantiveText(this.assistantText) && (text.trim() === '' || isAsyncOnlyText(text))) {
+    if (hasSubstantiveText(this.assistantText) && (text.trim() === '' || isAsyncDispatchTag(text))) {
       if (
         this.spontaneous.isActive
         || this.foregroundNoticeSplicedAfterText

@@ -663,7 +663,6 @@ test('S6.3c 纠正轮仍裸异步时最多询问两次并静默结束', async (t
 
 for (const [label, text, message, metadata] of [
   ['畸形信封', '【TASK_RESULT】\ntaskId=missing-fields', '任务结果信封不合法', { asyncTargetId: 'research-job' }],
-  ['非 detached 空正文', '[开心] ', '清洗后没有可朗读的内容', { asyncDispatches: DISPATCHES }],
 ] as const) {
   test(`S6.3c 纠正轮遇到${label}按原口径抛错并附带观测目标`, async (t) => {
     const { agent, ask } = makeVoice(t, RAW_ASYNC, { ...RAW_ASYNC, text, ...metadata });
@@ -672,9 +671,22 @@ for (const [label, text, message, metadata] of [
   });
 }
 
+test('S6.3c 纠正轮仅有 asyncDispatches 且无正文时按宿主 SSOT 静默完成', async (t) => {
+  const { agent, ask } = makeVoice(t, RAW_ASYNC, {
+    ...RAW_ASYNC,
+    text: '[开心] ',
+    asyncDispatches: DISPATCHES,
+  });
+  const reply = await agent.reply(ASR_TEXT, undefined, undefined, TURN);
+  assert.equal(ask.mock.callCount(), 2);
+  assert.equal(reply.text, '');
+  assert.equal(reply.speech, '');
+  assert.equal(reply.asyncDispatched, true);
+  assert.deepEqual(reply.asyncDispatches, DISPATCHES);
+});
+
 for (const [label, text, message] of [
   ['畸形信封', '【TASK_RESULT】\ntaskId=missing-fields', '任务结果信封不合法'],
-  ['非 detached 空正文', '[开心] ', '清洗后没有可朗读的内容'],
 ] as const) {
   test(`S6.3c 纠正轮${label}异常保留仅有的 asyncChildId`, async (t) => {
     const metadata = { asyncChildId: 'child-only-1' };
@@ -688,6 +700,29 @@ for (const [label, text, message] of [
     assert.equal(ask.mock.callCount(), 2);
   });
 }
+
+test('S6.3c 纠正轮仅有 asyncChildId 且无正文时按宿主 SSOT 静默完成', async (t) => {
+  const { agent, ask } = makeVoice(t, RAW_ASYNC, {
+    ...RAW_ASYNC,
+    text: '[开心] ',
+    asyncChildId: 'child-only-1',
+  });
+  const reply = await agent.reply(ASR_TEXT, undefined, undefined, TURN);
+  assert.equal(ask.mock.callCount(), 2);
+  assert.equal(reply.text, '');
+  assert.equal(reply.speech, '');
+  assert.equal(reply.asyncDispatched, true);
+  assert.equal(reply.asyncChildId, 'child-only-1');
+});
+
+test('S6.3c 无宿主目标的空正文仍抛清洗后没有可朗读的内容', async (t) => {
+  const { agent, ask } = makeVoice(t, RAW_ASYNC, { ...RAW_ASYNC, text: '[开心] ' });
+  await assert.rejects(
+    agent.reply(ASR_TEXT, undefined, undefined, TURN),
+    { message: '清洗后没有可朗读的内容' },
+  );
+  assert.equal(ask.mock.callCount(), 2);
+});
 
 const NO_RETRY_CASES: ReadonlyArray<readonly [string, Partial<AskResult>]> = [
   ['非空工具回执', { toolReceipts: [{ name: 'read_file', resultObserved: true }] }],

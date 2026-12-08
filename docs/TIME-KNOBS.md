@@ -50,7 +50,7 @@
 |:---|:---:|:---|:---|:---|:---|
 | `SEMANTIC_MORE_MIN_WAIT_MS` | 350 | wall | `src/assembler/semantic-gate.ts:58` | 普通静音上限下语义 `more` 的单拍下限（受 `TURN_JUDGE_MAX_OPEN_SILENCE_MS - quietNow` 与短碎片上限夹住） | — |
 | `SEMANTIC_MORE_SEQUENCE_WAIT_MS` | 550 | wall | `src/assembler/semantic-gate.ts:64` | 序列预算大于普通静音上限时语义 `more` 的单拍等待（受 `TURN_JUDGE_SEQUENCE_BUDGET_MS - quietNow` 夹住） | — |
-| `DEFAULT_NATIVE_SPEECH_FALLBACK_MS` | 2500 | wall | `src/background-task-bus.ts:89` | 无关首声（原生终局落账后等主会话自发轮正文的宽限；自发轮先到即拆掉，超时则回退播报缓存进度或原生 detail） | — |
+| `DEFAULT_NATIVE_SPEECH_FALLBACK_MS` | 2500 | wall | `src/background-task-bus.ts:92` | 无关首声（原生终局落账后等主会话自发轮正文的宽限；自发轮先到即拆掉，超时则回退播报缓存进度或原生 detail） | — |
 | `PREWARM_TTL_MS` | 3000 | wall | `src/cosyvoice.ts:501` | 定稿→开轮之间（正常 0–600 ms，用不完） | — |
 | `DEFAULT_RING_MS` | 150 | audio | `src/omni/protocol.ts:60` | 无（Omni 影子旁路静音期环形预卷长度，防软起音被裁，不加延迟） | — |
 | `VAD_FRAME_MS` | 32 | audio | `src/uplink-pipeline.ts:16` | 无（神经 VAD 的帧长，时间戳按它倒推，不加额外等待） | — |

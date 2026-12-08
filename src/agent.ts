@@ -35,7 +35,15 @@ import type {
   DelegateReason,
   RollbackOutcome,
 } from './providers.ts';
-import { cleanForSpeech, parseEmotion, stripEmotionTags } from './emotion.ts';
+import { cleanForSpeech } from './emotion.ts';
+import {
+  endsWithDanglingPrefix,
+  hasSubstantivePrefix,
+  isAsyncDispatchTag,
+  splitLeadingControlTags,
+  stripDuplicateLeadingEmotion,
+  tailSubsumesPrefix,
+} from './control-tags.ts';
 import type { TurnTicket } from './dialog-fsm.ts';
 import {
   hasBareTaskEnvelopeHeader,
@@ -87,18 +95,6 @@ export function looksLikeUnbackedPromise(speech: string, toolCount: number): boo
 }
 
 /**
- * 异步移交标记。dsh 把任务派给 `subagent` / 后台 `job` 之后不再耽搁主对话，
- * 只回这一行；调用方据此结束本轮，结果稍后由 dsh 自己的回调轮经播报口流出。
- *
- * 中英文方括号都认。情绪标签可能挡在前面（`[开心][ASYNC]`），所以匹配的是
- * `parseEmotion()` 剥完情绪之后的剩余文本。
- */
-const ASYNC_HANDOFF_TAG = /^\s*[\[【]\s*ASYNC\s*[\]】]\s*$/iu;
-/** 保留首行 `[原意: …]` 给上游总线抽 `canonicalUser`，避免被 `cleanForSpeech` 啃掉左括号。 */
-const CANONICAL_USER_TAG =
-  /^\s*[\[【][^\S\r\n]*原意[^\S\r\n]*[:：][^\S\r\n]*([^\r\n\]】]*?)[^\S\r\n]*[\]】][^\S\r\n]*(?:\r?\n)?/u;
-
-/**
  * dsh 的压缩阈值（token）—— 来自 profile 里的 `compaction-basic.thresholdRatio: 0.125`。
  *
  * 默认是 0.8（80 万 token 才动手），真机 212 轮的会话直接抛
@@ -124,97 +120,6 @@ export function compactionNote(current: number | undefined, previous: number | u
     return `  ← 刚压缩过（上一轮 ${previous}）：这一轮变慢可能是它`;
   }
   return '';
-}
-
-/** 剥离可选情绪标签和 `[原意: …]` 后是否还剩可朗读正文。 */
-function hasSubstantivePrefix(prefix: string): boolean {
-  return cleanForSpeech(splitLeadingSpeechHeader(prefix).body) !== '';
-}
-
-/**
- * 拆掉开头的情绪标签与 `[原意: …]`（两者顺序都可能），保留原样的头。
- *
- * 头必须原样拼回正文：`[原意: …]` 由上游抽 `canonicalUser`，情绪标签决定语气；
- * 这里只负责找出「正文从哪开始」。
- */
-function splitLeadingSpeechHeader(text: string): {
-  readonly header: string;
-  readonly body: string;
-} {
-  let header = '';
-  let body = text;
-  for (let round = 0; round < 2; round += 1) {
-    const emotion = parseEmotion(body);
-    if (emotion.rest !== body) {
-      const consumed = body.length - emotion.rest.length;
-      header += body.slice(0, consumed);
-      body = emotion.rest;
-      continue;
-    }
-    const canonical = CANONICAL_USER_TAG.exec(body);
-    const matched = canonical?.[0] ?? '';
-    if (matched !== '') {
-      header += matched;
-      body = body.slice(matched.length);
-      continue;
-    }
-    break;
-  }
-  return { header, body };
-}
-
-/**
- * 前文是不是停在悬空系词 / 虚词 / 未完结标点上。
- *
- * 典型：`…新版是。`、`…答案是：`、`…因为，`。这类前缀看起来有正文，其实是
- * 模型被截断后硬补的句号；后面尾随信封里的完整正文才是答案。
- */
-const DANGLING_PREFIX_TAIL =
-  /(?:是|为|在|有|叫|由|给|的|把|被|和|跟|与|对|向|从|于|让|使|成|做|说|称|即|就|都|也|还|又|而|但|却|所以|因为|如果|虽然|但是|然后|以及|或者|还是)[。！？!?；;：:，,、…—]*$|[：:，,、；;…—]+[。！？!?]?$/u;
-
-function endsWithDanglingPrefix(text: string): boolean {
-  const trimmed = text.trimEnd();
-  if (trimmed === '') return false;
-  return DANGLING_PREFIX_TAIL.test(trimmed);
-}
-
-/**
- * 比较尾随信封正文是否扩展了前文的归一（S10.2）：NFKC + 小写 + 去空白与
- * Unicode 标点/符号。只用于包含判断，不用于输出。
- */
-function normalizeForSubsumption(text: string): string {
-  return text.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]/gu, '');
-}
-
-/**
- * 尾随信封正文（原始码点与归一后均更长）是否严格扩展了前文。空前文或纯标点差异不算扩展。
- */
-function tailSubsumesPrefix(prefixText: string, tailText: string): boolean {
-  if ([...tailText].length <= [...prefixText].length) return false;
-  const normPrefix = normalizeForSubsumption(prefixText);
-  if (normPrefix === '') return false;
-  const normTail = normalizeForSubsumption(tailText);
-  return [...normTail].length > [...normPrefix].length && normTail.includes(normPrefix);
-}
-
-/**
- * 前文头里已有情绪标签时，剥掉尾随信封正文开头（或 `[原意: …]` 之后）重复的那个（如 `[平静]`）。
- *
- * 只剥确实属于情绪表的前导标签：`[笑]` 这类自造标签或普通方括号正文原样保留。
- */
-function stripDuplicateLeadingEmotion(header: string, body: string): string {
-  if (stripEmotionTags(header) === header) return body;
-  const canonical = CANONICAL_USER_TAG.exec(body);
-  const canonicalPrefix = canonical?.[0] ?? '';
-  let rest = canonicalPrefix !== '' ? body.slice(canonicalPrefix.length) : body;
-  for (let round = 0; round < 2; round += 1) {
-    const leading = parseEmotion(rest);
-    if (leading.rest === rest) break;
-    const consumed = rest.slice(0, rest.length - leading.rest.length);
-    if (stripEmotionTags(consumed).trim() !== '') break;
-    rest = leading.rest;
-  }
-  return `${canonicalPrefix}${rest}`;
 }
 
 /**
@@ -250,7 +155,7 @@ function resolveTaskResultText(
     const cleanBefore = bareBefore.matched ? bareBefore.body : trailing.before;
     const tailEnvelope = parseTaskResultEnvelope(trailing.tail, opts);
     if (hasSubstantivePrefix(cleanBefore)) {
-      const prefix = splitLeadingSpeechHeader(cleanBefore);
+      const prefix = splitLeadingControlTags(cleanBefore);
       const prefixText = cleanForSpeech(prefix.body);
       const tailText = tailEnvelope === null ? '' : cleanForSpeech(tailEnvelope.body);
       if (
@@ -295,7 +200,7 @@ export interface AgentReply extends AskResult {
   path?: 'fast' | 'dsh';
   /** 交给慢车道的原因（`VoiceAgent` 自己不会产生，由 `FrontedAgent` 覆盖） */
   delegate?: DelegateReason;
-  /** dsh 已把本轮异步移交后台，结果稍后从播报口回流（见 {@link ASYNC_HANDOFF_TAG}） */
+  /** dsh 已把本轮异步移交后台，结果稍后从播报口回流（见 {@link isAsyncDispatchTag}） */
   asyncDispatched?: boolean;
   /** 异步移交的底层目标 id（`subagent` 的 `childId`/`agent_id` 或后台 `jobId`），回调时精确配对。 */
   asyncTargetId?: string;
@@ -318,6 +223,26 @@ function hasObservedAsyncTarget(r: AskResult): boolean {
   return (r.asyncTargetId?.trim() ?? '') !== ''
     || (r.asyncChildId?.trim() ?? '') !== ''
     || (r.asyncDispatches?.length ?? 0) > 0;
+}
+
+/** 原样透传宿主已观测到的异步目标，避免旧单目标字段或整轮扇出列表在返回时丢失。 */
+function observedAsyncMeta(
+  r: AskResult,
+): Pick<
+  AskResult,
+  'asyncDispatches' | 'asyncTargetId' | 'asyncChildId' | 'asyncParentSessionId' | 'asyncKind'
+> {
+  return {
+    ...(r.asyncDispatches === undefined || r.asyncDispatches.length === 0
+      ? {}
+      : { asyncDispatches: r.asyncDispatches }),
+    ...(r.asyncTargetId === undefined ? {} : { asyncTargetId: r.asyncTargetId }),
+    ...(r.asyncChildId === undefined ? {} : { asyncChildId: r.asyncChildId }),
+    ...(r.asyncParentSessionId === undefined
+      ? {}
+      : { asyncParentSessionId: r.asyncParentSessionId }),
+    ...(r.asyncKind === undefined ? {} : { asyncKind: r.asyncKind }),
+  };
 }
 
 export class VoiceAgent implements AgentProvider {
@@ -373,26 +298,15 @@ export class VoiceAgent implements AgentProvider {
       }
       const envelope = resolved.envelope;
       const content = resolved.content;
-      // 后台汇报也可能带情绪标签，同样处理
-      const leading = parseEmotion(content);
-      let emotion: string | undefined = leading.emotion;
-      const rest = leading.rest;
-      // 异步移交标记不是给人听的内容，静默丢掉
-      if (ASYNC_HANDOFF_TAG.test(rest.trim())) {
+      // 后台汇报也可能带情绪标签与 `[原意: …]`（两者顺序都可能），统一拆控制头。
+      const tags = splitLeadingControlTags(content);
+      const emotion: string | undefined = tags.emotion;
+      const canonicalPrefix = tags.canonicalHeader;
+      // 异步移交标记不是给人听的内容；带原意头 / 情绪头的 `[ASYNC]` 也要静默丢掉。
+      if (isAsyncDispatchTag(content)) {
         return;
       }
-      const canonical = CANONICAL_USER_TAG.exec(rest);
-      const canonicalPrefix = canonical !== null ? (canonical[0] ?? '') : '';
-      let body = canonicalPrefix !== '' ? rest.slice(canonicalPrefix.length) : rest;
-      // `[原意: …]` 可能排在情绪标签前面（child 的正文约定先写身份后写语气）。
-      // 只按开头解析会把它当成 `calm`，所以剥掉身份行后再读一次开头的标签。
-      if (canonicalPrefix !== '') {
-        const tagged = parseEmotion(body);
-        if (tagged.rest !== body) {
-          emotion = tagged.emotion;
-          body = tagged.rest;
-        }
-      }
+      const body = tags.body;
       const speech = cleanForSpeech(body);
       if (!speech) {
         return;
@@ -620,30 +534,20 @@ export class VoiceAgent implements AgentProvider {
       const envelope = resolved.envelope;
       const content = resolved.content;
       const textRewritten = resolved.rewritten;
-      // 情绪标签在最开头；剥掉它，剩下的才是要念的话
-      const leading = parseEmotion(content);
-      let emotion = leading.emotion;
-      const rest = leading.rest;
+      // 情绪标签与 `[原意: …]` 可能以任意顺序挡在前面；统一拆控制头，剩下的才是要念的话。
+      const tags = splitLeadingControlTags(content);
+      const emotion = tags.emotion;
+      const canonicalPrefix = tags.canonicalHeader;
+      const body = tags.body;
       const receipts = r.toolReceipts ?? [];
       const toolsSummary = `tools=${receipts.length}${receipts.length > 0 ? `[${receipts.map((t) => t.name).join(',')}]` : ''}`;
-      // S12.1：`[原意: …]` 可能单独挡在 `[ASYNC]` 前面（`[原意: …]\n\n[ASYNC]`），
-      // 也可能排在情绪标签之前或之后。**判异步之前就要把两种头都剥掉**，否则
-      // `[原意: …]\n\n[ASYNC]` 会漏过裸异步判定，被 `cleanForSpeech` 啃成 `ASYNC]` 念出去。
-      const canonical = CANONICAL_USER_TAG.exec(rest);
-      const canonicalPrefix = canonical !== null ? (canonical[0] ?? '') : '';
-      let body = canonicalPrefix !== '' ? rest.slice(canonicalPrefix.length) : rest;
-      // 约定先写身份后写语气：剥掉身份行后再读一次开头的标签，否则情绪会丢成 `calm`。
-      if (canonicalPrefix !== '') {
-        const tagged = parseEmotion(body);
-        if (tagged.rest !== body) {
-          emotion = tagged.emotion;
-          body = tagged.rest;
-        }
-      }
+      // P3.3：宿主结构化事件才是异步移交的单一真源；模型文本里的 `[ASYNC]` 只是可选提示。
+      const observedTarget = hasObservedAsyncTarget(r);
+      const asyncTagOnly = isAsyncDispatchTag(content);
+      const speech = cleanForSpeech(body);
       // dsh 已把这一轮异步移交后台：不要当失败，也不要有声 —— 结果稍后从播报口回流。
       // 合法任务结果信封不是异步移交标记，即使正文恰好含 `[ASYNC]` 也按同步结果处理。
-      if (envelope === null && ASYNC_HANDOFF_TAG.test(body.trim())) {
-        const observedTarget = hasObservedAsyncTarget(r);
+      if (envelope === null && asyncTagOnly) {
         if (attempt === 0 && receipts.length === 0 && !observedTarget && r.detached !== true) {
           // S6.3a/b：首轮裸 [ASYNC] 不直接当成功移交，追加恰好一次纠正调用。
           this.log('  dsh     收到无工具且无后台目标的裸 [ASYNC]，自动纠正重试一次');
@@ -666,13 +570,6 @@ export class VoiceAgent implements AgentProvider {
         this.log(`  dsh     异步移交后台，本轮主对话结束  ${toolsSummary}`);
         // 旧版 DshSession 可能只给 `[ASYNC]`；新版若已从 host 事件带出目标身份，
         // 这里必须原样透传，后续才能先 bind handoff 再接收 child 回调。
-        const asyncMeta = r as AskResult & {
-          readonly asyncTargetId?: string;
-          readonly asyncChildId?: string;
-          readonly asyncParentSessionId?: string;
-          readonly asyncKind?: 'job' | 'continuable_subagent';
-          readonly asyncDispatches?: readonly AsyncDispatchTarget[];
-        };
         return {
           ...r,
           text: '',
@@ -681,20 +578,26 @@ export class VoiceAgent implements AgentProvider {
           path: 'dsh',
           toolReceipts: receipts,
           asyncDispatched: true,
-          ...(asyncMeta.asyncDispatches === undefined || asyncMeta.asyncDispatches.length === 0
-            ? {}
-            : { asyncDispatches: asyncMeta.asyncDispatches }),
-          ...(asyncMeta.asyncTargetId === undefined ? {} : { asyncTargetId: asyncMeta.asyncTargetId }),
-          ...(asyncMeta.asyncChildId === undefined ? {} : { asyncChildId: asyncMeta.asyncChildId }),
-          ...(asyncMeta.asyncParentSessionId === undefined
-            ? {}
-            : { asyncParentSessionId: asyncMeta.asyncParentSessionId }),
-          ...(asyncMeta.asyncKind === undefined ? {} : { asyncKind: asyncMeta.asyncKind }),
+          ...observedAsyncMeta(r),
+        };
+      }
+      // P3.3：宿主已观测到异步目标，清洗后却没有实质播报正文（空文本、只有情绪头 /
+      // 原意头）。此时按宿主 SSOT 直接归为异步移交：绝不重试，也不抛「没有可朗读的内容」。
+      if (envelope === null && !asyncTagOnly && observedTarget && speech === '') {
+        this.log(`  dsh     宿主已观测到异步目标，本轮无播报正文  ${toolsSummary}`);
+        return {
+          ...r,
+          text: '',
+          speech: '',
+          emotion,
+          path: 'dsh',
+          toolReceipts: receipts,
+          asyncDispatched: true,
+          ...observedAsyncMeta(r),
         };
       }
       // 与 `onAnnounce` 同口径：可选的 `[原意: …]` 首行原样保留给上游抽
       // `canonicalUser`（`cleanForSpeech` 会啃掉左括号），标签后的正文才清洗。
-      const speech = cleanForSpeech(body);
       if (!speech) {
         // 放手的那一轮：这一轮已经作废，空答复不是失败 —— 真正的答案之后从播报口出来
         if (r.detached === true) {
