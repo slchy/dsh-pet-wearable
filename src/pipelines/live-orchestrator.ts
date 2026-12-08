@@ -3613,7 +3613,8 @@ export class LiveOrchestrator implements AgentProvider {
           yield { type: 'done', fullText: said, speech: said };
           return;
         }
-        let eagerPlan: DelegatePlan | null = null;
+        audioBytes += ev.pcm.byteLength;
+        yield ev;
         if (
           !sawDelegate
           && !sawCancelTask
@@ -3622,19 +3623,17 @@ export class LiveOrchestrator implements AgentProvider {
         ) {
           const eagerReason = answer?.delegateReason?.() ?? null;
           if (eagerReason !== null) {
-            // 先落账再交第一块音频：用户立刻插话时任务也已经派出去了。
-            eagerPlan = dispatchDelegate({
+            // 首块垫音交出后立刻派发并落账，不等后续垫音块和 response.done，避免流中插话丢任务。
+            const eagerPlan = dispatchDelegate({
               reason: eagerReason,
               rewrittenQuery: answer?.delegateText?.() ?? null,
               callId: answer?.delegateCallId?.() ?? null,
             });
+            if (eagerPlan !== null && !signal.aborted) {
+              // `audio` 先出，保持既有事件顺序；委派事件紧跟其后。
+              yield* emitDelegate(this, eagerPlan, false);
+            }
           }
-        }
-        audioBytes += ev.pcm.byteLength;
-        yield ev;
-        if (eagerPlan !== null && !signal.aborted) {
-          // `audio` 先出，保持既有事件顺序；委派事件紧跟其后。
-          yield* emitDelegate(this, eagerPlan, false);
         }
         continue;
       }

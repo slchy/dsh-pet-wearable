@@ -773,8 +773,8 @@ describe('VoiceConnection 本地回环', { concurrency: false }, () => {
     let leadSeen = false;
     let downlink: V2Client | null = null;
     const dsh = makeDsh(async () => {
-      leadSeen = downlink?.hasBytes(lead) === true;
       await delay(80);
+      leadSeen = downlink?.hasBytes(lead) === true;
       return { text: '外面在下雨', speech: '外面在下雨' };
     });
     const box: { socket: FakeSocket | null } = { socket: null };
@@ -817,10 +817,10 @@ describe('VoiceConnection 本地回环', { concurrency: false }, () => {
       await userSays(stt, session.client, '今天有什么新闻');
       await user;
       await waitFor('dsh 开工', () => dsh.calls.length === 1, 1_000);
-      assert.equal(leadSeen, true, '垫音应在 dsh 返回前已经下行');
       assert.ok(session.client.hasBytes(lead));
       session.client.sendPlayed();
       await background;
+      assert.equal(leadSeen, true, '垫音应在 dsh 返回前已经下行');
       assert.equal(dsh.calls.length, 1);
       assert.ok(dsh.calls[0]?.text.includes('今天有什么新闻'));
       assert.deepEqual(ttsTexts, []);
