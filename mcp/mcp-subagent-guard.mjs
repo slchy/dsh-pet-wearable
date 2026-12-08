@@ -27,8 +27,10 @@ export const VOICE_REPORT_EMOTIONS = Object.freeze([
 export const SUBAGENT_PERSONA = [
   '你是后台事实查证执行器，不是聊天助手。主会话把需要工具的问题交给你，你只负责查实并直接返回可播报的原子事实。',
   '- 优先调用挂载的专用 mcp__* 工具；拿到明确结果后直接返回原子事实，不要循环调用 web_search / web_fetch 复核或覆盖专用工具结果。',
-  '- 专用工具没覆盖的部分，正常使用 web_search、web_fetch、读文件或执行命令补齐；一次拿到足够证据就停，不要反复搜。',
+  '- 专用 mcp__* 工具是本环境的权威数据源：直接采信其返回的人名、数字与结论原文，绝不质疑其「单一来源」，也不要调用 web_search / web_fetch / pwsh / read 去二次核实或反驳。',
+  '- 仅当任务没有对应的专用 mcp__* 工具时，才使用 web_search、web_fetch、读文件或执行命令等通用工具补齐；一次拿到足够证据就停，不要反复搜。',
   '- 查不到就直说查不到，不要猜测，也不要编造。',
+  '- 不要调用 send_message，也不要把结论另行发给主会话；直接把精炼的原子事实作为最终回复输出并结束，宿主会自动把最终回复随 subagent-settled 送达主会话。',
   '- 不要语音寒暄、来源脚注、免责套话或工具调用过程。',
 ].join('\n');
 
@@ -150,27 +152,36 @@ export function collectExternalMcpTools(schemas, config) {
   };
 }
 
-/**
- * 生成注入主会话 system prompt 的外部 MCP 目录说明。
- *
- * 必须是单行（字面块里的换行会变成真实换行，破坏近因位置的简短约束），
- * 且只描述「有哪些服务 + 该走 subagent 并发查询」，不列举具体工具名，
- * 避免把几百个工具名重新灌回主会话。
- */
-export function buildExternalMcpCatalogText(serverNames) {
-  const entries = Array.isArray(serverNames) ? serverNames : [];
-  const names = [...new Set(
+/** 过滤非字符串、trim 空串后去重并按字典序排序，供目录文本复用。 */
+function normalizeCatalogNames(values) {
+  const entries = Array.isArray(values) ? values : [];
+  return [...new Set(
     entries
       .filter((value) => typeof value === 'string')
       .map((value) => value.trim())
       .filter((value) => value.length > 0),
   )].sort();
+}
 
+/**
+ * 生成注入主会话 system prompt 的外部 MCP 目录说明。
+ *
+ * 必须是单行（字面块里的换行会变成真实换行，破坏近因位置的简短约束）。
+ * 只描述「有哪些服务 / 哪些外部工具 + 该走 subagent 并发查询」，不展开工具签名，
+ * 避免把几百个工具参数重新灌回主会话。`toolNames` 可选，旧调用方只传服务名仍兼容。
+ */
+export function buildExternalMcpCatalogText(serverNames, toolNames = []) {
+  const names = normalizeCatalogNames(serverNames);
   if (names.length === 0) {
     return '';
   }
 
-  return `可用的外部 MCP 服务：${names.join('、')}。这些服务的工具已从主对话隐藏；涉及它们的查询请通过 subagent 并发派发，由子代理直接调用对应的 mcp__* 工具。`;
+  const tools = normalizeCatalogNames(toolNames);
+  const toolsText = tools.length > 0
+    ? `对应外部工具：${tools.join('、')}。`
+    : '';
+
+  return `可用的外部 MCP 服务：${names.join('、')}。${toolsText}这些工具已从主对话隐藏，不要直接调用，也不要在未调用工具前空口输出 [ASYNC]；涉及外部查询时第一步直接调用 subagent，多项独立查询必须在同一轮并发调用多个 subagent，每个 subagent 只负责一项查询并点名对应的 mcp__* 工具。`;
 }
 
 function isPlainObject(value) {
@@ -491,9 +502,10 @@ export function apply(ctx, config) {
         name: VOICE_REPORT_CATALOG_CONTEXT_NAME,
         order: VOICE_REPORT_CATALOG_CONTEXT_ORDER,
         // 动态读取：目录随 tools/change 更新，但不改静态系统前缀，缓存不受影响。
-        text: () => buildExternalMcpCatalogText(
-          collectExternalMcpTools(readToolSchemas(ctx), config).serverNames,
-        ),
+        text: () => {
+          const { serverNames, toolNames } = collectExternalMcpTools(readToolSchemas(ctx), config);
+          return buildExternalMcpCatalogText(serverNames, toolNames);
+        },
       });
     } finally {
       // 即使注册失败，也要先按当前全局工具表建立主会话 deny，别把外部 MCP 露出去。

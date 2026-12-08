@@ -8,12 +8,13 @@
 # 为什么只设 reasoningEffort、不设 thinking: disabled：
 #   dsh-llm-deepseek L1713 的校验是
 #     `connection.defaults.thinking === "disabled" && effort !== "off"` → 抛错
-#   一旦设了 thinking: disabled，子代理想要 max 就会 UNSUPPORTED_REASONING_EFFORT。
-#   只给默认 effort=off —— 主会话不传 effort 就落到 off，子代理自带 max 仍合法。
+#   一旦设了 thinking: disabled，后续任何非 off 的 effort 都会 UNSUPPORTED_REASONING_EFFORT。
+#   只给默认 effort=off —— 主会话不传 effort 就落到 off，子代理按需覆盖 effort 仍合法。
 #
 # 效果（真机实测）：
 #   主会话  request/header → effort=off   reasoning 0 字
-#   子代理  request/header → effort=max   reasoning 真的在想
+#   子代理  由下方 tool-subagent 的 agentOptions.reasoningEffort 覆盖为 off：
+#           Checkpoint A 实测 low 会 80 秒过度思考并质疑权威专用工具
 - id: llm-deepseek
   config:
     reasoningEffort: off
@@ -47,8 +48,8 @@
 # 共用同一份工具面，专用 mcp__* 只是「优先用」，不能替代 web_search / 文件 / 命令
 # 这些通用退路，所以这里不做任何工具过滤。
 #
-# 主会话 reasoningEffort=off，这里显式 low：查证值得多想一步，但也没必要开 max
-# 把后台任务拖长。
+# 子代理 reasoningEffort 必须为 off：Checkpoint A 实机验证 low 会触发 80 秒过度思考，
+# 并让子代理质疑权威专用 MCP 工具；off 保持 0.3 秒级极速执行。
 #
 # 子代理的独立人设不写在这个配置块里：实机 dsh-tool-subagent 会拒绝该字段。
 # 改由 mcp-subagent-guard.mjs 在 agent/created 时按 scope 用
@@ -59,7 +60,7 @@
     provider: spawn
     toolName: subagent
     agentOptions:
-      reasoningEffort: low
+      reasoningEffort: off
 
 # dsh 自己注入的那层系统提示词 —— 人设与行为规则的**唯一存放处**。
 #
@@ -189,6 +190,8 @@
       派发给 subagent 的外部查询必须要求优先调用挂载的专用 mcp__* 工具，拿到返回结果后直接据此汇报，不得循环调用 web_search / web_fetch 复核或覆盖专用工具结果。
       回调汇报只给简洁事实正文，不要重复复述已报结论，也不要逐条附带「工具直接支撑」等来源脚注。
       汇总或汇报核实结果、后台结果时，优先调用 voice_report 工具输出干净的事实条目：一条一项，只留结论，不要混在自由文本里。
+      严禁未调用工具就空口输出 [ASYNC]；涉及外部查询，第一步直接调用 subagent（多项独立查询同轮并发派发多个 subagent），拿到后台 ID 后再结束本轮。
+      收到后台子代理完成回调（subagent-settled）时，优先调用 voice_report 完整输出全部事实结论；之前的中间进度通知（agent-message）不会播报给用户，完成回调轮绝不可回复「已报过」「无新增结论」或「不复述」。
 - insert:
     - id: mcp-subagent-guard
       name: './mcp-subagent-guard.mjs'

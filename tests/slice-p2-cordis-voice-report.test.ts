@@ -14,7 +14,7 @@ const guard = await import(new URL('../mcp/mcp-subagent-guard.mjs', import.meta.
   readonly VOICE_REPORT_TOOL_NAME: string;
   readonly VOICE_REPORT_EMOTIONS: readonly string[];
   readonly apply: (ctx: unknown, config?: unknown) => void;
-  readonly buildExternalMcpCatalogText: (serverNames: unknown) => string;
+  readonly buildExternalMcpCatalogText: (serverNames: unknown, toolNames?: unknown) => string;
   readonly collectExternalMcpTools: (schemas: unknown, config?: unknown) => {
     readonly toolNames: string[];
     readonly serverNames: string[];
@@ -266,7 +266,7 @@ test('P2.1 collectExternalMcpTools 过滤白名单、畸形名和非 MCP 工具�
   );
 });
 
-test('P2.1 外部 MCP 目录文本为空时为空，非空时列出服务并提示 subagent 并发查询', () => {
+test('P2.1 外部 MCP 目录文本为空时为空，非空时列出服务与可选工具并提示 subagent 并发查询', () => {
   assert.equal(guard.buildExternalMcpCatalogText([]), '');
   const text = guard.buildExternalMcpCatalogText(['alpha', 'zeta']);
   assert.ok(text.includes('alpha'));
@@ -274,18 +274,29 @@ test('P2.1 外部 MCP 目录文本为空时为空，非空时列出服务并提�
   assert.match(text, /subagent/iu);
   assert.match(text, /并发/iu);
   assert.equal(text.includes('\n'), false);
+
+  const withTools = guard.buildExternalMcpCatalogText(
+    ['alpha', 'zeta'],
+    ['mcp__zeta__lookup', 'mcp__alpha__search'],
+  );
+  assert.ok(withTools.includes('mcp__alpha__search'));
+  assert.ok(withTools.includes('mcp__zeta__lookup'));
+  assert.match(withTools, /\[ASYNC\]/u);
+  assert.equal(withTools.includes('\n'), false);
 });
 
-test('P2.1 SUBAGENT_PERSONA 指示专用 MCP 优先并直接返回查证事实', () => {
+test('P2.1 SUBAGENT_PERSONA 指示专用 MCP 为权威真源且不调用 send_message', () => {
   assert.equal(typeof guard.SUBAGENT_PERSONA, 'string');
   assert.ok(guard.SUBAGENT_PERSONA.trim().length > 0);
   assert.match(guard.SUBAGENT_PERSONA, /优先调用[\s\S]{0,40}mcp__\*/iu);
+  assert.match(guard.SUBAGENT_PERSONA, /权威|直接采信/iu);
   assert.match(guard.SUBAGENT_PERSONA, /直接返回[\s\S]{0,30}原子事实/iu);
   assert.match(guard.SUBAGENT_PERSONA, /明确结果/iu);
   assert.match(guard.SUBAGENT_PERSONA, /web_search/iu);
   assert.match(guard.SUBAGENT_PERSONA, /web_fetch/iu);
   assert.match(guard.SUBAGENT_PERSONA, /不要[\s\S]{0,40}(?:循环|反复)[\s\S]{0,40}(?:web_search|web_fetch)/iu);
   assert.match(guard.SUBAGENT_PERSONA, /覆盖[\s\S]{0,20}专用工具[\s\S]{0,12}(?:结果|结论)/iu);
+  assert.match(guard.SUBAGENT_PERSONA, /(?:不要|严禁|禁止)[\s\S]{0,20}send_message/iu);
 });
 
 test('P2.1 Cordis 主会话动态守卫、目录上下文和生命周期释放', () => {
@@ -332,6 +343,7 @@ test('P2.1 Cordis 主会话动态守卫、目录上下文和生命周期释放',
   const catalog = findContextResolver(root);
   assert.ok(catalog, '目录上下文必须提供动态解析器');
   assert.match(String(catalog?.()), /zeta/iu);
+  assert.match(String(catalog?.()), /mcp__zeta__lookup/u);
 
   harness.setSchemas([
     { name: 'mcp__zeta__lookup' },
@@ -680,7 +692,7 @@ test('P2.4 profile 只配置一个通用 tool-subagent 并要求 voice_report �
   const block = sections[subagentIndex] ?? '';
   assert.match(block, /provider:\s*spawn/u);
   assert.match(block, /toolName:\s*subagent/u);
-  assert.match(block, /agentOptions:\s*\n\s+reasoningEffort:\s*low/u);
+  assert.match(block, /agentOptions:\s*\n\s+reasoningEffort:\s*off/u);
   for (const forbidden of ['persona', 'toolFilter', 'backgroundMode']) {
     assert.doesNotMatch(block, new RegExp(`^\\s+${forbidden}\\s*:`, 'mu'));
   }
@@ -690,4 +702,6 @@ test('P2.4 profile 只配置一个通用 tool-subagent 并要求 voice_report �
   const suffix = systemBlock.match(/\n\s+personaSuffix:\s*\|-\n([\s\S]*?)(?=\n- insert:|$)/u)?.[1] ?? '';
   assert.match(suffix, /voice_report/iu);
   assert.match(suffix, /汇总|汇报/u);
+  assert.match(suffix, /subagent-settled|完成回调/u);
+  assert.match(suffix, /无新增结论|不复述/u);
 });
