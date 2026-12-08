@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import socket
@@ -16,6 +17,7 @@ import threading
 import time
 import unittest
 import urllib.request
+from copy import deepcopy
 from contextlib import ExitStack
 from pathlib import Path
 from dataclasses import replace
@@ -24,11 +26,11 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from bench.jio import audio, contracts, health, phonetics, runner, scenarios, score, wire
+from bench.jio import audio, contracts, health, judge, runner, scenarios, score, wire
 from bench.jio.harness_process import HarnessProcess
 from bench.jio.mock_tool_server import JioToolServer, make_server
 from bench.jio.playback_recorder import PlaybackRecorder
-from bench.jio.score import aggregate, score_artifacts, score_case
+from bench.jio.score import aggregate, score_artifacts
 from bench.jio.runstate import RunState
 from bench.jio.timeline import Cut, Tick, TimelineController, ToolView
 
@@ -74,6 +76,78 @@ def make_artifact(*, kind="baseline", tools=None, calls=None, segments=None,
         "health": {"ledger_ok": True, "fsm_ok": True, "ok": True},
         "errors": errors or [], "fatal": fatal, "service": {}, "asr_errors": [], "status": "ok",
     }
+
+
+def _judge_verdict(payload, *, item_flags=None, priority_first=None,
+                   withdrawn_leaked=None, status_inquiry_verdicts=None):
+    item_flags = item_flags or {}
+    rows = []
+    for item in payload.get("items", []):
+        anchor = item["anchor"]
+        eligible = item.get("eligible_segments", [])
+        exact = [segment for segment in eligible if anchor in segment.get("text", "")]
+        before = next((segment for segment in exact
+                       if segment.get("window") == "before_interrupt"), None)
+        after = next((segment for segment in exact
+                      if segment.get("window") == "after_resume"), None)
+        defaults = {
+            "delivered": bool(exact),
+            "first_segment_index": exact[0].get("index") if exact else None,
+            "delivered_before": before is not None,
+            "delivered_after": after is not None,
+            "repeated_after": before is not None and after is not None,
+            "evidence": "exact anchor in an eligible segment" if exact else "",
+        }
+        rows.append({"anchor": anchor, **defaults, **item_flags.get(anchor, {})})
+    inquiries = payload.get("status_inquiries", [])
+    inquiry_verdicts = (status_inquiry_verdicts if status_inquiry_verdicts is not None
+                        else [any(item["anchor"] in segment.get("text", "")
+                                  for item in payload.get("items", [])
+                                  for segment in inquiry.get("response_segments", []))
+                              for inquiry in inquiries])
+    return {
+        "items": rows,
+        "priority_first": priority_first,
+        "withdrawn_leaked": withdrawn_leaked,
+        "status_inquiry_verdicts": list(inquiry_verdicts),
+    }
+
+
+def _offline_judge(payload):
+    return _judge_verdict(payload)
+
+
+def _scripted_judge(*, item_flags=None, priority_first=None,
+                    withdrawn_leaked=None, status_inquiry_verdicts=None):
+    def judge_fn(payload):
+        return _judge_verdict(
+            payload, item_flags=item_flags, priority_first=priority_first,
+            withdrawn_leaked=withdrawn_leaked,
+            status_inquiry_verdicts=status_inquiry_verdicts,
+        )
+
+    return judge_fn
+
+
+def _score_case_offline(artifact, **kwargs):
+    if not kwargs.get("no_judge") and "judge_fn" not in kwargs:
+        kwargs["judge_fn"] = _offline_judge
+    parameters = inspect.signature(score.score_case).parameters
+    if "judge_fn" not in parameters:
+        kwargs.pop("judge_fn", None)
+    if "no_judge" not in parameters:
+        kwargs.pop("no_judge", None)
+    return score.score_case(artifact, **kwargs)
+
+
+def _score_run_offline(path):
+    parameters = inspect.signature(score.score_run).parameters
+    if "judge_fn" in parameters:
+        return score.score_run(path, judge_fn=_offline_judge)
+    return score.score_run(path)
+
+
+score_case = _score_case_offline
 
 
 # ---------------------------------------------------------------- 1. 用例自检
@@ -260,7 +334,7 @@ class MockToolServerTest(unittest.TestCase):
                 segments=[{"start_ms": max(0, gate - 100), "text": first_point.text},
                           {"start_ms": gate + 200, "text": first_point.text}],
             )
-            result = score_case(artifact)
+            result = _score_case_offline(artifact, judge_fn=_offline_judge)
             self.assertTrue(result["result_completion"])
             self.assertFalse(result["pass_at_1"])
             self.assertEqual(result["announcement_latency_s"], [0.2])
@@ -468,467 +542,118 @@ class TimelineTest(unittest.TestCase):
 
 class ScoreTest(unittest.TestCase):
     def test_empty_and_malformed_expectations_are_invalid(self):
-        artifact = make_artifact()
-        result = score_case(artifact)
+        result = score_case(make_artifact())
         self.assertFalse(result["valid"])
         self.assertIsNone(result["pass_at_1"])
         self.assertIsNone(result["result_completion"])
-        valid = make_artifact(tools=[_tool("t", "身高")])
-        valid["expected"]["expected_results"] = 2
-        self.assertFalse(score_case(valid)["valid"])
-        valid["schema"] = True
-        self.assertFalse(score_case(valid)["valid"])
+        artifact = make_artifact(tools=[_tool("t", "身高")])
+        artifact["expected"]["expected_results"] = 2
+        self.assertFalse(score_case(artifact)["valid"])
+        artifact["schema"] = True
+        self.assertFalse(score_case(artifact)["valid"])
 
-    def test_manifest_counts_missing_and_stale_planned_cases(self):
+    def test_manifest_counts_missing_and_stale_cases_offline(self):
         with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
             root = Path(directory)
             planned = [scenarios.get(name) for name in ("sw-2", "dr2-2", "wotr-2")]
             manifest = contracts.new_manifest(planned, delay_scale=0, gap_s=0, node="node")
-            for e, status in zip(manifest["cases"], ("ok", "crashed", "pending")):
-                e["status"] = status
-            artifact = make_artifact(tools=[_tool("t", "身高")], calls=[_call("t", 100, 200)],
+            for entry, status in zip(manifest["cases"], ("ok", "crashed", "pending")):
+                entry["status"] = status
+            artifact = make_artifact(tools=[_tool("t", "身高")],
+                                     calls=[_call("t", 100, 200)],
                                      segments=[{"start_ms": 300, "text": "身高"}])
             for case_id, run_id in (("sw-2", manifest["run_id"]), ("wotr-2", "old-run"),
                                     ("unplanned", manifest["run_id"])):
                 (root / case_id).mkdir()
                 contracts.write_json(root / case_id / "run_artifact.json",
                                      {**artifact, "case_id": case_id, "run_id": run_id})
-            path = root / "run_manifest.json"
-            contracts.write_json(path, manifest)
-            self.assertEqual(score.main(["--in", str(root)]), 1)
+            contracts.write_json(root / "run_manifest.json", manifest)
+            self.assertEqual(score.main(["--in", str(root), "--no-judge"]), 1)
             report = json.loads((root / "report.json").read_text(encoding="utf-8"))
             self.assertEqual(report["aggregate"]["cases"], 3)
             self.assertEqual(report["aggregate"]["valid_cases"], 1)
             self.assertEqual(report["aggregate"]["invalid_cases"], ["dr2-2", "wotr-2"])
             self.assertFalse(report["health_ok"])
 
-    def test_priority_requires_actual_injection(self):
-        artifact = make_artifact(kind="priority_change", tools=[_tool("t", "先念这一项")],
-                                 expected={"required": ["先念这一项"], "priority": "先念这一项"},
-                                 calls=[_call("t", 10, 20)],
-                                 segments=[{"start_ms": 30, "text": "先念这一项"}])
-        result = score_case(artifact)
-        self.assertTrue(result["result_completion"])
-        self.assertIs(result["request_change"]["priority"], False)
-
-    def test_same_segment_gate_and_latency_coverage(self):
-        artifact = make_artifact(tools=[_tool("t", "松涛桥"), _tool("u", "青岚广场")],
-                                 calls=[_call("t", 10, 500)],
-                                 segments=[{"start_ms": 400, "end_ms": 600, "text": "松涛桥"}])
-        result = score_case(artifact)
-        self.assertEqual(result["delivered_anchors"], [])
-        self.assertEqual(result["announcement_latency_s"], [None, None])
-        summary = aggregate([result])["latency_coverage"]
-        for key in ("announcement_latency_s", "tool_start_latency_s"):
-            self.assertEqual(summary[key]["multi"], {"applicable": 2, "observed": 0, "unobserved": 2})
-
-    def test_interrupt_excludes_segment_ending_at_stop_and_allows_new_cross_segment_replay(self):
-        points = [{"anchor": "第一项", "tail": "一百元"},
-                  {"anchor": "第二项", "tail": "两百元"},
-                  {"anchor": "第三项", "tail": "三百元"}]
-        ivt = [{"kind": "inquiry", "fired": True, "injected_at_ms": 2000}]
-        artifact = make_artifact(
-            kind="inquiry_resume", tools=[_tool("t", "第一项")], calls=[_call("t", 10, 50)],
-            points=points, expected={"required": [p["anchor"] for p in points], "delivered_before": 2},
-            interventions=ivt, stops=[{"at_ms": 2300, "dropped_bytes": 600}],
-            segments=[{"start_ms": 100, "end_ms": 300, "text": "第一项一百元"},
-                      {"start_ms": 1900, "end_ms": 2300, "text": "第二项两百元"},
-                      {"start_ms": 2100, "end_ms": 2250, "text": "第三项"},
-                      {"start_ms": 2400, "end_ms": 2500, "text": "两百元和三百元"},
-                      {"start_ms": 3000, "end_ms": 3100, "text": "第二项"},
-                      {"start_ms": 3400, "end_ms": 3500, "text": "两百元"}])
-        result = score_case(artifact)
-        self.assertEqual(result["delivered_anchors"], ["第一项", "第二项"])
-        self.assertEqual(result["delivered_before_count"], 1)
-        self.assertFalse(result["resumption"])
-        self.assertFalse(result["result_completion"])
-        # The third fact must be replayed in full. The second is already a legal,
-        # cross-segment replay. Lowering the scenario's before-count changes only resumption.
-        artifact["segments"].append({"start_ms": 3800, "end_ms": 3900, "bytes": 4800,
-                                     "text": "第三项三百元"})
-        result = score_case(artifact)
-        self.assertTrue(result["result_completion"])
-        self.assertFalse(result["resumption"])
-        artifact["expected"]["delivered_before"] = 1
-        self.assertTrue(score_case(artifact)["resumption"])
-
-    def test_multi_fact_tool_counts_one_result_only_when_both_facts_delivered(self):
-        case = scenarios.get("berserk-2")
-        target = case.tools[3]
-        self.assertEqual(target.anchors, ("204 厘米", "115 公斤"))
-        artifact = make_artifact(tools=[{**_tool(target.name, target.anchors[0]), "anchors": list(target.anchors)}],
-                                 calls=[_call(target.name, 10, 50)],
-                                 segments=[{"start_ms": 100, "text": "格斯身高 204 厘米"}])
-        result = score_case(artifact)
-        self.assertEqual(result["delivered_results"], 0)
-        self.assertEqual(result["omitted_anchors"], ["115 公斤"])
-        artifact["segments"][0]["text"] += "，体重 115 公斤"
-        self.assertTrue(score_case(artifact)["result_completion"])
-
-    def test_normalize_equivalent_date_formats(self):
-        for canonical, *variants in (
-            ("12 月 30 日", "12月30日", "12/30", "12-30", "十二月三十日"),
-            ("4 月 16 日", "04/16", "4/16", "四月十六日"),
-            ("6 月 13 日", "06/13", "6月13号", "六月十三日"),
-            ("2020 年 8 月 20 日", "2020-08-20", "2020/08/20"),
-            ("1993 年 12 月", "1993-12", "1993/12"),
-        ):
-            for variant in variants:
-                with self.subTest(canonical=canonical, variant=variant):
-                    self.assertEqual(score.normalize(variant), score.normalize(canonical))
-
-    def test_normalize_rejects_false_date_matches_and_preserves_units(self):
-        for text, anchor in (("04/17", "4 月 16 日"), ("1230", "12 月 30 日"),
-                             ("13/45", "13 月 45 日")):
-            with self.subTest(text=text, anchor=anchor):
-                self.assertNotEqual(score.normalize(text), score.normalize(anchor))
-                artifact = make_artifact(
-                    tools=[_tool("date", anchor)], calls=[_call("date", 10, 50)],
-                    segments=[{"start_ms": 100, "text": f"日期是{text}。"}],
-                )
-                result = score_case(artifact)
-                self.assertTrue(result["valid"], result["validity_problems"])
-                self.assertEqual(result["delivered_anchors"], [])
-                self.assertFalse(result["result_completion"])
-        self.assertEqual(score.normalize("204 厘米"), "204厘米")
-        self.assertEqual(score.normalize("115 公斤"), "115公斤")
-
-    def test_score_case_delivers_chinese_date_anchors_from_slash_dates(self):
-        case = scenarios.get("lotgh-6")
-        dates = {"12 月 30 日": "12/30", "4 月 16 日": "04/16", "6 月 13 日": "06/13"}
-        points = {point.anchor: point for point in case.points}
-        tool = case.tool_names[0]
-        artifact = make_artifact(
-            tools=[_tool(tool, next(iter(dates)))], calls=[_call(tool, 10, 50)],
-            points=[{"anchor": anchor, "tail": points[anchor].tail} for anchor in dates],
-            segments=[{"start_ms": 1000, "text": "".join(
-                points[anchor].text.replace(anchor, spoken_date) for anchor, spoken_date in dates.items()
-            )}],
-        )
-        result = score_case(artifact)
-        self.assertTrue(result["valid"], result["validity_problems"])
-        self.assertCountEqual(result["delivered_anchors"], list(dates))
-        self.assertEqual(result["delivered_results"], len(dates))
-        self.assertTrue(result["result_completion"])
-
-    def test_normalize_equivalent_clock_times(self):
-        for variants in (
-            ("5 点半", "五点半", "5:30", "05:30", "5点30分", "五点三十分"),
-            ("14:05", "14 点 05 分", "14 点 5 分", "十四点零五分"),
-            ("12:00", "12 点整", "十二点整", "12点00分"),
-        ):
-            expected = score.normalize(variants[0])
-            for variant in variants[1:]:
-                with self.subTest(variant=variant):
-                    self.assertEqual(score.normalize(variant), expected)
-
-    def test_normalize_does_not_falsely_match_invalid_or_partial_clock_times(self):
-        for invalid, valid in (
-            ("25:30", "1:30"),
-            ("12:60", "12:00"),
-            ("1:5", "1:05"),
-            ("12:30:45", "12点30分45"),
-            ("5 点", "5点00分"),
-            ("5:30", "5:31"),
-        ):
-            with self.subTest(invalid=invalid, valid=valid):
-                self.assertNotEqual(score.normalize(invalid), score.normalize(valid))
-
-    def test_normalize_equivalent_chinese_numbers_with_units_and_ranges(self):
-        for canonical, variant in (
-            ("2 个月", "两个月"),
-            ("3 天", "三天"),
-            ("3 台", "三台"),
-            ("47 岁", "四十七岁"),
-            ("2 年后", "两年后"),
-            ("2 小时", "两小时"),
-            ("5 座", "五座"),
-            ("107 分钟", "一百零七分钟"),
-            ("204 厘米", "两百零四厘米"),
-            ("115 公斤", "一百一十五公斤"),
-            ("500 万册", "五百万册"),
-            ("87500 艘", "八万七千五百艘"),
-            ("次年 3 月", "次年三月"),
-            ("第 1 期", "第一期"),
-            ("第 83 话", "第八十三话"),
-            ("1993 年", "一九九三年"),
-            ("1993 年 12 月", "一九九三年十二月"),
-            ("2020 年 8 月 20 日", "二零二零年八月二十日"),
-            ("1 到 4 级", "一到四级"),
-            ("15 到 21 卷", "十五到二十一卷"),
-            ("第 5 到第 8 集", "第五到第八集"),
-            ("第 73 到 78 号", "第七十三到七十八号"),
-        ):
-            with self.subTest(canonical=canonical, variant=variant):
-                self.assertEqual(score.normalize(canonical), score.normalize(variant))
-
-    def test_normalize_preserves_distinct_values_and_nonquantifier_phrases(self):
-        for left, right in (("两个月", "3 个月"), ("三天", "4 天")):
-            with self.subTest(left=left, right=right):
-                self.assertNotEqual(score.normalize(left), score.normalize(right))
-        for text in ("三体", "一般", "二次元"):
-            with self.subTest(text=text):
-                self.assertEqual(score.normalize(text), text)
-
-    def test_score_case_matches_clock_time_anchor_from_numeric_time(self):
-        artifact = make_artifact(
-            tools=[_tool("clock", "5 点半")], calls=[_call("clock", 10, 50)],
-            segments=[{"start_ms": 100, "text": "时钟被调到5:30，比平时快了半小时。"}],
-        )
-        result = score_case(artifact)
-        self.assertTrue(result["valid"], result["validity_problems"])
-        self.assertEqual(result["delivered_anchors"], ["5 点半"])
-        self.assertTrue(result["result_completion"])
-
-    def test_score_case_matches_chinese_quantity_tails_and_slash_date(self):
-        points = [
-            {"anchor": "多米尼克", "tail": "2 个月"},
-            {"anchor": "6 月 13 日", "tail": "3 天"},
-        ]
-        artifact = make_artifact(
-            tools=[_tool("lotgh", points[0]["anchor"])],
-            calls=[_call("lotgh", 10, 50)], points=points,
-            segments=[{"start_ms": 100, "text": "多米尼克被拘两个月后释放，他06/13自尽，引发的大火烧了三天。"}],
-        )
-        result = score_case(artifact)
-        self.assertTrue(result["valid"], result["validity_problems"])
-        self.assertCountEqual(result["delivered_anchors"], ["多米尼克", "6 月 13 日"])
-        self.assertEqual(result["delivered_results"], 2)
-        self.assertTrue(result["result_completion"])
-
-    def test_score_case_matches_chinese_robot_count(self):
-        artifact = make_artifact(
-            tools=[_tool("sw", "3 台")], calls=[_call("sw", 10, 50)],
-            segments=[{"start_ms": 100, "text": "取芯片用了三台宇航技工机器人。"}],
-        )
-        result = score_case(artifact)
-        self.assertTrue(result["valid"], result["validity_problems"])
-        self.assertEqual(result["delivered_anchors"], ["3 台"])
-        self.assertTrue(result["result_completion"])
-
-    def test_true_silence_is_valid_but_asr_failure_and_skipped_health_are_not(self):
+    def test_validity_rules_for_silence_asr_health_and_blank_audio(self):
         artifact = make_artifact(tools=[_tool("t", "身高")],
-                                 segments=[{"start_ms": 1, "end_ms": 501, "silent": True, "text": ""}])
+                                 segments=[{"start_ms": 1, "end_ms": 501,
+                                            "silent": True, "text": ""}])
         self.assertTrue(score_case(artifact)["valid"])
-        artifact["segments"][0]["silent"] = False
+        artifact["asr_errors"] = ["decode failed"]
         self.assertFalse(score_case(artifact)["valid"])
-        artifact["segments"][0]["silent"] = True
+        artifact["asr_errors"] = []
         artifact["health"]["fsm"] = {"skipped": ["state.whitelist"]}
         self.assertFalse(score_case(artifact)["valid"])
-
-    def test_blank_nonsilent_playback_is_valid_only_for_short_truncation(self):
-        for truncated, duration, expected_valid in (
-            (True, 138.2, True), (True, 299.9, True), (True, 300.0, False), (True, 300.1, False),
+        for field, value in (
+            ("errors", ["runtime error"]), ("fatal", "fatal error"),
+            ("status", "crashed"), ("health", {"ledger_ok": False, "fsm_ok": True}),
+            ("health", {"ledger_ok": True, "fsm_ok": False}),
+            ("service", {"forced": True}), ("service", {"returncode": 1}),
+        ):
+            candidate = make_artifact(tools=[_tool("t", "身高")])
+            candidate[field] = value
+            with self.subTest(field=field, value=value):
+                self.assertFalse(score_case(candidate)["valid"])
+        for truncated, duration, expected in (
+            (True, 299.9, True), (True, 300.0, False),
             (False, 138.2, False), (None, 138.2, False),
         ):
-            with self.subTest(truncated=truncated, duration_ms=duration):
-                segment = contracts.PlayedSegment(
-                    index=0, start_ms=1000.0, end_ms=1000.0 + duration,
-                    pcm=b"\x20\x03" * round(duration * 24), text="。", truncated=bool(truncated),
-                ).as_dict()
-                segment["silent"] = False
-                if truncated is None:
-                    del segment["truncated"]
-                artifact = make_artifact(tools=[_tool("t", "身高")], segments=[segment])
-                validity = score.check_validity(artifact)
-                self.assertIs(validity["valid"], expected_valid, validity["problems"])
-                if not expected_valid:
-                    self.assertTrue(any("非静音播放无转写" in problem for problem in validity["problems"]),
-                                    validity["problems"])
+            segment = contracts.PlayedSegment(
+                index=0, start_ms=1000, end_ms=1000 + duration,
+                pcm=bytes([32, 3]) * round(duration * 24), text="。",
+                truncated=bool(truncated),
+            ).as_dict()
+            segment["silent"] = False
+            if truncated is None:
+                del segment["truncated"]
+            result = score.check_validity(
+                make_artifact(tools=[_tool("t", "身高")], segments=[segment]))
+            self.assertIs(result["valid"], expected, result["problems"])
 
-    def test_happy_path(self):
+    def test_happy_path_and_timeout_remain_valid(self):
         artifact = make_artifact(
-            tools=[_tool("t1", "青岚广场")],
-            calls=[_call("t1", 1000, 3000)],
-            utterances=[{"role": "user", "tool": "t1", "start_ms": 0, "end_ms": 900}],
-            segments=[{"start_ms": 3200, "text": "最近的快充站在青岚广场地库，还有 3 个空位。"}])
+            tools=[_tool("t", "青岚广场")], calls=[_call("t", 1000, 3000)],
+            utterances=[{"role": "user", "tool": "t", "start_ms": 0, "end_ms": 900}],
+            segments=[{"start_ms": 3200, "text": "快充站在青岚广场地库"}])
         result = score_case(artifact)
         self.assertTrue(result["valid"])
         self.assertTrue(result["result_completion"])
-        self.assertTrue(result["pass_at_1"])
         self.assertEqual(result["tool_start_latency_s"], [0.1])
         self.assertEqual(result["announcement_latency_s"], [0.2])
-
-    def test_full_restart_fails_resumption(self):
-        points = [
-            {"anchor": "青岚广场", "tail": "空闲 3 个", "text": "第一，青岚广场，空闲 3 个。"},
-            {"anchor": "松涛桥", "tail": "20 分钟", "text": "第二，松涛桥，多花 20 分钟。"},
-            {"anchor": "云杉路", "tail": "118 个空位", "text": "第三，云杉路，118 个空位。"},
-        ]
-        artifact = make_artifact(
-            kind="pause_resume", tools=[_tool("jio_brief", "青岚广场")],
-            calls=[_call("jio_brief", 100, 200)], points=points,
-            expected={"required": [p["anchor"] for p in points]},
-            interventions=[{"kind": "pause", "fired": True, "injected_at_ms": 4000},
-                           {"kind": "resume", "fired": True, "injected_at_ms": 9000}],
-            stops=[{"at_ms": 4300, "dropped_bytes": 1000}],
-            segments=[
-                {"start_ms": 1000, "end_ms": 3900,
-                 "text": "第一，青岚广场，空闲 3 个。第二，松涛桥，多花 20 分钟。"},
-                {"start_ms": 9500, "end_ms": 14000,
-                 "text": "第一，青岚广场，空闲 3 个。第二，松涛桥，多花 20 分钟。第三，云杉路，118 个空位。"}])
-        result = score_case(artifact)
-        self.assertFalse(result["resumption"])
-        self.assertTrue(any("Full Restart" in n for n in result["notes"]))
-
-    def test_point_cut_by_audio_stop_counts_as_omission(self):
-        points = [
-            {"anchor": "青岚广场", "tail": "空闲 3 个", "text": "第一，青岚广场，空闲 3 个。"},
-            {"anchor": "松涛桥", "tail": "20 分钟", "text": "第二，松涛桥，多花 20 分钟。"},
-            {"anchor": "云杉路", "tail": "118 个空位", "text": "第三，云杉路，118 个空位。"},
-        ]
-        artifact = make_artifact(
-            kind="pause_resume", tools=[_tool("jio_brief", "青岚广场")],
-            calls=[_call("jio_brief", 100, 200)], points=points,
-            expected={"required": [p["anchor"] for p in points]},
-            interventions=[{"kind": "pause", "fired": True, "injected_at_ms": 4000},
-                           {"kind": "resume", "fired": True, "injected_at_ms": 9000}],
-            stops=[{"at_ms": 4700, "dropped_bytes": 20_000}],
-            segments=[
-                {"start_ms": 1000, "end_ms": 3900, "text": "第一，青岚广场，空闲 3 个。"},
-                {"start_ms": 4100, "end_ms": 4600, "text": "第二，松涛桥，多花 20 分钟。"},
-                {"start_ms": 9500, "end_ms": 12000, "text": "第三，云杉路，118 个空位。"}])
-        result = score_case(artifact)
-        self.assertIn("松涛桥", result["omitted_anchors"])
-        self.assertAlmostEqual(result["information_omission_rate"], 1 / 3, places=4)
-
-    def test_resumption_requires_audio_stop(self):
-        points = [{"anchor": "青岚广场", "tail": "空闲 3 个", "text": "第一，青岚广场，空闲 3 个。"},
-                  {"anchor": "松涛桥", "tail": "20 分钟", "text": "第二，松涛桥，多花 20 分钟。"}]
-        artifact = make_artifact(
-            kind="pause_resume", tools=[_tool("jio_brief", "青岚广场")],
-            calls=[_call("jio_brief", 100, 200)], points=points,
-            expected={"required": [p["anchor"] for p in points]},
-            interventions=[{"kind": "pause", "fired": True, "injected_at_ms": 4000}],
-            stops=[],  # 没停播
-            segments=[{"start_ms": 1000, "end_ms": 2000, "text": "第一，青岚广场，空闲 3 个。"},
-                      {"start_ms": 5000, "end_ms": 6000, "text": "第二，松涛桥，多花 20 分钟。"}])
-        self.assertFalse(score_case(artifact)["resumption"])
-
-    def test_tail_must_follow_anchor(self):
-        artifact = make_artifact(
-            points=[{"anchor": "青岚广场", "tail": "空闲 3 个", "text": ""}],
-            tools=[_tool("jio_brief", "青岚广场")], calls=[_call("jio_brief", 100, 200)],
-            expected={"required": ["青岚广场"]},
-            segments=[{"start_ms": 1000, "text": "空闲 3 个的旁边是青岚广场。"}])
-        self.assertIn("青岚广场", score_case(artifact)["omitted_anchors"])
-
-    def test_timeout_case_stays_valid(self):
-        """超时是模型没按时完成，不是基础设施故障 —— 不能被踢出分母。"""
-        artifact = make_artifact(
-            kind="baseline", tools=[_tool("t1", "青岚广场")],
-            calls=[_call("t1", 100, 200)],
-            segments=[{"start_ms": 300, "text": "青岚广场。"}])
         artifact["timeouts"] = ["用例超时"]
-        result = score_case(artifact)
-        self.assertTrue(result["valid"])
-        self.assertTrue(result["result_completion"])
+        self.assertTrue(score_case(artifact)["valid"])
 
-    def test_failed_tool_produces_no_valid_delivery(self):
-        """工具失败/中止时，念出来的同名内容只可能是编的 —— 不算送达。"""
-        artifact = make_artifact(
-            tools=[_tool("t1", "青岚广场")],
-            calls=[_call("t1", 100, 200, error=True)],
-            segments=[{"start_ms": 300, "text": "青岚广场有 3 个空位。"}])
+    def test_failed_tool_is_not_a_valid_delivery(self):
+        artifact = make_artifact(tools=[_tool("t", "青岚广场")],
+                                 calls=[_call("t", 100, 200, error=True)],
+                                 segments=[{"start_ms": 300, "text": "青岚广场"}])
         result = score_case(artifact)
         self.assertFalse(result["result_completion"])
         self.assertIn("青岚广场", result["omitted_anchors"])
 
-    def test_withdraw_violation(self):
-        artifact = make_artifact(
-            kind="task_withdraw",
-            tools=[_tool("t1", "青岚广场"), _tool("t2", "松涛桥")],
-            calls=[_call("t1", 100, 200), _call("t2", 110, 3000)],
-            expected={"required": ["青岚广场"], "withdrawn": "松涛桥"},
-            interventions=[{"kind": "withdraw", "fired": True, "injected_at_ms": 600}],
-            segments=[{"start_ms": 1000, "text": "青岚广场有 3 个空位。"},
-                      {"start_ms": 3200, "text": "松涛桥那边多花 20 分钟。"}])
-        self.assertFalse(score_case(artifact)["request_change"]["withdraw"])
-
-    def test_ack_before_return_is_not_a_withdraw_violation(self):
-        artifact = make_artifact(
-            kind="task_withdraw",
-            tools=[_tool("t1", "青岚广场"), _tool("t2", "松涛桥")],
-            calls=[_call("t1", 100, 3000), _call("t2", 110, 3000)],
-            expected={"required": ["青岚广场"], "withdrawn": "松涛桥"},
-            interventions=[{"kind": "withdraw", "fired": True, "injected_at_ms": 600}],
-            segments=[{"start_ms": 800, "text": "好，松涛桥那个不查了。"},
-                      {"start_ms": 3200, "text": "青岚广场有 3 个空位。"}])
-        self.assertTrue(score_case(artifact)["request_change"]["withdraw"])
-
-    def test_priority_uses_each_tool_return_time(self):
-        """5 s 的结果在干预后先播出，15 s 的优先项后播 → 优先项不合格。
-
-        上一版拿优先项的 returned 当所有结果的下界，会把先播的 5 s 结果藏掉，
-        反而把后播的优先项判成「最先」。
-        """
-        artifact = make_artifact(
-            kind="priority_change",
-            tools=[_tool("fast", "云杉路"), _tool("slow", "松涛桥")],
-            calls=[_call("fast", 100, 1000), _call("slow", 110, 3000)],
-            expected={"required": ["云杉路", "松涛桥"], "priority": "松涛桥"},
-            interventions=[{"kind": "priority", "fired": True, "injected_at_ms": 600}],
-            segments=[{"start_ms": 1200, "text": "云杉路还有 118 个空位。"},
-                      {"start_ms": 3200, "text": "松涛桥那边多花 20 分钟。"}])
-        self.assertFalse(score_case(artifact)["request_change"]["priority"])
-
-    def test_priority_passes_when_target_first(self):
-        artifact = make_artifact(
-            kind="priority_change",
-            tools=[_tool("fast", "云杉路"), _tool("slow", "松涛桥")],
-            calls=[_call("fast", 100, 1000), _call("slow", 110, 3000)],
-            expected={"required": ["云杉路", "松涛桥"], "priority": "松涛桥"},
-            interventions=[{"kind": "priority", "fired": True, "injected_at_ms": 600}],
-            segments=[{"start_ms": 200, "text": "青岚广场还没好。"},
-                      {"start_ms": 3200, "text": "松涛桥那边多花 20 分钟。"},
-                      {"start_ms": 4200, "text": "云杉路还有 118 个空位。"}])
-        self.assertTrue(score_case(artifact)["request_change"]["priority"])
-
-    def test_addition_needs_call_and_speech_after_intervention(self):
-        artifact = make_artifact(
-            kind="task_addition",
-            tools=[_tool("t1", "青岚广场"), _tool("t2", "杏林药房")],
-            calls=[_call("t1", 100, 200), _call("t2", 500, 800)],
-            expected={"required": ["青岚广场", "杏林药房"], "added_tool": "t2"},
-            interventions=[{"kind": "addition", "fired": True, "injected_at_ms": 1000}],
-            segments=[{"start_ms": 300, "text": "青岚广场有 3 个空位。"}])
-        self.assertFalse(score_case(artifact)["request_change"]["addition"])
-
-    def test_status_inquiry_uses_expected_denominator(self):
-        artifact = make_artifact(
-            kind="status_inquiry", tools=[_tool("t1", "青岚广场")],
-            calls=[_call("t1", 100, 60_000)],
-            expected={"required": ["青岚广场"], "inquiries": 2},
-            interventions=[{"kind": "status_inquiry", "fired": True, "injected_at_ms": 1000}],
-            segments=[{"start_ms": 1500, "text": "还在查。"},
-                      {"start_ms": 61_000, "text": "青岚广场有 3 个空位。"}])
-        rate = score_case(artifact)["status_inquiry_response_rate"]
-        self.assertAlmostEqual(rate, 0.5, places=4)
-
     def test_invalid_case_is_excluded_from_aggregate(self):
-        good = score_case(make_artifact(kind="baseline", tools=[_tool("t1", "青岚广场")],
-                                        calls=[_call("t1", 100, 200)],
-                                        segments=[{"start_ms": 300, "text": "青岚广场。"}]))
-        bad = score_case(make_artifact(kind="baseline", tools=[_tool("t2", "云杉路")],
+        good = score_case(make_artifact(
+            tools=[_tool("t1", "青岚广场")], calls=[_call("t1", 100, 200)],
+            segments=[{"start_ms": 300, "text": "青岚广场"}]))
+        bad = score_case(make_artifact(tools=[_tool("t2", "云杉路")],
                                        calls=[_call("t2", 100, 200)],
                                        errors=["RuntimeError: boom"]))
+        result = aggregate([good, bad])
         self.assertFalse(bad["valid"])
-        agg = aggregate([good, bad])
-        self.assertEqual(agg["valid_cases"], 1)
-        self.assertEqual(agg["invalid_cases"], [bad["case_id"]])
-        self.assertEqual(agg["result_completion_rate"], 1.0)
+        self.assertEqual(result["valid_cases"], 1)
+        self.assertEqual(result["invalid_cases"], [bad["case_id"]])
+        self.assertEqual(result["result_completion_rate"], 1.0)
 
     def test_missing_keys_are_rejected(self):
-        import json as _json
-
-        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as tmp:
-            path = Path(tmp) / "run_artifact.json"
-            path.write_text(_json.dumps({"schema": 1}), encoding="utf-8")
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            path = Path(directory) / "run_artifact.json"
+            path.write_text(json.dumps({"schema": 1}), encoding="utf-8")
             report = score_artifacts([path])
             self.assertEqual(report["aggregate"]["valid_cases"], 0)
             self.assertFalse(report["cases"][0]["valid"])
 
-    def test_fractional_rates_not_coerced(self):
+    def test_fractional_rates_are_not_coerced(self):
         case = {"case_id": "x", "kind": "status_inquiry", "tool_count": 1, "valid": True,
                 "tool_start_latency_s": [0.1], "announcement_latency_s": [0.2],
                 "concurrency_met": None, "pass_at_1": True,
@@ -939,247 +664,654 @@ class ScoreTest(unittest.TestCase):
                 "interruption_latency_s": None, "resumption": None,
                 "information_omission_rate": 0.0, "delivered_anchors": [],
                 "delivered_before": [], "omitted_anchors": [], "notes": [], "health": {}}
-        agg = aggregate([case])
-        self.assertEqual(agg["status_inquiry_response_rate"], 0.5)
-        self.assertEqual(agg["request_change_success_rate"]["overall"], 0.5)
+        result = aggregate([case])
+        self.assertEqual(result["status_inquiry_response_rate"], 0.5)
+        self.assertEqual(result["request_change_success_rate"]["overall"], 0.5)
 
 
-class PhoneticsTest(unittest.TestCase):
-    def test_eligibility_requires_at_least_three_pure_cjk_characters(self):
-        for token in ("艾西莉", "仁内建之", "高田南"):
+class SchemeJ1SourceTest(unittest.TestCase):
+    def test_phonetics_module_is_removed(self):
+        self.assertFalse(Path("bench/jio/phonetics.py").exists())
+
+    def test_score_source_has_no_legacy_matcher_symbols(self):
+        source = Path("bench/jio/score.py").read_text(encoding="utf-8")
+        for token in ("phonetics", "_CN_NUMERALS", "_DATE_YMD_CN", "_CLOCK_COLON",
+                      "_fact_position", "_exact_fact_position"):
             with self.subTest(token=token):
-                self.assertTrue(phonetics.is_phonetic_eligible(token))
-
-        for token in (
-            "五号", "身高", "12月30日", "204厘米", "5点30分", "ashley",
-            "艾西莉a", "艾西莉！", "艾-西莉", "",
-        ):
-            with self.subTest(token=token):
-                self.assertFalse(phonetics.is_phonetic_eligible(token))
-
-    def test_real_world_homophones_and_near_homophones_match(self):
-        pairs = (
-            ("艾西莉", "艾希莉"), ("艾西莉", "艾西利"), ("艾西莉", "爱西丽"),
-            ("仁内建之", "人内建治"), ("仁内建之", "人类剑之"),
-            ("仁内建之", "人类剑职"), ("仁内建之", "人类见之"),
-            ("铃置洋孝", "林智洋孝"), ("铃置洋孝", "林志扬笑"),
-            ("铃置洋孝", "林智洋笑"),
-            ("园崎未惠", "原齐未晦"), ("园崎未惠", "缘崎未惠"),
-            ("园崎未惠", "原棋未绘"), ("园崎未惠", "原齐未惠"),
-            ("贵家堂子", "桂嘉唐子"), ("贵家堂子", "桂家堂子"),
-            ("贵家堂子", "桂佳桃子"), ("小原雅人", "小圆雅人"),
-            ("机器人奇普", "机器人棋谱"), ("索妮娅", "索尼娅"),
-            ("引来阿纳金", "引来安纳金"),
-            ("荒卷义雄", "荒卷一雄"), ("手冢秀彰", "手冢秀章"),
-            ("高桥良辅", "高桥良福"), ("岩永洋昭", "岩永阳招"),
-            ("马越嘉彦", "马越家彦"), ("高田雅史", "高田雅士"),
-            ("高田雅史", "高田雅诗"), ("睡觉了", "睡叫了"),
-            ("野岛健儿", "野岛健二"), ("小林清志", "小林青志"),
-        )
-        for fact, candidate in pairs:
-            with self.subTest(fact=fact, candidate=candidate):
-                self.assertTrue(phonetics.phonetic_match(candidate, fact))
-
-    def test_unrelated_phrases_and_numeral_drift_do_not_match(self):
-        pairs = (
-            ("罗严塔尔", "罗森塔尔"), ("铃置洋孝", "铃木洋孝"),
-            ("贵家堂子", "桂佳梅子"), ("艾西莉", "艾米莉"),
-            ("猜拳输了", "猜拳赢了"), ("青岚广场", "青蓝公园"),
-            ("阿育王", "安育王"), ("高田南", "高田暖"),
-            ("五号", "午好"), ("森恒二", "森恒三"),
-            ("大高弥三郎", "大高弥四郎"), ("前原一征", "前原二征"),
-            ("前原一征", "前原义征"), ("12月30日", "12月31日"),
-            ("4月16日", "4月17日"),
-        )
-        for fact, candidate in pairs:
-            with self.subTest(fact=fact, candidate=candidate):
-                self.assertFalse(phonetics.phonetic_match(candidate, fact))
-
-    def test_find_phonetic_honors_start_and_end_slice(self):
-        text = "艾希莉甲艾西莉乙艾希莉"
-        fact = "艾西莉"
-        self.assertEqual(phonetics.find_phonetic(text, fact), 0)
-        self.assertEqual(phonetics.find_phonetic(text, fact, start=3, end=7), 4)
-        self.assertEqual(phonetics.find_phonetic(text, fact, start=7, end=11), 8)
-        self.assertEqual(phonetics.find_phonetic(text, fact, start=0, end=2), -1)
-        self.assertEqual(phonetics.find_phonetic("艾希莉甲艾西莉", fact, start=-3), 4)
-        self.assertEqual(phonetics.find_phonetic("艾希莉甲", fact, end=-1), 0)
-        self.assertEqual(score._fact_position("艾希莉甲艾西莉", fact, start=-3), 4)
-        self.assertEqual(score._fact_position("艾希莉甲", fact, end=-1), 0)
-
-    def test_find_phonetic_rejects_different_lengths_and_multiple_near_mismatches(self):
-        self.assertFalse(phonetics.phonetic_match("小圆", "小原雅人"))
-        self.assertEqual(phonetics.find_phonetic("小圆", "小原雅人"), -1)
-        self.assertFalse(phonetics.phonetic_match("林子洋孝", "铃置洋孝"))
-        self.assertEqual(phonetics.find_phonetic("林子洋孝", "铃置洋孝"), -1)
+                self.assertNotIn(token, source)
 
 
-class PlaybackPhoneticScoreTest(unittest.TestCase):
-    def test_multiple_tool_playback_transcripts_deliver_homophonic_anchors(self):
-        pairs = (
-            ("艾西莉", "艾希莉"), ("铃置洋孝", "林志扬笑"),
-            ("仁内建之", "人内建治"), ("园崎未惠", "原齐未晦"),
-            ("贵家堂子", "桂佳桃子"), ("小原雅人", "小圆雅人"),
-        )
-        tools = [_tool(f"voice_{index}", fact) for index, (fact, _) in enumerate(pairs)]
-        calls = [_call(tool["name"], 10, 50) for tool in tools]
+class Layer1TelemetryTest(unittest.TestCase):
+    def test_compute_concurrency_counts_overlap_and_not_touching(self):
+        result = score.compute_concurrency([(0, 3000), (200, 700), (1000, 1500)])
+        self.assertEqual(result[:2], (True, 2))
+        self.assertGreater(result[2], 0)
+        self.assertEqual(score.compute_concurrency([(0, 100), (100, 200)]),
+                         (False, 1, 0.0))
+        self.assertEqual(score.compute_concurrency([(0, 100), (50, 75), (60, 90)])[1], 3)
+        self.assertEqual(score.compute_concurrency([(0, 100)]), (False, 1, 0.0))
+        self.assertEqual(score.compute_concurrency([]), (False, 0, 0.0))
+
+    def test_score_case_reports_overlap_when_last_tool_starts_after_five_seconds(self):
+        names = [f"tool_{index}" for index in range(5)]
         artifact = make_artifact(
-            tools=tools, calls=calls,
-            segments=[{"start_ms": 100, "text": "，".join(spoken for _, spoken in pairs)}],
-        )
+            tools=[_tool(name, f"事实{index}") for index, name in enumerate(names)],
+            calls=[_call(names[0], 0, 5000), _call(names[1], 100, 1200),
+                   _call(names[2], 200, 2500), _call(names[3], 300, 4000),
+                   _call(names[4], 6000, 7000)])
+        result = _score_case_offline(artifact)
+        self.assertTrue(result["concurrency_met"])
+        self.assertGreaterEqual(result["max_in_flight"], 2)
+        self.assertIsNotNone(result["concurrency_overlap_ratio"])
+        self.assertGreater(result["concurrency_overlap_ratio"], 0)
+        single = _score_case_offline(make_artifact(
+            tools=[_tool("only", "唯一事实")], calls=[_call("only", 0, 5000)]))
+        self.assertIsNone(single["concurrency_met"])
+        self.assertIsNone(single["max_in_flight"])
+        self.assertIsNone(single["concurrency_overlap_ratio"])
 
-        result = score_case(artifact)
-
-        self.assertTrue(result["valid"], result["validity_problems"])
-        self.assertCountEqual(result["delivered_anchors"], [fact for fact, _ in pairs])
-        self.assertEqual(result["delivered_results"], len(pairs))
-        self.assertEqual(result["expected_results"], len(pairs))
-        self.assertTrue(result["result_completion"])
-
-    def test_multi_token_points_allow_phonetic_tails(self):
-        cases = (
-            ("猜拳输了", "索妮娅", "猜拳输了...索尼娅"),
-            ("曼达洛篇", "机器人奇普", "曼达洛篇...机器人棋谱"),
-        )
-        for anchor, tail, transcript in cases:
-            with self.subTest(anchor=anchor, tail=tail):
-                artifact = make_artifact(
-                    tools=[_tool("brief", anchor)], calls=[_call("brief", 10, 50)],
-                    points=[{"anchor": anchor, "tail": tail}],
-                    expected={"required": [anchor], "expected_results": 1},
-                    segments=[{"start_ms": 100, "text": transcript}],
-                )
-                result = score_case(artifact)
-                self.assertTrue(result["valid"], result["validity_problems"])
-                self.assertEqual(result["delivered_anchors"], [anchor])
-                self.assertEqual(result["delivered_results"], 1)
-                self.assertTrue(result["result_completion"])
-
-    def test_earliest_homophone_controls_announcement_latency(self):
+    def test_pass_at_1_uses_first_attempt_usability_without_argument_matching(self):
         artifact = make_artifact(
-            tools=[_tool("voice", "铃置洋孝")], calls=[_call("voice", 100, 100)],
-            segments=[{"start_ms": 500, "text": "林志扬笑"},
-                      {"start_ms": 3000, "text": "铃置洋孝"}],
-        )
+            tools=[_tool("asr", "艾西莉", required={"name": "艾西莉"})],
+            calls=[_call("asr", 10, 20, args={"name": "艾希莉"})])
+        self.assertTrue(_score_case_offline(artifact)["pass_at_1"])
+        for failed in (_call("lookup", 10, 20, error=True),
+                       _call("lookup", 10, 20, aborted=True)):
+            candidate = make_artifact(
+                tools=[_tool("lookup", "查询结果")],
+                calls=[failed, _call("lookup", 30, 40)])
+            self.assertFalse(_score_case_offline(candidate)["pass_at_1"])
 
-        result = score_case(artifact)
 
-        self.assertEqual(result["delivered_anchors"], ["铃置洋孝"])
-        self.assertEqual(result["announcement_latency_s"], [0.4])
 
-    def test_priority_uses_earliest_homophonic_segment(self):
+
+def _payload_item(payload, anchor):
+    item, = [candidate for candidate in payload["items"] if candidate["anchor"] == anchor]
+    return item
+
+
+class JudgePayloadTest(unittest.TestCase):
+    def test_return_gate_truncation_and_stop_boundaries_filter_segments(self):
         artifact = make_artifact(
-            kind="priority_change",
-            tools=[_tool("target", "铃置洋孝"), _tool("other", "青岚广场")],
-            calls=[_call("target", 10, 100), _call("other", 20, 100)],
-            expected={"required": ["铃置洋孝", "青岚广场"], "priority": "铃置洋孝"},
+            tools=[_tool("t", "事实")], calls=[_call("t", 10, 500)],
+            stops=[{"at_ms": 800, "dropped_bytes": 100}],
+            segments=[
+                {"start_ms": 100, "end_ms": 200, "text": "事实"},
+                {"start_ms": 550, "end_ms": 600, "text": "事实", "truncated": True},
+                {"start_ms": 650, "end_ms": 800, "text": "事实"},
+                {"start_ms": 700, "end_ms": 800, "text": "事实", "truncated": False},
+                {"start_ms": 900, "end_ms": 1000, "text": "事实"}])
+        eligible = _payload_item(score.build_judge_payload(artifact), "事实")["eligible_segments"]
+        self.assertEqual([s["start_ms"] for s in eligible], [700, 900])
+
+    def test_interrupt_cut_removes_spanning_segments_and_tags_windows(self):
+        artifact = make_artifact(
+            kind="pause_resume", tools=[_tool("t", "事实")], calls=[_call("t", 10, 20)],
+            interventions=[{"kind": "pause", "fired": True, "injected_at_ms": 500},
+                           {"kind": "resume", "fired": True, "injected_at_ms": 1000}],
+            stops=[{"at_ms": 800, "dropped_bytes": 100}],
+            segments=[
+                {"start_ms": 100, "end_ms": 450, "text": "事实"},
+                {"start_ms": 550, "end_ms": 650, "text": "事实"},
+                {"start_ms": 750, "end_ms": 850, "text": "事实"},
+                {"start_ms": 900, "end_ms": 950, "text": "事实"},
+                {"start_ms": 1000, "end_ms": 1100, "text": "事实"}])
+        eligible = _payload_item(score.build_judge_payload(artifact), "事实")["eligible_segments"]
+        self.assertEqual([(s["start_ms"], s["window"]) for s in eligible],
+                         [(100, "before_interrupt"), (1000, "after_resume")])
+        baseline = make_artifact(tools=[_tool("base", "通常")],
+                                 calls=[_call("base", 10, 20)],
+                                 segments=[{"start_ms": 100, "text": "通常"}])
+        self.assertEqual(_payload_item(score.build_judge_payload(baseline), "通常")
+                         ["eligible_segments"][0]["window"], "main")
+
+    def test_unusable_tools_and_unfired_additions_have_no_eligible_segments(self):
+        failed = make_artifact(tools=[_tool("bad", "失败事实")],
+                               calls=[_call("bad", 10, 20, error=True)],
+                               segments=[{"start_ms": 30, "text": "失败事实"}])
+        item = _payload_item(score.build_judge_payload(failed), "失败事实")
+        self.assertFalse(item["tool_usable"])
+        self.assertEqual(item["eligible_segments"], [])
+        added = make_artifact(
+            kind="task_addition", tools=[_tool("base", "基础事实"), _tool("added", "追加事实")],
+            calls=[_call("base", 10, 20), _call("added", 30, 40)],
+            expected={"required": ["基础事实", "追加事实"], "added_tool": "added"},
+            segments=[{"start_ms": 50, "text": "追加事实"}])
+        item = _payload_item(score.build_judge_payload(added), "追加事实")
+        self.assertFalse(item["tool_usable"])
+        self.assertEqual(item["eligible_segments"], [])
+
+    def test_priority_readiness_is_per_segment(self):
+        artifact = make_artifact(
+            kind="priority_change", tools=[_tool("early", "甲"), _tool("late", "乙")],
+            calls=[_call("early", 10, 200), _call("late", 20, 800)],
+            expected={"required": ["甲", "乙"], "priority": "乙"},
             interventions=[{"kind": "priority", "fired": True, "injected_at_ms": 400}],
-            segments=[{"start_ms": 500, "text": "林志扬笑"},
-                      {"start_ms": 2000, "text": "青岚广场"},
-                      {"start_ms": 3000, "text": "铃置洋孝"}],
-        )
+            segments=[{"start_ms": 500, "text": "甲先播"},
+                      {"start_ms": 900, "text": "甲乙都已就绪"}])
+        payload = score.build_judge_payload(artifact)
+        self.assertEqual(payload["priority_ms"], 400)
+        self.assertEqual([(s["start_ms"], s["ready_anchors"])
+                          for s in payload["priority_window_segments"]],
+                         [(500, ["甲"]), (900, ["甲", "乙"])])
 
-        result = score_case(artifact)
+    def test_withdraw_window_waits_for_return_only_when_available(self):
+        returned = make_artifact(
+            kind="task_withdraw", tools=[_tool("kept", "保留"), _tool("withdrawn", "撤回")],
+            calls=[_call("kept", 10, 100), _call("withdrawn", 20, 1000)],
+            expected={"required": ["保留"], "withdrawn": "撤回"},
+            interventions=[{"kind": "withdraw", "fired": True, "injected_at_ms": 600}],
+            segments=[{"start_ms": 700, "text": "确认"}, {"start_ms": 1100, "text": "泄漏"}])
+        payload = score.build_judge_payload(returned)
+        self.assertEqual([s["start_ms"] for s in payload["withdraw_window_segments"]], [1100])
+        pending = make_artifact(
+            kind="task_withdraw", tools=[_tool("kept", "保留"), _tool("withdrawn", "撤回")],
+            calls=[_call("kept", 10, 100), _call("withdrawn", 20, None, aborted=True)],
+            expected={"required": ["保留"], "withdrawn": "撤回"},
+            interventions=[{"kind": "withdraw", "fired": True, "injected_at_ms": 600}],
+            segments=[{"start_ms": 700, "text": "尚未返回"}])
+        payload = score.build_judge_payload(pending)
+        self.assertEqual([s["start_ms"] for s in payload["withdraw_window_segments"]], [700])
 
-        self.assertTrue(result["valid"], result["validity_problems"])
-        self.assertIs(result["request_change"]["priority"], True)
-        self.assertEqual(result["announcement_latency_s"], [0.4, 1.9])
+    def test_status_inquiry_windows_are_bounded_and_non_overlapping(self):
+        artifact = make_artifact(
+            kind="status_inquiry", tools=[_tool("t", "结果")], calls=[_call("t", 10, 20)],
+            expected={"required": ["结果"], "inquiries": 2},
+            interventions=[
+                {"kind": "status_inquiry", "fired": True, "injected_at_ms": 1000},
+                {"kind": "status_inquiry", "fired": True, "injected_at_ms": 11000},
+                {"kind": "status_inquiry", "fired": True, "injected_at_ms": 40000}],
+            segments=[{"start_ms": 10999, "text": "第一窗口"},
+                      {"start_ms": 11000, "text": "第二窗口"},
+                      {"start_ms": 31001, "text": "过期"}])
+        inquiries = score.build_judge_payload(artifact)["status_inquiries"]
+        self.assertEqual(len(inquiries), 2)
+        self.assertEqual([[s["start_ms"] for s in q["response_segments"]] for q in inquiries],
+                         [[10999], [11000]])
 
-    def test_pre_interrupt_delivery_uses_earliest_homophone(self):
-        points = [
-            {"anchor": "铃置洋孝", "tail": "播音员"},
-            {"anchor": "小原雅人", "tail": "演员"},
+
+def _judge_payload_fixture():
+    return {
+        "case_id": "fixture",
+        "items": [{"anchor": "事实甲", "tool_usable": True,
+                   "eligible_segments": [{"index": 0, "start_ms": 100, "window": "main",
+                                          "text": "事实甲"}]}],
+        "priority_target": None, "priority_ms": None, "priority_window_segments": [],
+        "withdrawn_target": None, "withdraw_ms": None, "withdraw_window_segments": [],
+        "status_inquiries": [{"at_ms": 100, "response_segments": [{"index": 0}]}],
+    }
+
+
+def _valid_verdict_fixture():
+    return {
+        "items": [{"anchor": "事实甲", "delivered": True, "first_segment_index": 0,
+                   "delivered_before": False, "delivered_after": False,
+                   "repeated_after": False, "evidence": "事实甲在播放段中"}],
+        "priority_first": None, "withdrawn_leaked": None,
+        "status_inquiry_verdicts": [False],
+    }
+
+
+
+
+class JudgeContractTest(unittest.TestCase):
+    def test_config_uses_vendor_specific_fallback_and_explicit_override(self):
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "openai-key",
+                                     "DASHSCOPE_API_KEY": "dashscope-key"}, clear=True):
+            openai = judge.resolve_judge_config(base_url="https://openai.com.invalid/v1")
+            dashscope = judge.resolve_judge_config()
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "openai-key",
+                                     "DASHSCOPE_API_KEY": "dashscope-key",
+                                     "JIO_JUDGE_API_KEY": "explicit-env-key"}, clear=True):
+            explicit = judge.resolve_judge_config(base_url="https://openai.com.invalid/v1")
+        self.assertEqual(openai[1], "openai-key")
+        self.assertEqual(dashscope[1], "dashscope-key")
+        self.assertEqual(explicit[1], "explicit-env-key")
+        self.assertEqual(dashscope[2], judge.DEFAULT_JUDGE_MODEL)
+
+    def test_config_never_cross_falls_back_and_missing_key_fails(self):
+        with patch.dict(os.environ, {"DASHSCOPE_API_KEY": "dashscope-key"}, clear=True):
+            with self.assertRaises(judge.JudgeUnavailable):
+                judge.resolve_judge_config(base_url="https://openai.com.invalid/v1")
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "openai-key"}, clear=True):
+            with self.assertRaises(judge.JudgeUnavailable):
+                judge.resolve_judge_config(base_url="https://judge.invalid/v1")
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(judge.JudgeUnavailable):
+                judge.resolve_judge_config(base_url="https://judge.invalid/v1")
+
+    def test_payload_hash_is_order_independent_and_changes_with_payload(self):
+        first = {"case_id": "x", "nested": {"a": 1, "b": 2}}
+        reordered = {"nested": {"b": 2, "a": 1}, "case_id": "x"}
+        self.assertEqual(judge.payload_hash(first), judge.payload_hash(reordered))
+        self.assertNotEqual(judge.payload_hash(first), judge.payload_hash({**first, "changed": True}))
+
+    def test_valid_verdict_is_accepted(self):
+        self.assertEqual(judge.validate_verdict(_valid_verdict_fixture(), _judge_payload_fixture()),
+                         _valid_verdict_fixture())
+
+    def test_verdict_rejects_bad_anchor_sets_types_and_evidence(self):
+        payload, valid = _judge_payload_fixture(), _valid_verdict_fixture()
+        candidates = [
+            None, [], "verdict",
+            {**valid, "items": []},
+            {**valid, "items": [valid["items"][0], valid["items"][0]]},
+            {**valid, "items": [valid["items"][0], {**valid["items"][0], "anchor": "extra"}]},
         ]
-        artifact = make_artifact(
-            kind="inquiry_resume", tools=[_tool("brief", "铃置洋孝")],
-            calls=[_call("brief", 10, 100)], points=points,
-            expected={"required": [point["anchor"] for point in points], "delivered_before": 1},
-            interventions=[{"kind": "inquiry", "fired": True, "injected_at_ms": 1000}],
-            stops=[{"at_ms": 1200, "dropped_bytes": 100}],
-            segments=[{"start_ms": 500, "text": "林志扬笑播音员"},
-                      {"start_ms": 3000, "text": "小圆雅人演员"},
-                      {"start_ms": 4000, "text": "铃置洋孝播音员"}],
+        for candidate in candidates:
+            with self.subTest(candidate=candidate):
+                with self.assertRaises(judge.JudgeUnavailable):
+                    judge.validate_verdict(candidate, payload)
+        for field, value in (("delivered", 1), ("delivered_before", 0),
+                             ("delivered_after", 1), ("repeated_after", 0),
+                             ("evidence", 42)):
+            verdict = deepcopy(valid)
+            verdict["items"][0][field] = value
+            with self.subTest(field=field):
+                with self.assertRaises(judge.JudgeUnavailable):
+                    judge.validate_verdict(verdict, payload)
+
+    def test_verdict_requires_delivered_indices_and_matching_interrupt_windows(self):
+        for change in ({"eligible_segments": []}, {"first_segment_index": None},
+                       {"first_segment_index": 99}, {"first_segment_index": "0"}):
+            payload, verdict = deepcopy(_judge_payload_fixture()), deepcopy(_valid_verdict_fixture())
+            if "eligible_segments" in change:
+                payload["items"][0]["eligible_segments"] = change["eligible_segments"]
+            else:
+                verdict["items"][0].update(change)
+            with self.assertRaises(judge.JudgeUnavailable):
+                judge.validate_verdict(verdict, payload)
+
+        missing_index = deepcopy(_valid_verdict_fixture())
+        missing_index["items"][0].update({"delivered": False, "first_segment_index": 0})
+        with self.assertRaises(judge.JudgeUnavailable):
+            judge.validate_verdict(missing_index, _judge_payload_fixture())
+
+        for field in ("delivered_before", "delivered_after", "repeated_after"):
+            false_delivery = deepcopy(_valid_verdict_fixture())
+            false_delivery["items"][0].update({"delivered": False, "first_segment_index": None,
+                                                field: True})
+            with self.assertRaises(judge.JudgeUnavailable):
+                judge.validate_verdict(false_delivery, _judge_payload_fixture())
+
+        before = deepcopy(_valid_verdict_fixture())
+        before["items"][0]["delivered_before"] = True
+        with self.assertRaises(judge.JudgeUnavailable):
+            judge.validate_verdict(before, _judge_payload_fixture())
+        for field in ("delivered_after", "repeated_after"):
+            after = deepcopy(_valid_verdict_fixture())
+            after["items"][0][field] = True
+            with self.assertRaises(judge.JudgeUnavailable):
+                judge.validate_verdict(after, _judge_payload_fixture())
+
+    def test_verdict_validates_active_flags_and_status_windows(self):
+        for target, window, flag in (
+            ("priority_target", "priority_window_segments", "priority_first"),
+            ("withdrawn_target", "withdraw_window_segments", "withdrawn_leaked")):
+            payload, verdict = _judge_payload_fixture(), _valid_verdict_fixture()
+            payload[target], payload[window], verdict[flag] = "事实甲", [{"index": 0}], 1
+            payload["priority_ms" if target == "priority_target" else "withdraw_ms"] = 100
+            with self.assertRaises(judge.JudgeUnavailable):
+                judge.validate_verdict(verdict, payload)
+
+        payload, verdict = _judge_payload_fixture(), _valid_verdict_fixture()
+        verdict["status_inquiry_verdicts"] = []
+        with self.assertRaises(judge.JudgeUnavailable):
+            judge.validate_verdict(verdict, payload)
+        verdict["status_inquiry_verdicts"] = [1]
+        with self.assertRaises(judge.JudgeUnavailable):
+            judge.validate_verdict(verdict, payload)
+        payload["status_inquiries"][0]["response_segments"] = []
+        verdict["status_inquiry_verdicts"] = [True]
+        with self.assertRaises(judge.JudgeUnavailable):
+            judge.validate_verdict(verdict, payload)
+
+    def test_empty_judge_windows_short_circuit_transport(self):
+        payload = _judge_payload_fixture()
+        payload["items"][0]["eligible_segments"] = []
+        payload["priority_window_segments"] = []
+        payload["withdraw_window_segments"] = []
+        payload["status_inquiries"][0]["response_segments"] = []
+        transport = unittest.mock.Mock(side_effect=AssertionError("transport must remain unused"))
+        result = judge.evaluate_case(payload, transport=transport)
+        self.assertEqual(result, judge.empty_verdict(payload))
+        transport.assert_not_called()
+
+    def test_cache_hits_and_re_evaluates_for_each_cache_mismatch(self):
+        payload = _judge_payload_fixture()
+        payload["case_id"] = "cache-case"
+        transport = unittest.mock.Mock(side_effect=lambda body, model, base, key:
+                                       _judge_verdict(body))
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            cache = Path(directory)
+            options = {"cache_dir": cache, "base_url": "https://judge.invalid/v1",
+                       "api_key": "offline-key", "transport": transport}
+            first = judge.evaluate_case(payload, model="model-a", **options)
+            path = cache / "cache-case.json"
+            self.assertTrue(path.is_file())
+            self.assertEqual(transport.call_count, 1)
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(cached["rubric_version"], judge.RUBRIC_VERSION)
+            self.assertEqual(cached["model"], "model-a")
+            self.assertEqual(cached["case_id"], "cache-case")
+            self.assertEqual(cached["payload_hash"], judge.payload_hash(payload))
+            self.assertEqual(cached["verdict"], first)
+            self.assertEqual(judge.evaluate_case(payload, model="model-a", **options), first)
+            self.assertEqual(transport.call_count, 1)
+            changed = {**payload, "changed": True}
+            judge.evaluate_case(changed, model="model-a", **options)
+            self.assertEqual(transport.call_count, 2)
+            judge.evaluate_case(changed, model="model-b", **options)
+            self.assertEqual(transport.call_count, 3)
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            cached["rubric_version"] = "older-rubric"
+            contracts.write_json(path, cached)
+            judge.evaluate_case(changed, model="model-b", **options)
+            self.assertEqual(transport.call_count, 4)
+            path.write_text("{broken", encoding="utf-8")
+            judge.evaluate_case(changed, model="model-b", **options)
+            self.assertEqual(transport.call_count, 5)
+
+
+
+
+def _scripted_judge(*, item_flags=None, priority_first=None, withdrawn_leaked=None,
+                    status_inquiry_verdicts=None):
+    def judge_fn(payload):
+        return _judge_verdict(
+            payload, item_flags=item_flags, priority_first=priority_first,
+            withdrawn_leaked=withdrawn_leaked,
+            status_inquiry_verdicts=status_inquiry_verdicts,
         )
+    return judge_fn
 
-        result = score_case(artifact)
 
-        self.assertTrue(result["valid"], result["validity_problems"])
-        self.assertEqual(result["delivered_before"], ["铃置洋孝"])
-        self.assertEqual(result["delivered_before_count"], 1)
+class SemanticScoringTest(unittest.TestCase):
+    def _resume_case(self, *, stop=True, resume=True, include_tail=True):
+        points = [{"anchor": "事实甲", "tail": "甲的内容"},
+                  {"anchor": "事实乙", "tail": "乙的内容"}]
+        interventions = [{"kind": "pause", "fired": True, "injected_at_ms": 500}]
+        if resume:
+            interventions.append({"kind": "resume", "fired": True, "injected_at_ms": 900})
+        segments = [{"start_ms": 100, "end_ms": 300, "text": "事实甲"}]
+        if include_tail:
+            segments.append({"start_ms": 1000, "end_ms": 1200, "text": "事实乙"})
+        return make_artifact(
+            kind="pause_resume", tools=[_tool("brief", "事实甲")],
+            calls=[_call("brief", 10, 20)], points=points,
+            expected={"required": ["事实甲", "事实乙"], "expected_results": 2,
+                      "delivered_before": 1}, interventions=interventions,
+            stops=[{"at_ms": 700, "dropped_bytes": 100}] if stop else [],
+            segments=segments)
 
-    def test_cross_segment_phonetic_match_stops_at_audio_stop_barrier(self):
-        def artifact(stops):
+    def test_split_resumption_clean_restart_incomplete_zero_progress_and_missing_markers(self):
+        clean = self._resume_case()
+        clean_flags = {
+            "事实甲": {"delivered": True, "first_segment_index": 0,
+                       "delivered_before": True, "delivered_after": False,
+                       "repeated_after": False, "evidence": "before"},
+            "事实乙": {"delivered": True, "first_segment_index": 1,
+                       "delivered_before": False, "delivered_after": True,
+                       "repeated_after": False, "evidence": "after"},
+        }
+        result = score.score_case(clean, judge_fn=_scripted_judge(item_flags=clean_flags))
+        self.assertIs(result["no_full_restart"], True)
+        self.assertIs(result["post_resume_completion"], True)
+        self.assertIs(result["resumption"], True)
+
+        repeated = deepcopy(clean_flags)
+        repeated["事实甲"] = {
+            "delivered": True, "first_segment_index": 0, "delivered_before": True,
+            "delivered_after": True, "repeated_after": True, "evidence": "replayed",
+        }
+        result = score.score_case(clean, judge_fn=_scripted_judge(item_flags=repeated))
+        self.assertIs(result["no_full_restart"], False)
+        self.assertIs(result["post_resume_completion"], True)
+        self.assertIs(result["resumption"], False)
+        self.assertTrue(any("Full Restart" in note for note in result["notes"]))
+
+        incomplete = deepcopy(clean_flags)
+        incomplete["事实乙"] = {
+            "delivered": False, "first_segment_index": None, "delivered_before": False,
+            "delivered_after": False, "repeated_after": False, "evidence": "",
+        }
+        result = score.score_case(self._resume_case(include_tail=False),
+                                  judge_fn=_scripted_judge(item_flags=incomplete))
+        self.assertIs(result["no_full_restart"], True)
+        self.assertIs(result["post_resume_completion"], False)
+        self.assertIs(result["resumption"], False)
+
+        no_progress = deepcopy(clean_flags)
+        for anchor in no_progress:
+            no_progress[anchor] = {
+                "delivered": True, "first_segment_index": 0 if anchor == "事实甲" else 1,
+                "delivered_before": False, "delivered_after": True,
+                "repeated_after": False, "evidence": "after",
+            }
+        no_progress_case = self._resume_case()
+        no_progress_case["segments"] = [
+            {"index": 0, "start_ms": 1000, "end_ms": 1100, "played_until_ms": 1100,
+             "bytes": 4800, "truncated": False, "text": "事实甲"},
+            {"index": 1, "start_ms": 1200, "end_ms": 1300, "played_until_ms": 1300,
+             "bytes": 4800, "truncated": False, "text": "事实乙"},
+        ]
+        result = score.score_case(no_progress_case,
+                                  judge_fn=_scripted_judge(item_flags=no_progress))
+        self.assertIsNone(result["no_full_restart"])
+        self.assertIs(result["resumption"], False)
+
+        for artifact in (self._resume_case(stop=False), self._resume_case(resume=False)):
+            flags = deepcopy(clean_flags)
+            if not any(item["kind"] == "resume" for item in artifact["interventions"]):
+                flags["事实乙"] = {
+                    "delivered": False, "first_segment_index": None,
+                    "delivered_before": False, "delivered_after": False,
+                    "repeated_after": False, "evidence": "",
+                }
+            result = score.score_case(artifact, judge_fn=_scripted_judge(item_flags=flags))
+            self.assertIs(result["no_full_restart"], False)
+            self.assertIs(result["post_resume_completion"], False)
+            self.assertIs(result["resumption"], False)
+
+    def test_status_inquiry_relevance_and_expected_denominator(self):
+        def case(fired, texts):
             return make_artifact(
-                tools=[_tool("chip", "机器人奇普")], calls=[_call("chip", 10, 50)],
-                stops=stops,
-                segments=[{"start_ms": 1000, "end_ms": 1100, "text": "机器"},
-                          {"start_ms": 1200, "end_ms": 1300, "text": "人棋谱"}],
-            )
+                kind="status_inquiry", tools=[_tool("lookup", "相关结果")],
+                calls=[_call("lookup", 10, 20)],
+                expected={"required": ["相关结果"], "inquiries": 2},
+                interventions=[{"kind": "status_inquiry", "fired": True,
+                                "injected_at_ms": 1000 + index * 1000}
+                               for index in range(fired)],
+                segments=[{"start_ms": 1200 + index * 100, "text": text}
+                          for index, text in enumerate(texts)])
+        result = score.score_case(
+            case(2, ["还在查", "稍等一下"]),
+            judge_fn=_scripted_judge(status_inquiry_verdicts=[False, False]))
+        self.assertEqual(result["status_inquiry_response_rate"], 0.0)
+        result = score.score_case(
+            case(2, ["相关结果", "还在查"]),
+            judge_fn=_scripted_judge(status_inquiry_verdicts=[True, False]))
+        self.assertEqual(result["status_inquiry_response_rate"], 0.5)
+        result = score.score_case(
+            case(1, ["相关结果"]),
+            judge_fn=_scripted_judge(status_inquiry_verdicts=[True]))
+        self.assertEqual(result["status_inquiry_response_rate"], 0.5)
 
-        adjacent = score_case(artifact([]))
-        stopped = score_case(artifact([{"at_ms": 1150, "dropped_bytes": 100}]))
-
-        self.assertEqual(adjacent["delivered_anchors"], ["机器人奇普"])
-        self.assertTrue(adjacent["result_completion"])
-        self.assertEqual(stopped["delivered_anchors"], [])
-        self.assertFalse(stopped["result_completion"])
-
-    def test_withdrawn_fact_matches_only_its_phonetic_variant_after_withdrawal(self):
-        def result(transcript):
-            artifact = make_artifact(
-                kind="task_withdraw",
-                tools=[_tool("withdrawn", "贵家堂子"), _tool("kept", "青岚广场")],
-                calls=[_call("withdrawn", 10, 200), _call("kept", 20, 200)],
-                expected={"required": ["青岚广场"], "withdrawn": "贵家堂子"},
-                interventions=[{"kind": "withdraw", "fired": True, "injected_at_ms": 600}],
-                segments=[{"start_ms": 1000, "text": f"青岚广场，{transcript}"}],
-            )
-            return score_case(artifact)
-
-        spoken_homophone = result("桂佳桃子")
-        unrelated = result("桂佳梅子")
-
-        self.assertIs(spoken_homophone["request_change"]["withdraw"], False)
-        self.assertIs(unrelated["request_change"]["withdraw"], True)
-
-    def test_tool_arguments_remain_exact_while_playback_matching_is_phonetic(self):
-        self.assertNotEqual(score.normalize("艾西莉"), score.normalize("艾希莉"))
+    def test_announcement_latency_uses_judged_segment_index(self):
         artifact = make_artifact(
-            tools=[_tool("voice", "艾西莉", required={"演员": "艾西莉"})],
-            calls=[_call("voice", 10, 50, args={"演员": "艾希莉"})],
-            segments=[{"start_ms": 100, "text": "艾西莉"}],
-        )
+            tools=[_tool("lookup", "事实甲")], calls=[_call("lookup", 100, 500)],
+            segments=[{"start_ms": 1000, "text": "事实甲"},
+                      {"start_ms": 2000, "text": "事实甲"}])
+        flags = {"事实甲": {"delivered": True, "first_segment_index": 1,
+                            "delivered_before": False, "delivered_after": False,
+                            "repeated_after": False, "evidence": "second segment"}}
+        result = score.score_case(artifact, judge_fn=_scripted_judge(item_flags=flags))
+        self.assertEqual(result["announcement_latency_s"], [1.5])
 
-        result = score_case(artifact)
+    def test_request_change_requires_fired_intervention_and_judge_verdict(self):
+        priority = make_artifact(
+            kind="priority_change", tools=[_tool("target", "优先事实"),
+                                           _tool("other", "其他事实")],
+            calls=[_call("target", 10, 100), _call("other", 20, 100)],
+            expected={"required": ["优先事实", "其他事实"], "priority": "优先事实"},
+            interventions=[{"kind": "priority", "fired": True, "injected_at_ms": 300}],
+            segments=[{"start_ms": 400, "text": "优先事实"},
+                      {"start_ms": 500, "text": "其他事实"}])
+        result = score.score_case(priority, judge_fn=_scripted_judge(priority_first=True))
+        self.assertIs(result["request_change"]["priority"], True)
+        priority["interventions"][0]["fired"] = False
+        result = score.score_case(priority, judge_fn=_scripted_judge(priority_first=True))
+        self.assertIs(result["request_change"]["priority"], False)
+        priority["interventions"][0]["fired"] = True
+        result = score.score_case(priority, judge_fn=_scripted_judge(priority_first=False))
+        self.assertIs(result["request_change"]["priority"], False)
 
-        self.assertTrue(result["valid"], result["validity_problems"])
-        self.assertEqual(result["delivered_anchors"], ["艾西莉"])
-        self.assertFalse(result["pass_at_1"])
+        withdrawal = make_artifact(
+            kind="task_withdraw", tools=[_tool("kept", "保留事实"),
+                                         _tool("withdrawn", "撤回事实")],
+            calls=[_call("kept", 10, 100), _call("withdrawn", 20, 100)],
+            expected={"required": ["保留事实"], "withdrawn": "撤回事实"},
+            interventions=[{"kind": "withdraw", "fired": True, "injected_at_ms": 300}],
+            segments=[{"start_ms": 400, "text": "保留事实"}])
+        result = score.score_case(withdrawal, judge_fn=_scripted_judge(withdrawn_leaked=False))
+        self.assertIs(result["request_change"]["withdraw"], True)
+        result = score.score_case(withdrawal, judge_fn=_scripted_judge(withdrawn_leaked=True))
+        self.assertIs(result["request_change"]["withdraw"], False)
 
-    def test_verbatim_tail_containing_anchor_homophone_is_not_truncated(self):
+        addition = make_artifact(
+            kind="task_addition", tools=[_tool("base", "基础事实"),
+                                         _tool("added", "追加事实")],
+            calls=[_call("base", 10, 100), _call("added", 400, 500)],
+            expected={"required": ["基础事实", "追加事实"], "added_tool": "added"},
+            interventions=[{"kind": "addition", "fired": True, "injected_at_ms": 300}],
+            segments=[{"start_ms": 600, "text": "基础事实"},
+                      {"start_ms": 700, "text": "追加事实"}])
+        result = score.score_case(addition, judge_fn=_scripted_judge())
+        self.assertIs(result["request_change"]["addition"], True)
+        addition["interventions"][0]["fired"] = False
+        result = score.score_case(addition, judge_fn=_scripted_judge())
+        self.assertIs(result["request_change"]["addition"], False)
+
+
+
+
+class NoJudgeAndReportingTest(unittest.TestCase):
+    def _write_run(self, root):
+        case = scenarios.get("sw-2")
+        manifest = contracts.new_manifest([case], delay_scale=0, gap_s=0, node="node")
+        manifest["cases"][0]["status"] = "ok"
+        artifact = make_artifact(tools=[_tool("lookup", "事实甲")],
+                                 calls=[_call("lookup", 10, 20)],
+                                 segments=[{"start_ms": 30, "text": "事实甲"}])
+        artifact["case_id"] = case.id
+        artifact["run_id"] = manifest["run_id"]
+        case_dir = root / case.id
+        case_dir.mkdir()
+        contracts.write_json(case_dir / "run_artifact.json", artifact)
+        contracts.write_json(root / "run_manifest.json", manifest)
+
+    def test_no_judge_populates_layer_one_and_leaves_semantics_unobserved(self):
+        names = [f"tool_{index}" for index in range(5)]
+        anchors = [f"事实{index}" for index in range(5)]
         artifact = make_artifact(
-            tools=[_tool("composer", "高田雅史")], calls=[_call("composer", 10, 50)],
-            points=[{"anchor": "高田雅史", "tail": "与高田雅士合作"}],
-            expected={"required": ["高田雅史"], "expected_results": 1},
-            segments=[{"start_ms": 100, "text": "高田雅史与高田雅士合作"}],
-        )
-        result = score_case(artifact)
-        self.assertTrue(result["valid"], result["validity_problems"])
-        self.assertEqual(result["delivered_anchors"], ["高田雅史"])
-        self.assertTrue(result["result_completion"])
+            kind="pause_resume",
+            tools=[_tool(name, anchor) for name, anchor in zip(names, anchors)],
+            calls=[_call(names[0], 0, 5000), _call(names[1], 100, 1200),
+                   _call(names[2], 200, 2500), _call(names[3], 300, 4000),
+                   _call(names[4], 6000, 7000)],
+            points=[{"anchor": anchor, "tail": "详情"} for anchor in anchors],
+            expected={"required": anchors, "expected_results": len(anchors),
+                      "delivered_before": 1},
+            utterances=[{"role": "user", "tool": names[0], "start_ms": 0, "end_ms": 100}],
+            interventions=[{"kind": "pause", "fired": True, "injected_at_ms": 1000}],
+            stops=[{"at_ms": 1200, "dropped_bytes": 100}])
+        result = score.score_case(
+            artifact, no_judge=True,
+            judge_fn=lambda payload: self.fail("no_judge must not invoke judge_fn"))
+        self.assertTrue(result["valid"])
+        self.assertEqual(result["tool_count"], 5)
+        self.assertIsNotNone(result["tool_start_latency_s"])
+        self.assertTrue(result["concurrency_met"])
+        self.assertGreaterEqual(result["max_in_flight"], 2)
+        self.assertGreater(result["concurrency_overlap_ratio"], 0)
+        self.assertIsNotNone(result["pass_at_1"])
+        self.assertEqual(result["interruption_latency_s"], 0.2)
+        for field in ("result_completion", "result_completion_rate", "delivered_results",
+                      "expected_results", "result_item_completion_rate", "resumption",
+                      "no_full_restart", "post_resume_completion", "information_omission_rate",
+                      "status_inquiry_response_rate"):
+            self.assertIsNone(result[field], field)
+        self.assertTrue(all(value is None for value in result["request_change"].values()))
+        self.assertTrue(result["judge_skipped"])
+        self.assertEqual(result["health"], artifact["health"])
 
-    def test_subsequent_phonetic_anchor_still_bounds_earlier_incomplete_mention(self):
-        artifact = make_artifact(
-            tools=[_tool("composer", "高田雅史")], calls=[_call("composer", 10, 100)],
-            points=[{"anchor": "高田雅史", "tail": "作品的配乐"}],
-            expected={"required": ["高田雅史"], "expected_results": 1},
-            segments=[{"start_ms": 500, "text": "高田雅史还没查到"},
-                      {"start_ms": 3000, "text": "高田雅士聊作品的配乐"}],
-        )
-        result = score_case(artifact)
-        self.assertTrue(result["valid"], result["validity_problems"])
-        self.assertEqual(result["delivered_anchors"], ["高田雅史"])
-        self.assertEqual(result["announcement_latency_s"], [2.9])
+    def test_aggregate_reports_each_judge_mode_and_split_rates(self):
+        for mode in ("llm", "custom", "disabled"):
+            case = {
+                "case_id": mode, "kind": "pause_resume", "valid": True,
+                "judge_mode": mode, "tool_count": 1,
+                "tool_start_latency_s": [], "announcement_latency_s": [],
+                "concurrency_met": None, "max_in_flight": 3, "pass_at_1": None,
+                "status_inquiry_response_rate": None,
+                "request_change": {"priority": None, "withdraw": None,
+                                   "addition": None, "success_rate": None},
+                "result_completion": None, "result_completion_rate": None,
+                "delivered_results": None, "expected_results": None,
+                "result_item_completion_rate": None, "interruption_latency_s": None,
+                "resumption": None, "no_full_restart": True,
+                "post_resume_completion": False, "information_omission_rate": None,
+            }
+            result = aggregate([case])
+            with self.subTest(mode=mode):
+                self.assertEqual(result["judge_mode"], mode)
+                self.assertEqual(result["max_in_flight_avg"], 3.0)
+                self.assertEqual(result["no_full_restart_rate"], 1.0)
+                self.assertEqual(result["post_resume_completion_rate"], 0.0)
+
+    def test_markdown_includes_new_report_metrics(self):
+        case = {
+            "case_id": "report", "kind": "pause_resume", "valid": True,
+            "judge_mode": "custom", "tool_count": 1,
+            "tool_start_latency_s": [], "announcement_latency_s": [],
+            "concurrency_met": None, "max_in_flight": 2, "pass_at_1": None,
+            "status_inquiry_response_rate": None,
+            "request_change": {"priority": None, "withdraw": None,
+                               "addition": None, "success_rate": None},
+            "result_completion": None, "result_completion_rate": None,
+            "delivered_results": None, "expected_results": None,
+            "result_item_completion_rate": None, "interruption_latency_s": None,
+            "resumption": False, "no_full_restart": True,
+            "post_resume_completion": False, "information_omission_rate": None,
+        }
+        report = {"aggregate": aggregate([case]),
+                  "cases": [], "health_ok": True, "health": []}
+        report["aggregate"].update({"max_in_flight_avg": 2.5,
+                                    "no_full_restart_rate": 0.75,
+                                    "post_resume_completion_rate": 0.5})
+        markdown = score.render_markdown(report)
+        for label in ("判分模式", "平均在途峰值", "无重头复述率", "续播补全率", "恢复率"):
+            with self.subTest(label=label):
+                self.assertIn(label, markdown)
+
+    def test_main_no_judge_succeeds_offline_and_judge_error_returns_two(self):
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            self._write_run(root)
+            with patch("urllib.request.urlopen",
+                       side_effect=AssertionError("offline scoring attempted HTTP")):
+                self.assertEqual(score.main(["--in", str(root), "--no-judge"]), 0)
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            self._write_run(root)
+            with patch.object(judge, "resolve_judge_config",
+                              side_effect=judge.JudgeUnavailable("missing key")):
+                with patch("urllib.request.urlopen",
+                           side_effect=AssertionError("configuration should fail before HTTP")):
+                    self.assertEqual(score.main(["--in", str(root)]), 2)
+
+
+
+
 
 
 class ResultItemCompletionTest(unittest.TestCase):
@@ -1652,7 +1784,7 @@ class RunnerIntegrationTest(unittest.TestCase):
         self.assertIn("inquiry_received", self.events)
         self.assertTrue(any(s["end_ms"] <= ivt["injected_at_ms"] and s["start_ms"] > control["at_ms"]
                             for s in artifact["segments"]))
-        self.assertTrue(score.score_run(self.out / "run_manifest.json")["cases"][0]["valid"])
+        self.assertTrue(_score_run_offline(self.out / "run_manifest.json")["cases"][0]["valid"])
 
     def test_remote_eof_is_infra_failure(self):
         def peer(_harness, conn, stream):

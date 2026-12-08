@@ -331,174 +331,12 @@ export function needsBackendVerification(text: string): boolean {
 }
 
 /**
- * 「停一下 / 暂停」——用户**只让播报住口**，后台任务照跑。
+ * 停控三种意图：暂停只按住播报、取消停掉在跑的任务、续播让被暂停的播报继续说。
  *
- * 这些说法从取消词表里拆出来（D1 / D2）：穿戴端说「等一下」几乎都是让播报
- * 先别出声，不是杀掉要播报的后台任务。暂停只置 `DialogRuntime` 的调度器内存
- * hold，不写 Outbox / 账本；后台任务与已排队的播报都原样保留。
+ * 语义边界保持不变：暂停只置 `DialogRuntime` 的调度器内存 hold，不写 Outbox / 账本；
+ * 取消只作废下游输出，跑完的答案仍回注记忆，和「插话」严格分开；混合句优先级固定为
+ * **取消 > 暂停 > 续播**。语法规格与解析统一归 `classifyStopRequest`。
  */
-const PAUSE_PHRASES: readonly string[] = [
-  '暂停一下',
-  '停一下',
-  '停一停',
-  '等一下',
-  '等会儿',
-  '暂停',
-  '等等',
-  '停',
-];
-
-/**
- * 「不要了 / 取消任务」——用户**显式下令取消**在跑的委派任务。
- *
- * 与「插话」严格分开：插话是"我先说别的"，dsh 那一轮**不取消**（活儿取消不了，
- * 取消只作废下游输出，丢的是用户唯一能听到的答案），跑完的答案回注记忆；
- * 只有这一句才是真的"别查了"。
- *
- * 判据要求整句完全由取消/暂停短语（及可选口语前缀/语气词）拼接而成：
- * 支持「取消任务」「不用查了，取消任务」「取消任务取消任务」这类组合或连喊，
- * 同时挡住「算了算了他算得对」「为什么没有取消任务」等含其他实义的正常说话。
- */
-const CANCEL_PHRASES: readonly string[] = [
-  '把刚才的任务取消掉',
-  '把这个任务取消掉',
-  '把那个任务取消掉',
-  '把当前任务取消掉',
-  '把刚才的任务取消',
-  '把这个任务取消',
-  '把那个任务取消',
-  '把当前任务取消',
-  '取消刚才的任务',
-  '把任务取消掉',
-  '取消这个任务',
-  '取消那个任务',
-  '取消当前任务',
-  '把任务取消',
-  '把任务停掉',
-  '把任务停了',
-  '不要执行了',
-  '不用执行了',
-  '取消任务',
-  '任务取消',
-  '停止任务',
-  '终止任务',
-  '中止任务',
-  '中断任务',
-  '撤销任务',
-  '撤回任务',
-  '停止执行',
-  '别执行了',
-  '不执行了',
-  '不要查了',
-  '不用查了',
-  '不要弄了',
-  '不用弄了',
-  '不要做了',
-  '不用做了',
-  '不要管了',
-  '不用管了',
-  '不用跑了',
-  '不用搜了',
-  '取消掉',
-  '不要了',
-  '不用了',
-  '别查了',
-  '不查了',
-  '别看了',
-  '不看了',
-  '别弄了',
-  '不弄了',
-  '别做了',
-  '不做了',
-  '别管了',
-  '不管了',
-  '别跑了',
-  '不跑了',
-  '别搜了',
-  '不搜了',
-  '算了',
-  '取消',
-  '停止',
-  '终止',
-  '中止',
-  '中断',
-  '撤销',
-  '停下',
-  '停掉',
-  '停了',
-];
-
-/**
- * 「接着说 / 继续刚才」——用户让被暂停或在半途的播报继续说下去。
- *
- * 与取消、暂停共用同一套整句切分：只有整句完全由这些短语（及口语前缀/语气尾）
- * 组成才算续播。「继续帮我查天气」「恢复出厂设置」都含别的实义，切分失败落回 `null`。
- *
- * 混合句的优先级固定为 **取消 > 暂停 > 续播**：停控是更强的意图，
- * 「算了，继续」「暂停一下，接着说」不能因为后半句是续播就把取消/暂停吃掉。
- */
-const RESUME_PHRASES: readonly string[] = [
-  '接着刚才继续说',
-  '接着刚才继续播',
-  '接着刚才继续讲',
-  '接着刚才说',
-  '接着刚才播',
-  '接着刚才讲',
-  '继续刚才的',
-  '接着刚才的',
-  '接着往下说',
-  '继续往下说',
-  '继续说下去',
-  '接着说下去',
-  '把剩下的说完',
-  '剩下的继续说',
-  '接着刚才',
-  '继续刚才',
-  '继续播报',
-  '接着播报',
-  '恢复播报',
-  '继续说完',
-  '接着说完',
-  '可以继续说',
-  '可以继续播',
-  '可以继续讲',
-  '可以继续',
-  '现在继续说',
-  '现在继续',
-  '继续说',
-  '接着说',
-  '继续播',
-  '接着播',
-  '继续讲',
-  '接着讲',
-  '往下说',
-  '说下去',
-  '继续',
-  '接着',
-  '恢复',
-];
-
-/**
- * 取消、暂停与续播共用的最长匹配词表。
- *
- * 必须按长度降序：`停了` / `停下` / `停掉` / `停止` / `停一下` / `停一停` 都以
- * 「停」开头；若先匹配到单字 `停`，再吃掉语气尾「了」，就会把「停了」误判成暂停。
- */
-const STOP_PHRASES: readonly string[] = [...PAUSE_PHRASES, ...CANCEL_PHRASES, ...RESUME_PHRASES]
-  .sort((a, b) => b.length - a.length);
-
-const PAUSE_PHRASE_SET: ReadonlySet<string> = new Set(PAUSE_PHRASES);
-
-const RESUME_PHRASE_SET: ReadonlySet<string> = new Set(RESUME_PHRASES);
-
-const CANCEL_PREFIX_SOFTENERS: readonly string[] = [
-  '那就', '帮我', '行了', '好了', '请', '先', '那', '哎', '诶', '唉',
-  '没关系', '没事了', '可以了', '知道了', '明白了',
-  '没事', '好啊', '好的', '好呀', '好吧', '行吧', '行啊', '行呀', '可以',
-  '好', '行', '嗯', '哦',
-].sort((a, b) => b.length - a.length);
-
-const CANCEL_TRAILING_PARTICLES = new Set(['了', '吧', '啊', '呀', '嘛', '呗', '哈', '啦', '嘞', '咯']);
 
 /** 这句是不是"取消在跑的任务"。调用方还要自己确认真有活儿在跑 */
 export function isCancelRequest(text: string): boolean {
@@ -508,76 +346,226 @@ export function isCancelRequest(text: string): boolean {
 /** Stop intent of a whole utterance: cancel background work, pause announcements, resume paused announcements, or neither. */
 export type StopIntent = 'cancel' | 'pause' | 'resume' | null;
 
+/** 停控分句按标点/空白切分；问号在入口整句拒绝，这里用 Unicode 标点切开实义分句（含省略号、括号等）。 */
+const STOP_CLAUSE_SEPARATOR = /[\s\p{P}~～]+/u;
+
+/** 整句 1..16 码点；再长是叙述，不是停控。 */
+const STOP_MAX_CODE_POINTS = 16;
+
+/** 前置口语分句：单句 1..4 码点、总计 <= 6，只做过渡，不承载实义。 */
+const PREAMBLE_MAX_CLAUSE_CODE_POINTS = 4;
+const PREAMBLE_MAX_TOTAL_CODE_POINTS = 6;
+
+/** 疑问、否定拒绝、人称、转折与常见实义动作/主题词：这些不是口语过渡，不得跳过。 */
+const PREAMBLE_FORBIDDEN =
+  /为什么|为何|怎么|不|没(?!(?:事|关系|问题))|别|我|你|他|她|它|如果|要是|但是|不过|查|搜|找|删|改|修|写|发|订|定|买|开|跑|建|拍|听|读|念|打|退|换|转|去|来|给|带|拿|做|办|记|聊|说|讲|看|天气|文件|邮件|闹钟|订单|任务|电影|音乐|代码/u;
+
+/** 指令项前的可重复短引导；`那就` 必须排在 `那` 前。 */
+const COMMAND_DIRECTIVE_LEAD = '(?:那就|帮我|请|先|那)';
+
+/** 无标点紧贴指令项的短口语前导（如「好的取消任务」「好啦继续」「没关系继续说」），不吞名词主语（如「车停了」）。 */
+const COMMAND_INTERJECTION_LEAD =
+  '(?:[好行嗯哦哎诶唉][的了啦嘞咯吧啊呀嘛呗哈]*|可以[的了啦]?|没事[了啦]?|没关系|知道了|明白了)';
+
+/** 每个指令项都允许前置引导，于是「先帮我取消任务」「好啦继续」都能整句消费。 */
+const COMMAND_LEAD = `(?:${COMMAND_DIRECTIVE_LEAD}|${COMMAND_INTERJECTION_LEAD})*`;
+
+/** 指令后的语气尾（「停一下吧」「继续咯」）。 */
+const COMMAND_TRAILING_PARTICLES = '[了吧啊呀嘛呗哈啦嘞咯]*';
+
+/**
+ * 取消语法。长词在前：`取消任务` 必须先于 `取消`，`停了` 必须先于暂停的单字 `停`。
+ */
+const CANCEL_CORE =
+  '把(?:刚才的|这个|那个|当前的?)?任务(?:取消掉?|停掉|停了)'
+  + '|取消(?:刚才的|这个|那个|当前)?任务'
+  + '|任务取消'
+  + '|(?:停止|终止|中止|中断|撤销|撤回)任务'
+  + '|(?:不要|不用|别|不)(?:执行|查|弄|做|管|跑|搜|看)了'
+  + '|停止执行'
+  + '|取消掉?'
+  + '|不要了'
+  + '|不用了'
+  + '|算了'
+  + '|停止'
+  + '|终止'
+  + '|中止'
+  + '|中断'
+  + '|撤销'
+  + '|停下'
+  + '|停掉'
+  + '|停了';
+
+/**
+ * 暂停语法。`停(?:一下|一停)` 必须先于单字 `停`；`停` 又排在取消的
+ * `停下 / 停掉 / 停了` 之后（匹配器顺序），所以「停了」不会被读成暂停。
+ */
+const PAUSE_CORE =
+  '暂停(?:一下)?'
+  + '|停(?:一下|一停)'
+  + '|等(?:一下|会儿|等)'
+  + '|停';
+
+/** 续播语法。`(?:接着|继续)刚才…` 覆盖「接着刚才继续说」等长组合。 */
+const RESUME_CORE =
+  '(?:接着|继续)刚才(?:继续)?(?:说|播|讲|的)?'
+  + '|(?:接着|继续)(?:往下说|说下去|播报|说完|说|播|讲)'
+  + '|(?:可以|现在)继续(?:说|播|讲)?'
+  + '|把剩下的说完'
+  + '|剩下的继续说'
+  + '|恢复播报'
+  + '|往下说'
+  + '|说下去'
+  + '|继续'
+  + '|接着'
+  + '|恢复';
+
+type CommandIntent = Exclude<StopIntent, null>;
+
+interface StopCommandMatcher {
+  readonly intent: CommandIntent;
+  readonly pattern: RegExp;
+}
+
+/** 每个位置按取消 → 暂停 → 续播尝试；一项消费完继续消费下一项（支持连喊）。 */
+const STOP_COMMAND_MATCHERS: readonly StopCommandMatcher[] = [
+  {
+    intent: 'cancel',
+    pattern: new RegExp(
+      `^${COMMAND_LEAD}(?:${CANCEL_CORE})${COMMAND_TRAILING_PARTICLES}`,
+      'u',
+    ),
+  },
+  {
+    intent: 'pause',
+    pattern: new RegExp(
+      `^${COMMAND_LEAD}(?:${PAUSE_CORE})${COMMAND_TRAILING_PARTICLES}`,
+      'u',
+    ),
+  },
+  {
+    intent: 'resume',
+    pattern: new RegExp(
+      `^${COMMAND_LEAD}(?:${RESUME_CORE})${COMMAND_TRAILING_PARTICLES}`,
+      'u',
+    ),
+  },
+];
+
+function codePointLength(value: string): number {
+  return [...value].length;
+}
+
+/**
+ * 一条分句必须由 1..n 个指令项完全消费；任何剩余实义都判 `null`。
+ * 分句内出现多个意图时按取消 > 暂停 > 续播取最强的一个。
+ */
+function parseCommandClause(clause: string): StopIntent {
+  let rest = clause;
+  let cancel = false;
+  let pause = false;
+  let resume = false;
+
+  while (rest.length > 0) {
+    let consumed = '';
+    for (const matcher of STOP_COMMAND_MATCHERS) {
+      const match = matcher.pattern.exec(rest);
+      if (match === null) {
+        continue;
+      }
+      consumed = match[0]!;
+      if (matcher.intent === 'cancel') {
+        cancel = true;
+      } else if (matcher.intent === 'pause') {
+        pause = true;
+      } else {
+        resume = true;
+      }
+      break;
+    }
+    if (consumed === '') {
+      return null;
+    }
+    rest = rest.slice(consumed.length);
+  }
+
+  if (cancel) {
+    return 'cancel';
+  }
+  if (pause) {
+    return 'pause';
+  }
+  return resume ? 'resume' : null;
+}
+
+/**
+ * 前置口语分句（零词表）：短、无实义、不是问句/拒绝/人称/转折，也不是新动作。
+ * 只用来跳过「收到」「OK」「没问题」这类过渡，不参与意图判定。
+ */
+function isConversationalPreamble(clause: string): boolean {
+  const length = codePointLength(clause);
+  return length >= 1
+    && length <= PREAMBLE_MAX_CLAUSE_CODE_POINTS
+    && !QUESTION_SHAPE.test(clause)
+    && !PREAMBLE_FORBIDDEN.test(clause)
+    && !LOCAL_WORK_OBJECTS.test(clause)
+    && !NEWS_CUES.test(clause)
+    && !CORRECTION_CUES.test(clause)
+    && !isActionRequest(clause)
+    && !isRealtimeFactRequest(clause);
+}
+
 /**
  * Classifies a whole utterance as a stop intent (cancel wins over pause, pause over resume).
  *
- * 整句必须能由「软前缀 + 短语 + 语气尾」完整切分；切分失败（含任何别的实义）
- * 返回 `null`。切分成功后按固定优先级取唯一意图：出现一个取消短语就是 `'cancel'`，
- * 否则出现暂停短语是 `'pause'`，剩下的才是 `'resume'`。
+ * 分句切分 → 跳过前置口语分句 → 余下每条都必须是合法指令分句。
+ * 指令后跟非指令（「取消任务，好啦」）、前置分句超长/带实义、问号、超长整句
+ * 一律 `null`。
  */
 export function classifyStopRequest(text: string): StopIntent {
-  const t = text.replace(/[\s，。、！？；：,.!?;:"'“”‘’~～]/gu, '');
-  if (t.length === 0 || [...t].length > 16) {
+  if (/[?？]/u.test(text)) {
     return null;
   }
 
-  let idx = 0;
-  let cancelMatches = 0;
-  let pauseMatches = 0;
-  let resumeMatches = 0;
-  while (idx < t.length) {
-    // 允许每段短语前带口语过渡词（如「哎，先帮我取消任务」「好了，不用查了」），
-    // 但过渡词本身不计为取消，不能单凭「好了」「行了」触发取消。
-    let consumedSoftener = true;
-    while (consumedSoftener && idx < t.length) {
-      consumedSoftener = false;
-      for (const prefix of CANCEL_PREFIX_SOFTENERS) {
-        if (t.startsWith(prefix, idx)) {
-          idx += prefix.length;
-          // 软化词后常跟着语气尾音（「好啦」「好嘞」「行咯」「好了吧」）：
-          // 在这里一并吸收，避免把「啦 / 嘞 / 咯」当成无法切分的剩余实义。
-          while (idx < t.length && CANCEL_TRAILING_PARTICLES.has(t[idx]!)) {
-            idx += 1;
-          }
-          consumedSoftener = true;
-          break;
-        }
-      }
-    }
-    if (idx >= t.length) {
-      return null;
-    }
+  const clauses = text
+    .split(STOP_CLAUSE_SEPARATOR)
+    .filter((clause) => clause !== '');
+  const joined = clauses.join('');
+  const total = codePointLength(joined);
+  if (total < 1 || total > STOP_MAX_CODE_POINTS) {
+    return null;
+  }
 
-    let matched: string | null = null;
-    for (const phrase of STOP_PHRASES) {
-      if (t.startsWith(phrase, idx)) {
-        idx += phrase.length;
-        matched = phrase;
-        break;
-      }
-    }
-    if (matched === null) {
-      return null;
-    }
-    if (PAUSE_PHRASE_SET.has(matched)) {
-      pauseMatches += 1;
-    } else if (RESUME_PHRASE_SET.has(matched)) {
-      resumeMatches += 1;
-    } else {
-      cancelMatches += 1;
-    }
+  const intents = clauses.map((clause) => parseCommandClause(clause));
+  let commandStart = 0;
+  while (commandStart < clauses.length && intents[commandStart] === null) {
+    commandStart += 1;
+  }
+  if (commandStart === clauses.length) {
+    return null;
+  }
 
-    while (idx < t.length && CANCEL_TRAILING_PARTICLES.has(t[idx]!)) {
-      idx += 1;
+  let preambleCodePoints = 0;
+  for (let index = 0; index < commandStart; index += 1) {
+    preambleCodePoints += codePointLength(clauses[index]!);
+    if (
+      preambleCodePoints > PREAMBLE_MAX_TOTAL_CODE_POINTS
+      || !isConversationalPreamble(clauses[index]!)
+    ) {
+      return null;
     }
   }
-  if (cancelMatches > 0) {
+
+  if (intents.slice(commandStart).some((intent) => intent === null)) {
+    return null;
+  }
+  if (intents.includes('cancel')) {
     return 'cancel';
   }
-  if (pauseMatches > 0) {
+  if (intents.includes('pause')) {
     return 'pause';
   }
-  return resumeMatches > 0 ? 'resume' : null;
+  return 'resume';
 }
 
 /** True when the utterance is a pure pause request: `classifyStopRequest(text) === 'pause'`. */
