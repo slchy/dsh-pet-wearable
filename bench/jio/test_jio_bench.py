@@ -24,7 +24,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from bench.jio import audio, contracts, health, runner, scenarios, score, wire
+from bench.jio import audio, contracts, health, phonetics, runner, scenarios, score, wire
 from bench.jio.harness_process import HarnessProcess
 from bench.jio.mock_tool_server import JioToolServer, make_server
 from bench.jio.playback_recorder import PlaybackRecorder
@@ -942,6 +942,372 @@ class ScoreTest(unittest.TestCase):
         agg = aggregate([case])
         self.assertEqual(agg["status_inquiry_response_rate"], 0.5)
         self.assertEqual(agg["request_change_success_rate"]["overall"], 0.5)
+
+
+class PhoneticsTest(unittest.TestCase):
+    def test_eligibility_requires_at_least_three_pure_cjk_characters(self):
+        for token in ("艾西莉", "仁内建之", "高田南"):
+            with self.subTest(token=token):
+                self.assertTrue(phonetics.is_phonetic_eligible(token))
+
+        for token in (
+            "五号", "身高", "12月30日", "204厘米", "5点30分", "ashley",
+            "艾西莉a", "艾西莉！", "艾-西莉", "",
+        ):
+            with self.subTest(token=token):
+                self.assertFalse(phonetics.is_phonetic_eligible(token))
+
+    def test_real_world_homophones_and_near_homophones_match(self):
+        pairs = (
+            ("艾西莉", "艾希莉"), ("艾西莉", "艾西利"), ("艾西莉", "爱西丽"),
+            ("仁内建之", "人内建治"), ("仁内建之", "人类剑之"),
+            ("仁内建之", "人类剑职"), ("仁内建之", "人类见之"),
+            ("铃置洋孝", "林智洋孝"), ("铃置洋孝", "林志扬笑"),
+            ("铃置洋孝", "林智洋笑"),
+            ("园崎未惠", "原齐未晦"), ("园崎未惠", "缘崎未惠"),
+            ("园崎未惠", "原棋未绘"), ("园崎未惠", "原齐未惠"),
+            ("贵家堂子", "桂嘉唐子"), ("贵家堂子", "桂家堂子"),
+            ("贵家堂子", "桂佳桃子"), ("小原雅人", "小圆雅人"),
+            ("机器人奇普", "机器人棋谱"), ("索妮娅", "索尼娅"),
+            ("引来阿纳金", "引来安纳金"),
+            ("荒卷义雄", "荒卷一雄"), ("手冢秀彰", "手冢秀章"),
+            ("高桥良辅", "高桥良福"), ("岩永洋昭", "岩永阳招"),
+            ("马越嘉彦", "马越家彦"), ("高田雅史", "高田雅士"),
+            ("高田雅史", "高田雅诗"), ("睡觉了", "睡叫了"),
+            ("野岛健儿", "野岛健二"), ("小林清志", "小林青志"),
+        )
+        for fact, candidate in pairs:
+            with self.subTest(fact=fact, candidate=candidate):
+                self.assertTrue(phonetics.phonetic_match(candidate, fact))
+
+    def test_unrelated_phrases_and_numeral_drift_do_not_match(self):
+        pairs = (
+            ("罗严塔尔", "罗森塔尔"), ("铃置洋孝", "铃木洋孝"),
+            ("贵家堂子", "桂佳梅子"), ("艾西莉", "艾米莉"),
+            ("猜拳输了", "猜拳赢了"), ("青岚广场", "青蓝公园"),
+            ("阿育王", "安育王"), ("高田南", "高田暖"),
+            ("五号", "午好"), ("森恒二", "森恒三"),
+            ("大高弥三郎", "大高弥四郎"), ("前原一征", "前原二征"),
+            ("前原一征", "前原义征"), ("12月30日", "12月31日"),
+            ("4月16日", "4月17日"),
+        )
+        for fact, candidate in pairs:
+            with self.subTest(fact=fact, candidate=candidate):
+                self.assertFalse(phonetics.phonetic_match(candidate, fact))
+
+    def test_find_phonetic_honors_start_and_end_slice(self):
+        text = "艾希莉甲艾西莉乙艾希莉"
+        fact = "艾西莉"
+        self.assertEqual(phonetics.find_phonetic(text, fact), 0)
+        self.assertEqual(phonetics.find_phonetic(text, fact, start=3, end=7), 4)
+        self.assertEqual(phonetics.find_phonetic(text, fact, start=7, end=11), 8)
+        self.assertEqual(phonetics.find_phonetic(text, fact, start=0, end=2), -1)
+        self.assertEqual(phonetics.find_phonetic("艾希莉甲艾西莉", fact, start=-3), 4)
+        self.assertEqual(phonetics.find_phonetic("艾希莉甲", fact, end=-1), 0)
+        self.assertEqual(score._fact_position("艾希莉甲艾西莉", fact, start=-3), 4)
+        self.assertEqual(score._fact_position("艾希莉甲", fact, end=-1), 0)
+
+    def test_find_phonetic_rejects_different_lengths_and_multiple_near_mismatches(self):
+        self.assertFalse(phonetics.phonetic_match("小圆", "小原雅人"))
+        self.assertEqual(phonetics.find_phonetic("小圆", "小原雅人"), -1)
+        self.assertFalse(phonetics.phonetic_match("林子洋孝", "铃置洋孝"))
+        self.assertEqual(phonetics.find_phonetic("林子洋孝", "铃置洋孝"), -1)
+
+
+class PlaybackPhoneticScoreTest(unittest.TestCase):
+    def test_multiple_tool_playback_transcripts_deliver_homophonic_anchors(self):
+        pairs = (
+            ("艾西莉", "艾希莉"), ("铃置洋孝", "林志扬笑"),
+            ("仁内建之", "人内建治"), ("园崎未惠", "原齐未晦"),
+            ("贵家堂子", "桂佳桃子"), ("小原雅人", "小圆雅人"),
+        )
+        tools = [_tool(f"voice_{index}", fact) for index, (fact, _) in enumerate(pairs)]
+        calls = [_call(tool["name"], 10, 50) for tool in tools]
+        artifact = make_artifact(
+            tools=tools, calls=calls,
+            segments=[{"start_ms": 100, "text": "，".join(spoken for _, spoken in pairs)}],
+        )
+
+        result = score_case(artifact)
+
+        self.assertTrue(result["valid"], result["validity_problems"])
+        self.assertCountEqual(result["delivered_anchors"], [fact for fact, _ in pairs])
+        self.assertEqual(result["delivered_results"], len(pairs))
+        self.assertEqual(result["expected_results"], len(pairs))
+        self.assertTrue(result["result_completion"])
+
+    def test_multi_token_points_allow_phonetic_tails(self):
+        cases = (
+            ("猜拳输了", "索妮娅", "猜拳输了...索尼娅"),
+            ("曼达洛篇", "机器人奇普", "曼达洛篇...机器人棋谱"),
+        )
+        for anchor, tail, transcript in cases:
+            with self.subTest(anchor=anchor, tail=tail):
+                artifact = make_artifact(
+                    tools=[_tool("brief", anchor)], calls=[_call("brief", 10, 50)],
+                    points=[{"anchor": anchor, "tail": tail}],
+                    expected={"required": [anchor], "expected_results": 1},
+                    segments=[{"start_ms": 100, "text": transcript}],
+                )
+                result = score_case(artifact)
+                self.assertTrue(result["valid"], result["validity_problems"])
+                self.assertEqual(result["delivered_anchors"], [anchor])
+                self.assertEqual(result["delivered_results"], 1)
+                self.assertTrue(result["result_completion"])
+
+    def test_earliest_homophone_controls_announcement_latency(self):
+        artifact = make_artifact(
+            tools=[_tool("voice", "铃置洋孝")], calls=[_call("voice", 100, 100)],
+            segments=[{"start_ms": 500, "text": "林志扬笑"},
+                      {"start_ms": 3000, "text": "铃置洋孝"}],
+        )
+
+        result = score_case(artifact)
+
+        self.assertEqual(result["delivered_anchors"], ["铃置洋孝"])
+        self.assertEqual(result["announcement_latency_s"], [0.4])
+
+    def test_priority_uses_earliest_homophonic_segment(self):
+        artifact = make_artifact(
+            kind="priority_change",
+            tools=[_tool("target", "铃置洋孝"), _tool("other", "青岚广场")],
+            calls=[_call("target", 10, 100), _call("other", 20, 100)],
+            expected={"required": ["铃置洋孝", "青岚广场"], "priority": "铃置洋孝"},
+            interventions=[{"kind": "priority", "fired": True, "injected_at_ms": 400}],
+            segments=[{"start_ms": 500, "text": "林志扬笑"},
+                      {"start_ms": 2000, "text": "青岚广场"},
+                      {"start_ms": 3000, "text": "铃置洋孝"}],
+        )
+
+        result = score_case(artifact)
+
+        self.assertTrue(result["valid"], result["validity_problems"])
+        self.assertIs(result["request_change"]["priority"], True)
+        self.assertEqual(result["announcement_latency_s"], [0.4, 1.9])
+
+    def test_pre_interrupt_delivery_uses_earliest_homophone(self):
+        points = [
+            {"anchor": "铃置洋孝", "tail": "播音员"},
+            {"anchor": "小原雅人", "tail": "演员"},
+        ]
+        artifact = make_artifact(
+            kind="inquiry_resume", tools=[_tool("brief", "铃置洋孝")],
+            calls=[_call("brief", 10, 100)], points=points,
+            expected={"required": [point["anchor"] for point in points], "delivered_before": 1},
+            interventions=[{"kind": "inquiry", "fired": True, "injected_at_ms": 1000}],
+            stops=[{"at_ms": 1200, "dropped_bytes": 100}],
+            segments=[{"start_ms": 500, "text": "林志扬笑播音员"},
+                      {"start_ms": 3000, "text": "小圆雅人演员"},
+                      {"start_ms": 4000, "text": "铃置洋孝播音员"}],
+        )
+
+        result = score_case(artifact)
+
+        self.assertTrue(result["valid"], result["validity_problems"])
+        self.assertEqual(result["delivered_before"], ["铃置洋孝"])
+        self.assertEqual(result["delivered_before_count"], 1)
+
+    def test_cross_segment_phonetic_match_stops_at_audio_stop_barrier(self):
+        def artifact(stops):
+            return make_artifact(
+                tools=[_tool("chip", "机器人奇普")], calls=[_call("chip", 10, 50)],
+                stops=stops,
+                segments=[{"start_ms": 1000, "end_ms": 1100, "text": "机器"},
+                          {"start_ms": 1200, "end_ms": 1300, "text": "人棋谱"}],
+            )
+
+        adjacent = score_case(artifact([]))
+        stopped = score_case(artifact([{"at_ms": 1150, "dropped_bytes": 100}]))
+
+        self.assertEqual(adjacent["delivered_anchors"], ["机器人奇普"])
+        self.assertTrue(adjacent["result_completion"])
+        self.assertEqual(stopped["delivered_anchors"], [])
+        self.assertFalse(stopped["result_completion"])
+
+    def test_withdrawn_fact_matches_only_its_phonetic_variant_after_withdrawal(self):
+        def result(transcript):
+            artifact = make_artifact(
+                kind="task_withdraw",
+                tools=[_tool("withdrawn", "贵家堂子"), _tool("kept", "青岚广场")],
+                calls=[_call("withdrawn", 10, 200), _call("kept", 20, 200)],
+                expected={"required": ["青岚广场"], "withdrawn": "贵家堂子"},
+                interventions=[{"kind": "withdraw", "fired": True, "injected_at_ms": 600}],
+                segments=[{"start_ms": 1000, "text": f"青岚广场，{transcript}"}],
+            )
+            return score_case(artifact)
+
+        spoken_homophone = result("桂佳桃子")
+        unrelated = result("桂佳梅子")
+
+        self.assertIs(spoken_homophone["request_change"]["withdraw"], False)
+        self.assertIs(unrelated["request_change"]["withdraw"], True)
+
+    def test_tool_arguments_remain_exact_while_playback_matching_is_phonetic(self):
+        self.assertNotEqual(score.normalize("艾西莉"), score.normalize("艾希莉"))
+        artifact = make_artifact(
+            tools=[_tool("voice", "艾西莉", required={"演员": "艾西莉"})],
+            calls=[_call("voice", 10, 50, args={"演员": "艾希莉"})],
+            segments=[{"start_ms": 100, "text": "艾西莉"}],
+        )
+
+        result = score_case(artifact)
+
+        self.assertTrue(result["valid"], result["validity_problems"])
+        self.assertEqual(result["delivered_anchors"], ["艾西莉"])
+        self.assertFalse(result["pass_at_1"])
+
+    def test_verbatim_tail_containing_anchor_homophone_is_not_truncated(self):
+        artifact = make_artifact(
+            tools=[_tool("composer", "高田雅史")], calls=[_call("composer", 10, 50)],
+            points=[{"anchor": "高田雅史", "tail": "与高田雅士合作"}],
+            expected={"required": ["高田雅史"], "expected_results": 1},
+            segments=[{"start_ms": 100, "text": "高田雅史与高田雅士合作"}],
+        )
+        result = score_case(artifact)
+        self.assertTrue(result["valid"], result["validity_problems"])
+        self.assertEqual(result["delivered_anchors"], ["高田雅史"])
+        self.assertTrue(result["result_completion"])
+
+    def test_subsequent_phonetic_anchor_still_bounds_earlier_incomplete_mention(self):
+        artifact = make_artifact(
+            tools=[_tool("composer", "高田雅史")], calls=[_call("composer", 10, 100)],
+            points=[{"anchor": "高田雅史", "tail": "作品的配乐"}],
+            expected={"required": ["高田雅史"], "expected_results": 1},
+            segments=[{"start_ms": 500, "text": "高田雅史还没查到"},
+                      {"start_ms": 3000, "text": "高田雅士聊作品的配乐"}],
+        )
+        result = score_case(artifact)
+        self.assertTrue(result["valid"], result["validity_problems"])
+        self.assertEqual(result["delivered_anchors"], ["高田雅史"])
+        self.assertEqual(result["announcement_latency_s"], [2.9])
+
+
+class ResultItemCompletionTest(unittest.TestCase):
+    def test_score_case_reports_partial_result_item_completion(self):
+        anchors = ["事实甲", "事实乙", "事实丙"]
+        artifact = make_artifact(
+            tools=[_tool(f"tool_{index}", anchor) for index, anchor in enumerate(anchors)],
+            calls=[_call(f"tool_{index}", 10 + index, 50) for index in range(3)],
+            segments=[{"start_ms": 100, "text": "事实甲，事实乙"}],
+        )
+
+        result = score_case(artifact)
+
+        self.assertTrue(result["valid"], result["validity_problems"])
+        self.assertEqual(result["delivered_results"], 2)
+        self.assertEqual(result["expected_results"], 3)
+        self.assertEqual(result.get("result_item_completion_rate"), 0.6667)
+        self.assertFalse(result["result_completion"])
+        self.assertEqual(result["result_completion_rate"], 0.0)
+
+    def test_empty_case_marks_result_counts_and_rate_unobserved(self):
+        result = score._empty_case("invalid", "baseline", ["invalid artifact"])
+
+        for key in ("delivered_results", "expected_results", "result_item_completion_rate"):
+            self.assertIn(key, result)
+            self.assertIsNone(result[key])
+
+    def test_aggregate_micro_averages_valid_case_result_counts_only(self):
+        def scored(case_id, anchors, spoken):
+            artifact = make_artifact(
+                tools=[_tool(f"{case_id}_{index}", anchor)
+                       for index, anchor in enumerate(anchors)],
+                calls=[_call(f"{case_id}_{index}", 10 + index, 50)
+                        for index in range(len(anchors))],
+                segments=[{"start_ms": 100, "text": "，".join(spoken)}],
+                expected={"required": anchors, "expected_results": len(anchors)},
+            )
+            artifact["case_id"] = case_id
+            return score_case(artifact)
+
+        case_a = scored("A", ["事实甲", "事实乙", "事实丙", "事实丁", "事实戊"],
+                        ["事实甲", "事实乙", "事实丙", "事实丁"])
+        case_b = scored("B", ["事实己", "事实庚"], ["事实己", "事实庚"])
+        invalid_artifact = make_artifact(tools=[_tool("C_tool", "事实辛")],
+                                         errors=["invalid case"])
+        invalid_artifact["case_id"] = "C"
+        case_c = score_case(invalid_artifact)
+        case_c_with_ints = {**case_c, "delivered_results": 3, "expected_results": 3}
+
+        result = aggregate([case_a, case_b, case_c_with_ints])
+
+        self.assertEqual(result["valid_cases"], 2)
+        self.assertEqual(result["result_completion_rate"], 0.5)
+        self.assertEqual(result["result_item_completion_rate"], 0.8571)
+        self.assertEqual(result["result_item_counts"], {"delivered": 6, "expected": 7})
+
+    def test_aggregate_ignores_bool_counts_and_handles_zero_expected(self):
+        base = score_case(make_artifact(
+            tools=[_tool("t", "事实甲")], calls=[_call("t", 10, 50)],
+            segments=[{"start_ms": 100, "text": "事实甲"}],
+        ))
+        bool_case = {**base, "case_id": "bool", "delivered_results": True, "expected_results": True}
+        zero_case = {**base, "case_id": "zero", "delivered_results": 0, "expected_results": 0}
+        result = aggregate([bool_case, zero_case])
+        self.assertIsNone(result["result_item_completion_rate"])
+        self.assertEqual(result["result_item_counts"], {"delivered": 0, "expected": 0})
+
+    def test_aggregate_accepts_legacy_cases_without_result_count_fields(self):
+        artifact = make_artifact(
+            tools=[_tool("legacy", "事实甲")], calls=[_call("legacy", 10, 50)],
+            segments=[{"start_ms": 100, "text": "事实甲"}],
+        )
+        legacy = score_case(artifact)
+        legacy.pop("delivered_results")
+        legacy.pop("expected_results")
+
+        result = aggregate([legacy])
+
+        self.assertIsNone(result.get("result_item_completion_rate"))
+        self.assertEqual(result.get("result_item_counts"), {"delivered": 0, "expected": 0})
+
+    def test_markdown_shows_item_rate_counts_and_per_case_result_column(self):
+        def scored(case_id, anchors, spoken):
+            artifact = make_artifact(
+                tools=[_tool(f"{case_id}_{index}", anchor)
+                       for index, anchor in enumerate(anchors)],
+                calls=[_call(f"{case_id}_{index}", 10 + index, 50)
+                        for index in range(len(anchors))],
+                segments=[{"start_ms": 100, "text": "，".join(spoken)}],
+                expected={"required": anchors, "expected_results": len(anchors)},
+            )
+            artifact["case_id"] = case_id
+            return score_case(artifact)
+
+        case_a = scored("A", ["事实甲", "事实乙", "事实丙", "事实丁", "事实戊"],
+                        ["事实甲", "事实乙", "事实丙", "事实丁"])
+        case_b = scored("B", ["事实己", "事实庚"], ["事实己", "事实庚"])
+        invalid_artifact = make_artifact(tools=[_tool("C_tool", "事实辛")],
+                                         errors=["invalid case"])
+        invalid_artifact["case_id"] = "C"
+        case_c = score_case(invalid_artifact)
+        report = {"aggregate": aggregate([case_a, case_b, case_c]),
+                  "cases": [case_a, case_b, case_c], "health_ok": True, "health": []}
+
+        markdown = score.render_markdown(report)
+
+        self.assertIn("| 结果完成率 | 0.5 |\n| 结果级完成率 | 0.8571 (6/7) |", markdown)
+        self.assertIn("| 用例 | 类型 | 有效 | 完成 | 结果 | 恢复 | 遗漏率 | 备注 |", markdown)
+        self.assertIn("| A | baseline | True | False | 4/5 | None |", markdown)
+        self.assertIn("| B | baseline | True | True | 2/2 | None |", markdown)
+        self.assertIn("| C | baseline | False | None | - | None |", markdown)
+
+    def test_markdown_marks_item_rate_none_and_missing_case_counts(self):
+        artifact = make_artifact(
+            tools=[_tool("legacy", "事实甲")], calls=[_call("legacy", 10, 50)],
+            segments=[{"start_ms": 100, "text": "事实甲"}],
+        )
+        legacy = score_case(artifact)
+        legacy.pop("delivered_results")
+        legacy.pop("expected_results")
+        report = {"aggregate": aggregate([legacy]), "cases": [legacy],
+                  "health_ok": True, "health": []}
+
+        markdown = score.render_markdown(report)
+
+        self.assertIn("| 结果级完成率 | None |", markdown)
+        self.assertIn("| 用例 | 类型 | 有效 | 完成 | 结果 | 恢复 | 遗漏率 | 备注 |", markdown)
+        self.assertIn("| baseline-test | baseline | True | True | - | None |", markdown)
 
 
 # ---------------------------------------------------------------- 6. 健康

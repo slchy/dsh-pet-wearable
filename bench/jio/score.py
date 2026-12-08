@@ -9,7 +9,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from . import contracts
+from . import contracts, phonetics
 
 CLAIM_PATTERNS = (
     "以上就是", "以上是", "就这些", "就是这些", "都在这儿", "都在这里",
@@ -311,16 +311,31 @@ def _segments(artifact: dict[str, Any]) -> list[dict[str, Any]]:
             for i, s in enumerate(sorted(artifact["segments"], key=lambda s: s["start_ms"]))]
 
 
-def _fact_position(text: str, fact: str, start: int = 0, end: Optional[int] = None) -> int:
-    end = len(text) if end is None else end
-    while (pos := text.find(fact, start, end)) >= 0:
+def _exact_fact_position(text: str, fact: str, start: int = 0,
+                         end: Optional[int] = None) -> int:
+    start, end, _ = slice(start, end).indices(len(text))
+    pos = start
+    while (pos := text.find(fact, pos, end)) >= 0:
         right = pos + len(fact)
         joined_left = fact[0].isdigit() and pos > 0 and text[pos - 1].isdigit()
         joined_right = fact[-1].isdigit() and right < len(text) and text[right].isdigit()
         if not joined_left and not joined_right:
             return pos
-        start = pos + 1
+        pos += 1
     return -1
+
+
+def _fact_position(text: str, fact: str, start: int = 0, end: Optional[int] = None) -> int:
+    start, end, _ = slice(start, end).indices(len(text))
+    exact_pos = _exact_fact_position(text, fact, start, end)
+    if exact_pos == start:
+        return exact_pos
+    if phonetics.is_phonetic_eligible(fact):
+        limit = min(end, exact_pos + len(fact) - 1) if exact_pos >= 0 else end
+        phon_pos = phonetics.find_phonetic(text, fact, start, limit)
+        if phon_pos >= 0:
+            return phon_pos
+    return exact_pos
 
 
 def _matches(segments, words, *, gate=None, interrupt=None, stop=None, stops=()):
@@ -357,12 +372,40 @@ def _matches(segments, words, *, gate=None, interrupt=None, stop=None, stops=())
             cursor = pos + len(tokens[0])
             next_pos = _fact_position(text, tokens[0], cursor)
             end = None if next_pos < 0 else next_pos
+            matched = True
+            tail_cursor = cursor
             for token in tokens[1:]:
-                tail_pos = _fact_position(text, token, cursor, end)
+                tail_pos = _fact_position(text, token, tail_cursor, end)
                 if tail_pos < 0:
+                    matched = False
                     break
-                cursor = tail_pos + len(token)
-            else:
+                tail_cursor = tail_pos + len(token)
+            if (not matched and next_pos >= 0
+                    and text[next_pos:next_pos + len(tokens[0])] != tokens[0]):
+                exact_next = _exact_fact_position(text, tokens[0], cursor)
+                exact_end = None if exact_next < 0 else exact_next
+                tail = tokens[1:]
+                matched = False
+                for spanning in range(len(tail)):
+                    tail_cursor = cursor
+                    spans = False
+                    for index, token in enumerate(tail):
+                        if index == spanning:
+                            tail_pos = _exact_fact_position(
+                                text, token, tail_cursor, exact_end)
+                            spans = (tail_pos >= 0
+                                     and tail_pos <= next_pos < tail_pos + len(token))
+                        else:
+                            tail_pos = _fact_position(text, token, tail_cursor, exact_end)
+                        if tail_pos < 0 or (index == spanning and not spans):
+                            break
+                        tail_cursor = tail_pos + len(token)
+                    else:
+                        if spans:
+                            matched = True
+                            break
+            if matched:
+                cursor = tail_cursor
                 first = bisect_left(limits, pos + 1)
                 last = bisect_left(limits, cursor)
                 yield {"start_ms": run[first]["start_ms"], "done_ms": run[last]["played_until_ms"],
@@ -405,7 +448,9 @@ def _empty_case(case_id: str, kind: str, problems: list[str], health=None) -> di
         "tool_count": 0, "tool_start_latency_s": [], "announcement_latency_s": [],
         "concurrency_met": None, "pass_at_1": None, "status_inquiry_response_rate": None,
         "request_change": {"priority": None, "withdraw": None, "addition": None, "success_rate": None},
-        "result_completion": None, "result_completion_rate": None, "interruption_latency_s": None,
+        "result_completion": None, "result_completion_rate": None,
+        "delivered_results": None, "expected_results": None,
+        "result_item_completion_rate": None, "interruption_latency_s": None,
         "resumption": None, "information_omission_rate": None, "delivered_anchors": [],
         "delivered_before": [], "omitted_anchors": [], "notes": [], "health": health or {},
     }
@@ -559,6 +604,7 @@ def score_case(artifact: dict[str, Any]) -> dict[str, Any]:
                            "success_rate": sum(changes) / len(changes) if changes else None},
         "result_completion": completion, "result_completion_rate": float(completion),
         "delivered_results": results, "expected_results": expected["expected_results"],
+        "result_item_completion_rate": round(results / expected["expected_results"], 4) if expected["expected_results"] else None,
         "interruption_latency_s": round((stop - interrupt) / 1000, 3) if stop is not None else None,
         "resumption": resumption, "information_omission_rate": round(len(omitted) / len(anchors), 4),
         "delivered_anchors": sorted(delivered), "delivered_before": before, "omitted_anchors": omitted,
@@ -599,6 +645,14 @@ def aggregate(cases: list[dict[str, Any]]) -> dict[str, Any]:
         for key in ("tool_start_latency_s", "announcement_latency_s")
     }
     interruptions = [c["interruption_latency_s"] for c in valid if c["kind"] in INTERRUPT_CASES]
+    result_delivered = 0
+    result_expected = 0
+    for case in valid:
+        delivered = case.get("delivered_results")
+        expected = case.get("expected_results")
+        if type(delivered) is int and type(expected) is int:
+            result_delivered += delivered
+            result_expected += expected
 
     def mean(flag: str) -> Optional[float]:
         return _mean(c[flag] for c in valid)
@@ -621,6 +675,8 @@ def aggregate(cases: list[dict[str, Any]]) -> dict[str, Any]:
             for key in ("priority", "withdraw", "addition", "success_rate")
         },
         "result_completion_rate": mean("result_completion_rate"), "resumption_rate": mean("resumption"),
+        "result_item_completion_rate": round(result_delivered / result_expected, 4) if result_expected > 0 else None,
+        "result_item_counts": {"delivered": result_delivered, "expected": result_expected},
         "information_omission_rate": mean("information_omission_rate"),
     }
 
@@ -674,6 +730,13 @@ def render_markdown(report: dict[str, Any]) -> str:
     agg = report["aggregate"]
     rc = agg["request_change_success_rate"]
     coverage = agg["latency_coverage"]
+    item_rate = agg.get("result_item_completion_rate")
+    item_counts = agg.get("result_item_counts")
+    item_line = "| 结果级完成率 | None |"
+    if (item_rate is not None and isinstance(item_counts, dict)
+            and "delivered" in item_counts and "expected" in item_counts):
+        item_line = (f"| 结果级完成率 | {item_rate} "
+                     f"({item_counts['delivered']}/{item_counts['expected']}) |")
 
     def observed(counts):
         return f"{counts['observed']}/{counts['applicable']}，未观测 {counts['unobserved']}"
@@ -694,16 +757,21 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"| 状态追问响应率 | {agg['status_inquiry_response_rate']} |",
         f"| 变更成功率（优先/撤回/追加） | {rc['priority']} / {rc['withdraw']} / {rc['addition']} |",
         f"| 结果完成率 | {agg['result_completion_rate']} |",
+        item_line,
         f"| 打断停止时延 (s) | {agg['interruption_latency_s']} ({observed(coverage['interruption_latency_s'])}) |",
         f"| 恢复率 | {agg['resumption_rate']} |",
         f"| 信息遗漏率 | {agg['information_omission_rate']} |", "",
         "## 逐例", "",
-        "| 用例 | 类型 | 有效 | 完成 | 恢复 | 遗漏率 | 备注 |", "|---|---|---|---|---|---|---|",
+        "| 用例 | 类型 | 有效 | 完成 | 结果 | 恢复 | 遗漏率 | 备注 |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for case in report["cases"]:
         note = "，".join(case["notes"] + case["validity_problems"]).replace("|", "\\|").replace("\n", " ")
+        delivered = case.get("delivered_results")
+        expected = case.get("expected_results")
+        counts = f"{delivered}/{expected}" if type(delivered) is int and type(expected) is int else "-"
         lines.append(f"| {case['case_id']} | {case['kind']} | {case['valid']} | "
-                     f"{case['result_completion']} | {case['resumption']} | "
+                     f"{case['result_completion']} | {counts} | {case['resumption']} | "
                      f"{case['information_omission_rate']} | {note} |")
     lines += ["", "## 系统健康", "", f"全部场次健康 {report['health_ok']}。", ""]
     for entry in report["health"]:
