@@ -1709,8 +1709,9 @@ export class LiveOrchestrator implements AgentProvider {
         auditOutcome('fallback_zero_bytes', 0, false, false);
         settledOutcome = this.state.disposed ? 'defer' : 'fallback';
       } else if (interrupted) {
-        // 打断分级只认媒体时间（发送字节 / 采样率、播放器回报的总时长），
-        // 不再比较「转述字数」与「原文 payload 字数」——转述本就会压缩或改述。
+        // 打断分级优先用媒体时间（发送字节 / 采样率、播放器回报的总时长）；
+        // 播放器没报总时长时按转述自身长度估，不再拿原文 payload 字数来估 ——
+        // 转述本就会压缩或改述，用原文长度会低估已播进度。
         const sentMs = pcm16DurationMs(res.spokenBytes, answer.sampleRate);
         const spokenMs = typeof res.spokenMs === 'number'
           && Number.isFinite(res.spokenMs)
@@ -1718,26 +1719,38 @@ export class LiveOrchestrator implements AgentProvider {
           ? res.spokenMs
           : sentMs;
         const speechChars = [...textToSpeak].length;
-        const estimatedMs = speechChars > 0
+        const speechEstimatedMs = speechChars > 0
           ? Math.max(1, Math.round((speechChars / TTS_CHARS_PER_SEC) * 1000))
           : undefined;
-        const totalMs = typeof res.totalMs === 'number'
+        const measuredTotalMs = typeof res.totalMs === 'number'
           && Number.isFinite(res.totalMs)
           && res.totalMs > 0
           ? res.totalMs
-          : (estimatedMs ?? (sentMs > 0 ? sentMs : undefined));
+          : undefined;
+        // 转述通常比原文短：进度分级优先用播放器实测时长，其次按转述自身长度估，
+        // 不能把 dsh 的冗长原文当成实际音频时长。
+        const transcriptChars = [...res.transcript.trim()].length;
+        const transcriptEstimatedMs = transcriptChars > 0
+          ? Math.max(1, Math.round((transcriptChars / TTS_CHARS_PER_SEC) * 1000))
+          : undefined;
+        const progressTotalMs = measuredTotalMs
+          ?? transcriptEstimatedMs
+          ?? speechEstimatedMs
+          ?? (sentMs > 0 ? sentMs : undefined);
         const progress = classifyInterruptProgress({
           audioConfirmed: res.spokenBytes > 0,
           spokenMs,
-          ...(totalMs === undefined ? {} : { totalMs }),
+          ...(progressTotalMs === undefined ? {} : { totalMs: progressTotalMs }),
         });
         // 0 字节说明生成端转写一个音都没发出去，不能当成「已听内容」去裁剪待补正文。
+        // 剪裁只认真实时长；测不到就让 `clipTranscriptByPlayback` 按转述自身长度估，
+        // 绝不把 `textToSpeak` 的估计值传进来（会低估已播、多报剩余）。
         const residue = computeSpeechResidue({
           fullText: textToSpeak,
           transcript: res.transcript,
           spokenBytes: res.spokenBytes,
           spokenMs,
-          ...(totalMs === undefined ? {} : { totalMs }),
+          ...(measuredTotalMs === undefined ? {} : { totalMs: measuredTotalMs }),
         });
         const effectiveSpokenText = res.spokenBytes > 0 ? res.transcript : '';
         // 绝不向 Outbox 写空串：全句已覆盖但尾音被打断时，保守保留最后一句。
@@ -3461,6 +3474,103 @@ export class LiveOrchestrator implements AgentProvider {
     let sawCancelTask = false;
     let supplemented = false;
     let linkedTaskId: string | undefined;
+    type DelegatePlan = {
+      readonly reason: string;
+      readonly rewrittenQuery: string | null;
+      readonly callId: string | null;
+      readonly query: string;
+    };
+
+    // 委派只派一次：`sawDelegate` 在查重时立刻置位，即使队列拒绝或句柄已终态淘汰
+    // 也不回退 —— 流尾的 `delegate` 因而不会重试，也不会重复发 busy 回执。
+    const dispatchDelegate = (input: {
+      readonly reason: string;
+      readonly rewrittenQuery: string | null;
+      readonly callId: string | null;
+    }): DelegatePlan | null => {
+      if (sawDelegate || sawCancelTask) return null;
+      sawDelegate = true;
+      // 主查询、播报提示、turn.delegated 共用这一份：用户原话。改写只进注记。
+      const query = primaryDelegateQuery(turn.text, input.rewrittenQuery);
+      const toolCallId = input.callId ?? answer?.delegateCallId?.() ?? null;
+      const handle = this.dispatchTracked({
+        turnNo: turn.no,
+        source: 'tool_call',
+        query,
+        note: turn.note,
+        ...(turn.utterancePcm === undefined ? {} : { utterancePcm: turn.utterancePcm }),
+      }, composeDelegateHint(input.rewrittenQuery ?? '', turn.text), turn.asrCandidates);
+      if (this.isRejectedHandle(handle)) {
+        this.writeLog('  直播    tool_call 委派被队列拒绝，不写账本，回 busy 工具回执');
+        this.rejectToolCallOutput(toolCallId);
+        return null;
+      }
+      // 总线按轮次去重返回了已完成/失败的终态句柄，但该任务已被 64 条终态账本淘汰：
+      // 绝不能再发 turn.delegated 重建一个永远等不到结算的 queued 记录。
+      const handleState = handle.state();
+      if (
+        (handleState === 'completed' || handleState === 'failed')
+        && this.state.tasks[handle.taskId] === undefined
+      ) {
+        if (toolCallId !== null && toolCallId !== '') {
+          try {
+            this.audioLane?.sendFunctionCallOutput?.(
+              toolCallId,
+              JSON.stringify({ status: 'already_finished', taskId: handle.taskId }),
+            );
+          } catch (error) {
+            this.writeLog(`  工具    回执投递失败 ${toolCallId}（${describeError(error)}）`);
+          }
+        }
+        return null;
+      }
+      linkedTaskId = handle.taskId;
+      this.apply({
+        type: 'turn.delegated',
+        turnNo: turn.no,
+        rawAsr: turn.text,
+        query,
+        taskId: handle.taskId,
+        ...(handle.attemptId === undefined ? {} : { attemptId: handle.attemptId }),
+        toolCallId,
+        omniUserItemId: answer?.userItemId?.() ?? null,
+        omniAssistantItemIds: answer?.assistantItemIds?.() ?? [],
+        startedAt: this.now(),
+        nowMs: this.now(),
+      });
+      return {
+        reason: input.reason,
+        rewrittenQuery: input.rewrittenQuery,
+        callId: toolCallId,
+        query,
+      };
+    };
+
+    const emitDelegate = async function* (
+      orchestrator: LiveOrchestrator,
+      plan: DelegatePlan,
+      emitZeroAudioAck: boolean,
+    ): AsyncGenerator<EngineEvent> {
+      yield {
+        type: 'delegate',
+        reason: plan.reason,
+        rewrittenQuery: plan.rewrittenQuery,
+        ...(plan.callId === null ? {} : { callId: plan.callId }),
+      };
+      yield { type: 'meta', path: 'omni', delegate: plan.reason, nonBlocking: true };
+      if (emitZeroAudioAck && audioBytes === 0 && !signal.aborted) {
+        orchestrator.writeLog('  直播    omni 转交但没有音频，排队用提示词让 omni 自己补一句');
+        const ack = yield* orchestrator.speakViaOmni(
+          buildLiveAckPrompt('delegate', plan.query),
+          signal,
+          'ack',
+          plan.query,
+        );
+        audioBytes += ack.spokenBytes;
+        ackText = ack.spokenText.trim();
+      }
+    };
+
     for await (const ev of source) {
       if (signal.aborted) break;
       if (ev.type === 'audio') {
@@ -3503,73 +3613,39 @@ export class LiveOrchestrator implements AgentProvider {
           yield { type: 'done', fullText: said, speech: said };
           return;
         }
+        let eagerPlan: DelegatePlan | null = null;
+        if (
+          !sawDelegate
+          && !sawCancelTask
+          && !signal.aborted
+          && (answer?.cancelTaskCall?.() ?? null) === null
+        ) {
+          const eagerReason = answer?.delegateReason?.() ?? null;
+          if (eagerReason !== null) {
+            // 先落账再交第一块音频：用户立刻插话时任务也已经派出去了。
+            eagerPlan = dispatchDelegate({
+              reason: eagerReason,
+              rewrittenQuery: answer?.delegateText?.() ?? null,
+              callId: answer?.delegateCallId?.() ?? null,
+            });
+          }
+        }
         audioBytes += ev.pcm.byteLength;
         yield ev;
+        if (eagerPlan !== null && !signal.aborted) {
+          // `audio` 先出，保持既有事件顺序；委派事件紧跟其后。
+          yield* emitDelegate(this, eagerPlan, false);
+        }
         continue;
       }
       if (ev.type === 'delegate') {
-        sawDelegate = true;
-        // 主查询、播报提示、turn.delegated 共用这一份：用户原话。改写只进注记。
-        const query = primaryDelegateQuery(turn.text, ev.rewrittenQuery);
-        const toolCallId = ev.callId ?? answer?.delegateCallId?.() ?? null;
-        const handle = this.dispatchTracked({
-          turnNo: turn.no,
-          source: 'tool_call',
-          query,
-          note: turn.note,
-          ...(turn.utterancePcm === undefined ? {} : { utterancePcm: turn.utterancePcm }),
-        }, composeDelegateHint(ev.rewrittenQuery ?? '', turn.text), turn.asrCandidates);
-        if (this.isRejectedHandle(handle)) {
-          this.writeLog('  直播    tool_call 委派被队列拒绝，不写账本，回 busy 工具回执');
-          this.rejectToolCallOutput(toolCallId);
-          continue;
-        }
-        // 总线按轮次去重返回了已完成/失败的终态句柄，但该任务已被 64 条终态账本淘汰：
-        // 绝不能再发 turn.delegated 重建一个永远等不到结算的 queued 记录。
-        const handleState = handle.state();
-        if (
-          (handleState === 'completed' || handleState === 'failed')
-          && this.state.tasks[handle.taskId] === undefined
-        ) {
-          if (toolCallId !== null && toolCallId !== '') {
-            try {
-              this.audioLane?.sendFunctionCallOutput?.(
-                toolCallId,
-                JSON.stringify({ status: 'already_finished', taskId: handle.taskId }),
-              );
-            } catch (error) {
-              this.writeLog(`  工具    回执投递失败 ${toolCallId}（${describeError(error)}）`);
-            }
-          }
-          continue;
-        }
-        linkedTaskId = handle.taskId;
-        this.apply({
-          type: 'turn.delegated',
-          turnNo: turn.no,
-          rawAsr: turn.text,
-          query,
-          taskId: handle.taskId,
-          ...(handle.attemptId === undefined ? {} : { attemptId: handle.attemptId }),
-          toolCallId,
-          omniUserItemId: answer?.userItemId?.() ?? null,
-          omniAssistantItemIds: answer?.assistantItemIds?.() ?? [],
-          startedAt: this.now(),
-          nowMs: this.now(),
+        const plan = dispatchDelegate({
+          reason: ev.reason,
+          rewrittenQuery: ev.rewrittenQuery,
+          callId: ev.callId ?? null,
         });
-        yield ev;
-        yield { type: 'meta', path: 'omni', delegate: ev.reason, nonBlocking: true };
-        if (audioBytes === 0 && !signal.aborted) {
-          this.writeLog('  直播    omni 转交但没有音频，排队用提示词让 omni 自己补一句');
-          const ack = yield* this.speakViaOmni(
-            buildLiveAckPrompt('delegate', query),
-            signal,
-            'ack',
-            query,
-          );
-          audioBytes += ack.spokenBytes;
-          ackText = ack.spokenText.trim();
-        }
+        if (plan === null) continue;
+        yield* emitDelegate(this, plan, true);
         continue;
       }
       if (ev.type === 'cancel_task') {

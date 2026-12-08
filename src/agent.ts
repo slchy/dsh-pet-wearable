@@ -626,9 +626,23 @@ export class VoiceAgent implements AgentProvider {
       const rest = leading.rest;
       const receipts = r.toolReceipts ?? [];
       const toolsSummary = `tools=${receipts.length}${receipts.length > 0 ? `[${receipts.map((t) => t.name).join(',')}]` : ''}`;
+      // S12.1：`[原意: …]` 可能单独挡在 `[ASYNC]` 前面（`[原意: …]\n\n[ASYNC]`），
+      // 也可能排在情绪标签之前或之后。**判异步之前就要把两种头都剥掉**，否则
+      // `[原意: …]\n\n[ASYNC]` 会漏过裸异步判定，被 `cleanForSpeech` 啃成 `ASYNC]` 念出去。
+      const canonical = CANONICAL_USER_TAG.exec(rest);
+      const canonicalPrefix = canonical !== null ? (canonical[0] ?? '') : '';
+      let body = canonicalPrefix !== '' ? rest.slice(canonicalPrefix.length) : rest;
+      // 约定先写身份后写语气：剥掉身份行后再读一次开头的标签，否则情绪会丢成 `calm`。
+      if (canonicalPrefix !== '') {
+        const tagged = parseEmotion(body);
+        if (tagged.rest !== body) {
+          emotion = tagged.emotion;
+          body = tagged.rest;
+        }
+      }
       // dsh 已把这一轮异步移交后台：不要当失败，也不要有声 —— 结果稍后从播报口回流。
       // 合法任务结果信封不是异步移交标记，即使正文恰好含 `[ASYNC]` 也按同步结果处理。
-      if (envelope === null && ASYNC_HANDOFF_TAG.test(rest.trim())) {
+      if (envelope === null && ASYNC_HANDOFF_TAG.test(body.trim())) {
         const observedTarget = hasObservedAsyncTarget(r);
         if (attempt === 0 && receipts.length === 0 && !observedTarget && r.detached !== true) {
           // S6.3a/b：首轮裸 [ASYNC] 不直接当成功移交，追加恰好一次纠正调用。
@@ -680,18 +694,6 @@ export class VoiceAgent implements AgentProvider {
       }
       // 与 `onAnnounce` 同口径：可选的 `[原意: …]` 首行原样保留给上游抽
       // `canonicalUser`（`cleanForSpeech` 会啃掉左括号），标签后的正文才清洗。
-      const canonical = CANONICAL_USER_TAG.exec(rest);
-      const canonicalPrefix = canonical !== null ? (canonical[0] ?? '') : '';
-      let body = canonicalPrefix !== '' ? rest.slice(canonicalPrefix.length) : rest;
-      // `[原意: …]` 可能排在情绪标签前面（约定先写身份后写语气），剥掉身份行
-      // 后再读一次开头的标签，否则情绪会丢成 `calm`。
-      if (canonicalPrefix !== '') {
-        const tagged = parseEmotion(body);
-        if (tagged.rest !== body) {
-          emotion = tagged.emotion;
-          body = tagged.rest;
-        }
-      }
       const speech = cleanForSpeech(body);
       if (!speech) {
         // 放手的那一轮：这一轮已经作废，空答复不是失败 —— 真正的答案之后从播报口出来

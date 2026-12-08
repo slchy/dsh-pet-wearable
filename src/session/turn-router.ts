@@ -300,9 +300,14 @@ function sendMessageTargetId(data: Record<string, unknown> | undefined): string 
   return argumentString(toolArguments(data), ['agent_id']);
 }
 
-/** 剥掉可选情绪标签后是否只剩异步移交标记（`[ASYNC]` / `【ASYNC】`）。 */
+/**
+ * 剥掉可选情绪标签与 `[原意: …]` 后是否只剩异步移交标记（`[ASYNC]` / `【ASYNC】`）。
+ *
+ * S12.1：`[原意: …]` 可能单独挡在 `[ASYNC]` 前面（`[原意: …]\n[ASYNC]`）。只剥情绪
+ * 标签会把这一行当成实质正文，覆盖掉本轮已经说出口的结论，所以两种头都要先剥。
+ */
 function isAsyncOnlyText(text: string): boolean {
-  return /^\s*[\[【]\s*ASYNC\s*[\]】]\s*$/iu.test(stripEmotionTags(text));
+  return /^\s*[\[【]\s*ASYNC\s*[\]】]\s*$/iu.test(splitSpontaneousStepHeader(text).body);
 }
 
 /** 是否已有可播的实质正文（不是空白，也不是只有 `[ASYNC]`）。 */
@@ -448,9 +453,16 @@ function stripDuplicateLeadingEmotion(header: string, body: string): string {
   return `${canonicalPrefix}${rest}`;
 }
 
-/** 纯「已报过 / 无新增结论」元话术（归一后整句匹配，不做包含判断；相对时间词与「过」可选）。 */
+/**
+ * 纯「已报过 / 无新增结论 / 与上一轮一致」元话术（归一后整句匹配，不做包含判断；
+ * 相对时间词与「过」可选）。
+ *
+ * S12.3 补了最后一种：`核对结论与上轮一致，无需重复派发`、`结论与上一轮一致，无需重复`、
+ * `与上轮一致，无新增`、`核对结论与上一轮一致` 只是一致性核对，没有任何新事实，不能
+ * 再播一遍。整句锚定（`^...$`），带主体 / 数字 / 具体结论的事实句永远对不上。
+ */
 const NO_OP_META_REMARK =
-  /^(?:(?:结果|结论)?(?:已经|已)?(?:(?:在)?(?:上一轮|上一回|前一轮|此前|之前|前面))?(?:已经|已)?(?:报过|汇报过|报告过|播报过|说过|提过|汇报|报告|播报|报)(?:了)?)(?:(?:无|没有|暂无)?(?:新增|新的|新)(?:结论|信息|发现|结果|内容))?$|^(?:无|没有|暂无)(?:新增|新的|新)(?:结论|信息|发现|结果|内容)$/u;
+  /^(?:(?:结果|结论)?(?:已经|已)?(?:(?:在)?(?:上一轮|上一回|前一轮|此前|之前|前面))?(?:已经|已)?(?:报过|汇报过|报告过|播报过|说过|提过|汇报|报告|播报|报)(?:了)?)(?:(?:无|没有|暂无)?(?:新增|新的|新)(?:结论|信息|发现|结果|内容))?$|^(?:无|没有|暂无)(?:新增|新的|新)(?:结论|信息|发现|结果|内容)$|^(?:(?:核对)?(?:结果|结论)?(?:与|和)?(?:上一轮|上轮|上一回|前一轮)(?:的)?(?:结果|结论)?(?:完全|基本)?(?:一致|相同|相符))(?:(?:无需|无须|不需|不用|不必)(?:再|重复)?(?:重复)?(?:派发|汇报|报告|播报|说明|处理)?(?:了)?|(?:且|并)?(?:无|没有|暂无)(?:新增|新的|新)(?:结论|信息|发现|结果|内容)?)?$/u;
 
 /** `next` 清洗后的正文是不是一句纯「已报过」的元话术：是则整条忽略。 */
 function isNoOpMetaRemark(clean: string): boolean {
@@ -533,6 +545,57 @@ function extractSpontaneousStep(raw: string): SpontaneousStep {
 }
 
 /**
+ * 后一步是不是前一步的**高重叠短摘要**（S12.3）。
+ *
+ * 多步自发轮里模型偶尔会把已经说过的几项结论再压缩成两三句复述；直接追加会让
+ * 同一批事实播两遍。判据（全部满足才算冗余，任一条不满足都当新结论保留）：
+ * - 归一后码点数 `20..前文长度`：只有「更短但够长」才可能是摘要；
+ * - 数字守卫：后文每个阿拉伯数字串都必须已在前文出现 —— `48` vs `47`、
+ *   `1998` vs `1997` 是**新事实**，绝不能丢；
+ * - 相邻二元字组包含率 ≥ 0.65：同模板的两条不同记录（两个人各自的声优）通常只有 ~0.40。
+ */
+function isRedundantSpontaneousRecap(normPrev: string, normNext: string): boolean {
+  const prevChars = [...normPrev];
+  const nextChars = [...normNext];
+  if (nextChars.length < 20 || nextChars.length > prevChars.length) return false;
+  const prevDigits = new Set(normPrev.match(/\d+/gu) ?? []);
+  for (const digits of normNext.match(/\d+/gu) ?? []) {
+    if (!prevDigits.has(digits)) return false;
+  }
+  // 新实体守卫：同长模板下的两条不同记录（例如两位不同角色的声优）即使共享大片模板
+  // 也会引入连续未见字符段；一旦出现 ≥4 连续未见字、多段 ≥3 未见字、或未见字占比 >12%，
+  // 说明包含新事实而非压缩复述。
+  const prevCharSet = new Set(prevChars);
+  let unseenTotal = 0;
+  let currentUnseenRun = 0;
+  let maxUnseenRun = 0;
+  let unseenRunsGe3 = 0;
+  for (const ch of nextChars) {
+    if (!prevCharSet.has(ch)) {
+      unseenTotal += 1;
+      currentUnseenRun += 1;
+      if (currentUnseenRun > maxUnseenRun) maxUnseenRun = currentUnseenRun;
+    } else {
+      if (currentUnseenRun >= 3) unseenRunsGe3 += 1;
+      currentUnseenRun = 0;
+    }
+  }
+  if (currentUnseenRun >= 3) unseenRunsGe3 += 1;
+  if (maxUnseenRun > 3 || unseenRunsGe3 > 1 || unseenTotal / nextChars.length > 0.12) {
+    return false;
+  }
+  const prevBigrams = new Set<string>();
+  for (let i = 0; i + 1 < prevChars.length; i += 1) {
+    prevBigrams.add(prevChars.slice(i, i + 2).join(''));
+  }
+  let hits = 0;
+  for (let i = 0; i + 1 < nextChars.length; i += 1) {
+    if (prevBigrams.has(nextChars.slice(i, i + 2).join(''))) hits += 1;
+  }
+  return hits / (nextChars.length - 1) >= 0.65;
+}
+
+/**
  * 自发轮多步 `assistant/message` 合并（S10.1b）。
  *
  * 返回 `null` 表示**保留原 `assistantText`**：首步/第二步畸形、第二步只是
@@ -564,11 +627,19 @@ function mergeSpontaneousAssistantText(prevRaw: string, nextRaw: string): string
   const nextNorm = normalizeSpontaneousBody(nextParts.body);
 
   let mergedBody: string;
-  // 相同或首步已包含第二步：首步若本身是合法顶层信封则原样保留（不丢 taskId/attemptId）；
-  // 否则返回清洗后的首步（尾随信封已剥掉）。
-  if (prevNorm !== '' && (nextNorm === prevNorm || prevNorm.includes(nextNorm))) {
-    if (prevEnv !== null) return null;
-    mergedBody = `${prevParts.header}${prevParts.body}`;
+  // 相同 / 首步已包含第二步 / 第二步只是首步的高重叠短摘要（S12.3）：首步若本身是
+  // 合法顶层信封则原样保留（不丢 taskId/attemptId）；否则返回清洗后的首步（尾随信封已剥掉）。
+  if (
+    prevNorm !== ''
+    && (
+      nextNorm === prevNorm
+      || prevNorm.includes(nextNorm)
+      || isRedundantSpontaneousRecap(prevNorm, nextNorm)
+    )
+  ) {
+    const combinedHeader = combineSpontaneousHeaders(prevParts, nextParts);
+    if (prevEnv !== null && combinedHeader === prevParts.header) return null;
+    mergedBody = `${combinedHeader}${prevParts.body}`;
   } else if (prevNorm !== '' && nextNorm.includes(prevNorm)) {
     // 第二步是首步的严格扩展：以扩展步头优先，仅补回首步独有的互补头。
     const combinedHeader = combineSpontaneousHeaders(nextParts, prevParts);
