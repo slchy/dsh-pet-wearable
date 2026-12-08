@@ -341,10 +341,13 @@ test('C2-S2 append 写入失败时保留音频并重连，封段等到补发之�
     assert.equal(asr.commitSeq(), 0);
 
     second.message({ type: 'session.updated' });
-    assert.deepEqual(second.writes(), [SESSION_UPDATE, failedFrame, nextFrame, COMMIT]);
+    assert.deepEqual(second.writes(), [SESSION_UPDATE, failedFrame, COMMIT]);
     assert.equal(asr.isReady, true);
     assert.equal(asr.commitSeq(), 1);
     assert.equal(asr.decoding(), true);
+
+    second.message({ type: 'conversation.item.input_audio_transcription.completed', transcript: '第一段。' });
+    assert.deepEqual(second.writes(), [SESSION_UPDATE, failedFrame, COMMIT, nextFrame]);
   } finally {
     asr.close();
   }

@@ -375,8 +375,13 @@ export type EndpointDecision = 'accept' | 'extend' | 'predictor-unavailable';
 /**
  * 开轮前等在途 ASR 解码收尾的硬上限（ms）。
  * 直接计入首声；超了按当前文本开轮，不能把话吞掉。
+ *
+ * 取值依据：DashScope `qwen-realtime-asr` 实测 `commit → .completed` 中位 261 ms，
+ * 长尾还会继续往上抖。原来的 240 ms 连中位都够不到，续说还在解码就被判超时：
+ * 前半句先开轮，后半句解回来又成了「插话」，同一句话被拆成两轮。提到 400 ms
+ * 覆盖中位与常见抖动，仍远小于一拍的判停预算。
  */
-const DEFAULT_DECODE_WAIT_MS = 240;
+const DEFAULT_DECODE_WAIT_MS = 400;
 
 /**
  * 短碎片再等一拍的上限（ms）。

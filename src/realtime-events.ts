@@ -77,23 +77,30 @@ export type RealtimeServerEvent =
   | {
     /** DashScope ASR 增量：实测增量在 `stash`，`text` 恒为空串 */
     readonly type: 'conversation.item.input_audio_transcription.text';
+    readonly item_id?: string;
     readonly text?: string;
     readonly stash?: string;
   }
   | {
     /** OpenAI Realtime Transcription 流式增量 */
     readonly type: 'conversation.item.input_audio_transcription.delta';
+    readonly item_id?: string;
     readonly delta?: string;
   }
   | {
     readonly type: 'conversation.item.input_audio_transcription.completed';
+    readonly item_id?: string;
     readonly transcript?: string;
   }
   | {
     readonly type: 'conversation.item.input_audio_transcription.failed';
+    readonly item_id?: string;
     readonly error?: RealtimeErrorDetail;
   }
-  | { readonly type: 'input_audio_buffer.committed' }
+  | {
+    readonly type: 'input_audio_buffer.committed';
+    readonly item_id?: string;
+  }
   | { readonly type: 'response.created' }
   | {
     readonly type: 'response.output_item.added';

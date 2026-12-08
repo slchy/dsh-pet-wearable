@@ -57,12 +57,34 @@ const DEFAULT_MODEL = realtimeAsrDefaults('dashscope').model;
 const DEFAULT_DECODE_TIMEOUT_MS = 8_000;
 /** WebSocket 建连与 `session.updated` 握手超时上限（`<= 0` 关闭）。 */
 export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
-/** 未就绪期间 `backlog` 默认字节上限（~4 s 16 kHz PCM16）。 */
-export const DEFAULT_MAX_BACKLOG_BYTES = 32 * 4000;
-/** 解码窗口内最多暂存多少音频（正常解码 ~261 ms；2 s 是防挂死的上限） */
-const MAX_HELD_BYTES = 32 * 2000;
+/**
+ * 未就绪期间 `backlog` 默认字节上限（8 s 16 kHz PCM16）。
+ *
+ * 与 `MAX_HELD_BYTES` 及 `DEFAULT_DECODE_TIMEOUT_MS = 8_000` 对齐：2.0–8.0 s
+ * 的长尾解码窗口里，无论音频是直接补推还是经超时 / `error` 迁移进 backlog，
+ * 连续人声都不会丢掉句首帧。
+ */
+export const DEFAULT_MAX_BACKLOG_BYTES = 32 * 8000;
+/**
+ * 解码窗口内最多暂存多少音频（8 s）。
+ *
+ * 与 `DEFAULT_DECODE_TIMEOUT_MS` 及 `src/omni/uplink-ledger.ts` 对齐：正常解码
+ * ~261 ms，但 2–8 s 的长尾窗口里连续人声不能丢句首帧。
+ */
+const MAX_HELD_BYTES = 32 * 8000;
 /** 解码窗口内「还没开口」时保留的最近音频（150 ms，与 omni-shadow 一致） */
 const RING_BYTES = 32 * 150;
+/** 失效 `item_id` 集合上限：服务端持续报错 / 连续插话时也要保持内存有界。 */
+const MAX_STALE_ITEM_IDS = 32;
+
+/** 未就绪时排队的条目：音频与 commit 边界必须保持先后顺序。 */
+type BacklogEntry =
+  | { readonly kind: 'audio'; readonly pcm: Buffer; readonly voiced: boolean }
+  | { readonly kind: 'commit' };
+/** 解码窗口内暂存的条目：只有音频与 commit 边界，没有 `voiced`（能进来就是人声）。 */
+type HeldEntry =
+  | { readonly kind: 'audio'; readonly pcm: Buffer }
+  | { readonly kind: 'commit' };
 
 /** 只用到这么点成员，抽出来是为了单测能塞假 socket。 */
 export interface RealtimeSocket {
@@ -183,10 +205,15 @@ export class QwenRealtimeAsr {
    * 回调首行发现代次失效会直接 return，不解开的话这次 `connect()` 永远等不到头。
    */
   private settleConnect: (() => void) | null = null;
-  /** 未就绪时先攒着，别丢音频。`voiced` 要原样留到 `session.updated` 补推。 */
-  private backlog: Array<{ pcm: Buffer; voiced: boolean }> = [];
+  /**
+   * 未就绪时先攒着，别丢音频。`voiced` 与 `commit` 边界的先后顺序都要原样留到
+   * `session.updated` / 重连后补推 —— 一段音频一个边界，绝不合并两次封段。
+   */
+  private backlog: BacklogEntry[] = [];
   /** `backlog` 的精确字节数；所有增删都必须与 {@link backlog} 同步。 */
   private backlogBytes = 0;
+  /** `backlog` 里的音频条目数；淘汰时用它保证至少留最新 1 帧。 */
+  private backlogAudioCount = 0;
   /**
    * 上次 `commit` 之后有没有**真正属于下一段**的新音频。
    *
@@ -225,9 +252,11 @@ export class QwenRealtimeAsr {
    * （第二段定稿是空的）。两组都是 500 ms 真人语音，凭空消失。
    * 反过来（`asr-hold-fix.cjs`）只把同一段音频攒到定稿之后再推，两段定稿都齐。
    *
-   * 上限按 2 s 兜：正常解码 ~261 ms，真卡住时宁可丢尾巴也不能无限涨内存。
+   * 上限按 8 s 兜（见 {@link MAX_HELD_BYTES}）：正常解码 ~261 ms，真卡住时宁可丢
+   * 尾巴也不能无限涨内存。条目里也带 `commit` 边界 —— 解码窗口里多次封段时，
+   * 段与段的先后顺序全靠它保。
    */
-  private heldDuringDecode: Buffer[] = [];
+  private heldDuringDecode: HeldEntry[] = [];
   private heldBytes = 0;
   /**
    * 窗口内「还没开口」时留的最近几帧（防软起音被切掉）。
@@ -249,16 +278,6 @@ export class QwenRealtimeAsr {
    */
   private pendingVoice = false;
   /**
-   * 解码窗口里有人来要过 commit。
-   *
-   * **不能直接丢**：窗口里的真语音在 `flushHeld()` 之后才算「新的一段」，
-   * 那时若没人再封段，它就悬在缓冲里，直到下一句话开口才被粘到句头
-   * （用户会听到/看到前一句的尾巴跑到后一句前面）。
-   * 所以这里记意图，`flushHeld()` 之后立刻补发 —— 那一发只有在真攒到语音时才
-   * 会发（静音窗口 `flushHeld` 什么都不置，`commit()` 自然跳过）。
-   */
-  private commitDeferred = false;
-  /**
    * 在等这一段解码结束的宿主动作（见 {@link whenDecoded}）。
    *
    * 只用来回答一个问题：「判停要开轮了，可这段还没解完 —— 还值得等吗？」
@@ -269,9 +288,10 @@ export class QwenRealtimeAsr {
    * 已**真正发出去**的 commit 序号（从 0 起，单调）。
    *
    * 只在一处 `+1`：{@link commit} 里 `input_audio_buffer.commit` 真的写进
-   * WebSocket 那一刻。跳过（`!dirty`）、延后（`commitDeferred`）、以及
-   * 「还没就绪先记着」都不占号 —— 宿主以前自己数，跳过时虚增、`hangup()`
-   * 时漏增，转写戴的出生证就指错了段（`causal.ts` 里那条水位线全靠它）。
+   * WebSocket 那一刻。跳过（`!dirty`）、解码窗口里延后的 `commit` 边界
+   * （{@link heldDuringDecode}）、以及「还没就绪先排进 backlog」都不占号 ——
+   * 宿主以前自己数，跳过时虚增、`hangup()` 时漏增，转写戴的出生证就指错了段
+   * （`causal.ts` 里那条水位线全靠它）。
    *
    * 断线重连**不清零**：清零会让新会话的 1 号与旧水印撞车，旧段被判成
    * 「不是旧段」，反而更容易自己打断自己。
@@ -286,8 +306,13 @@ export class QwenRealtimeAsr {
   private decodingCommitSeq: CommitSeq = asCommitSeq(0);
   /** 还有几条 `commit` 的结果要扔掉（打断用，`clear` 不存在） */
   private discardLeft = 0;
-  /** 还没就绪就到了 commit：等 `session.updated` 补发一次 */
-  private commitWhenReady = false;
+  /**
+   * 当前在途解码对应的服务端 `item_id`（由 `input_audio_buffer.committed` 带回）。
+   * 迟到 / 串段的 `.delta` / `.text` / `.completed` / `.failed` 靠它识别并隔离。
+   */
+  private decodingItemId: string | null = null;
+  /** 已作废的 `item_id`（有界，超 {@link MAX_STALE_ITEM_IDS} 淘汰最旧）。 */
+  private readonly staleItemIds = new Set<string>();
   /** OpenAI `.delta` 增量是片段（DashScope `.text` 的 `stash` 是累积），本地拼接后统一抛给 `onPartial`。 */
   private partialBuffer = '';
   /** 按 `commitSeq` 记账的 partial / 定稿历史（有界，见 `voice/asr-commit-history.ts`）。 */
@@ -473,6 +498,7 @@ export class QwenRealtimeAsr {
     if (clearBacklog) {
       this.backlog = [];
       this.backlogBytes = 0;
+      this.backlogAudioCount = 0;
     }
     this.dirty = false;
     this.awaitingDecode = false;
@@ -480,29 +506,32 @@ export class QwenRealtimeAsr {
     this.clearHandshakeTimer();
     this.pendingVoice = false;
     this.holdActive = false;
-    this.commitDeferred = false;
-    this.commitWhenReady = false;
     this.discardLeft = 0;
     this.heldDuringDecode = [];
     this.heldBytes = 0;
+    this.decodingItemId = null;
+    this.staleItemIds.clear();
     this.ringDuringDecode = [];
     this.ringBytes = 0;
     this.partialBuffer = '';
     this.resolveDecode();
   }
 
-  /** 追加一帧未发送音频，并按字节上限裁掉最早的帧。 */
-  private pushBacklog(item: { pcm: Buffer; voiced: boolean }): void {
-    this.backlog.push(item);
-    this.backlogBytes += item.pcm.length;
-    this.trimBacklog();
-  }
-
-  /** 把一组帧按原序放到队头（调用方保证它们因果上早于当前 backlog）。 */
-  private prependBacklog(items: ReadonlyArray<{ pcm: Buffer; voiced: boolean }>): void {
-    if (items.length === 0) return;
-    this.backlog = [...items, ...this.backlog];
-    for (const item of items) this.backlogBytes += item.pcm.length;
+  /**
+   * 追加一条未发送条目；`commit` 边界只跟在音频后面。
+   *
+   * 空 `commit` 会被服务端拒，连续两个边界也没有意义 —— 两者都不入队。
+   */
+  private pushBacklog(entry: BacklogEntry): void {
+    if (entry.kind === 'commit') {
+      if (this.backlog.length === 0) return;
+      if (this.backlog[this.backlog.length - 1]?.kind !== 'audio') return;
+      this.backlog.push(entry);
+      return;
+    }
+    this.backlog.push(entry);
+    this.backlogBytes += entry.pcm.length;
+    this.backlogAudioCount += 1;
     this.trimBacklog();
   }
 
@@ -510,16 +539,21 @@ export class QwenRealtimeAsr {
    * 未就绪缓冲只保留最新的 {@link maxBacklogBytes} 字节。
    *
    * 至少保留最新 1 帧（单帧本身超限时也不切碎它）；淘汰发生时把本次丢掉的
-   * 字节数显式记进日志，现场能直接看出音频被截了多少。
+   * 字节数显式记进日志，现场能直接看出音频被截了多少。淘汰后队首若只剩
+   * 孤立的 `commit` 边界（其前已无音频），一并裁掉避免补发空 commit。
    */
   private trimBacklog(): void {
     let dropped = 0;
-    while (this.backlogBytes > this.maxBacklogBytes && this.backlog.length > 1) {
+    while (this.backlogBytes > this.maxBacklogBytes && this.backlogAudioCount > 1) {
       const oldest = this.backlog.shift();
       if (oldest === undefined) break;
-      this.backlogBytes -= oldest.pcm.length;
-      dropped += oldest.pcm.length;
+      if (oldest.kind === 'audio') {
+        this.backlogBytes -= oldest.pcm.length;
+        this.backlogAudioCount -= 1;
+        dropped += oldest.pcm.length;
+      }
     }
+    while (this.backlog[0]?.kind === 'commit') this.backlog.shift();
     if (dropped > 0) {
       this.log(`[asr] 未就绪缓冲超限，截断最早音频（丢弃 ${dropped} B）`);
     }
@@ -599,14 +633,12 @@ export class QwenRealtimeAsr {
   /**
    * 发会话配置。写失败时立刻摘链关旧 socket，绝不留在 `handshaking` 等一个
    * 永远不会来的 `session.updated`；下一次 `feed()` / `connect()` 再重建。
+   * 未发送的音频与 `commit` 边界都在 `backlog` 里，`drop()` 不会丢。
    */
   private sendSessionConfig(payload: unknown): boolean {
     if (this.sendRaw(payload)) return true;
     const dead = this.ws;
-    const pendingCommit = this.commitWhenReady;
     this.drop(dead);
-    // `drop()` 会复位会话态；先前「未就绪也要封段」的意图要留给下一条连接。
-    if (pendingCommit) this.commitWhenReady = true;
     try { dead?.close(); } catch { /* 已断 */ }
     return false;
   }
@@ -627,7 +659,7 @@ export class QwenRealtimeAsr {
       void this.connect().catch((e: Error) => { this.opts.onError?.(e); });
     }
     if (!this.isReady) {
-      this.pushBacklog({ pcm, voiced: voiced !== false });
+      this.pushBacklog({ kind: 'audio', pcm, voiced: voiced !== false });
       return;
     }
     this.sendAudio(pcm, voiced);
@@ -685,15 +717,16 @@ export class QwenRealtimeAsr {
       if (this.appendAudio(frame.pcm)) continue;
       // 写失败：从这一帧起（含它和后面没发出去的 pcm）按原序退回 backlog。
       // 绝不置 `dirty` —— 这段音频服务端没收到，重连补发之后才算新的一段。
+      // 已排队的 `commit` 边界仍留在 backlog 里，不需要额外的布尔回填。
       const dead = this.ws;
-      const pendingCommit = this.commitWhenReady;
       this.drop(dead);
       try { dead?.close(); } catch { /* 已断 */ }
       for (let j = i; j < frames.length; j += 1) {
         const rest = frames[j];
-        if (rest !== undefined) this.pushBacklog(rest);
+        if (rest !== undefined) {
+          this.pushBacklog({ kind: 'audio', pcm: rest.pcm, voiced: rest.voiced });
+        }
       }
-      if (pendingCommit) this.commitWhenReady = true;
       this.log('[asr] 音频写入失败，未发送帧留给重连');
       if (this.linkPhase === 'down') {
         void this.connect().catch((e: Error) => { this.opts.onError?.(e); });
@@ -721,50 +754,76 @@ export class QwenRealtimeAsr {
     }
   }
 
+  /** 解码窗口里再攒一帧有声 PCM；超上限按 FIFO 丢最早音频，并裁掉队首孤立边界。 */
   private pushHeld(pcm: Buffer): void {
-    this.heldDuringDecode.push(pcm);
+    this.heldDuringDecode.push({ kind: 'audio', pcm });
     this.heldBytes += pcm.length;
     while (this.heldBytes > MAX_HELD_BYTES && this.heldDuringDecode.length > 0) {
-      const dropped = this.heldDuringDecode.shift();
-      this.heldBytes -= dropped?.length ?? 0;
-      this.log('[asr] 暂存溢出，丢掉最早一帧');
+      const evicted = this.heldDuringDecode.shift();
+      if (evicted === undefined) break;
+      if (evicted.kind === 'audio') {
+        this.heldBytes -= evicted.pcm.length;
+        this.log('[asr] 暂存溢出，丢掉最早一帧');
+      }
     }
+    while (this.heldDuringDecode[0]?.kind === 'commit') this.heldDuringDecode.shift();
   }
 
-  /** 把解码窗口里攒下的音频推上去 —— 它们到这一刻才真正属于下一段 */
+  /**
+   * 把解码窗口里攒下的**第一段**推上去 —— 它们到这一刻才真正属于下一段。
+   *
+   * 只弹到首个 `commit` 边界（含）为止；后面的段继续留在 {@link heldDuringDecode}，
+   * 等这一发 `.completed` 回来再逐段补发，绝不把两段音频合并进一次 commit。
+   */
   private flushHeld(): void {
-    // 窗口内一直是静音：一个字都没说，推上去只会换来一句「嗯。」
-    this.ringDuringDecode = [];
-    this.ringBytes = 0;
-    const hadVoice = this.holdActive;
-    this.holdActive = false;
-    const deferred = this.commitDeferred;
-    this.commitDeferred = false;
+    // 队首孤立边界（其前没有音频）没有可封的内容。
+    while (this.heldDuringDecode[0]?.kind === 'commit') this.heldDuringDecode.shift();
     if (this.heldDuringDecode.length === 0) {
-      // 没攒到语音 —— 延后的那发也没内容可封，直接落空
-      if (deferred) {
-        this.log('[asr] 延后的 commit 落空：窗口里没有语音');
-      }
+      // 窗口内一直是静音：一个字都没说，推上去只会换来一句「嗯。」
+      this.ringDuringDecode = [];
+      this.ringBytes = 0;
+      this.holdActive = false;
       return;
     }
-    const held = this.heldDuringDecode.splice(0);
-    this.heldBytes = 0;
+    const segmentFrames: Buffer[] = [];
+    let hasCommit = false;
+    while (this.heldDuringDecode.length > 0) {
+      const entry = this.heldDuringDecode.shift();
+      if (entry === undefined) break;
+      if (entry.kind === 'audio') {
+        segmentFrames.push(entry.pcm);
+        this.heldBytes -= entry.pcm.length;
+        continue;
+      }
+      hasCommit = true;
+      break;
+    }
+    if (this.heldDuringDecode.length === 0) {
+      this.ringDuringDecode = [];
+      this.ringBytes = 0;
+      this.holdActive = false;
+    } else {
+      // 还有下一段：它的软起音 ring 仍有用。
+      this.holdActive = this.heldDuringDecode.some((entry) => entry.kind === 'audio');
+    }
     let sent = 0;
-    for (; sent < held.length; sent += 1) {
-      const pcm = held[sent];
+    for (; sent < segmentFrames.length; sent += 1) {
+      const pcm = segmentFrames[sent];
       if (pcm === undefined) continue;
       if (this.appendAudio(pcm)) continue;
-      // 写失败：这一帧和后面还没发出去的 held 帧退回 backlog，等新连接补发。
+      // 写失败：先快照后续段，再摘链；未发出的帧、commit 边界、后续段一起回 backlog。
+      const remainingHeld = this.heldDuringDecode.splice(0);
+      this.heldBytes = 0;
       const dead = this.ws;
-      const pendingCommit = this.commitWhenReady;
       this.drop(dead);
       try { dead?.close(); } catch { /* 已断 */ }
-      for (let i = sent; i < held.length; i += 1) {
-        const rest = held[i];
-        if (rest !== undefined) this.pushBacklog({ pcm: rest, voiced: true });
+      for (let i = sent; i < segmentFrames.length; i += 1) {
+        const rest = segmentFrames[i];
+        if (rest !== undefined) this.pushBacklog({ kind: 'audio', pcm: rest, voiced: true });
       }
-      if (deferred || pendingCommit) this.commitWhenReady = true;
-      this.log(`[asr] 补推解码期音频失败，${held.length - sent} 帧留给重连`);
+      if (hasCommit) this.pushBacklog({ kind: 'commit' });
+      this.requeueHeld(remainingHeld);
+      this.log(`[asr] 补推解码期音频失败，${segmentFrames.length - sent} 帧留给重连`);
       if (this.linkPhase === 'down') {
         void this.connect().catch((e: Error) => { this.opts.onError?.(e); });
       }
@@ -772,12 +831,36 @@ export class QwenRealtimeAsr {
     }
     this.dirty = true;
     // 补推的是「说过话的那部分」，所以这时才算缓冲里有人声
-    this.pendingVoice = hadVoice;
-    this.log(`[asr] 补推解码期暂存的 ${held.length} 帧`);
-    if (deferred) {
-      // 有人要过 commit：现在缓冲里才有东西，补发它（否则这段语音会一直悬着，
-      // 直到下一句话开口被粘到句头）
-      this.commit();
+    this.pendingVoice = true;
+    this.log(`[asr] 补推解码期暂存的 ${segmentFrames.length} 帧`);
+    if (!hasCommit) return;
+    // 备份后续段：`commit()` 写失败会 `drop()` 复位 `heldDuringDecode`。
+    const remainingHeld = this.heldDuringDecode.slice();
+    this.commit();
+    if (!this.isReady && this.linkPhase !== 'closed') {
+      // `commit()` 写失败已经摘掉旧链：刚 append 进去的整段音频随旧 socket
+      // 一起丢了。必须按原序回灌「当前段音频 → 当前段 commit 边界 → 后续暂存
+      // 段」，否则这段（含句首帧）会被下一段顶掉，或两段被合并进一次 commit。
+      for (const pcm of segmentFrames) {
+        this.pushBacklog({ kind: 'audio', pcm, voiced: true });
+      }
+      this.pushBacklog({ kind: 'commit' });
+      this.requeueHeld(remainingHeld);
+      this.log('[asr] 补推后 commit 写入失败，当前段与后续段留给重连');
+      if (this.linkPhase === 'down') {
+        void this.connect().catch((e: Error) => { this.opts.onError?.(e); });
+      }
+    }
+  }
+
+  /** 把解码期暂存条目按原序迁入 backlog（暂存里的音频都是人声）。 */
+  private requeueHeld(entries: readonly HeldEntry[]): void {
+    for (const entry of entries) {
+      if (entry.kind === 'audio') {
+        this.pushBacklog({ kind: 'audio', pcm: entry.pcm, voiced: true });
+      } else {
+        this.pushBacklog({ kind: 'commit' });
+      }
     }
   }
 
@@ -790,15 +873,23 @@ export class QwenRealtimeAsr {
   commit(): void {
     if (this.linkPhase === 'closed') return;
     if (!this.isReady) {
-      this.commitWhenReady = true;
+      // 未就绪：边界也按序排进 backlog，就绪后由 `flushBacklog()` 逐段执行。
+      this.pushBacklog({ kind: 'commit' });
       return;
     }
     if (this.awaitingDecode) {
       // 窗口里的音频还没推上去（`heldDuringDecode`），这一发现在发也是空缓冲。
-      // 记下意图，`flushHeld()` 之后补发 —— 真攒到语音才有得发，纯静音窗口自动
-      // 落空（那正是 1b 格里「150 ms 纯静音 → 嗯。」的形状）。
-      this.commitDeferred = true;
-      this.log('[asr] commit 延后：上一段还在解码');
+      // 只有窗口里真攒到语音（最后一条是音频）时才记边界，`flushHeld()` 之后
+      // 逐段补发；纯静音窗口不追加空边界（那正是 1b 格里「150 ms 静音 → 嗯。」）。
+      if (
+        this.heldDuringDecode.length > 0
+        && this.heldDuringDecode[this.heldDuringDecode.length - 1]?.kind === 'audio'
+      ) {
+        this.heldDuringDecode.push({ kind: 'commit' });
+        this.log('[asr] commit 延后：上一段还在解码');
+      } else {
+        this.log('[asr] 延后的 commit 落空：窗口里没有语音');
+      }
       return;
     }
     if (!this.dirty) {
@@ -814,8 +905,8 @@ export class QwenRealtimeAsr {
       try { dead?.close(); } catch { /* 已断 */ }
       return;
     }
-    // **真正发出去了**才占号。这是全文件唯一的 +1 点：跳过、延后、
-    // 「未就绪先记着」都走不到这里，`hangup()` 也复用本方法，所以不会漏。
+    // **真正发出去了**才占号。这是全文件唯一的 +1 点：跳过、排进 backlog、
+    // 解码窗口内延后都走不到这里，`hangup()` 也复用本方法，所以不会漏。
     this._commitSeq = nextCommitSeq(this._commitSeq);
     this.decodingCommitSeq = this._commitSeq;
     // 冻结该号：commit 之后重解码回来的 partial 只留档，不再覆写预提交文本。
@@ -893,25 +984,27 @@ export class QwenRealtimeAsr {
    * `.completed` / `.delta` / `close` 会污染下一发 commit 的 `decodingCommitSeq`。
    * `drop()` 递增 `wsGen`、复位会话态并唤醒 `decodeWaiters`，旧回调因代次不符被丢弃。
    *
-   * 窗口里暂存的有声帧移入 backlog（受字节上限约束），有延后的 commit 就等新连接
-   * 就绪后补发；没有暂存音频时保持 `down`，等下一次 `feed()` 懒重连。
+   * 窗口里暂存的有声帧与 commit 边界按原序移入 backlog（受字节上限约束），
+   * 新连接就绪后逐段补发；没有暂存音频时保持 `down`，等下一次 `feed()` 懒重连。
    */
   private onDecodeTimeout(): void {
     const held = this.heldDuringDecode.splice(0);
     this.heldBytes = 0;
-    const hadDeferred = this.commitDeferred;
     const dead = this.ws;
     this.log('[asr] 解码超时，断开旧连接准备重建');
     this.drop(dead);
     try { dead?.close(); } catch { /* 已断 */ }
-    if (held.length === 0) {
+    if (!held.some((entry) => entry.kind === 'audio')) {
       this.log('[asr] 解码超时：窗口里没有暂存音频，等待下一次 feed 重连');
       return;
     }
-    for (const pcm of held) {
-      this.pushBacklog({ pcm, voiced: true });
+    for (const entry of held) {
+      if (entry.kind === 'audio') {
+        this.pushBacklog({ kind: 'audio', pcm: entry.pcm, voiced: true });
+      } else {
+        this.pushBacklog({ kind: 'commit' });
+      }
     }
-    if (hadDeferred) this.commitWhenReady = true;
     void this.connect().catch((e: Error) => { this.opts.onError?.(e); });
   }
 
@@ -969,23 +1062,52 @@ export class QwenRealtimeAsr {
   }
 
   /**
-   * 把未就绪时攒下的音频按到达顺序补发出去。
-   * 套接字中途不再是 `OPEN` 就把剩下的放回队头，绝不推进死连接后再整表丢掉。
+   * 把未就绪时攒下的音频与 commit 边界按到达顺序补发出去。
+   *
+   * 第一段的 `commit` 一发出去就进入解码窗口；队列里后面的段会经
+   * `sendAudio` / `commit` 自然转入 {@link heldDuringDecode}，绝不提前发到 wire。
+   * 套接字中途不再是 `OPEN` 就把剩下的放回队尾，绝不推进死连接后再整表丢掉。
    */
   private flushBacklog(): void {
     if (!this.isReady) return;
     const pending = this.backlog.splice(0);
     this.backlogBytes = 0;
+    this.backlogAudioCount = 0;
+    // 当前正在回放的这一段在 `pending` 中的起点。`commit` 写失败时要从这里
+    // 整段回灌：这一段音频已经推进了死链，少了它重连后只剩半句。
+    let segmentStart = 0;
     for (let i = 0; i < pending.length; i += 1) {
       const item = pending[i];
       if (item === undefined) continue;
-      this.sendAudio(item.pcm, item.voiced);
-      if (this.isReady) continue;
-      // `sendAudio` 已把它自己那一段没发出去的帧放回 backlog；这里只补上队列里
-      // 排在它后面的帧，保持因果顺序。不推进死连接，也不再整表丢掉。
-      for (let j = i + 1; j < pending.length; j += 1) {
-        const rest = pending[j];
-        if (rest !== undefined) this.pushBacklog(rest);
+      if (item.kind === 'audio') {
+        this.sendAudio(item.pcm, item.voiced);
+        if (this.isReady) continue;
+        // `sendAudio` 已把它自己那一段没发出去的帧放回 backlog；这里只补上队列里
+        // 排在它后面的条目，保持因果顺序。不推进死连接，也不再整表丢掉。
+        for (let j = i + 1; j < pending.length; j += 1) {
+          const rest = pending[j];
+          if (rest !== undefined) this.pushBacklog(rest);
+        }
+        return;
+      }
+      this.commit();
+      if (this.isReady) {
+        // 这一段已经封好；下一段从边界之后重新起算。
+        segmentStart = i + 1;
+        continue;
+      }
+      // `commit()` 写失败已经摘掉旧链：刚 append 进死链的当前段音频、这个失败的
+      // `commit` 边界、以及后面还没发的条目，必须按原序整段回灌 backlog。
+      // 少了当前段，重连后段首帧就丢了；少了两者任何一边，两段会被并进一次 commit。
+      if (this.linkPhase !== 'closed') {
+        for (let j = segmentStart; j < pending.length; j += 1) {
+          const rest = pending[j];
+          if (rest !== undefined) this.pushBacklog(rest);
+        }
+        this.log('[asr] 回放中链接断开，当前段与后续条目留给重连');
+        if (this.linkPhase === 'down' && this.backlogAudioCount > 0) {
+          void this.connect().catch((e: Error) => { this.opts.onError?.(e); });
+        }
       }
       return;
     }
@@ -1054,13 +1176,25 @@ export class QwenRealtimeAsr {
         ? '[asr] 已就绪（服务端 VAD 开，端点归服务端）'
         : '[asr] 已就绪（服务端 VAD 关闭）');
       this.flushBacklog();
-      if (this.commitWhenReady) {
-        this.commitWhenReady = false;
-        this.commit();
+      return;
+    }
+    if (ev.type === 'input_audio_buffer.committed') {
+      // 记住这一发解码对应的服务端 item_id：迟到 / 串段的转写事件靠它隔离。
+      // 已失效的 item_id 绝不复活；当前已有在途标识时不覆盖，否则会把还在解的
+      // 那一发换成别的段（旧 `.completed` 因此被误认成当前段）。
+      if (
+        this.awaitingDecode
+        && typeof ev.item_id === 'string'
+        && ev.item_id !== ''
+        && !this.staleItemIds.has(ev.item_id)
+        && this.decodingItemId === null
+      ) {
+        this.decodingItemId = ev.item_id;
       }
       return;
     }
     if (ev.type === 'conversation.item.input_audio_transcription.delta') {
+      if (this.isStaleOrMismatchedItemId(ev.item_id)) return;
       const piece = ev.delta;
       if (typeof piece === 'string' && piece !== '') {
         this.partialBuffer += piece;
@@ -1077,6 +1211,7 @@ export class QwenRealtimeAsr {
       return;
     }
     if (ev.type === 'conversation.item.input_audio_transcription.text') {
+      if (this.isStaleOrMismatchedItemId(ev.item_id)) return;
       // 增量在 stash（`text` 恒为空串），见文件头
       const t = ev.stash ?? ev.text;
       if (typeof t === 'string' && t) {
@@ -1097,6 +1232,10 @@ export class QwenRealtimeAsr {
       return;
     }
     if (ev.type === 'conversation.item.input_audio_transcription.completed') {
+      if (this.isStaleOrMismatchedItemId(ev.item_id)) {
+        this.log('[asr] 丢弃迟到定稿：item_id 已失效或与在途解码不匹配');
+        return;
+      }
       // **顺序全部是有意的**，三处挨着改会静默出错：
       //
       // 1. 出生证先取走。`flushHeld()` 若补发延后的 commit，会立刻把
@@ -1104,6 +1243,7 @@ export class QwenRealtimeAsr {
       //    看门狗也要在补发之前清掉，否则会拆掉下一发刚 arm 的那只。
       const completedSeq = this.decodingCommitSeq;
       this.awaitingDecode = false;
+      this.decodingItemId = null;
       this.partialBuffer = '';
       this.clearDecodeWatchdog();
       const t = (ev.transcript ?? '').trim();
@@ -1128,17 +1268,75 @@ export class QwenRealtimeAsr {
       this.resolveDecode();
       return;
     }
-    if (
-      ev.type === 'error'
-      || ev.type === 'conversation.item.input_audio_transcription.failed'
-    ) {
+    if (ev.type === 'conversation.item.input_audio_transcription.failed') {
+      // 迟到失败不能误解锁当前在途解码，也不能误报 onError。
+      if (this.isStaleOrMismatchedItemId(ev.item_id)) return;
       // 这一发废了：重新武装，否则 `awaitingDecode` 永远挂着，后面再也 commit 不出去。
       // `.failed` 同样要吃掉 `discardLeft` —— 挂断丢掉的那一发常常没有 `.completed`。
-      const failed = ev.type === 'conversation.item.input_audio_transcription.failed';
-      this.releaseInFlightDecode(failed ? '转写失败' : '服务端错误，本段解码作废');
+      this.markStaleItemId(ev.item_id ?? this.decodingItemId);
+      this.decodingItemId = null;
+      this.releaseInFlightDecode('转写失败');
       const msg = ev.error?.message ?? text.slice(0, 200);
-      this.opts.onError?.(new QwenRealtimeAsrError(failed ? `转写失败: ${msg}` : `服务端错误: ${msg}`));
+      this.opts.onError?.(new QwenRealtimeAsrError(`转写失败: ${msg}`));
+      return;
     }
+    if (ev.type === 'error') {
+      const msg = ev.error?.message ?? text.slice(0, 200);
+      const error = new QwenRealtimeAsrError(`服务端错误: ${msg}`);
+      if (!this.awaitingDecode) {
+        this.opts.onError?.(error);
+        return;
+      }
+      this.markStaleItemId(this.decodingItemId);
+      this.decodingItemId = null;
+      if (this.heldBytes > 0) {
+        // 解码期还有没补推的下一段：绝不能在可能随时回旧 `.completed` 的旧 socket
+        // 上直接冲刷。摘链关断旧 socket（`wsGen` 隔离旧链路），把暂存段按原序迁入
+        // backlog，回调之后再按需重连，让新连接就绪后逐段补发。
+        const held = this.heldDuringDecode.splice(0);
+        this.heldBytes = 0;
+        const dead = this.ws;
+        this.drop(dead);
+        try { dead?.close(); } catch { /* 已断 */ }
+        for (const entry of held) {
+          if (entry.kind === 'audio') {
+            this.pushBacklog({ kind: 'audio', pcm: entry.pcm, voiced: true });
+          } else {
+            this.pushBacklog({ kind: 'commit' });
+          }
+        }
+        this.opts.onError?.(error);
+        // `onError` 里可能已经 `close()`：吸收态下绝不发起僵尸重连。
+        if (this.linkPhase === 'down') {
+          void this.connect().catch((e: Error) => { this.opts.onError?.(e); });
+        }
+        return;
+      }
+      // 没有暂存音频（空缓冲报错 / `hangup + discard` 报错）：保持同 socket 重新
+      // 武装，并消耗一次 `discardLeft`。
+      this.releaseInFlightDecode('服务端错误，本段解码作废');
+      this.opts.onError?.(error);
+    }
+  }
+
+  /** 记一个已失效的服务端 `item_id`（有界，超上限淘汰最旧）。 */
+  private markStaleItemId(id: string | null | undefined): void {
+    if (typeof id !== 'string' || id === '') return;
+    // delete + add 把它移到队尾，插入序即「最近失效」顺序。
+    this.staleItemIds.delete(id);
+    this.staleItemIds.add(id);
+    while (this.staleItemIds.size > MAX_STALE_ITEM_IDS) {
+      const oldest = this.staleItemIds.values().next().value;
+      if (oldest === undefined) break;
+      this.staleItemIds.delete(oldest);
+    }
+  }
+
+  /** 事件带的 `item_id` 是否已失效，或与当前在途解码不匹配。 */
+  private isStaleOrMismatchedItemId(id: string | undefined): boolean {
+    if (typeof id !== 'string' || id === '') return false;
+    if (this.staleItemIds.has(id)) return true;
+    return this.decodingItemId !== null && id !== this.decodingItemId;
   }
 }
 

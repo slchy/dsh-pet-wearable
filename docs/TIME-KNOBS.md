@@ -54,9 +54,9 @@
 | `PREWARM_TTL_MS` | 3000 | wall | `src/cosyvoice.ts:501` | 定稿→开轮之间（正常 0–600 ms，用不完） | — |
 | `DEFAULT_RING_MS` | 150 | audio | `src/omni/protocol.ts:60` | 无（Omni 影子旁路静音期环形预卷长度，防软起音被裁，不加延迟） | — |
 | `VAD_FRAME_MS` | 32 | audio | `src/uplink-pipeline.ts:16` | 无（神经 VAD 的帧长，时间戳按它倒推，不加额外等待） | — |
-| `DEFAULT_DECODE_WAIT_MS` | 240 | wall | `src/utterance-assembler.ts:379` | 开轮前硬等在途 ASR 解码收尾上限（直接计入首声；超时按当前文本放行） | — |
-| `DEFAULT_SHORT_FRAGMENT_WAIT_MS` | 400 | wall | `src/utterance-assembler.ts:385` | 短碎片与语义 more 的单拍兜底上限（实际受 `TURN_JUDGE_WAIT_BUDGET_MS` / `TURN_JUDGE_MAX_OPEN_SILENCE_MS` 夹住） | — |
-| `DEFAULT_SHORT_FRAGMENT_WINDOW_MS` | 1200 | wall | `src/utterance-assembler.ts:388` | 距上一轮收下多久内的极短句算碎片（时间邻接判据，命中后触发短碎片等待） | — |
+| `DEFAULT_DECODE_WAIT_MS` | 400 | wall | `src/utterance-assembler.ts:384` | 开轮前硬等在途 ASR 解码收尾上限（直接计入首声；超时按当前文本放行） | — |
+| `DEFAULT_SHORT_FRAGMENT_WAIT_MS` | 400 | wall | `src/utterance-assembler.ts:390` | 短碎片与语义 more 的单拍兜底上限（实际受 `TURN_JUDGE_WAIT_BUDGET_MS` / `TURN_JUDGE_MAX_OPEN_SILENCE_MS` 夹住） | — |
+| `DEFAULT_SHORT_FRAGMENT_WINDOW_MS` | 1200 | wall | `src/utterance-assembler.ts:393` | 距上一轮收下多久内的极短句算碎片（时间邻接判据，命中后触发短碎片等待） | — |
 | `ASSEMBLER_FALLBACK_WINDOW_MS` | 600 | wall | `src/voice/endpoint-wire.ts:51` | 仅在无判停器且未设开轮静音门槛（服务端 VAD / NLS）时生效；手动端点配了 `VOICE_OPEN_QUIET_MS` 时不再盲等 600 ms | — |
 | `ASSEMBLER_PREDICT_LEAD_MS` | 65 | wall | `src/voice/endpoint-wire.ts:64` | ASR 出句之前 | — |
 | `DEFAULT_GATE_HOLD_MS` | 2000 | wall | `src/voice-config.ts:38` | 无（决定 gate.close 何时落，① 的起点；必须大于封段与开轮静音天花板） | — |
@@ -111,8 +111,8 @@
 | `RECENT_MS` | 120000 | wall | `src/task-board.ts:44` | 无关首声（不在停嘴→出声路径上） | — |
 | `PLAYBACK_POLL_MS` | 100 | wall | `src/turn-runner.ts:70` | 设备播报期间（轮询，不加延迟） | — |
 | `PLAYED_GRACE_MS` | 3000 | wall | `src/turn-runner.ts:78` | 无关首声（不在停嘴→出声路径上） | — |
-| `SPEAKING_WATCHDOG_MIN_MS` | 350 | wall | `src/utterance-assembler.ts:394` | 无关首声（`speaking_more` 断流兜底定时器最短等待；持续说话期间每帧刷新，仅彻底停帧时防卡死） | — |
-| `SPEAKING_WATCHDOG_MARGIN_MS` | 100 | wall | `src/utterance-assembler.ts:400` | 无关首声（`speaking_more` 断流兜底相对静默/延长门槛的余量，确保晚于正常静音收口） | — |
+| `SPEAKING_WATCHDOG_MIN_MS` | 350 | wall | `src/utterance-assembler.ts:399` | 无关首声（`speaking_more` 断流兜底定时器最短等待；持续说话期间每帧刷新，仅彻底停帧时防卡死） | — |
+| `SPEAKING_WATCHDOG_MARGIN_MS` | 100 | wall | `src/utterance-assembler.ts:405` | 无关首声（`speaking_more` 断流兜底相对静默/延长门槛的余量，确保晚于正常静音收口） | — |
 | `HANDSHAKE_WAIT_MS` | 1000 | wall | `src/voice/handshake.ts:23` | 无关首声（不在停嘴→出声路径上） | — |
 | `DEFAULT_PLAYBACK_TAIL_MS` | 600 | wall | `src/voice-config.ts:35` | 无关首声（播完后等扬声器尾音散尽，防回声） | — |
 
