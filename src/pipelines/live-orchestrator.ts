@@ -40,7 +40,7 @@ import {
 } from '../background-task-ledger-v2.ts';
 import { readAttemptRef, sameAttemptRef, type AttemptRef } from '../task-identity.ts';
 import { TTS_CHARS_PER_SEC } from '../interrupted-tail.ts';
-import { computeSpeechResidue, splitSpeechSentences } from '../speech-residue.ts';
+import { clipTranscriptByPlayback, collectAlreadyHeard, normalizeForCoverage } from '../speech-residue.ts';
 import { pcm16DurationMs } from '../pcm.ts';
 import type { AudioFrame, EngineEvent, FastVoiceEngine, TurnInput } from '../engine-contract.ts';
 import { EVENTS } from '../events.ts';
@@ -308,17 +308,56 @@ function hasNewerAnnouncement(
 /**
  * 续播时要不要加「接着刚才说」导语 —— 只看**历史实播证据**。
  *
- * 两个条件缺一不可：历史上确实发生过续播迁移（`resumed`），并且此前至少
- * 有一次真正出了声的打断（`progress !== 'none'`）。0 字节显式暂停说明一个字
- * 都没出去，重播原文即可；此时加导语会让 omni 以为前文已经讲过而略读。
+ * 前提是此前至少有一次真正出了声的打断（`progress !== 'none'`）。满足前提后，
+ * 只要累计到已听片段，或历史上确实发生过续播迁移（`resumed`，兼容没有
+ * `spokenText` 的旧 WAL 条目），就说续播。0 字节显式暂停说明一个字都没出去，
+ * 重播原文即可；此时加导语会让 omni 以为前文已经讲过而略读。
  */
-function shouldUseResumeLeadIn(announcement: PersistedAnnouncement | undefined): boolean {
+function shouldUseResumeLeadIn(
+  announcement: PersistedAnnouncement | undefined,
+  alreadyHeard: string,
+): boolean {
   if (announcement === undefined) return false;
-  return announcement.attempts.some((record) => record.outcome.kind === 'resumed')
-    && announcement.attempts.some((record) => {
-      const outcome = record.outcome;
-      return outcome.kind === 'interrupted' && outcome.progress !== 'none';
-    });
+  const interrupted = announcement.attempts.some((record) => {
+    const outcome = record.outcome;
+    return outcome.kind === 'interrupted' && outcome.progress !== 'none';
+  });
+  if (!interrupted) return false;
+  return alreadyHeard !== ''
+    || announcement.attempts.some((record) => record.outcome.kind === 'resumed');
+}
+
+/**
+ * 判断一条持久公告的 `remainingText` 是否已被旧版 S4 WAL 预裁成未播尾段。
+ * 预裁条目的历史 `spokenText` 可能包含未裁剪的全量转写，绝不能拿来充当双上下文里的「禁止重说」或代播叠加前缀。
+ */
+function isPreSlicedRemaining(
+  announcement: PersistedAnnouncement | undefined,
+  remaining: string | undefined,
+): boolean {
+  if (announcement === undefined || remaining === undefined) return false;
+  const trimmed = remaining.trim();
+  return trimmed !== '' && trimmed !== announcement.payload.speech.trim();
+}
+
+/**
+ * 前台是否已覆盖该公告未播内容：
+ * - 先按原判据看前台本轮是否直接覆盖 `remaining`；
+ * - 若为非预裁公告且此前已有有效已听前缀 `alreadyHeard`，且本轮前台说出了实质新内容（≥8 归一码点），
+ *   则在 `alreadyHeard` 单独未覆盖全文而「已听前缀 + 前台本轮」覆盖全文时，同样视作已补播完毕。
+ */
+function foregroundCoversAnnouncement(
+  announcement: PersistedAnnouncement,
+  foregroundSpeech: string,
+  remaining: string,
+): boolean {
+  if (foregroundCoveredRemaining(foregroundSpeech, remaining)) return true;
+  if (isPreSlicedRemaining(announcement, remaining)) return false;
+  const alreadyHeard = collectAlreadyHeard(announcement.attempts);
+  if (alreadyHeard === '') return false;
+  if ([...normalizeForCoverage(foregroundSpeech)].length < 8) return false;
+  if (foregroundCoveredRemaining(alreadyHeard, remaining)) return false;
+  return foregroundCoveredRemaining(`${alreadyHeard}\n${foregroundSpeech}`, remaining);
 }
 
 /**
@@ -1644,7 +1683,8 @@ export class LiveOrchestrator implements AgentProvider {
       return 'defer';
     }
     const announcement = this.ensureAnnouncement(item);
-    // Outbox 的 `remainingText` 是重试时的单一真源：上一次已听完的句子不再重播。
+    // Outbox 的 `remainingText` 是重试时的单一真源：始终保存完整待播正文，
+    // 已听前缀只放在 `spokenText` 里供双上下文续播提示使用，不再反过来切正文。
     const carriedRemainingText = announcement?.remainingText;
     const textToSpeak = carriedRemainingText !== undefined && carriedRemainingText.trim() !== ''
       ? carriedRemainingText
@@ -1673,12 +1713,18 @@ export class LiveOrchestrator implements AgentProvider {
         cancelled_by_lane: cancelledByLane,
       });
     };
+    const alreadyHeard = announcement !== undefined && !isPreSlicedRemaining(announcement, carriedRemainingText)
+      ? collectAlreadyHeard(announcement.attempts)
+      : '';
+    const resumeLeadIn = shouldUseResumeLeadIn(announcement, alreadyHeard);
     const prompt = buildLiveReportPrompt({
       query: item.query ?? '',
       summary: textToSpeak,
       needsConfirm: item.needsConfirm,
       verbatim: item.verbatim,
-      ...(shouldUseResumeLeadIn(announcement) ? { resumeLeadIn: true } : {}),
+      ...(resumeLeadIn
+        ? { resumeLeadIn: true, ...(alreadyHeard !== '' ? { alreadyHeard } : {}) }
+        : {}),
     });
     const answer = typeof lane.enqueueSpeech === 'function'
       ? lane.enqueueSpeech(prompt, { kind: 'announce', taskId: item.taskId, query: item.query })
@@ -1742,23 +1788,17 @@ export class LiveOrchestrator implements AgentProvider {
           spokenMs,
           ...(progressTotalMs === undefined ? {} : { totalMs: progressTotalMs }),
         });
-        // 0 字节说明生成端转写一个音都没发出去，不能当成「已听内容」去裁剪待补正文。
-        // 剪裁只认真实时长；测不到就让 `clipTranscriptByPlayback` 按转述自身长度估，
-        // 绝不把 `textToSpeak` 的估计值传进来（会低估已播、多报剩余）。
-        const residue = computeSpeechResidue({
-          fullText: textToSpeak,
-          transcript: res.transcript,
-          spokenBytes: res.spokenBytes,
-          spokenMs,
-          ...(measuredTotalMs === undefined ? {} : { totalMs: measuredTotalMs }),
-        });
-        const effectiveSpokenText = res.spokenBytes > 0 ? res.transcript : '';
-        // 绝不向 Outbox 写空串：全句已覆盖但尾音被打断时，保守保留最后一句。
-        const remainingText = res.spokenBytes > 0
-          ? (residue.remainingText !== ''
-            ? residue.remainingText
-            : (splitSpeechSentences(textToSpeak).at(-1) ?? textToSpeak))
-          : textToSpeak;
+        // 只按媒体时间裁出真正播出的转写前缀；待补正文始终保留完整原文，
+        // 绝不再用跨文本推断去切 `textToSpeak`。0 字节说明一个音都没发出去，
+        // 不能当成「已听内容」记进 Outbox。
+        const heardPrefix = res.spokenBytes > 0
+          ? clipTranscriptByPlayback({
+            transcript: res.transcript,
+            spokenMs,
+            ...(measuredTotalMs === undefined ? {} : { totalMs: measuredTotalMs }),
+          })
+          : '';
+        const remainingText = textToSpeak;
         if (announcement !== undefined) {
           let updated = announcement;
           let recordFailed = false;
@@ -1766,7 +1806,7 @@ export class LiveOrchestrator implements AgentProvider {
             updated = this.announcementOutbox.recordAttempt(announcement.announceId, {
               kind: 'interrupted',
               progress,
-              spokenText: effectiveSpokenText,
+              spokenText: heardPrefix,
               remainingText,
               ...(explicitPause ? { explicitPause: true } : {}),
             });
@@ -1802,7 +1842,7 @@ export class LiveOrchestrator implements AgentProvider {
                   announceId: announcement.announceId,
                   atMs: this.now(),
                   progress,
-                  spokenText: effectiveSpokenText,
+                  spokenText: heardPrefix,
                   remainingText,
                   item,
                 };
@@ -2414,8 +2454,9 @@ export class LiveOrchestrator implements AgentProvider {
     reason: string,
     legacyCovered?: readonly { readonly taskId: string; readonly announceId?: string }[],
     coveredAnnounceIds?: readonly string[],
+    spokenOverride?: string,
   ): void {
-    const spoken = this.lastRecordedForegroundSpoken;
+    const spoken = spokenOverride ?? this.lastRecordedForegroundSpoken;
     // 带剩余正文的待播/部分播报公告必须由剩余正文判据结算：整份报告判据
     // （`foregroundCoveredReport`）会被单项追问的 20-bigram 原样回答骗过。
     let allAnnouncements: readonly PersistedAnnouncement[] | null = null;
@@ -2437,7 +2478,7 @@ export class LiveOrchestrator implements AgentProvider {
         if (!announcement.sourceRefs.some((source) => sameAttemptRef(source, ref))) return false;
         if (announcement.announceId === this.activeBackgroundAnnounceId) return true;
         const remaining = announcement.remainingText?.trim() ?? '';
-        return remaining !== '' && !foregroundCoveredRemaining(spoken, remaining);
+        return remaining !== '' && !foregroundCoversAnnouncement(announcement, spoken, remaining);
       });
     };
     for (const ref of refs) {
@@ -2471,7 +2512,7 @@ export class LiveOrchestrator implements AgentProvider {
       if (existing === undefined || existing.status !== 'pending') continue;
       if (reason === 'foreground_covered' && existing.announceId === this.activeBackgroundAnnounceId) continue;
       const remaining = existing.remainingText?.trim() ?? '';
-      if (remaining !== '' && !foregroundCoveredRemaining(spoken, remaining)) continue;
+      if (remaining !== '' && !foregroundCoversAnnouncement(existing, spoken, remaining)) continue;
       try {
         this.announcementOutbox.recordAttempt(existing.announceId, { kind: 'spoken' });
       } catch (error) {
@@ -2487,7 +2528,7 @@ export class LiveOrchestrator implements AgentProvider {
         if (reason === 'foreground_covered') {
           if (current.announceId === this.activeBackgroundAnnounceId) continue;
           const remaining = current.remainingText?.trim() ?? '';
-          if (remaining !== '' && !foregroundCoveredRemaining(spoken, remaining)) continue;
+          if (remaining !== '' && !foregroundCoversAnnouncement(current, spoken, remaining)) continue;
         }
         const updated = this.announcementOutbox.recordAttempt(announceId, {
           kind: 'covered_foreground',
@@ -3161,22 +3202,24 @@ export class LiveOrchestrator implements AgentProvider {
    */
   private coverPendingUnkeyedAnnouncements(speech: string): void {
     if (this.state.disposed || speech.trim() === '') return;
-    let pending: readonly PersistedAnnouncement[] = [];
+    let activeAnnouncements: readonly PersistedAnnouncement[] = [];
     try {
-      pending = this.announcementOutbox.listPending();
+      activeAnnouncements = this.announcementOutbox
+        .listAll()
+        .filter((item) => item.status === 'pending' || item.status === 'partially_delivered');
     } catch {
       return;
     }
     const coveredIds: string[] = [];
     const coveredRefs: AttemptRef[] = [];
     const seenRefKeys = new Set<string>();
-    for (const announcement of pending) {
+    for (const announcement of activeAnnouncements) {
       if (announcement.announceId === this.activeBackgroundAnnounceId) continue;
       const remaining = announcement.remainingText?.trim() ?? '';
       if (announcement.sourceRefs.length > 0) {
         // 带来源的早段/续播 `pending` 公告若只剩较短尾段且前台完整念完该尾段，
         // 即便未达整份原报告门槛也应主动核销，防止随后双播。
-        if (remaining === '' || !foregroundCoveredRemaining(speech, remaining)) continue;
+        if (remaining === '' || !foregroundCoversAnnouncement(announcement, speech, remaining)) continue;
         for (const ref of announcement.sourceRefs) {
           const key = `${ref.taskId}\0${ref.attemptId}`;
           if (seenRefKeys.has(key)) continue;
@@ -3188,13 +3231,13 @@ export class LiveOrchestrator implements AgentProvider {
       // 带剩余正文的公告是「被打断后还没播完的尾段」，必须按整段剩余判据核销；
       // 短侧子集回退会把「只答了其中一项」的追问回答误当成已播完整剩余内容。
       const covered = remaining !== ''
-        ? foregroundCoveredRemaining(speech, remaining)
+        ? foregroundCoversAnnouncement(announcement, speech, remaining)
         : foregroundCoveredReport(speech, announcement.payload.speech.trim());
       if (!covered) continue;
       coveredIds.push(announcement.announceId);
     }
     if (coveredRefs.length > 0 || coveredIds.length > 0) {
-      this.coverSources(coveredRefs, 'foreground_covered', undefined, coveredIds);
+      this.coverSources(coveredRefs, 'foreground_covered', undefined, coveredIds, speech);
     }
   }
 

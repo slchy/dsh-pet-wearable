@@ -9,7 +9,6 @@ import type { LiveAudioLane } from '../src/engines/live-voice-engine.ts';
 import { InMemoryBackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
 import { LiveOrchestrator } from '../src/pipelines/live-orchestrator.ts';
 import type { LiveSessionEvent } from '../src/pipelines/live-session-store.ts';
-import { computeSpeechResidue } from '../src/speech-residue.ts';
 import type { AgentAudioAnswer } from '../src/providers.ts';
 import { DshSession } from '../src/session.ts';
 import type { AskResult, JsonRpcNotice } from '../src/session/types.ts';
@@ -211,203 +210,6 @@ test('S12.1 guarded foreground async suffix cannot overwrite after host notice',
 });
 
 const SW6_FULL = '五项按序结论：\n一，阿索卡最初借鉴的是狼女珊，工具直接支撑。\n二，原型电影是1997年的《幽灵公主》，工具直接支撑。\n三，翻译那项：工具只给「在瓦斯卡星帮丘巴卡翻译伍基语」，没有「五机语」，该条无依据、判为没查到。\n四，摩尔在曼达洛的真正目标是设局引阿纳金出来，抢在达斯·西迪厄斯之前除掉他，工具直接支撑。\n五，恢复雷克斯自由意志用了几台机器人：第七季战舰里三台宇航技工机器人，工具直接支撑。';
-const SW6_TRANSCRIPT = '阿索卡原型是狼女珊，电影参考了1997年的《幽灵公主》。翻译那项没查到五机语，实际是在瓦斯卡星帮丘巴卡译伍基语。摩尔在曼达洛的目标是引阿纳金出来抢在西迪厄斯前除掉他。恢复雷克斯自由意志用了三台宇航技工机器人。';
-const SW7_FULL = '按顺序五项考据：\n一、最初借鉴的角色与原型电影：借鉴狼女珊，原型是一九九七年动画《幽灵公主》。\n二、瓦斯卡星被猎杀时，她现场给丘巴卡做伍基语翻译。\n三、摩尔设局真正目的是引来阿纳金，抢在西迪厄斯之前除掉他。';
-const SW7_TRANSCRIPT = '阿索卡借鉴了《幽灵公主》里的珊，在瓦斯卡星给丘巴卡翻译过伍基语。摩尔想引阿纳金去杀西迪厄斯。';
-const DR2_FULL = '已按顺序核对完毕，mcpjiojio_dr2_brief 返回如下六条事实：\n凶手先通关最终死亡室，再从八角室取出全套工具。\n官方网络广播于七月十六日开播，比游戏发售早十天。\n主角日向创的声优是高山南，她在第 1 期广播就来做客。';
-const DR2_TRANSCRIPT = '哥，凶手先通关最终死亡室，再从八角室取全套工具。官方广播七月十六日开播，比发售早十天。主角日向创声优是高山南，她第1期就来做客。';
-
-test('S12.2 sw-6 residue resumes at item three and retains later items', () => {
-  const result = computeSpeechResidue({
-    fullText: SW6_FULL,
-    transcript: SW6_TRANSCRIPT,
-    spokenBytes: 355_200,
-    spokenMs: 7_400,
-    totalMs: 18_250,
-  });
-  assert.ok(result.coveredSentenceCount >= 3);
-  assert.ok(!result.remainingText.includes('狼女珊'));
-  assert.ok(!result.remainingText.includes('幽灵公主'));
-  assert.ok(result.remainingText.startsWith('三，翻译那项'));
-  assert.equal(result.remainingText, SW6_FULL.slice(SW6_FULL.indexOf('三，翻译那项')).replace(/\n/gu, ''));
-});
-
-test('S12.2 sw-7 residue resumes at item two without repeating item one', () => {
-  const result = computeSpeechResidue({
-    fullText: SW7_FULL,
-    transcript: SW7_TRANSCRIPT,
-    spokenBytes: 288_000,
-    spokenMs: 6_000,
-    totalMs: 16_000,
-  });
-  assert.ok(result.coveredSentenceCount >= 2);
-  assert.ok(result.remainingText.startsWith('二、瓦斯卡星'));
-  assert.ok(!result.remainingText.includes('狼女珊'));
-  assert.ok(!result.remainingText.includes('幽灵公主'));
-  assert.equal(result.remainingText, SW7_FULL.slice(SW7_FULL.indexOf('二、瓦斯卡星')).replace(/\n/gu, ''));
-});
-
-test('S12.2 dr2-6 residue resumes at the official broadcast item', () => {
-  const result = computeSpeechResidue({
-    fullText: DR2_FULL,
-    transcript: DR2_TRANSCRIPT,
-    spokenBytes: 336_000,
-    spokenMs: 7_000,
-    totalMs: 22_000,
-  });
-  assert.ok(result.coveredSentenceCount >= 2);
-  assert.ok(result.remainingText.startsWith('官方网络广播'));
-  assert.ok(!result.remainingText.includes('最终死亡室'));
-  assert.equal(result.remainingText, DR2_FULL.slice(DR2_FULL.indexOf('官方网络广播')).replace(/\n/gu, ''));
-});
-
-for (const [label, fullText] of [
-  ['inline value', '北京海拔：105米。\n上海海拔：4米。'],
-  ['attribution colon', '阿索卡配音是艾西莉：\n第二条事实已核实。'],
-  ['numbered fact', '第一点，北京海拔105米。\n上海海拔4米。'],
-] as const) {
-  test(`S12.2 residue guard preserves uncovered ${label} sentence`, () => {
-    const result = computeSpeechResidue({
-      fullText,
-      transcript: fullText.slice(fullText.indexOf('\n') + 1),
-      spokenBytes: 48_000,
-      spokenMs: 1_000,
-    });
-    assert.equal(result.coveredSentenceCount, 0);
-    assert.equal(result.remainingText, fullText);
-  });
-}
-
-test('S12.2 residue guard rejects quoted entity with unrelated single bigram', () => {
-  const fullText = '《幽灵公主》是一九九七年上映的动画，导演是宫崎骏，主角叫阿席达卡。\n第二条事实已核实。';
-  const result = computeSpeechResidue({
-    fullText,
-    transcript: '刚才提了《幽灵公主》的导演，还没来得及说完。',
-    spokenBytes: 144_000,
-    spokenMs: 3_000,
-    totalMs: 4_500,
-  });
-  assert.equal(result.coveredSentenceCount, 0);
-  assert.equal(result.remainingText, fullText);
-});
-
-test('S12.2 residue guard preserves unheard predicate after quoted entity and rejects far-away borrowing', () => {
-  const withPredicate = '《幽灵公主》是一九九七年上映的动画，导演是宫崎骏。\n第二条事实已核实。';
-  const r1 = computeSpeechResidue({
-    fullText: withPredicate,
-    transcript: '《幽灵公主》，导演是宫崎骏。',
-    spokenBytes: 144_000,
-    spokenMs: 3_000,
-    totalMs: 3_000,
-  });
-  assert.equal(r1.coveredSentenceCount, 0);
-  assert.equal(r1.remainingText, withPredicate);
-
-  const singleClause = '《幽灵公主》导演名字是宫崎骏。\n接下来聊其他电影名字和配乐。';
-  const r2 = computeSpeechResidue({
-    fullText: singleClause,
-    transcript: '《幽灵公主》导演还没说完，接下来聊其他电影名字和配乐。',
-    spokenBytes: 240_000,
-    spokenMs: 5_000,
-    totalMs: 5_000,
-  });
-  assert.equal(r2.coveredSentenceCount, 0);
-  assert.equal(r2.remainingText, singleClause);
-});
-
-test('S12.2 residue guard keeps non-ordinal long colon fact and supports ordinal-only stripping', () => {
-  const airport = '北京首都机场今天气温：二十度。\n上海今天气温二十度。';
-  const r1 = computeSpeechResidue({
-    fullText: airport,
-    transcript: '上海今天气温二十度。',
-    spokenBytes: 120_000,
-    spokenMs: 2_500,
-    totalMs: 2_500,
-  });
-  assert.equal(r1.coveredSentenceCount, 0);
-  assert.equal(r1.remainingText, airport);
-
-  const ordinalOnly = '第一，温度高达50度。\n第二，风速每秒十米。';
-  const r2 = computeSpeechResidue({
-    fullText: ordinalOnly,
-    transcript: '温度有五十度。',
-    spokenBytes: 120_000,
-    spokenMs: 2_500,
-    totalMs: 2_500,
-  });
-  assert.equal(r2.coveredSentenceCount, 1);
-  assert.equal(r2.remainingText, '第二，风速每秒十米。');
-});
-
-test('S12.2 clause-tail remainder maps exact offset even when colon heading repeats clause text', () => {
-  const fullText = '一，老版由小林清志配音，新版由手冢秀彰配音，工具直接支撑。\n第二项事实还没开始播。';
-  const result = computeSpeechResidue({
-    fullText,
-    transcript: '老版由小林清志配音。',
-    spokenBytes: 120_000,
-    spokenMs: 2_500,
-    totalMs: 2_500,
-  });
-  assert.equal(result.coveredSentenceCount, 0);
-  assert.equal(result.remainingText, '新版由手冢秀彰配音，工具直接支撑。第二项事实还没开始播。');
-
-  const repeatedLead = '核对，现场遭遇暴雨，道路积水：现场遭遇暴雨，道路积水，工具直接支撑。\n后续恢复通车。';
-  const r2 = computeSpeechResidue({
-    fullText: repeatedLead,
-    transcript: '现场遭遇暴雨。',
-    spokenBytes: 96_000,
-    spokenMs: 2_000,
-    totalMs: 2_000,
-  });
-  assert.equal(r2.coveredSentenceCount, 0);
-  assert.equal(r2.remainingText, '道路积水，工具直接支撑。后续恢复通车。');
-});
-
-test('S12.2 interrupted announcement without totalMs uses paraphrase progress', async (t) => {
-  const ledger = new InMemoryBackgroundTaskLedgerV2({ now: () => 100_000 });
-  const orch = new LiveOrchestrator({
-    ledger,
-    inner: { name: 'r12-background', async reply() { return { text: 'ok', speech: 'ok' }; } },
-    now: () => 100_000,
-  });
-  t.after(() => orch.dispose());
-  const verbose = '一、角色原型：阿索卡原型是狼女珊。二、原型电影：电影是幽灵公主。三，翻译那项：专门工具返回的原话是在瓦斯卡星帮丘巴卡翻译伍基语，返回内容没有提到五机语，因此这一说法不能当作已经查实的结论，保留原始证据里的语言名称，后续汇报也沿用这一表述。四，摩尔在曼达洛的真正目标是设局引阿纳金出来，抢在达斯·西迪厄斯之前除掉他，相关资料只支持这一目标，不能把他想杀谁与邀请谁出场的顺序颠倒，查询结果按角色和行动逐项对应，保留上下文与角色之间的关系后再汇报。';
-  const paraphrase = '哥，四项结论是。阿索卡原型是狼女珊。电影是幽灵公主。瓦斯卡星翻译的是伍基语，没查到五机语。摩尔想引阿纳金出来，在西迪厄斯之前除掉他。';
-  const expectedRemaining = verbose.slice(verbose.indexOf('三，翻译那项'));
-  assert.equal(computeSpeechResidue({
-    fullText: verbose,
-    transcript: paraphrase,
-    spokenBytes: 336_000,
-    spokenMs: 7_000,
-  }).remainingText, expectedRemaining);
-  const ack: AgentAudioAnswer = {
-    chunks: (async function* () {})(),
-    sampleRate: 24_000,
-    transcript: () => paraphrase,
-  };
-  const lane: LiveAudioLane = {
-    willServe: () => false,
-    claim: () => null,
-    discard: () => {},
-    canSpeakBackground: () => true,
-    enqueueSpeech: () => ack,
-  };
-  orch.attachAudioLane(lane);
-  await orch.speakBackgroundReport({ speech: verbose, query: '考据' }, async () => ({
-    spokenBytes: 336_000,
-    spokenMs: 7_000,
-    interrupted: true,
-    transcript: paraphrase,
-  }));
-  const saved = ledger.outbox.listAll()[0];
-  assert.ok(saved);
-  assert.equal(saved.status, 'partially_delivered');
-  const firstAttempt = saved.attempts[0]?.outcome;
-  assert.equal(firstAttempt?.kind, 'interrupted');
-  assert.equal(firstAttempt?.progress, 'substantial');
-  assert.equal(saved.remainingText, expectedRemaining);
-});
-
 function routerSpontaneous(t: TestContext, messages: readonly string[]) {
   const session = new DshSession({ workDir: '.' });
   const agent = new VoiceAgent(session, () => {}, null);
@@ -751,4 +553,44 @@ test('S12.5 profile suffix requires MCP-first queries and clean callback summari
   assert.match(suffix, /(?:subagent|mcp__).{0,100}(?:结果|返回).{0,30}(?:直接|报告|汇报)/isu);
   assert.match(suffix, /(?:不|不要|无需|禁止).{0,24}(?:重复|复述|重报).{0,24}(?:每条|每行|清单|结论|结果|列表)/isu);
   assert.match(suffix, /(?:不|不要|不得|禁止)[^，。；\n]{0,20}(?:工具直接支撑|(?:工具|来源)[^，。；\n]{0,10}(?:脚注|注记|归因))/u);
+});
+
+test('S12.2 omitted totalMs grades substantial progress from Omni transcript length rather than verbose source', async (t) => {
+  const verboseSource = '甲'.repeat(240) + '。';
+  const shortTranscript = '阿索卡借鉴了幽灵公主里的珊。';
+  const ledger = new InMemoryBackgroundTaskLedgerV2({ now: () => 100 });
+  const orch = new LiveOrchestrator({
+    ledger,
+    inner: { name: 'r12-progress', async reply() { return { text: 'ok', speech: 'ok' }; } },
+    now: () => 100,
+  });
+  t.after(() => orch.dispose());
+  const lane: LiveAudioLane = {
+    willServe: () => false,
+    claim: () => null,
+    discard: () => {},
+    canSpeakBackground: () => true,
+    enqueueSpeech: () => ({
+      chunks: (async function* () { yield Buffer.from([1, 2]); })(),
+      sampleRate: 24_000,
+      transcript: () => shortTranscript,
+    }),
+  };
+  orch.attachAudioLane(lane);
+  const { announceId } = orch.outbox.enqueue({ payload: { speech: verboseSource, query: '考据' } });
+  const outcome = await orch.speakBackgroundReport(
+    { announceId, speech: verboseSource, query: '考据' },
+    async (answer) => ({
+      spokenBytes: 120_000,
+      spokenMs: 2_500,
+      interrupted: true,
+      transcript: answer.transcript(),
+    }),
+  );
+  assert.equal(outcome, 'spoken');
+  const saved = orch.outbox.get(announceId);
+  assert.equal(saved?.status, 'partially_delivered');
+  const attempt = saved?.attempts.at(-1)?.outcome;
+  assert.ok(attempt?.kind === 'interrupted');
+  assert.equal(attempt.progress, 'substantial');
 });

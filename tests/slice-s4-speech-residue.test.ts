@@ -13,20 +13,10 @@ import { VirtualClock } from '../src/pet/sim/clock.ts';
 import { LiveOrchestrator } from '../src/pipelines/live-orchestrator.ts';
 import {
   CONSERVATIVE_CHARS_PER_SEC,
-  SENTENCE_COVERAGE_THRESHOLD,
   clipTranscriptByPlayback,
-  computeSpeechResidue,
   normalizeForCoverage,
   splitSpeechSentences,
 } from '../src/speech-residue.ts';
-
-const FIRST = '北京海拔105米。';
-const SECOND = '仓库盘点完成。';
-const THIRD = '备份文件已安全转存到归档目录。';
-const TAIL = SECOND + THIRD;
-const REPORT = FIRST + TAIL;
-const FIRST_TRANSCRIPT = '北京海拔一百零五米。';
-const REPORT_TRANSCRIPT = FIRST_TRANSCRIPT + TAIL;
 
 test('T1 按句末标点及 LF / CRLF 切句并保留自身标点', () => {
   assert.deepEqual(
@@ -38,7 +28,7 @@ test('T1 按句末标点及 LF / CRLF 切句并保留自身标点', () => {
 
 test('T1 丢弃空串和纯标点片段，保留数字与字母句', () => {
   assert.deepEqual(splitSpeechSentences('\n！？；\r\n，……。\n Ａ。 \n ７\n'), ['Ａ。', '７']);
-  for (const text of ['', ' \t\r\n ', '！？；\r\n，……。']) {
+  for (const text of ['', ' \t\r\n ', '！？；\r\n，。']) {
     assert.deepEqual(splitSpeechSentences(text), [], JSON.stringify(text));
   }
 });
@@ -73,7 +63,7 @@ test('T2 中英文数字及标点变体归一到同一个结果', () => {
 
 test('T3 裁剪拒绝空白转写与非正数或非有限实播时长', () => {
   for (const spokenMs of [0, -1, NaN, Infinity, -Infinity]) {
-    assert.equal(clipTranscriptByPlayback({ transcript: FIRST, spokenMs }), '', String(spokenMs));
+    assert.equal(clipTranscriptByPlayback({ transcript: '正文。', spokenMs }), '', String(spokenMs));
   }
   for (const transcript of ['', ' \t\r\n ']) {
     assert.equal(clipTranscriptByPlayback({ transcript, spokenMs: 1_000 }), '', JSON.stringify(transcript));
@@ -94,7 +84,6 @@ test('T3 总时长低报或缺省时以估算时长限制实播比例', () => {
     clipTranscriptByPlayback({ transcript, spokenMs: 5_000, totalMs: 2_000 }),
     '甲乙丙丁戊己庚辛'.repeat(2) + '甲乙丙丁戊己',
   );
-  // 提高保守语速上限，让估算时长单独决定保留的字数。
   const input = { transcript, conservativeCharsPerSec: 12 };
   assert.equal(
     clipTranscriptByPlayback({ ...input, spokenMs: 5_000, totalMs: 2_000 }),
@@ -115,172 +104,6 @@ test('T3 按码点裁剪并在实播超过总时长时保留完整转写', () =>
   assert.equal(clipTranscriptByPlayback({ transcript, spokenMs: 1_000 }), '甲𠮷乙丙');
   assert.equal(clipTranscriptByPlayback({ transcript, spokenMs: 1_400, totalMs: 3_000 }), '甲𠮷乙丙');
   assert.equal(clipTranscriptByPlayback({ transcript, spokenMs: 4_000 }), transcript);
-});
-
-test('T4 没有实播证据时逐字保留原报告', () => {
-  const fullText = ` ${FIRST}\r\n${SECOND}\n${THIRD} `;
-  const played = { fullText, spokenBytes: 384_000, spokenMs: 8_000, transcript: REPORT_TRANSCRIPT };
-  for (const [reason, override] of [
-    ['零字节', { spokenBytes: 0 }],
-    ['负字节', { spokenBytes: -1 }],
-    ['零实播时长', { spokenMs: 0 }],
-    ['负实播时长', { spokenMs: -1 }],
-    ['空转写', { transcript: '' }],
-    ['空白转写', { transcript: ' \r\n' }],
-  ] as const) {
-    assert.deepEqual(computeSpeechResidue({ ...played, ...override }), {
-      remainingText: fullText,
-      coveredSentenceCount: 0,
-      totalSentenceCount: 3,
-      effectiveHeardTranscript: '',
-    }, reason);
-  }
-});
-
-test('T4 三句转写全部到达但仅实播 800 ms 时整份报告重播', () => {
-  assert.deepEqual(computeSpeechResidue({
-    fullText: REPORT,
-    transcript: REPORT_TRANSCRIPT,
-    spokenBytes: 336_000,
-    spokenMs: 800,
-    totalMs: 7_000,
-  }), {
-    remainingText: REPORT,
-    coveredSentenceCount: 0,
-    totalSentenceCount: 3,
-    effectiveHeardTranscript: '北京海',
-  });
-});
-
-test('T4 中文数字转写覆盖阿拉伯数字首句后只保留后两句', () => {
-  assert.deepEqual(computeSpeechResidue({
-    fullText: REPORT,
-    transcript: REPORT_TRANSCRIPT,
-    spokenBytes: 336_000,
-    spokenMs: 2_300,
-    totalMs: 7_000,
-  }), {
-    remainingText: TAIL,
-    coveredSentenceCount: 1,
-    totalSentenceCount: 3,
-    effectiveHeardTranscript: FIRST_TRANSCRIPT,
-  });
-});
-
-test('T4 相似的第二句不能复用已被第一句消费的转写', () => {
-  const first = '第一点，北京明天晴天二十度。';
-  const second = '第二点，上海明天晴天二十度。';
-  assert.deepEqual(computeSpeechResidue({
-    fullText: first + second,
-    transcript: first,
-    spokenBytes: 153_600,
-    spokenMs: 3_200,
-  }), {
-    remainingText: second,
-    coveredSentenceCount: 1,
-    totalSentenceCount: 2,
-    effectiveHeardTranscript: first,
-  });
-});
-
-test('T4 转写只命中第二句时不能跳过首个未覆盖句', () => {
-  assert.deepEqual(computeSpeechResidue({
-    fullText: REPORT,
-    transcript: SECOND,
-    spokenBytes: 96_000,
-    spokenMs: 2_000,
-  }), {
-    remainingText: REPORT,
-    coveredSentenceCount: 0,
-    totalSentenceCount: 3,
-    effectiveHeardTranscript: SECOND,
-  });
-
-  const first = '第一点，北京明天晴天二十度。';
-  const second = '第二点，上海明天晴天二十度。';
-  assert.deepEqual(computeSpeechResidue({
-    fullText: first + second,
-    transcript: second,
-    spokenBytes: 153_600,
-    spokenMs: 3_200,
-  }), {
-    remainingText: first + second,
-    coveredSentenceCount: 0,
-    totalSentenceCount: 2,
-    effectiveHeardTranscript: second,
-  });
-
-  assert.deepEqual(computeSpeechResidue({
-    fullText: '。。。',
-    transcript: '',
-    spokenBytes: 0,
-    spokenMs: 0,
-  }), {
-    remainingText: '。。。',
-    coveredSentenceCount: 0,
-    totalSentenceCount: 0,
-    effectiveHeardTranscript: '',
-  });
-});
-
-test('T4 半数 2-gram 命中即覆盖，低于半数时保留整句', () => {
-  assert.equal(SENTENCE_COVERAGE_THRESHOLD, 0.5);
-  const fullText = '甲乙丙丁戊。己庚辛。';
-  const playback = { fullText, spokenBytes: 48_000, spokenMs: 1_000 };
-  assert.deepEqual(computeSpeechResidue({ ...playback, transcript: '甲乙' }), {
-    remainingText: fullText,
-    coveredSentenceCount: 0,
-    totalSentenceCount: 2,
-    effectiveHeardTranscript: '甲乙',
-  });
-  assert.deepEqual(computeSpeechResidue({ ...playback, transcript: '甲乙丙' }), {
-    remainingText: '己庚辛。',
-    coveredSentenceCount: 1,
-    totalSentenceCount: 2,
-    effectiveHeardTranscript: '甲乙丙',
-  });
-});
-
-test('T4 单字句命中后也必须消耗转写游标', () => {
-  assert.deepEqual(computeSpeechResidue({
-    fullText: '好。好。',
-    transcript: '好',
-    spokenBytes: 24_000,
-    spokenMs: 500,
-  }), {
-    remainingText: '好。',
-    coveredSentenceCount: 1,
-    totalSentenceCount: 2,
-    effectiveHeardTranscript: '好',
-  });
-});
-
-test('T4 无句末标点的剩余行用 LF 拼合', () => {
-  assert.deepEqual(computeSpeechResidue({
-    fullText: '第一条\n第二条\n第三条',
-    transcript: '第一条',
-    spokenBytes: 33_600,
-    spokenMs: 700,
-  }), {
-    remainingText: '第二条\n第三条',
-    coveredSentenceCount: 1,
-    totalSentenceCount: 3,
-    effectiveHeardTranscript: '第一条',
-  });
-});
-
-test('T4 全部句子覆盖时没有剩余文本', () => {
-  assert.deepEqual(computeSpeechResidue({
-    fullText: REPORT,
-    transcript: REPORT_TRANSCRIPT,
-    spokenBytes: 384_000,
-    spokenMs: 8_000,
-  }), {
-    remainingText: '',
-    coveredSentenceCount: 3,
-    totalSentenceCount: 3,
-    effectiveHeardTranscript: REPORT_TRANSCRIPT,
-  });
 });
 
 function reportPlayback(t: TestContext, transcripts: readonly string[]) {
@@ -309,23 +132,116 @@ function reportPlayback(t: TestContext, transcripts: readonly string[]) {
   return { orchestrator, outbox: orchestrator.outbox, prompts };
 }
 
-test('T5 同一 AnnounceItem 两次从队首重试，只播 Outbox 剩余文本并最终结清', async (t) => {
-  const nextSpeech = '另一份报告已就绪。';
-  const playback = [
-    { transcript: REPORT_TRANSCRIPT, spokenBytes: 336_000, spokenMs: 2_300, totalMs: 7_000, interrupted: true },
-    { transcript: TAIL, spokenBytes: 240_000, spokenMs: 1_600, totalMs: 5_000, interrupted: true },
-    { transcript: THIRD, spokenBytes: 192_000, spokenMs: 4_000, totalMs: 4_000, interrupted: false },
-    { transcript: nextSpeech, spokenBytes: 96_000, spokenMs: 2_000, totalMs: 2_000, interrupted: false },
-  ];
-  const { orchestrator, outbox, prompts } = reportPlayback(t, playback.map(({ transcript }) => transcript));
-  const { announceId } = outbox.enqueue({ payload: { speech: REPORT }, maxEarlyRetries: 2 });
-  const next = outbox.enqueue({ payload: { speech: nextSpeech } });
-  const item: AnnounceItem = Object.freeze({ announceId, speech: REPORT });
-  const nextItem: AnnounceItem = { announceId: next.announceId, speech: nextSpeech };
-  const seen: AnnounceItem[] = [];
-  const outcomes: string[] = [];
-  const failures: Error[] = [];
+test('T4 后台打断只落媒体时间裁剪的已听前缀并完整保留待播正文', async (t) => {
+  const fullText = '首行事实保留。第二句包含12月30日的精确日期。';
+  const transcript = 'Omni压缩改写并跳过首行后的转写内容。';
+  const { orchestrator, outbox } = reportPlayback(t, [transcript]);
+  const { announceId } = outbox.enqueue({ payload: { speech: fullText }, maxEarlyRetries: 2 });
+  const item: AnnounceItem = { announceId, speech: fullText };
+  const outcome = await orchestrator.speakBackgroundReport(item, async (answer) => ({
+    spokenBytes: 38_400,
+    spokenMs: 1_000,
+    totalMs: 8_000,
+    interrupted: true,
+    transcript: answer.transcript(),
+  }));
+  const saved = outbox.get(announceId);
+  const attempt = saved?.attempts.at(-1)?.outcome;
+  const expectedHeard = clipTranscriptByPlayback({
+    transcript,
+    spokenMs: 1_000,
+    totalMs: 8_000,
+  });
+
+  assert.equal(outcome, 'defer');
+  assert.ok(attempt?.kind === 'interrupted');
+  assert.equal(attempt.spokenText, expectedHeard);
+  assert.notEqual(attempt.spokenText, transcript);
+  assert.equal(attempt.remainingText, fullText);
+  assert.equal(saved?.remainingText, fullText);
+});
+
+test('T5 部分投递续播提示同时包含已听前缀与完整待汇报正文', async (t) => {
+  const fullText = '首行事实保留。第二句包含12月30日的精确日期。';
+  const { orchestrator, outbox, prompts } = reportPlayback(t, ['首行已播，后续尚未播。', fullText]);
+  const { announceId } = outbox.enqueue({
+    payload: { speech: fullText, query: '核对报告' },
+    maxEarlyRetries: 2,
+  });
+  const item = { announceId, speech: fullText, query: '核对报告' };
+
+  await orchestrator.speakBackgroundReport(item, async (answer) => ({
+    spokenBytes: 38_400,
+    spokenMs: 1_000,
+    totalMs: 8_000,
+    interrupted: true,
+    explicitPause: true,
+    transcript: answer.transcript(),
+  }));
+  assert.equal(outbox.get(announceId)?.status, 'partially_delivered');
+  assert.ok(orchestrator.resumePartialAnnouncement('user_resume'));
+  await orchestrator.speakBackgroundReport(item, async (answer) => ({
+    spokenBytes: 192_000,
+    spokenMs: 4_000,
+    totalMs: 4_000,
+    interrupted: false,
+    transcript: answer.transcript(),
+  }));
+
+  assert.match(prompts[1] ?? '', /接着刚才说/u);
+  assert.match(prompts[1] ?? '', /已经听过（禁止重说）：/u);
+  assert.ok(prompts[1]?.includes('完整待汇报内容：' + fullText));
+});
+
+test('T6 零字节暂停续播不携带已听上下文并保留完整待播正文', async (t) => {
+  const fullText = '首行事实保留。第二句包含12月30日的精确日期。';
+  const { orchestrator, outbox, prompts } = reportPlayback(t, ['尚未实际播出的转写', fullText]);
+  const { announceId } = outbox.enqueue({ payload: { speech: fullText }, maxEarlyRetries: 2 });
+  const item: AnnounceItem = { announceId, speech: fullText };
+
+  await orchestrator.speakBackgroundReport(item, async (answer) => ({
+    spokenBytes: 0,
+    spokenMs: 0,
+    totalMs: 8_000,
+    interrupted: true,
+    explicitPause: true,
+    transcript: answer.transcript(),
+  }));
+  const interrupted = outbox.get(announceId)?.attempts.at(-1)?.outcome;
+  assert.ok(interrupted?.kind === 'interrupted');
+  assert.equal(interrupted.spokenText, '');
+  assert.equal(interrupted.remainingText, fullText);
+  assert.ok(orchestrator.resumePartialAnnouncement('user_resume'));
+  await orchestrator.speakBackgroundReport(item, async (answer) => ({
+    spokenBytes: 192_000,
+    spokenMs: 4_000,
+    totalMs: 4_000,
+    interrupted: false,
+    transcript: answer.transcript(),
+  }));
+
+  assert.ok(!prompts[1]?.includes('接着刚才说'));
+  assert.ok(!prompts[1]?.includes('已经听过'));
+  assert.ok(prompts[1]?.includes('结果：' + fullText));
+});
+
+test('T7 连续两次早段打断保队首顺序、同 announceId 去重，播完后紧接出队下一条', async (t) => {
+  const firstReport = '首条报告第一句。首条报告第二句。首条报告第三句。';
+  const secondReport = '第二条待播公告。';
+  const { orchestrator, outbox, prompts } = reportPlayback(t, [
+    '首条报告第一句。首条报告第二句。',
+    '接着刚才说，首条报告第二句。首条报告第三句。',
+    '接着刚才说，首条报告第三句。',
+    secondReport,
+  ]);
+  const a1 = outbox.enqueue({ payload: { speech: firstReport, query: '任务一' }, maxEarlyRetries: 3 });
+  const a2 = outbox.enqueue({ payload: { speech: secondReport, query: '任务二' }, maxEarlyRetries: 2 });
+  const item1: AnnounceItem = { announceId: a1.announceId, speech: firstReport, query: '任务一' };
+  const item2: AnnounceItem = { announceId: a2.announceId, speech: secondReport, query: '任务二' };
+
   const clock = new VirtualClock();
+  const order: string[] = [];
+  let firstAttempts = 0;
   let phase = 'thinking';
   const scheduler = new AnnounceScheduler({
     clock,
@@ -334,121 +250,51 @@ test('T5 同一 AnnounceItem 两次从队首重试，只播 Outbox 剩余文本�
     allowTtsFallback: false,
     shouldSkipAnnounce: (candidate) => orchestrator.shouldSkipBackgroundReport(candidate),
     speakAnnounce: async (candidate) => {
-      const index = seen.length;
-      seen.push(candidate);
-      const result = playback[index];
-      assert.ok(result, '出现未安排的播放尝试');
-      const outcome = await orchestrator.speakBackgroundReport(candidate, async (answer) => {
-        if (index === 0) scheduler.enqueue({ ...item });
-        if (result.interrupted) scheduler.noteUserSpeech(true);
-        return { ...result, transcript: answer.transcript() };
-      });
-      outcomes.push(outcome);
-      return outcome;
+      order.push(candidate.announceId ?? '');
+      if (candidate.announceId === a1.announceId && firstAttempts < 2) {
+        firstAttempts += 1;
+        const outcome = await orchestrator.speakBackgroundReport(candidate, async (answer) => ({
+          spokenBytes: 96_000,
+          spokenMs: 2_000,
+          totalMs: 9_000,
+          interrupted: true,
+          transcript: answer.transcript(),
+        }));
+        scheduler.noteUserSpeech(true);
+        return outcome;
+      }
+      return orchestrator.speakBackgroundReport(candidate, async (answer) => ({
+        spokenBytes: 192_000,
+        spokenMs: 4_000,
+        totalMs: 4_000,
+        interrupted: false,
+        transcript: answer.transcript(),
+      }));
     },
     speakCanned: async () => assert.fail('Pure Live 不应走外部 TTS'),
     emitAnnounceText: () => assert.fail('Pure Live 播报不应降级为文字'),
-    onAnnounceFailed: (_candidate, error) => { failures.push(error); },
     log: () => {},
   });
   t.after(() => scheduler.dispose());
-  scheduler.enqueue(item);
-  scheduler.enqueue(nextItem);
+
+  scheduler.enqueue(item1);
+  scheduler.enqueue(item1);
+  scheduler.enqueue(item2);
   phase = 'listening';
 
   await scheduler.flush();
-  const first = outbox.get(announceId);
-  assert.equal(scheduler.pendingCount, 2, '队首重试与下一条汇报各保留一份');
-  await clock.runUntil(ANNOUNCE_QUIET_MS - 1);
-  assert.equal(seen.length, 1, '静音窗结束前不得重试');
-
   await clock.runUntil(ANNOUNCE_QUIET_MS);
-  const second = outbox.get(announceId);
-  assert.equal(scheduler.pendingCount, 2);
   await clock.runUntil(2 * ANNOUNCE_QUIET_MS);
-  const third = outbox.get(announceId);
 
-  assert.deepEqual(failures, []);
-  assert.deepEqual(outcomes, ['defer', 'defer', 'spoken', 'spoken']);
-  assert.deepEqual(seen.map((candidate) => candidate.announceId), [announceId, announceId, announceId, next.announceId]);
-  for (const candidate of seen.slice(0, 3)) {
-    assert.strictEqual(candidate, item);
-    assert.equal(candidate.speech, REPORT);
-  }
-  assert.equal(scheduler.pendingCount, 0);
-  assert.equal(third?.payload.speech, REPORT);
-  assert.deepEqual(outbox.listAll().map((entry) => entry.announceId).sort(), [announceId, next.announceId].sort());
-  assert.deepEqual(outbox.listPending(), []);
-
-  assert.deepEqual({
-    states: [first, second, third].map((entry) => [
-      entry?.status, entry?.remainingText, entry?.earlyInterruptCount, entry?.attempts.length,
-    ]),
-    reportLines: prompts.map((prompt) => prompt.split('\n').at(-1)),
-    replayedCoveredSentences: [
-      prompts[1]?.includes(FIRST),
-      prompts[2]?.includes(FIRST),
-      prompts[2]?.includes(SECOND),
-    ],
-  }, {
-    states: [
-      ['pending', TAIL, 1, 1],
-      ['pending', THIRD, 2, 2],
-      ['delivered', undefined, 2, 3],
-    ],
-    reportLines: [REPORT, TAIL, THIRD, nextSpeech].map((summary) => `结果：${summary}`),
-    replayedCoveredSentences: [false, false, false],
-  });
+  assert.deepEqual(order, [a1.announceId, a1.announceId, a1.announceId, a2.announceId]);
+  assert.equal(outbox.get(a1.announceId)?.status, 'delivered');
+  assert.equal(outbox.get(a2.announceId)?.status, 'delivered');
+  assert.equal(prompts.length, 4);
+  assert.match(prompts[1] ?? '', /已经听过（禁止重说）：/u);
+  assert.match(prompts[2] ?? '', /已经听过（禁止重说）：/u);
 });
 
-for (const { name, priorRemaining, transcript, expected } of [
-  { name: '首播', priorRemaining: undefined, transcript: FIRST + SECOND, expected: REPORT },
-  { name: '续播', priorRemaining: TAIL, transcript: SECOND + '备份文件', expected: TAIL },
-]) {
-  test(`T5 ${name}实播未覆盖任何一句时保留当前完整待播文本`, async (t) => {
-    const { orchestrator, outbox } = reportPlayback(t, [transcript]);
-    const { announceId } = outbox.enqueue({ payload: { speech: REPORT }, maxEarlyRetries: 2 });
-    if (priorRemaining !== undefined) {
-      outbox.recordAttempt(announceId, { kind: 'interrupted', progress: 'early', remainingText: priorRemaining });
-    }
-
-    const outcome = await orchestrator.speakBackgroundReport({ announceId, speech: REPORT }, async (answer) => ({
-      spokenBytes: 38_400,
-      spokenMs: 800,
-      totalMs: 6_500,
-      interrupted: true,
-      transcript: answer.transcript(),
-    }));
-    const saved = outbox.get(announceId);
-    const attempt = saved?.attempts.at(-1)?.outcome;
-    assert.equal(outcome, 'defer');
-    assert.equal(saved?.status, 'pending');
-    assert.ok(attempt?.kind === 'interrupted');
-    assert.equal(attempt.progress, 'early');
-    assert.deepEqual([saved?.remainingText, attempt.remainingText], [expected, expected]);
-  });
-}
-
-test('T5 全句覆盖后于尾音打断时 Outbox 仍精确保留最后一句', async (t) => {
-  const { orchestrator, outbox } = reportPlayback(t, [REPORT_TRANSCRIPT]);
-  const { announceId } = outbox.enqueue({ payload: { speech: REPORT } });
-  const outcome = await orchestrator.speakBackgroundReport({ announceId, speech: REPORT }, async (answer) => ({
-    spokenBytes: 384_000,
-    spokenMs: 8_000,
-    totalMs: 8_100,
-    interrupted: true,
-    transcript: answer.transcript(),
-  }));
-  const saved = outbox.get(announceId);
-  const attempt = saved?.attempts.at(-1)?.outcome;
-  assert.equal(outcome, 'spoken');
-  assert.equal(saved?.status, 'partially_delivered');
-  assert.ok(attempt?.kind === 'interrupted');
-  assert.equal(attempt.progress, 'substantial');
-  assert.deepEqual([saved?.remainingText, attempt.remainingText], [THIRD, THIRD]);
-});
-
-test('T5 LiveOrchestrator 不再声明私有 remainingSpeech 函数', () => {
+test('T7 LiveOrchestrator 不声明私有 remainingSpeech 函数', () => {
   const source = readFileSync(new URL('../src/pipelines/live-orchestrator.ts', import.meta.url), 'utf8');
   assert.ok(!/^\s*(?:async\s+)?function\s+remainingSpeech\b/mu.test(source), 'LiveOrchestrator 仍声明了 remainingSpeech');
 });

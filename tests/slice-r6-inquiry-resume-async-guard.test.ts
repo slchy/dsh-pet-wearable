@@ -22,7 +22,7 @@ import {
 import type { AgentAudioAnswer, BackgroundTaskReport, TtsProvider } from '../src/providers.ts';
 import { DshSession } from '../src/session.ts';
 import type { AskResult, ImageAttachment } from '../src/session/types.ts';
-import { computeSpeechResidue, normalizeForCoverage } from '../src/speech-residue.ts';
+import { clipTranscriptByPlayback, normalizeForCoverage } from '../src/speech-residue.ts';
 
 const LOTGH_LEAD = '按顺序核对，五项结果如下。';
 const LOTGH_FIRST = '老版和新版动画中，鲁宾斯基的声优分别是小林清志和手冢秀彰。';
@@ -232,12 +232,16 @@ function makeLive(t: TestContext) {
   t.after(() => orch.dispose());
 
   let spoken = '';
+  const prompts: string[] = [];
   const lane: LiveAudioLane = {
     willServe: () => true,
     claim: () => audioAnswer(spoken),
     answerFromText: () => audioAnswer(spoken),
     discard: () => {},
-    enqueueSpeech: () => audioAnswer(LOTGH_REPORT),
+    enqueueSpeech: (prompt) => {
+      prompts.push(prompt);
+      return audioAnswer(LOTGH_REPORT);
+    },
     canSpeakBackground: () => true,
     updateDynamicContext: () => {},
   };
@@ -259,7 +263,7 @@ function makeLive(t: TestContext) {
   function setSpoken(answer: string): void {
     spoken = answer;
   }
-  return { orch, engine, ledger, outbox: ledger.outbox, reports, respond, setSpoken };
+  return { orch, engine, ledger, outbox: ledger.outbox, reports, prompts, respond, setSpoken };
 }
 
 type LiveRig = ReturnType<typeof makeLive>;
@@ -307,14 +311,17 @@ async function interruptReport(rig: LiveRig, announcement: PersistedAnnouncement
   assert.equal(outcome, explicitPause ? 'spoken' : 'defer');
   const cut = stored(rig, announcement);
   assert.equal(cut.status, explicitPause ? 'partially_delivered' : 'pending');
-  assert.equal(cut.remainingText, LOTGH_REMAINING);
   const last = cut.attempts.at(-1)?.outcome;
   assert.equal(last?.kind, 'interrupted');
   assert.equal(last?.progress, 'early');
+  assert.equal(last?.spokenText, clipTranscriptByPlayback({
+    transcript: LOTGH_REPORT, spokenMs: 7_000, totalMs: 30_000,
+  }));
+  assert.equal(cut.remainingText, LOTGH_REPORT);
   return cut;
 }
 
-test('S6.1d 显式暂停后只答第二项，部分投递保留并在追问后仅续播剩余正文', async (t) => {
+test('S6.1d 显式暂停后只答第二项，完整正文与已听前缀分别保留供续播', async (t) => {
   const rig = makeLive(t);
   const announcement = queueTaskReport(rig);
   const cut = await interruptReport(rig, announcement, true);
@@ -329,7 +336,7 @@ test('S6.1d 显式暂停后只答第二项，部分投递保留并在追问后�
   assert.ok(resumed);
   assert.equal(resumed.announceId, announcement.announceId);
   assert.equal(resumed.status, 'pending');
-  assert.equal(resumed.remainingText, LOTGH_REMAINING);
+  assert.equal(resumed.remainingText, LOTGH_REPORT);
   assert.deepEqual(resumed.attempts.map(({ outcome }) => outcome), [
     ...cut.attempts.map(({ outcome }) => outcome), { kind: 'resumed', reason: 'inquiry_resume' },
   ]);
@@ -338,7 +345,7 @@ test('S6.1d 显式暂停后只答第二项，部分投递保留并在追问后�
   assert.equal(rig.orch.resumeAfterInquiry(), null);
   assert.deepEqual(rig.reports.map(({ announceId, sourceRefs, summary, verbatim }) => ({
     announceId, sourceRefs, speech: verbatim ?? summary,
-  })), [{ announceId: announcement.announceId, sourceRefs: [REF], speech: LOTGH_REMAINING }]);
+  })), [{ announceId: announcement.announceId, sourceRefs: [REF], speech: LOTGH_REPORT }]);
 });
 
 test('S6.1d 早段打断后只答第二项，待播公告及打断记录维持原样', async (t) => {
@@ -362,7 +369,7 @@ test('S6.1b 带来源早段待播公告不因 20-bigram 单项原样回答被核
   assert.deepEqual(rig.outbox.listPending(), [cut]);
 });
 
-test('S6.1d DialogRuntime 自然收尾后触发追问续播并在静音窗后播出剩余正文', async (t) => {
+test('S6.1d DialogRuntime 追问单点不核销，静音窗后向 Omni 发送双上下文续播', async (t) => {
   const clock = new VirtualClock();
   const rig = makeLive(t);
   const announcement = queueTaskReport(rig);
@@ -414,13 +421,19 @@ test('S6.1d DialogRuntime 自然收尾后触发追问续播并在静音窗后播
   assert.deepEqual(stored(rig, announcement).attempts.at(-1)?.outcome, {
     kind: 'resumed', reason: 'inquiry_resume',
   });
-  assert.deepEqual(resumedReports.map(({ summary, verbatim }) => verbatim ?? summary), [LOTGH_REMAINING]);
+  assert.deepEqual(resumedReports.map(({ summary, verbatim }) => verbatim ?? summary), [LOTGH_REPORT]);
   assert.deepEqual(played, []);
 
   await clock.runUntil(ANNOUNCE_QUIET_MS - 1);
   assert.deepEqual(played, []);
   await clock.runUntil(ANNOUNCE_QUIET_MS);
-  assert.deepEqual(played, [LOTGH_REMAINING]);
+  assert.deepEqual(played, [LOTGH_REPORT]);
+  const resumePrompt = rig.prompts.at(-1) ?? '';
+  const heardPrefix = clipTranscriptByPlayback({ transcript: LOTGH_REPORT, spokenMs: 7_000, totalMs: 30_000 });
+  assert.ok(resumePrompt.includes('接着刚才说'));
+  assert.ok(resumePrompt.includes(`哥要办的事：${LOTGH_QUERY}`));
+  assert.ok(resumePrompt.includes(`已经听过（禁止重说）：${heardPrefix}`));
+  assert.ok(resumePrompt.includes(`完整待汇报内容：${LOTGH_REPORT}`));
   assert.equal(stored(rig, announcement).status, 'delivered');
 });
 
@@ -451,9 +464,9 @@ test('S6.1f 追问先收尾时挂起自动续播，早段重试耗尽落盘后�
 
   const resumed = stored(rig, announcement);
   assert.equal(resumed.status, 'pending');
-  assert.equal(resumed.remainingText, LOTGH_REMAINING);
+  assert.equal(resumed.remainingText, LOTGH_REPORT);
   assert.deepEqual(resumed.attempts.at(-1)?.outcome, { kind: 'resumed', reason: 'inquiry_resume' });
-  assert.deepEqual(rig.reports.map(({ summary, verbatim }) => verbatim ?? summary), [LOTGH_REMAINING]);
+  assert.deepEqual(rig.reports.map(({ summary, verbatim }) => verbatim ?? summary), [LOTGH_REPORT]);
 });
 
 test('S6.1f 自动续播挂起期间显式暂停会清除挂起并保留部分投递', async (t) => {
@@ -483,10 +496,11 @@ test('S6.1f 自动续播挂起期间显式暂停会清除挂起并保留部分�
 
   const paused = stored(rig, announcement);
   assert.equal(paused.status, 'partially_delivered');
-  assert.equal(paused.remainingText, LOTGH_REMAINING);
+  assert.equal(paused.remainingText, LOTGH_REPORT);
   assert.deepEqual(paused.attempts.at(-1)?.outcome, {
-    kind: 'interrupted', progress: 'early', spokenText: LOTGH_REPORT,
-    remainingText: LOTGH_REMAINING, explicitPause: true,
+    kind: 'interrupted', progress: 'early',
+    spokenText: clipTranscriptByPlayback({ transcript: LOTGH_REPORT, spokenMs: 7_000, totalMs: 30_000 }),
+    remainingText: LOTGH_REPORT, explicitPause: true,
   });
   assert.deepEqual(rig.reports, []);
 });
@@ -577,70 +591,6 @@ test('S6.1d 守护无来源整份公告仍可由浓缩报告核销', async (t) =
   assert.equal(saved.status, 'delivered');
   assert.deepEqual(saved.attempts.at(-1)?.outcome, { kind: 'covered_foreground', reason: 'foreground_covered' });
 });
-
-function residue(fullText: string, transcript: string) {
-  return computeSpeechResidue({ fullText, transcript, spokenBytes: 960_000, spokenMs: 20_000 });
-}
-
-test('S6.2a 含逗号的短冒号导语，已听完首项正文便只保留第二项', () => {
-  const result = residue('按顺序核对，五项都能对上：' + SW_FIRST + SW_SECOND, SW_FIRST);
-  assert.equal(result.coveredSentenceCount, 1);
-  assert.equal(result.remainingText, SW_SECOND);
-});
-
-test('S6.2a 恰好 18 码点的含逗号导语不稀释简短首项正文的覆盖', () => {
-  const lead = '按原始清单顺序逐一核对，五项都能对上';
-  const body = '老版声优是小林清志。';
-  const result = residue(lead + '：' + body + SW_SECOND, body);
-  assert.equal(result.coveredSentenceCount, 1);
-  assert.equal(result.remainingText, SW_SECOND);
-});
-
-test('S6.2b/c 混合事实导语句不因后续事实命中而跳过', () => {
-  const fullText = '核对发现北京海拔105米，结果如下。' + LOTGH_FIRST;
-  const result = residue(fullText, LOTGH_FIRST);
-  assert.equal(result.coveredSentenceCount, 0);
-  assert.equal(result.remainingText, fullText);
-});
-
-test('S6.2b/c 单字第 1 句没有二元组证据时不跳过泛化列表导语', () => {
-  const fullText = '查询结果如下。甲。乙丙丁。';
-  const result = residue(fullText, '甲。');
-  assert.equal(result.coveredSentenceCount, 0);
-  assert.equal(result.remainingText, fullText);
-});
-
-test('S6.2b lotgh-7 的改写开场后听完第一项，剩余正文从费沙陷落起', () => {
-  const result = residue(
-    LOTGH_LEAD + LOTGH_REPORT,
-    '哥，结果出来了。老版和新版动画里，鲁宾斯基的声优分别是小林清志和手冢秀彰。',
-  );
-  assert.equal(result.coveredSentenceCount, 2);
-  assert.equal(result.remainingText, LOTGH_REMAINING);
-});
-
-const WINDOW_PREFIX = '这段录音还在试麦声音有点断断续续';
-
-test('S6.2b 首项正文的首个命中距窗口开头 16 码点仍可消费', () => {
-  const result = residue(LOTGH_LEAD + LOTGH_REPORT, WINDOW_PREFIX + '。' + LOTGH_FIRST);
-  assert.equal(result.coveredSentenceCount, 2);
-  assert.equal(result.remainingText, LOTGH_REMAINING);
-});
-
-const LATER_FACT = '老版动画声优是小林清志。';
-for (const [label, fullText, transcript] of [
-  ['首句是数字事实', '北京海拔105米。' + LOTGH_FIRST, LOTGH_FIRST],
-  ['首句是带序号的具体事实', '第一点，老版动画声优是小林清志。' + LOTGH_SECOND, LOTGH_SECOND],
-  ['第 1 句起点距窗口开头超过 16 码点', LOTGH_LEAD + LOTGH_REPORT, WINDOW_PREFIX + '呢。' + LOTGH_FIRST],
-  ['第 1 句的部分命中被更晚句压制', LOTGH_LEAD + '老版动画声优是小林清志，录音保存在馆藏里。' + LATER_FACT, LATER_FACT],
-] as const) {
-  test(`S6.2c 守护${label}时保留首句`, () => {
-    const result = residue(fullText, transcript);
-    assert.equal(result.effectiveHeardTranscript, transcript);
-    assert.equal(result.coveredSentenceCount, 0);
-    assert.equal(result.remainingText, fullText);
-  });
-}
 
 const ASR_TEXT = '阿索卡在哪儿帮丘巴卡翻译过伍基语？';
 const TURN = { ticket: { no: asTurnNo(7), gen: asTurnGen(3), baseCommitSeq: asCommitSeq(21) } };

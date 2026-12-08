@@ -23,7 +23,6 @@ import { SdkProcess, type DshChild } from '../src/session/sdk-process.ts';
 import { SupersededStore } from '../src/session/superseded.ts';
 import { TurnRouter } from '../src/session/turn-router.ts';
 import type { AskResult, AsyncDispatchTarget } from '../src/session/types.ts';
-import { computeSpeechResidue, SENTENCE_COVERAGE_THRESHOLD } from '../src/speech-residue.ts';
 
 const SESSION_ID = 'r3-parent-session';
 const CHILD_A = 'r3-child-z';
@@ -694,46 +693,6 @@ test('S3.2 LiveOrchestrator fallbackDsh 将全部 asyncDispatches 收养进总�
     task.attempts.map((attempt) => attempt.binding?.asyncTargetId)), [CHILD_A, CHILD_B]);
 });
 
-test('S3.3 lotgh-6 保护多从句未播完的逗号尾实体并衔接后续句', () => {
-  const fullText = '老版动画由小林清志配音，新版由手冢秀彰配音。费沙在12月30日陷落。';
-  const result = computeSpeechResidue({
-    fullText,
-    transcript: '老版动画由小林清志配音，新版由',
-    spokenBytes: 1_000_000,
-    spokenMs: 10_000,
-  });
-  assert.equal(result.coveredSentenceCount, 0);
-  assert.equal(result.remainingText, '新版由手冢秀彰配音。费沙在12月30日陷落。');
-  assert.ok(result.remainingText.includes('手冢秀彰'));
-  assert.ok(!result.remainingText.includes('老版动画由小林清志配音'));
-});
-
-test('S3.3 lotgh-7 剥离冒号导语，以改写句与日期推进到第三句', () => {
-  const result = computeSpeechResidue({
-    fullText: '五项核对结果：老版动画由小林清志配音，新版由手冢秀彰配音。费沙在12月30日陷落。伊谢尔伦要塞驻军正常。',
-    transcript: '哥，老版是小林清志配的，新版换成了手冢秀彰。费沙在12/30陷落。',
-    spokenBytes: 1_000_000,
-    spokenMs: 10_000,
-  });
-  assert.equal(result.coveredSentenceCount, 2);
-  assert.equal(result.remainingText, '伊谢尔伦要塞驻军正常。');
-});
-
-test('S3.3 守护单从句覆盖阈值与第二句独有转写不跳句', () => {
-  assert.equal(SENTENCE_COVERAGE_THRESHOLD, 0.5);
-  assert.equal(computeSpeechResidue({
-    fullText: '甲乙丙丁戊。己庚辛。', transcript: '甲乙丙', spokenBytes: 100_000, spokenMs: 10_000,
-  }).coveredSentenceCount, 1);
-  assert.equal(computeSpeechResidue({
-    fullText: '第一点，北京明天晴天二十度。第二点，上海明天晴天二十度。',
-    transcript: '第二点，上海明天晴天二十度', spokenBytes: 100_000, spokenMs: 10_000,
-  }).coveredSentenceCount, 0);
-  assert.equal(computeSpeechResidue({
-    fullText: '第一点，北京明天晴天二十度。第二点，北京明天晴天二十度。',
-    transcript: '第二点，北京明天晴天二十度', spokenBytes: 100_000, spokenMs: 10_000,
-  }).coveredSentenceCount, 0);
-});
-
 test('S3.3 具体日期、非日期时间及温度的逐字朗读判据', async (t) => {
   for (const text of [
     '费沙在12月30日陷落', '4 月 16 日', '6月13号', '2020年8月20日',
@@ -754,7 +713,7 @@ test('S3.3 普通与续播汇报提示的逐字日期要求保留精确日期、
       query: QUERY,
       summary: '费沙在12月30日陷落，手冢秀彰配音',
       verbatim: true,
-      ...(resumeLeadIn ? { resumeLeadIn: true } : {}),
+      ...(resumeLeadIn ? { resumeLeadIn: true, alreadyHeard: '前文已听片段' } : {}),
     });
     assert.match(prompt, /精确日期/u);
     assert.match(prompt, /保留/u);

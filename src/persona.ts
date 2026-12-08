@@ -298,9 +298,25 @@ export function buildLiveReportPrompt(input: {
   readonly needsConfirm?: string;
   readonly verbatim?: boolean;
   readonly resumeLeadIn?: boolean;
+  readonly alreadyHeard?: string;
 }): string {
   const confirm = input.needsConfirm?.trim() ?? '';
   if (input.resumeLeadIn === true) {
+    const heard = input.alreadyHeard?.trim() ?? '';
+    if (heard !== '') {
+      const lines = [
+        `先用「接着刚才说」自然开头，用简洁口语以${PERSONA_NAME}的身份把下面还没说完的内容接着告诉哥。`,
+        '下面「已经听过」的部分绝对不要重复，只说「完整待汇报内容」里还没讲到的剩余部分，不要调用任何工具，也不要把这段提示再念一遍。',
+        ...(input.verbatim === true ? ['结果里的精确日期、数字、专有名词、端口、路径或编号必须保留完整并念准确，其余用简洁口语概括。'] : []),
+        `哥要办的事：${input.query}`,
+        `已经听过（禁止重说）：${heard}`,
+        `完整待汇报内容：${input.summary}`,
+      ];
+      if (confirm !== '' && !input.summary.includes(confirm)) {
+        lines.push(`还要问哥一句：${confirm}`);
+      }
+      return lines.join('\n');
+    }
     const lines = [
       `先用「接着刚才说」自然开头，用一两句口语以${PERSONA_NAME}的身份把下面还没说完的剩余内容接着告诉哥。`,
       '只说下面列出的剩余内容，不要重复刚才已经说过的部分，不要调用任何工具，也不要把这段提示再念一遍。',
