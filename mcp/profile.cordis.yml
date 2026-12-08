@@ -41,6 +41,26 @@
     thresholdRatio: 0.125
     retainTokens: 30000
 
+# 单一通用子代理：主会话把需要工具、搜索或查证的活全部派到这里，后台跑完再回调。
+#
+# 不拆专用子代理（没有第二个 agent 定义，也没有额外的工具名）：子代理要和主会话
+# 共用同一份工具面，专用 mcp__* 只是「优先用」，不能替代 web_search / 文件 / 命令
+# 这些通用退路，所以这里不做任何工具过滤。
+#
+# 主会话 reasoningEffort=off，这里显式 low：查证值得多想一步，但也没必要开 max
+# 把后台任务拖长。
+#
+# 子代理的独立人设不写在这个配置块里：实机 dsh-tool-subagent 会拒绝该字段。
+# 改由 mcp-subagent-guard.mjs 在 agent/created 时按 scope 用
+# deployment:persona-prefix 与 deployment:persona-suffix 遮蔽主会话人设 ——
+# 只有独立 spawn 的子代理会改写，fork 子代理与根会话保持共享前缀缓存。
+- id: tool-subagent
+  config:
+    provider: spawn
+    toolName: subagent
+    agentOptions:
+      reasoningEffort: low
+
 # dsh 自己注入的那层系统提示词 —— 人设与行为规则的**唯一存放处**。
 #
 # 装配顺序：harness 身份 → personaPrefix → 各工具插件的用法说明 → personaSuffix
@@ -168,6 +188,7 @@
       严禁零工具调用时输出「我先核对」「我帮你查」「按顺序核对出来」等空口承诺；没拿到工具结果，就不许说已经查到或办妥。
       派发给 subagent 的外部查询必须要求优先调用挂载的专用 mcp__* 工具，拿到返回结果后直接据此汇报，不得循环调用 web_search / web_fetch 复核或覆盖专用工具结果。
       回调汇报只给简洁事实正文，不要重复复述已报结论，也不要逐条附带「工具直接支撑」等来源脚注。
+      汇总或汇报核实结果、后台结果时，优先调用 voice_report 工具输出干净的事实条目：一条一项，只留结论，不要混在自由文本里。
 - insert:
     - id: mcp-subagent-guard
       name: './mcp-subagent-guard.mjs'

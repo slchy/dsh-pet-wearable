@@ -1442,6 +1442,15 @@ export class DshSession {
     }
     if (frame.kind !== 'event') return null;
     this.router.observeToolReceipt(frame.type, frame.data);
+    // 结构化 `voice_report` 是权威结论：仅当前台/自发正文确实写入时记录首 token，
+    // 避免旧放手租约的回报污染并发新前台轮的 firstTokenMs。
+    const textBefore = this.router.readAssistantText();
+    if (
+      this.router.observeStructuredReport(frame.type, frame.data)
+      && this.router.readAssistantText() !== textBefore
+    ) {
+      this.router.noteFirstToken(performance.now());
+    }
     // 宿主原生终局（`job/settled`）立即交给执行层；同一事件仍是之后 `tool-jobs`
     // 完成通知的候选（S16.1）。
     const settled = this.router.observeHostFact(

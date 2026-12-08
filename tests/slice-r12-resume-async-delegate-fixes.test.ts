@@ -210,7 +210,12 @@ test('S12.1 guarded foreground async suffix cannot overwrite after host notice',
 });
 
 const SW6_FULL = '五项按序结论：\n一，阿索卡最初借鉴的是狼女珊，工具直接支撑。\n二，原型电影是1997年的《幽灵公主》，工具直接支撑。\n三，翻译那项：工具只给「在瓦斯卡星帮丘巴卡翻译伍基语」，没有「五机语」，该条无依据、判为没查到。\n四，摩尔在曼达洛的真正目标是设局引阿纳金出来，抢在达斯·西迪厄斯之前除掉他，工具直接支撑。\n五，恢复雷克斯自由意志用了几台机器人：第七季战舰里三台宇航技工机器人，工具直接支撑。';
-function routerSpontaneous(t: TestContext, messages: readonly string[]) {
+function routerSpontaneous(
+  t: TestContext,
+  messages: readonly string[],
+  report?: { readonly items: readonly string[]; readonly canonical_user: string },
+  trailingMessages: readonly string[] = [],
+) {
   const session = new DshSession({ workDir: '.' });
   const agent = new VoiceAgent(session, () => {}, null);
   const announcements: Array<{ speech: string; meta: unknown }> = [];
@@ -222,27 +227,76 @@ function routerSpontaneous(t: TestContext, messages: readonly string[]) {
   });
   internal.handleLine({ method: 'session.status', params: { sessionId: MAIN_SESSION, status: 'running' } });
   emit(1, 'turn/start', { turn: 1 });
-  messages.forEach((text, index) => emit(index + 2, 'assistant/message', {
-    turn: 1, message: { content: [{ type: 'text', text }] },
-  }));
-  emit(messages.length + 2, 'turn/end', { turn: 1, reason: { kind: 'completed' } });
+  let nextSeq = 2;
+  for (const text of messages) {
+    emit(nextSeq++, 'assistant/message', {
+      turn: 1, message: { content: [{ type: 'text', text }] },
+    });
+  }
+  if (report !== undefined) {
+    const callId = 'r12-voice-report';
+    const meta = {
+      kind: 'voice_report',
+      ok: true,
+      items: [...report.items],
+      canonical_user: report.canonical_user,
+    };
+    emit(nextSeq++, 'tool/call', {
+      turn: 1,
+      callId,
+      name: 'voice_report',
+      arguments: { items: [...report.items], canonical_user: report.canonical_user },
+    });
+    emit(nextSeq++, 'tool/result', {
+      turn: 1,
+      callId,
+      isError: false,
+      meta,
+      message: {
+        toolCallId: callId,
+        content: [{ type: 'text', text: JSON.stringify(meta) }],
+      },
+    });
+  }
+  for (const text of trailingMessages) {
+    emit(nextSeq++, 'assistant/message', {
+      turn: 1, message: { content: [{ type: 'text', text }] },
+    });
+  }
+  emit(nextSeq, 'turn/end', { turn: 1, reason: { kind: 'completed' } });
   internal.handleLine({ method: 'session.status', params: { sessionId: MAIN_SESSION, status: 'idle' } });
   t.after(() => { agent.dispose(); session.stop(); });
   return announcements;
 }
 
-for (const remark of ['核对结论与上轮一致，无需重复派发。', '结论与上一轮一致，无需重复。']) {
-  test(`S12.3 meta remark is ignored after step one (${remark})`, (t) => {
-    const first = '五项核对结果：角色原型是狼女珊，电影是1997年的《幽灵公主》。第二项是在瓦斯卡星给丘巴卡翻译伍基语。';
-    const announcements = routerSpontaneous(t, [first, remark]);
-    assert.equal(announcements.length, 1);
-    assert.equal(announcements[0]?.speech, first);
-  });
-}
+test('S12.3 voice_report 覆盖轮前元话术并阻止轮后元话术和压缩复述污染播报', (t) => {
+  const canonicalUser = '核对阿索卡五项考据';
+  const items = [
+    '一，阿索卡最初借鉴的是狼女珊。',
+    '二，原型电影是1997年的《幽灵公主》。',
+    '三，瓦斯卡星的翻译资料没有支持「五机语」。',
+    '四，摩尔设局是为了先于西迪厄斯除掉阿纳金。',
+    '五，雷克斯恢复自由意志用了三台宇航技工机器人。',
+  ];
+  const metaRemark = '核对结论与上轮一致，无需重复派发';
+  const compressedRecap = '阿索卡借鉴狼女珊，电影是1997年的《幽灵公主》。';
+  const announcements = routerSpontaneous(
+    t,
+    [metaRemark],
+    { items, canonical_user: canonicalUser },
+    [metaRemark, compressedRecap],
+  );
 
-test('S12.3 shorter high-overlap recap does not double a strict envelope', (t) => {
+  assert.equal(announcements.length, 1);
+  assert.equal(announcements[0]?.speech, `[原意: ${canonicalUser}]\n${items.join('\n')}`);
+  assert.equal(announcements[0]?.speech.includes(metaRemark), false);
+  assert.equal(announcements[0]?.speech.includes(compressedRecap), false);
+  for (const item of items) assert.equal(announcements[0]?.speech.split(item).length - 1, 1, item);
+});
+
+test('S12.3 exact substring recap preserves strict task-envelope identity', (t) => {
   const firstBody = SW6_FULL;
-  const secondBody = '阿索卡最初借鉴狼女珊，原型电影是1997年的《幽灵公主》。';
+  const secondBody = '一，阿索卡最初借鉴的是狼女珊，工具直接支撑。';
   const strict = ['【TASK_RESULT】', 'taskId=r12-task', 'attemptId=r12-attempt', 'childId=r12-child', `body=${firstBody}`].join('\n');
   const h = routerHarness(t);
   h.internal.handleLine({ method: 'session.status', params: { sessionId: MAIN_SESSION, status: 'running' } });
@@ -255,19 +309,25 @@ test('S12.3 shorter high-overlap recap does not double a strict envelope', (t) =
   assert.equal((announcements[0]?.meta as { taskId?: string } | undefined)?.taskId, 'r12-task');
   assert.equal((announcements[0]?.meta as { attemptId?: string } | undefined)?.attemptId, 'r12-attempt');
   assert.equal((announcements[0]?.meta as { childId?: string } | undefined)?.childId, 'r12-child');
-  assert.equal(announcements[0]?.speech.includes(secondBody), false);
+  const speech = announcements[0]?.speech ?? '';
+  assert.equal(speech.split('阿索卡最初借鉴的是狼女珊').length - 1, 1);
   for (const line of firstBody.split('\n')) {
-    assert.ok(announcements[0]?.speech.includes(line));
+    assert.ok(speech.includes(line));
   }
 });
 
-test('S12.3 sw-7 shorter second recap does not repeat the first result', (t) => {
+test('S12.3 pure-text fallback deduplicates exact and substring recaps', (t) => {
   const first = '按顺序五项考据：\n一、最初借鉴的角色与原型电影：借鉴狼女珊，原型是一九九七年动画《幽灵公主》。\n二、瓦斯卡星被猎杀时，她现场给丘巴卡做伍基语翻译。\n三、摩尔设局真正目的是引来阿纳金，抢在西迪厄斯之前除掉他。';
-  const second = '一、最初借鉴狼女珊，原型是一九九七年动画《幽灵公主》。\n二、瓦斯卡星被猎杀时，现场给丘巴卡翻译伍基语。';
-  const announcements = routerSpontaneous(t, [first, second]);
-  assert.equal(announcements.length, 1);
-  assert.equal(announcements[0]?.speech.includes(second), false);
-  assert.ok(announcements[0]?.speech.includes('二、瓦斯卡星'));
+  const exactRecord = '二、瓦斯卡星被猎杀时，她现场给丘巴卡做伍基语翻译。';
+  const cases = [first, exactRecord] as const;
+
+  for (const repeated of cases) {
+    const announcements = routerSpontaneous(t, [first, repeated]);
+    assert.equal(announcements.length, 1);
+    const speech = announcements[0]?.speech ?? '';
+    assert.equal(speech.split('二、瓦斯卡星').length - 1, 1);
+    assert.ok(speech.includes('三、摩尔设局真正目的是引来阿纳金'));
+  }
 });
 
 test('S12.3 distinct records with the same phrasing template both remain', (t) => {
@@ -291,7 +351,7 @@ test('S12.3 distinct records with a long shared template both remain', (t) => {
 
 test('S12.3 deduplicated recap preserves complementary header supplied by step two', (t) => {
   const first = SW6_FULL;
-  const second = '[开心][原意: 核对阿索卡五项考据]\n阿索卡最初借鉴狼女珊，原型电影是1997年的《幽灵公主》。';
+  const second = '[开心][原意: 核对阿索卡五项考据]\n一，阿索卡最初借鉴的是狼女珊，工具直接支撑。';
   const h = routerHarness(t);
   h.internal.handleLine({ method: 'session.status', params: { sessionId: MAIN_SESSION, status: 'running' } });
   h.send(1, 'turn/start', { turn: 1 });
@@ -300,7 +360,7 @@ test('S12.3 deduplicated recap preserves complementary header supplied by step t
   const combined = h.internal.router.view().assistantText;
   assert.ok(combined.startsWith('[开心][原意: 核对阿索卡五项考据]\n'));
   assert.ok(combined.includes('五项按序结论：'));
-  assert.equal(combined.includes('阿索卡最初借鉴狼女珊'), false);
+  assert.equal(combined.split('阿索卡最初借鉴的是狼女珊').length - 1, 1);
 });
 
 test('S12.3 a shorter recap with a changed number remains substantive', (t) => {

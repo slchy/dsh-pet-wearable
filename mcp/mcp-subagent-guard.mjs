@@ -1,12 +1,41 @@
 /**
  * Cordis 插件：拦截主对话直接同步调用外部 `mcp__*` 工具，强制改用 `subagent` 并发派发。
+ *
+ * 同时承担两件主会话侧的装配：
+ * 1. 把全局工具表里非白名单的外部 MCP 工具从主会话 `restrict({ deny })` 掉，
+ *    并通过动态 system prompt context 告诉模型「这些服务存在，但要走 subagent」；
+ * 2. 给根会话注册结构化播报工具 `voice_report`，让汇报成为一条专门的工具结果，
+ *    而不是混在自由文本里被中间自语污染。
+ *
+ * 本文件必须保持零外部 npm 依赖：它会被原样安装到 `~/.dsh/profiles/sdk/` 下执行。
  */
 export const name = 'mcp-subagent-guard';
 export const inject = ['tools'];
 export const DEFAULT_ALLOWED_MCP_SERVERS = Object.freeze(['camera', 'session']);
+export const VOICE_REPORT_TOOL_NAME = 'voice_report';
+export const VOICE_REPORT_EMOTIONS = Object.freeze([
+  '开心', '得意', '惊讶', '平静', '担心', '委屈', '生气', '厌恶',
+]);
+
+/**
+ * 独立 `spawn` 子代理的精简人设。
+ *
+ * `subagent_fork` 复用主会话的 KV 前缀，不能改写人设；只有全新 spawn 的子代理
+ * 才用这段文本遮蔽主会话的 `deployment:persona-prefix` / `deployment:persona-suffix`。
+ * 这里只描述执行器行为，不包含语音人设或寒暄要求。
+ */
+export const SUBAGENT_PERSONA = [
+  '你是后台事实查证执行器，不是聊天助手。主会话把需要工具的问题交给你，你只负责查实并直接返回可播报的原子事实。',
+  '- 优先调用挂载的专用 mcp__* 工具；拿到明确结果后直接返回原子事实，不要循环调用 web_search / web_fetch 复核或覆盖专用工具结果。',
+  '- 专用工具没覆盖的部分，正常使用 web_search、web_fetch、读文件或执行命令补齐；一次拿到足够证据就停，不要反复搜。',
+  '- 查不到就直说查不到，不要猜测，也不要编造。',
+  '- 不要语音寒暄、来源脚注、免责套话或工具调用过程。',
+].join('\n');
 
 const MCP_SERVER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
 const MCP_TOOL_PREFIX = 'mcp__';
+const VOICE_REPORT_CATALOG_CONTEXT_NAME = 'voice-external-mcp-catalog';
+const VOICE_REPORT_CATALOG_CONTEXT_ORDER = 130;
 
 /**
  * 从 `mcp__<serverName>__<rawName>` 中取出 `<serverName>`，畸形名返回 `null`。
@@ -88,6 +117,199 @@ function resolveAllowedServers(config) {
 }
 
 /**
+ * 从全局工具定义列表中挑出「主会话不该直接看到」的外部 MCP 工具。
+ *
+ * 只认 `item.name` 是字符串、能解析出服务名、且服务名不在白名单里的条目。
+ * 返回的 `toolNames` / `serverNames` 都去重并按字典序排序，调用方可以直接
+ * 用排序后的 `toolNames.join('\0')` 当作变更键。
+ */
+export function collectExternalMcpTools(schemas, config) {
+  const allowedServers = resolveAllowedServers(config);
+  const toolNames = new Set();
+  const serverNames = new Set();
+  const entries = Array.isArray(schemas) ? schemas : [];
+
+  for (const item of entries) {
+    const toolName = item?.name;
+    if (typeof toolName !== 'string') {
+      continue;
+    }
+
+    const serverName = parseMcpServerName(toolName);
+    if (serverName === null || allowedServers.has(serverName)) {
+      continue;
+    }
+
+    toolNames.add(toolName);
+    serverNames.add(serverName);
+  }
+
+  return {
+    toolNames: [...toolNames].sort(),
+    serverNames: [...serverNames].sort(),
+  };
+}
+
+/**
+ * 生成注入主会话 system prompt 的外部 MCP 目录说明。
+ *
+ * 必须是单行（字面块里的换行会变成真实换行，破坏近因位置的简短约束），
+ * 且只描述「有哪些服务 + 该走 subagent 并发查询」，不列举具体工具名，
+ * 避免把几百个工具名重新灌回主会话。
+ */
+export function buildExternalMcpCatalogText(serverNames) {
+  const entries = Array.isArray(serverNames) ? serverNames : [];
+  const names = [...new Set(
+    entries
+      .filter((value) => typeof value === 'string')
+      .map((value) => value.trim())
+      .filter((value) => value.length > 0),
+  )].sort();
+
+  if (names.length === 0) {
+    return '';
+  }
+
+  return `可用的外部 MCP 服务：${names.join('、')}。这些服务的工具已从主对话隐藏；涉及它们的查询请通过 subagent 并发派发，由子代理直接调用对应的 mcp__* 工具。`;
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function requireOptionalString(value, fieldName) {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    throw new TypeError(`voice_report.${fieldName} 必须是字符串`);
+  }
+  return value;
+}
+
+function normalizeSingleLine(value) {
+  return value.replace(/[\r\n]+/g, ' ').trim();
+}
+
+/**
+ * 结构化播报工具：模型把「要念出来的事实条目」作为工具参数提交。
+ *
+ * 返回的 `presentationMeta` 会被 dsh 放到 tool result 的 `meta` 上，
+ * `src/session.ts` 的 TurnRouter 据此把本轮自由文本覆盖成权威汇报。
+ */
+export function createVoiceReportTool() {
+  const emotionEnum = [...VOICE_REPORT_EMOTIONS];
+
+  return {
+    name: VOICE_REPORT_TOOL_NAME,
+    description:
+      '把要播报给用户的最终结论作为结构化事实条目提交，并结束本轮。汇总核实结果、后台任务结果或需要逐条确认的汇报时优先使用；每条 items 是一句可直接念出的事实，不要寒暄、来源脚注或免责套话。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['items'],
+      properties: {
+        items: {
+          type: 'array',
+          description: '要播报的事实条目，至少一条；每条应可直接朗读。',
+          items: { type: 'string' },
+        },
+        emotion: {
+          type: 'string',
+          description: '可选的情绪标签，必须来自枚举。',
+          enum: emotionEnum,
+        },
+        canonical_user: {
+          type: 'string',
+          description: '可选：用户原话（听岔被纠正时填写），换行会被压成空格。',
+        },
+        needs_confirm: {
+          type: 'string',
+          description: '可选：需要用户确认的一句话。',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['ok', 'items'],
+        properties: {
+          ok: { type: 'boolean' },
+          items: { type: 'array', items: { type: 'string' } },
+          emotion: { type: 'string', enum: emotionEnum },
+          canonical_user: { type: 'string' },
+          needs_confirm: { type: 'string' },
+        },
+      },
+      render(_args, value) {
+        return [{ type: 'text', text: JSON.stringify(value) }];
+      },
+      presentationMeta(_args, value) {
+        return { kind: 'voice_report', ...value };
+      },
+    },
+    async execute(args, exec) {
+      if (!isPlainObject(args)) {
+        throw new TypeError('voice_report 参数必须是对象');
+      }
+
+      if (!Array.isArray(args.items)) {
+        throw new TypeError('voice_report.items 必须是字符串数组');
+      }
+
+      const items = [];
+      for (const item of args.items) {
+        if (typeof item !== 'string') {
+          throw new TypeError('voice_report.items 的每一项都必须是字符串');
+        }
+        const trimmed = item.trim();
+        if (trimmed.length > 0) {
+          items.push(trimmed);
+        }
+      }
+      if (items.length === 0) {
+        throw new TypeError('voice_report.items 至少需要一条非空内容');
+      }
+
+      let emotion;
+      if (args.emotion !== undefined && args.emotion !== null) {
+        if (typeof args.emotion !== 'string') {
+          throw new TypeError('voice_report.emotion 必须是字符串');
+        }
+        const trimmedEmotion = args.emotion.trim();
+        if (trimmedEmotion.length > 0) {
+          if (!VOICE_REPORT_EMOTIONS.includes(trimmedEmotion)) {
+            throw new TypeError(
+              `voice_report.emotion 必须是以下之一：${VOICE_REPORT_EMOTIONS.join('、')}`,
+            );
+          }
+          emotion = trimmedEmotion;
+        }
+      }
+
+      const rawCanonicalUser = requireOptionalString(args.canonical_user, 'canonical_user');
+      const canonicalUser = rawCanonicalUser === undefined
+        ? undefined
+        : normalizeSingleLine(rawCanonicalUser);
+
+      const rawNeedsConfirm = requireOptionalString(args.needs_confirm, 'needs_confirm');
+      const needsConfirm = rawNeedsConfirm === undefined ? undefined : rawNeedsConfirm.trim();
+
+      exec.concludeTurn();
+
+      return {
+        ok: true,
+        items,
+        ...(emotion ? { emotion } : {}),
+        ...(canonicalUser ? { canonical_user: canonicalUser } : {}),
+        ...(needsConfirm ? { needs_confirm: needsConfirm } : {}),
+      };
+    },
+  };
+}
+
+/**
  * 守卫判定：非 MCP 工具放行；白名单服务放行；子代理放行；
  * 其余非白名单外部 MCP 工具在主对话返回可执行的中文拒绝理由。
  */
@@ -109,9 +331,194 @@ export function evaluateMainAgentMcpGuard(execution, config) {
   return `禁止在主对话直接同步调用外部 MCP 工具 ${toolName}。请改用 subagent 异步派发该查询（同一轮多项独立查询请并发调用多个 subagent，子代理内部可直接调用该工具），拿到 ID 后立刻结束本轮并只回复 [ASYNC]。`;
 }
 
+function readToolSchemas(ctx) {
+  return typeof ctx?.tools?.schemas === 'function' ? ctx.tools.schemas() : [];
+}
+
+function releaseRestriction(entry) {
+  if (typeof entry.disposeRestrict === 'function') {
+    entry.disposeRestrict();
+  }
+  entry.disposeRestrict = null;
+}
+
 /**
- * 注册到 `ctx.tools.guard(...)`。守卫生命周期由 dsh 的 tools 服务管理，这里不额外返回。
+ * 注册到 `ctx.tools.guard(...)`，并在支持事件总线的 dsh 上接管根会话工具面。
+ *
+ * 生命周期跟踪用 `Map<agent, entry>` 而不是全局集合：每个根会话有独立的
+ * `lastDenyKey` / `disposeRestrict`，`agent/disposed` 之后不再触碰它。
  */
 export function apply(ctx, config) {
   ctx.tools.guard((execution) => evaluateMainAgentMcpGuard(execution, config));
+
+  if (typeof ctx?.on !== 'function') {
+    return;
+  }
+
+  /**
+   * @type {Map<object, {
+   *   lastDenyKey: string | undefined,
+   *   disposeRestrict: (() => void) | null,
+   *   transitioning: boolean,
+   *   resyncPending: boolean,
+   * }>}
+   */
+  const tracked = new Map();
+
+  const syncExternalDeny = (agent, entry) => {
+    // 事件快照里可能带着已经 disposed 的会话；别再碰它。
+    if (tracked.get(agent) !== entry) {
+      return;
+    }
+
+    const { toolNames } = collectExternalMcpTools(readToolSchemas(ctx), config);
+    const nextKey = toolNames.join('\0');
+
+    // 重入防护：restrict() 与 restriction disposer 都可能同步触发 tools/change。
+    // 键没变就立刻返回；正在换挡且集合确有变化时记一笔 resyncPending，换完立刻补齐。
+    if (nextKey === entry.lastDenyKey) {
+      return;
+    }
+    if (entry.transitioning) {
+      entry.resyncPending = true;
+      return;
+    }
+
+    entry.transitioning = true;
+    try {
+      for (let round = 0; round < 8; round += 1) {
+        if (tracked.get(agent) !== entry) {
+          return;
+        }
+        const current = collectExternalMcpTools(readToolSchemas(ctx), config).toolNames;
+        const currentKey = current.join('\0');
+        entry.resyncPending = false;
+        if (currentKey === entry.lastDenyKey) {
+          return;
+        }
+
+        if (current.length === 0) {
+          releaseRestriction(entry);
+          entry.lastDenyKey = currentKey;
+        } else {
+          const restrict = agent?.ctx?.tools?.restrict;
+          if (typeof restrict !== 'function') {
+            releaseRestriction(entry);
+            entry.lastDenyKey = currentKey;
+          } else {
+            const previousKey = entry.lastDenyKey;
+            const previousDispose = entry.disposeRestrict;
+            // 先记新键并挂载新限制，成功后再释放旧限制：
+            // 1) restrict() 同步触发 tools/change 时重入看到新键不会递归；
+            // 2) 新 restrict() 抛错时旧限制保持生效、lastDenyKey 回滚，零裸露窗口。
+            entry.lastDenyKey = currentKey;
+            let dispose;
+            try {
+              dispose = restrict.call(agent.ctx.tools, { deny: current });
+            } catch (err) {
+              entry.lastDenyKey = previousKey;
+              throw err;
+            }
+            if (tracked.get(agent) !== entry) {
+              if (typeof dispose === 'function') {
+                dispose();
+              }
+              return;
+            }
+            entry.disposeRestrict = typeof dispose === 'function' ? dispose : null;
+            if (typeof previousDispose === 'function') {
+              previousDispose();
+            }
+          }
+        }
+
+        if (!entry.resyncPending) {
+          return;
+        }
+      }
+    } finally {
+      entry.transitioning = false;
+    }
+  };
+
+  const onAgentCreated = (payload) => {
+    const agent = payload?.agent;
+    if (agent === null || typeof agent !== 'object') {
+      return;
+    }
+
+    // 子代理绝不参与主会话工具面：不注册 voice_report、不注册目录、不 restrict。
+    if (isSubagentExecution({ agent })) {
+      // 独立 spawn 的子代理没有共享 KV 前缀，可以按自己的 scope 遮蔽主会话人设；
+      // subagent_fork 复用父会话前缀，改写 section 会打碎缓存。
+      const systemPrompt = agent?.ctx?.systemPrompt;
+      if (
+        agent?.session?.header?.isSeeded !== true &&
+        typeof systemPrompt?.section === 'function'
+      ) {
+        systemPrompt.section({
+          name: 'deployment:persona-prefix',
+          order: 0,
+          text: SUBAGENT_PERSONA,
+          interpolate: false,
+        });
+        systemPrompt.section({
+          name: 'deployment:persona-suffix',
+          order: 10200,
+          text: '',
+          interpolate: false,
+        });
+      }
+      return;
+    }
+
+    if (tracked.has(agent)) {
+      syncExternalDeny(agent, tracked.get(agent));
+      return;
+    }
+
+    const entry = {
+      lastDenyKey: undefined,
+      disposeRestrict: null,
+      transitioning: false,
+      resyncPending: false,
+    };
+    tracked.set(agent, entry);
+
+    try {
+      agent.ctx?.tools?.register?.(createVoiceReportTool());
+      agent.ctx?.systemPrompt?.context?.({
+        name: VOICE_REPORT_CATALOG_CONTEXT_NAME,
+        order: VOICE_REPORT_CATALOG_CONTEXT_ORDER,
+        // 动态读取：目录随 tools/change 更新，但不改静态系统前缀，缓存不受影响。
+        text: () => buildExternalMcpCatalogText(
+          collectExternalMcpTools(readToolSchemas(ctx), config).serverNames,
+        ),
+      });
+    } finally {
+      // 即使注册失败，也要先按当前全局工具表建立主会话 deny，别把外部 MCP 露出去。
+      syncExternalDeny(agent, entry);
+    }
+  };
+
+  const onToolsChange = () => {
+    // 全局工具表变更会影响全部已跟踪根会话（即便事件附带单个 agent）；逐个同步并依赖各自重入防护。
+    for (const [agent, entry] of [...tracked.entries()]) {
+      syncExternalDeny(agent, entry);
+    }
+  };
+
+  const onAgentDisposed = (payload) => {
+    const agent = payload?.agent;
+    const entry = tracked.get(agent);
+    if (entry === undefined) {
+      return;
+    }
+    tracked.delete(agent);
+    releaseRestriction(entry);
+  };
+
+  ctx.on('agent/created', onAgentCreated);
+  ctx.on('tools/change', onToolsChange);
+  ctx.on('agent/disposed', onAgentDisposed);
 }

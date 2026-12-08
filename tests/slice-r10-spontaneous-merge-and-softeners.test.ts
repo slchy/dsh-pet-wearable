@@ -196,7 +196,7 @@ test('S10.1b 自发多步合并互补正文并剥除多个尾随信封', async (
   assert.equal(occurrences(announcement.speech, '大神樱'), 1);
 });
 
-test('S10.1b 自发轮忽略无新增结论元话术并保留五项考据与原意头', async (t) => {
+test('S10.1b voice_report 结构化汇报锁定五项考据与原意头', async (t) => {
   const points = [
     '作品的世界观设定于战后。',
     '角色的日语配音由甲演员负责。',
@@ -204,29 +204,44 @@ test('S10.1b 自发轮忽略无新增结论元话术并保留五项考据与原�
     '第二季共十二集。',
     '主题曲由乙乐队演唱。',
   ];
-  const canonical = '[原意: 请核对作品的五项考据]';
+  const canonicalUser = '请核对作品的五项考据';
+  const canonical = '[原意: ' + canonicalUser + ']';
+  const harness = await createHarness(t);
+  const report = { kind: 'voice_report', ok: true, items: points, canonical_user: canonicalUser };
 
-  let seq = 70;
-  for (const remark of ['结果已在上一轮报过，无新增结论', '已在上一轮汇报过', '上一轮已汇报，无新增结论', '结果已经汇报过了，暂无新增结论', '无新增结论']) {
-    const harness = await createHarness(t);
-    const detailed = canonical + '\n' + points.join('\n');
-    const noOp = [
-      '[平静] ' + remark + '。',
-      '',
-      envelope('task-noop-' + seq, 'attempt-noop-' + seq, 'child-noop', remark + '。'),
-    ].join('\n');
+  status(harness.session, 'running');
+  event(harness.session, 70, 'turn/start', { turn: 70 });
+  event(harness.session, 71, 'tool/call', {
+    turn: 70,
+    callId: 'r10-voice-report',
+    name: 'voice_report',
+    arguments: { items: points, canonical_user: canonicalUser },
+  });
+  event(harness.session, 72, 'tool/result', {
+    turn: 70,
+    callId: 'r10-voice-report',
+    isError: false,
+    meta: report,
+    message: {
+      toolCallId: 'r10-voice-report',
+      content: [{ type: 'text', text: JSON.stringify(report) }],
+    },
+  });
+  event(harness.session, 73, 'assistant/message', {
+    turn: 70,
+    message: { content: [{ type: 'text', text: '[平静] 结果已在上一轮报过，无新增结论。' }] },
+  });
+  const lockedText = harness.internal.router.view().assistantText;
+  event(harness.session, 74, 'turn/end', { turn: 70, reason: { kind: 'completed' } });
+  status(harness.session, 'idle');
 
-    spontaneousRound(harness, seq, [detailed, noOp]);
-    seq += 10;
-
-    assert.equal(harness.announcements.length, 1);
-    const speech = harness.announcements[0]?.speech ?? '';
-    assert.ok(speech.startsWith(canonical + '\n'), speech);
-    for (const point of points) assert.ok(speech.includes(point), '遗漏考据「' + point + '」');
-    assert.equal(speech.includes('结果已在上一轮报过'), false);
-    assert.equal(speech.includes('已在上一轮汇报过'), false);
-    assert.equal(speech.includes('无新增结论'), false);
-  }
+  assert.equal(lockedText, canonical + '\n' + points.join('\n'));
+  assert.equal(harness.announcements.length, 1);
+  const speech = harness.announcements[0]?.speech ?? '';
+  assert.equal(speech, canonical + '\n' + points.join('\n'));
+  for (const point of points) assert.ok(speech.includes(point), '遗漏考据「' + point + '」');
+  assert.equal(speech.includes('结果已在上一轮报过'), false);
+  assert.equal(speech.includes('无新增结论'), false);
 });
 
 test('S10.1b 自发轮对包含正文去重并在扩展时保留原意与首步情绪', async (t) => {

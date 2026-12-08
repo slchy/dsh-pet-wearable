@@ -23,7 +23,7 @@
  * 旧 `procGen` 不碰新进程是传输层的事，不在这台机器里。
  */
 import type { TurnTicket } from '../dialog-fsm.ts';
-import { cleanForSpeech, parseEmotion, stripEmotionTags } from '../emotion.ts';
+import { cleanForSpeech, EMOTION_LABELS, parseEmotion, stripEmotionTags } from '../emotion.ts';
 import { extractBackgroundJobIdsFromNotice } from '../host-notice-parser.ts';
 import { SpontaneousTurn } from '../spontaneous.ts';
 import type { SessionToolReceipt } from '../subagent-continuation.ts';
@@ -86,6 +86,14 @@ interface PairedToolObservation {
   readonly result?: ToolResultObservation;
   readonly targetId?: string;
   readonly targetConflict: boolean;
+}
+
+/** 严格校验后的 `voice_report` 载荷；空字段在这里已被省略。 */
+interface StructuredVoiceReport {
+  readonly items: string[];
+  readonly emotion?: string;
+  readonly canonicalUser?: string;
+  readonly needsConfirm?: string;
 }
 
 /** 本会话收到、尚未被 `tool-jobs` 完成通知消费的 `job/settled` 候选。 */
@@ -156,6 +164,75 @@ function errorCodeField(value: unknown): string | number | undefined {
 
 function errorStatusField(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/** `voice_report.emotion` 的唯一合法枚举：与 `EMOTION_LABELS` 的值集合同源。 */
+const EMOTION_LABEL_VALUES = new Set<string>(Object.values(EMOTION_LABELS));
+
+/**
+ * 严格校验 `voice_report` 载荷；任一字段不合法都返回 null。
+ *
+ * `items` 必须全是字符串，`trim()` 后至少保留一条实质内容；`emotion` 非空时
+ * 必须命中 {@link EMOTION_LABELS} 的值；`canonical_user` / `needs_confirm`
+ * 只接受字符串，空串按未提供处理。
+ */
+function parseVoiceReport(value: Record<string, unknown>): StructuredVoiceReport | null {
+  if (value['ok'] !== true) return null;
+  const rawItems = value['items'];
+  if (!Array.isArray(rawItems)) return null;
+  const items: string[] = [];
+  for (const entry of rawItems) {
+    if (typeof entry !== 'string') return null;
+    const trimmed = entry.trim();
+    if (trimmed !== '') items.push(trimmed);
+  }
+  if (items.length === 0) return null;
+
+  const rawEmotion = value['emotion'];
+  let emotion: string | undefined;
+  if (rawEmotion !== undefined && rawEmotion !== null) {
+    if (typeof rawEmotion !== 'string') return null;
+    const trimmed = rawEmotion.trim();
+    if (trimmed !== '') {
+      if (!EMOTION_LABEL_VALUES.has(trimmed)) return null;
+      emotion = trimmed;
+    }
+  }
+
+  const rawCanonical = value['canonical_user'];
+  let canonicalUser: string | undefined;
+  if (rawCanonical !== undefined && rawCanonical !== null) {
+    if (typeof rawCanonical !== 'string') return null;
+    const normalized = rawCanonical.replace(/[\r\n]+/gu, ' ').trim();
+    if (normalized !== '') canonicalUser = normalized;
+  }
+
+  const rawConfirm = value['needs_confirm'];
+  let needsConfirm: string | undefined;
+  if (rawConfirm !== undefined && rawConfirm !== null) {
+    if (typeof rawConfirm !== 'string') return null;
+    const trimmed = rawConfirm.trim();
+    if (trimmed !== '') needsConfirm = trimmed;
+  }
+
+  return {
+    items,
+    ...(emotion === undefined ? {} : { emotion }),
+    ...(canonicalUser === undefined ? {} : { canonicalUser }),
+    ...(needsConfirm === undefined ? {} : { needsConfirm }),
+  };
+}
+
+/** 结构化汇报的规范渲染；`needs_confirm` 已在正文里时不重复追加。 */
+function renderVoiceReport(report: StructuredVoiceReport): string {
+  const emotion = report.emotion === undefined ? '' : `[${report.emotion}]`;
+  const canonical = report.canonicalUser === undefined
+    ? ''
+    : `[原意: ${report.canonicalUser}]\n`;
+  const body = `${emotion}${canonical}${report.items.join('\n')}`;
+  return report.needsConfirm !== undefined && !body.includes(report.needsConfirm)
+    ? `${body}\n${report.needsConfirm}`
+    : body;
 }
 
 /**
@@ -453,23 +530,6 @@ function stripDuplicateLeadingEmotion(header: string, body: string): string {
   return `${canonicalPrefix}${rest}`;
 }
 
-/**
- * 纯「已报过 / 无新增结论 / 与上一轮一致」元话术（归一后整句匹配，不做包含判断；
- * 相对时间词与「过」可选）。
- *
- * S12.3 补了最后一种：`核对结论与上轮一致，无需重复派发`、`结论与上一轮一致，无需重复`、
- * `与上轮一致，无新增`、`核对结论与上一轮一致` 只是一致性核对，没有任何新事实，不能
- * 再播一遍。整句锚定（`^...$`），带主体 / 数字 / 具体结论的事实句永远对不上。
- */
-const NO_OP_META_REMARK =
-  /^(?:(?:结果|结论)?(?:已经|已)?(?:(?:在)?(?:上一轮|上一回|前一轮|此前|之前|前面))?(?:已经|已)?(?:报过|汇报过|报告过|播报过|说过|提过|汇报|报告|播报|报)(?:了)?)(?:(?:无|没有|暂无)?(?:新增|新的|新)(?:结论|信息|发现|结果|内容))?$|^(?:无|没有|暂无)(?:新增|新的|新)(?:结论|信息|发现|结果|内容)$|^(?:(?:核对)?(?:结果|结论)?(?:与|和)?(?:上一轮|上轮|上一回|前一轮)(?:的)?(?:结果|结论)?(?:完全|基本)?(?:一致|相同|相符))(?:(?:无需|无须|不需|不用|不必)(?:再|重复)?(?:重复)?(?:派发|汇报|报告|播报|说明|处理)?(?:了)?|(?:且|并)?(?:无|没有|暂无)(?:新增|新的|新)(?:结论|信息|发现|结果|内容)?)?$/u;
-
-/** `next` 清洗后的正文是不是一句纯「已报过」的元话术：是则整条忽略。 */
-function isNoOpMetaRemark(clean: string): boolean {
-  const norm = normalizeSpontaneousBody(splitSpontaneousStepHeader(clean).body);
-  return norm !== '' && NO_OP_META_REMARK.test(norm);
-}
-
 /** 把合并正文重新封回同一个严格顶层 `【TASK_RESULT】` 信封，确保账本归属不丢。 */
 function formatStrictTaskEnvelope(envelope: TaskResultEnvelope, body: string): string {
   return [
@@ -545,62 +605,11 @@ function extractSpontaneousStep(raw: string): SpontaneousStep {
 }
 
 /**
- * 后一步是不是前一步的**高重叠短摘要**（S12.3）。
- *
- * 多步自发轮里模型偶尔会把已经说过的几项结论再压缩成两三句复述；直接追加会让
- * 同一批事实播两遍。判据（全部满足才算冗余，任一条不满足都当新结论保留）：
- * - 归一后码点数 `20..前文长度`：只有「更短但够长」才可能是摘要；
- * - 数字守卫：后文每个阿拉伯数字串都必须已在前文出现 —— `48` vs `47`、
- *   `1998` vs `1997` 是**新事实**，绝不能丢；
- * - 相邻二元字组包含率 ≥ 0.65：同模板的两条不同记录（两个人各自的声优）通常只有 ~0.40。
- */
-function isRedundantSpontaneousRecap(normPrev: string, normNext: string): boolean {
-  const prevChars = [...normPrev];
-  const nextChars = [...normNext];
-  if (nextChars.length < 20 || nextChars.length > prevChars.length) return false;
-  const prevDigits = new Set(normPrev.match(/\d+/gu) ?? []);
-  for (const digits of normNext.match(/\d+/gu) ?? []) {
-    if (!prevDigits.has(digits)) return false;
-  }
-  // 新实体守卫：同长模板下的两条不同记录（例如两位不同角色的声优）即使共享大片模板
-  // 也会引入连续未见字符段；一旦出现 ≥4 连续未见字、多段 ≥3 未见字、或未见字占比 >12%，
-  // 说明包含新事实而非压缩复述。
-  const prevCharSet = new Set(prevChars);
-  let unseenTotal = 0;
-  let currentUnseenRun = 0;
-  let maxUnseenRun = 0;
-  let unseenRunsGe3 = 0;
-  for (const ch of nextChars) {
-    if (!prevCharSet.has(ch)) {
-      unseenTotal += 1;
-      currentUnseenRun += 1;
-      if (currentUnseenRun > maxUnseenRun) maxUnseenRun = currentUnseenRun;
-    } else {
-      if (currentUnseenRun >= 3) unseenRunsGe3 += 1;
-      currentUnseenRun = 0;
-    }
-  }
-  if (currentUnseenRun >= 3) unseenRunsGe3 += 1;
-  if (maxUnseenRun > 3 || unseenRunsGe3 > 1 || unseenTotal / nextChars.length > 0.12) {
-    return false;
-  }
-  const prevBigrams = new Set<string>();
-  for (let i = 0; i + 1 < prevChars.length; i += 1) {
-    prevBigrams.add(prevChars.slice(i, i + 2).join(''));
-  }
-  let hits = 0;
-  for (let i = 0; i + 1 < nextChars.length; i += 1) {
-    if (prevBigrams.has(nextChars.slice(i, i + 2).join(''))) hits += 1;
-  }
-  return hits / (nextChars.length - 1) >= 0.65;
-}
-
-/**
  * 自发轮多步 `assistant/message` 合并（S10.1b）。
  *
- * 返回 `null` 表示**保留原 `assistantText`**：首步/第二步畸形、第二步只是
- * 「已报过 / 无新增结论」元话术、两条不同严格顶层信封碰撞（绝不剥掉归属头变成无源公告）、
- * 或首步已是合法顶层信封且去重保留首步时，都不得覆盖或丢失原有信封身份。
+ * 返回 `null` 表示**保留原 `assistantText`**：首步/第二步畸形、两条不同严格顶层
+ * 信封碰撞（绝不剥掉归属头变成无源公告）、或首步已是合法顶层信封且去重保留首步时，
+ * 都不得覆盖或丢失原有信封身份。自由文本只做确定性的精确/子串去重。
  */
 function mergeSpontaneousAssistantText(prevRaw: string, nextRaw: string): string | null {
   const prev = extractSpontaneousStep(prevRaw);
@@ -609,8 +618,6 @@ function mergeSpontaneousAssistantText(prevRaw: string, nextRaw: string): string
   const next = extractSpontaneousStep(nextRaw);
   // 畸形第二步不能损坏合法首步：忽略它，保留首步原文。
   if (next.invalid) return null;
-  // 纯「已报过 / 无新增结论」不是新结论，不能追加成第二条播报。
-  if (isNoOpMetaRemark(next.clean)) return null;
 
   // 严格顶层信封保护：两个不同账本身份的顶层信封绝不能剥掉信封头拼成普通正文，
   // 否则离线 VoiceAgent 会绕过归属校验写入无 sourceRefs 的普通 Outbox。
@@ -627,16 +634,9 @@ function mergeSpontaneousAssistantText(prevRaw: string, nextRaw: string): string
   const nextNorm = normalizeSpontaneousBody(nextParts.body);
 
   let mergedBody: string;
-  // 相同 / 首步已包含第二步 / 第二步只是首步的高重叠短摘要（S12.3）：首步若本身是
-  // 合法顶层信封则原样保留（不丢 taskId/attemptId）；否则返回清洗后的首步（尾随信封已剥掉）。
-  if (
-    prevNorm !== ''
-    && (
-      nextNorm === prevNorm
-      || prevNorm.includes(nextNorm)
-      || isRedundantSpontaneousRecap(prevNorm, nextNorm)
-    )
-  ) {
+  // 相同 / 首步已包含第二步：首步若本身是合法顶层信封则原样保留（不丢
+  // taskId/attemptId）；否则返回清洗后的首步（尾随信封已剥掉）。
+  if (prevNorm !== '' && (nextNorm === prevNorm || prevNorm.includes(nextNorm))) {
     const combinedHeader = combineSpontaneousHeaders(prevParts, nextParts);
     if (prevEnv !== null && combinedHeader === prevParts.header) return null;
     mergedBody = `${combinedHeader}${prevParts.body}`;
@@ -760,6 +760,12 @@ export class TurnRouter {
    * 后续若观测到新的异步派发则复置；`beginAsk` / `clearTurnState` 归零。
    */
   private foregroundNoticeSplicedAfterText = false;
+  /** 前台/自发轮已锁存结构化汇报：后续自由文本不得覆盖或拼接。 */
+  private foregroundStructuredReport = false;
+  /** 放手租约已锁存结构化汇报：后续自由文本不得覆盖租约正文。 */
+  private leaseStructuredReport = false;
+  /** 本轮 `voice_report` 的 `callId → turn`；无 `meta` 时只认这里登记过的回退。 */
+  private readonly voiceReportCalls = new Map<string, number>();
   /**
    * 当前自发轮的**全部**宿主通知证据；`turn/start` / `beginAsk` / 结算后清空。
    * 同一轮可以有多个 job 通知，不能后一条覆盖前一条。
@@ -992,6 +998,124 @@ export class TurnRouter {
     this.state = result.state;
     this.syncSpontaneous();
     return result;
+  }
+
+  /**
+   * 消费结构化 `voice_report` 工具结果；未命中、归属不符或失败返回 `false`。
+   *
+   * `tool/call` 只登记本轮 `voice_report` 的 `callId → turn`；`tool/result` 优先
+   * 采用 `meta.kind === 'voice_report'` 的权威载荷，缺省时才回退到同一 callId
+   * 对应的 JSON 文本块。成功渲染后覆盖本轮自由文本并锁存，后续自由文本不得再改写。
+   * 错误结果与非法载荷一律不碰 `assistantText` / 租约。
+   */
+  observeStructuredReport(
+    type: string,
+    data: Record<string, unknown> | undefined,
+  ): boolean {
+    if (type !== 'tool/call' && type !== 'tool/result') return false;
+    const turn = eventTurn(data);
+    if (turn === null) return false;
+    const target = this.structuredReportTarget(turn);
+    if (target === null) return false;
+
+    const nested = recordField(data, 'result');
+    const message = recordField(data, 'message');
+    // 真实 `tool/result` 的 callId 在 `message.toolCallId`；顶层只兼容旧 fixture。
+    const callId = stringField(message, 'toolCallId')
+      ?? stringField(data, 'callId')
+      ?? stringField(nested, 'callId');
+
+    if (type === 'tool/call') {
+      const name = stringField(data, 'name') ?? stringField(nested, 'name');
+      if (name === 'voice_report' && callId !== undefined) {
+        this.voiceReportCalls.set(callId, turn);
+      }
+      return false;
+    }
+
+    // 失败回执绝不能污染结构化汇报或租约正文。
+    if (
+      booleanField(data, 'isError') === true
+      || booleanField(message, 'isError') === true
+      || booleanField(nested, 'isError') === true
+      || (data?.['error'] !== undefined && data?.['error'] !== null)
+    ) {
+      return false;
+    }
+
+    // 仅认本轮已登记的 `voice_report` 调用，防止其它工具伪造 `meta` 或 JSON 篡改汇报。
+    if (callId === undefined || this.voiceReportCalls.get(callId) !== turn) {
+      return false;
+    }
+
+    const rawMeta = data?.['meta'];
+    const hasMeta = rawMeta !== undefined && rawMeta !== null;
+    const meta = recordField(data, 'meta');
+    let report: StructuredVoiceReport | null = null;
+    if (hasMeta) {
+      // `meta` 已存在：必须为对象且 `kind === 'voice_report'`，非法直接拒绝，绝不回退文本。
+      if (meta === undefined || meta['kind'] !== 'voice_report') return false;
+      report = parseVoiceReport(meta);
+      if (report === null) return false;
+    } else {
+      const raw = noticeTexts(message?.['content']).join('').trim();
+      if (raw === '') return false;
+      let payload: unknown = null;
+      try {
+        payload = JSON.parse(raw);
+      } catch {
+        return false;
+      }
+      if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+        return false;
+      }
+      report = parseVoiceReport(payload as Record<string, unknown>);
+      if (report === null) return false;
+    }
+    if (report === null) return false;
+
+    const rendered = renderVoiceReport(report);
+    if (target === 'lease') {
+      const result = this.apply({ type: 'assistant_text', text: rendered, turn });
+      const output = result.output;
+      if (output === undefined || output.type !== 'assistant_routed' || output.to !== 'lease') {
+        return false;
+      }
+      this.leaseStructuredReport = true;
+      return true;
+    }
+    this.assistantText = rendered;
+    this.foregroundStructuredReport = true;
+    return true;
+  }
+
+  /** 清理非当前放手租约轮次的 `voice_report` 调用映射，避免新前台轮误清在途租约的 JSON 回退。 */
+  private clearForegroundVoiceReportCalls(): void {
+    const leaseTurn = this.state.lease.kind === 'bound' ? this.state.lease.turn : null;
+    if (leaseTurn === null) {
+      this.voiceReportCalls.clear();
+      return;
+    }
+    for (const [callId, turn] of this.voiceReportCalls) {
+      if (turn !== leaseTurn) this.voiceReportCalls.delete(callId);
+    }
+  }
+
+  /** 结构化工具事件的归属：活跃前台轮、匹配的放手租约轮或活跃自发轮。 */
+  private structuredReportTarget(
+    turn: number,
+  ): 'foreground' | 'spontaneous' | 'lease' | null {
+    if (foregroundAccepts(this.state, turn)) return 'foreground';
+    const lease = this.state.lease;
+    if (lease.kind === 'bound' && lease.turn === turn) return 'lease';
+    if (
+      this.spontaneous.isActive
+      && this.state.currentTurn === turn
+      && this.state.tail.kind === 'none'
+    ) {
+      return 'spontaneous';
+    }
+    return null;
   }
 
   /**
@@ -1619,6 +1743,8 @@ export class TurnRouter {
     this.catalogChildren.clear();
     this.registeredJobs.clear();
     this.foregroundNoticeSplicedAfterText = false;
+    this.foregroundStructuredReport = false;
+    this.clearForegroundVoiceReportCalls();
     // 新 ask 是新的归属上下文：本轮 turn/start 还没来，上一轮残留的窗口不能
     // 收纳这中间到达的宿主事实/播报来源（迟到事件在上一轮 turn/end 已关窗）。
     this.apply({ type: 'begin_ask' });
@@ -1651,6 +1777,8 @@ export class TurnRouter {
     // 新前台轮开始：上一轮的错误绝不能读进这一轮。放在 accepted 之后，
     // 重复 arm 被拒时不能顺手清掉仍在等 idle 的那一轮的错误。
     this.turnError = null;
+    this.foregroundStructuredReport = false;
+    this.clearForegroundVoiceReportCalls();
     this.state = result.state;
     this.syncSpontaneous();
     this.activeUserText = text;
@@ -1710,6 +1838,9 @@ export class TurnRouter {
     this.activeSubagents.clear();
     this.activeJobs.clear();
     this.foregroundNoticeSplicedAfterText = false;
+    this.foregroundStructuredReport = false;
+    this.leaseStructuredReport = false;
+    this.voiceReportCalls.clear();
     // 换代 / reset / stop：旧会话的结算候选不能给新会话的通知当目标。
     this.settledJobs = [];
     this.announceEvidences = [];
@@ -1736,6 +1867,9 @@ export class TurnRouter {
     if (!result.accepted) return [];
     this.state = result.state;
     this.syncSpontaneous();
+    // 结构化锁存跟着这一轮的答案走：放手后仍须挡住迟到的自由文本。
+    this.leaseStructuredReport = this.foregroundStructuredReport;
+    this.foregroundStructuredReport = false;
     const effects: TurnEffect[] = [];
     if (result.state.lease.kind === 'unbound') {
       // 还没收到 turn/start：下一次 turn/end 就是它的（dsh 串行，不会有别人的）
@@ -1808,6 +1942,7 @@ export class TurnRouter {
     if (!result.accepted) return { type: 'noop' };
     this.state = result.state;
     this.syncSpontaneous();
+    if (droppedLease) this.leaseStructuredReport = false;
     return {
       type: 'cancel',
       sessionId: input.sessionId,
@@ -1886,6 +2021,7 @@ export class TurnRouter {
     if (!result.accepted) return { type: 'noop' };
     this.state = result.state;
     this.syncSpontaneous();
+    if (droppedLease) this.leaseStructuredReport = false;
     return {
       type: 'cancel',
       sessionId: input.sessionId,
@@ -1982,8 +2118,20 @@ export class TurnRouter {
     this.turnError = null;
     // 新一轮的来源还没到（`user/message` 随后写）；上一轮的证据不能留到这一轮。
     this.announceEvidences = [];
+    const prevCurrentTurn = this.state.currentTurn;
+    const prevTailKind = this.state.tail.kind;
     // 不带 `turn` 的宿主事实/播报来源只能落在这个窗口里（真实宿主的事件不带 turn）。
     this.apply({ type: 'turn_start', turn, generation: generation ?? null });
+    // 只有真正开了新的前台/自发轮才清掉前台结构化锁存：旧自发轮吞尾、放手租约自身开轮
+    // 以及同一轮重复到达的 turn/start 都不得破坏已锁存的权威汇报。
+    const lease = this.state.lease;
+    const leaseOwnStart = lease.kind === 'bound' && turn !== null && lease.turn === turn;
+    const swallowedOldTurn = prevTailKind === 'awaiting_old_turn_start';
+    const duplicateSameTurn = turn !== null && prevCurrentTurn === turn;
+    if (!leaseOwnStart && !swallowedOldTurn && !duplicateSameTurn) {
+      this.foregroundStructuredReport = false;
+      this.clearForegroundVoiceReportCalls();
+    }
   }
 
   /**
@@ -2007,6 +2155,8 @@ export class TurnRouter {
     const result = this.apply({ type: 'turn_end', turn });
     const output = result.output;
     if (output === undefined || output.type !== 'lease_settled') return [];
+    // 租约已结算：结构化锁存随答案一起交出去，不能带到下一轮。
+    this.leaseStructuredReport = false;
 
     const userText = output.lease.userText;
     const text = output.lease.text.trim();
@@ -2033,6 +2183,20 @@ export class TurnRouter {
     return effects;
   }
 
+  /** 与 `transition(assistant_text)` 同一归属判据，用于写入前检查结构化锁存。 */
+  private assistantTextLandsOnLease(turn: number | null): boolean {
+    const foreground = this.state.foreground;
+    const lease = this.state.lease;
+    const foregroundOwns = foreground.kind === 'armed'
+      && foreground.turn !== null
+      && turn === foreground.turn;
+    if (lease.kind === 'none' || foregroundOwns) return false;
+    if (lease.kind === 'bound') return turn === lease.turn;
+    return foreground.kind !== 'armed'
+      && foreground.kind !== 'ended'
+      && this.state.tail.kind === 'none';
+  }
+
   /**
    * 这条 `assistant/message` 归放手租约（写租约正文）还是前台轮。
    *
@@ -2041,10 +2205,17 @@ export class TurnRouter {
   acceptAssistantText(data: Record<string, unknown> | undefined, text: string): boolean {
     const raw = data?.['turn'];
     const explicit = typeof raw === 'number' ? raw : null;
+    // 结构化汇报一旦锁存，同一目标后续到达的自由文本不得覆盖或拼接。租约必须在
+    // `apply` 之前拦住，否则会先把 `lease.text` 冲掉；前台/自发仍需按 `apply` 返回
+    // 归属结果，好让调用方继续记账 usage 而不改写已锁存的 `assistantText`。
+    if (this.assistantTextLandsOnLease(explicit ?? this.state.currentTurn)) {
+      if (this.leaseStructuredReport) return false;
+    }
     const result = this.apply({ type: 'assistant_text', text, turn: explicit });
     const output = result.output;
     if (output === undefined || output.type !== 'assistant_routed') return false;
     if (output.to !== 'foreground') return false;
+    if (this.foregroundStructuredReport) return true;
     // S1/S4：已有实质正文时，后续纯空白或只剩 `[ASYNC]` 的消息不能把正文冲掉。
     // - 自发轮：多步追加，不是后一条覆盖前一条（S1）；
     // - 前台轮：宿主通知被拼在正文之后（S4），或正文是合法任务信封且本轮没有
@@ -2159,11 +2330,15 @@ export class TurnRouter {
     if (verdict === 'begin') {
       // 自发轮次开始：清掉上一轮的残留文本，否则会把旧回复当成本次结果播出去
       this.assistantText = '';
+      this.foregroundStructuredReport = false;
+      this.clearForegroundVoiceReportCalls();
       return [{ type: 'log', line: '[sdk] 后台任务结算 → agent 自发开了一轮（不是我们催的）' }];
     }
     if (verdict === 'settle') {
       const text = this.assistantText.trim();
       this.assistantText = '';
+      this.foregroundStructuredReport = false;
+      this.clearForegroundVoiceReportCalls();
       // 整批取走并清空：同一轮的多条宿主通知都要交给播报出口，不能后覆盖前。
       const evidences = this.announceEvidences;
       this.announceEvidences = [];
