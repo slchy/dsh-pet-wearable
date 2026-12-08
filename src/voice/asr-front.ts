@@ -22,6 +22,15 @@ export {
   type AsrPartialSample,
 } from './asr-commit-history.ts';
 
+/** 封段水位表最多保留多少个 `commitSeq`（旧号先丢，与 `AsrCommitTracker` 同量级）。 */
+const MAX_COMMIT_VOICED_AT = 32;
+/**
+ * 两把时钟量级差超过这个就认为接错了（≈11.6 天）。
+ *
+ * 与 `barge-voicing.ts` 的私有常量同值；那边没导出，这里也不能为了一个数去改签名。
+ */
+const CLOCK_MISMATCH_MS = 1e9;
+
 /** 识别回调要碰对话层的那几步。时刻只从连接注入的 `now` 取。 */
 export interface AsrFrontPorts {
   now(): number;
@@ -66,8 +75,30 @@ export class AsrFront {
   private frameSilenceMs = 0;
   /** 最近一次 ASR 定稿的时刻（插话闸用，见 `barge-voicing.ts`） */
   private lastSentenceAtMs = Number.NEGATIVE_INFINITY;
+  /**
+   * 最近一次**被接受的新号封段**之后的定稿水位。
+   *
+   * 严格变大的 `commitSeq` 只看这把尺：上一号定稿之后有没有新声音，决定续说
+   * 是真插话还是重复解码。同号 / 旧号 / 无号事件不能把它当基线，它也不会被
+   * 旧封段的水位拖回去（R5-1/H19）。
+   */
+  private lastAcceptedCommitVoicedAtMs = Number.NEGATIVE_INFINITY;
   /** 时钟接错只报一次，免得每句话刷一行 */
   private clockMismatchLogged = false;
+  /**
+   * 最近一个**被接受**（未被 `pre-turn` 丢弃）的 `commitSeq`。
+   *
+   * 服务端重解码同一截缓冲时号不变；号变大只可能是用户又说了话。
+   * 所以新号不能拿上一句的定稿时刻去判「重复解码」。
+   */
+  private lastAcceptedCommitSeq: CommitSeq | null = null;
+  /**
+   * 每个 `commitSeq` 封段瞬间的有声水位（`lastVoicedAtMs`）。
+   *
+   * 有界：只留最近 {@link MAX_COMMIT_VOICED_AT} 个号，否则一条长连接就是慢性泄漏。
+   * 同号重插先删后插，保证淘汰顺序仍按插入时间。
+   */
+  private readonly commitVoicedAt = new Map<CommitSeq, number>();
   /** 按 ASR 的 `commitSeq` 记账（与 `QwenRealtimeAsr` 各自独立，只按精确号配对）。 */
   private readonly commitHistory = new AsrCommitTracker();
   /** 本句内产生的同号分歧候选；`onUtterance` 一次取走并清空。 */
@@ -102,6 +133,19 @@ export class AsrFront {
   /** 在 `commit` 真正发出的瞬间冻结该 `commitSeq` 之前的稳定 partial。 */
   noteCommit(commitSeq: CommitSeq): void {
     this.commitHistory.markCommitted(commitSeq);
+    // 同一瞬间的有限有声水位：这句真正说完的时刻，比解码完成时刻更接近因果。
+    // 非有限值（模拟器 / 还没接过上行）不记；同号重插先删后插，保淘汰顺序。
+    const voicedAt = this.ports.lastVoicedAtMs();
+    if (Number.isFinite(voicedAt)) {
+      // 同号重插先删后插：该号挪到队尾，淘汰顺序仍按最后插入时间。
+      this.commitVoicedAt.delete(commitSeq);
+      this.commitVoicedAt.set(commitSeq, voicedAt);
+      while (this.commitVoicedAt.size > MAX_COMMIT_VOICED_AT) {
+        const oldest = this.commitVoicedAt.keys().next().value;
+        if (oldest === undefined) break;
+        this.commitVoicedAt.delete(oldest);
+      }
+    }
   }
 
   /** 查询指定 `commitSeq` 下的 partial 历史与定稿分歧记录。 */
@@ -138,7 +182,7 @@ export class AsrFront {
     // 它一旦 ≥2 个字就把正在播的回答整条掐掉（真机两次各丢一整条答案）。
     // 判据不是语种、不是音量、也不是「距上次有声多久」，而是
     // **这一段定稿之后还有没有新的声音** —— 见 `barge-voicing.ts`。
-    const gated = this.gatedByVoicing();
+    const gated = this.gatedByVoicing(commitSeq);
     if (this.ports.isSpeaking() && gated) {
       this.log(`  … ${text}（这段已出过定稿、之后没有新声音 → 重复解码，不算插话）`);
       return;
@@ -183,16 +227,22 @@ export class AsrFront {
   /**
    * 这段转写是不是「同一截缓冲的重复解码」。
    *
+   * 严格变大的新号按 {@link lastAcceptedCommitVoicedAtMs} 判：上一个被接受的
+   * 封段之后还有没有新声音；同号 / 旧号 / 无号沿用车道的 `lastSentenceAtMs`。
    * 判据见 `barge-voicing.ts`。时钟接错时**报一次** —— 那一版闸会静默失效
    * （`20261123-051448` 第 4 轮被 `Okay` 打断就是这么漏的），不报等于没有仪表。
    */
-  gatedByVoicing(): boolean {
-    const verdict = voicingVerdict(this.ports.lastVoicedAtMs(), this.lastSentenceAtMs);
+  gatedByVoicing(commitSeq?: CommitSeq): boolean {
+    const freshCommit = commitSeq !== undefined
+      && this.lastAcceptedCommitSeq !== null
+      && commitSeq > this.lastAcceptedCommitSeq;
+    const baseline = freshCommit ? this.lastAcceptedCommitVoicedAtMs : this.lastSentenceAtMs;
+    const verdict = voicingVerdict(this.ports.lastVoicedAtMs(), baseline);
     if (verdict === 'clock-mismatch' && !this.clockMismatchLogged) {
       this.clockMismatchLogged = true;
       this.log(
         '  ✗ 插话闸   两把时钟不同源'
-        + `（有声 ${this.ports.lastVoicedAtMs()} / 定稿 ${this.lastSentenceAtMs}）`
+        + `（有声 ${this.ports.lastVoicedAtMs()} / 定稿 ${baseline}）`
         + ' → 闸失效，检查 UtteranceAssembler 的 now',
       );
     }
@@ -213,7 +263,13 @@ export class AsrFront {
       this.ports.decodeSettled(commitSeq);
     }
     // 上面那句已经出过结论、之后一直没人说话 → 这一条是同一截缓冲的重复解码。
-    if (this.gatedByVoicing()) {
+    // 但**换了新的 `commitSeq`** 就是另一截缓冲：服务端重解码同一段时号不变，
+    // 号变大只能说明用户又说了话，不能拿上一句的定稿时刻把续说判成静音。
+    // 新号用单独的水位判（见 `gatedByVoicing`），同号/旧号/无号才用通用定稿水位。
+    const freshCommit = commitSeq !== undefined
+      && (this.lastAcceptedCommitSeq === null || commitSeq > this.lastAcceptedCommitSeq);
+    // 即使新号要放行，也跑一遍闸：`clock-mismatch` 的告警只在这里打，且只打一次。
+    if (this.gatedByVoicing(commitSeq) && !freshCommit) {
       this.log(`  句 ${index}  ↳ 定稿之后没有新声音 → 重复解码，丢弃`);
       return;
     }
@@ -229,6 +285,51 @@ export class AsrFront {
       this.log(`  句 ${index}  ↳ 开轮前录的那段定稿 → 不当插话，也不开轮`);
       this.ports.archive(EVENTS.asrSentence, { text, index, ...stamp, dropped: 'pre-turn' });
       return;
+    }
+    // 接受这一句：推进因果水位。`pre-turn` 已在上面提前 return，那里既不推进
+    // `lastAcceptedCommitSeq`，也不改 `lastSentenceAtMs` / `lastAcceptedCommitVoicedAtMs`。
+    const advancesCommit = commitSeq !== undefined
+      && (this.lastAcceptedCommitSeq === null || commitSeq >= this.lastAcceptedCommitSeq);
+    if (commitSeq !== undefined) {
+      this.lastAcceptedCommitSeq = this.lastAcceptedCommitSeq === null
+        ? commitSeq
+        : (Math.max(this.lastAcceptedCommitSeq, commitSeq) as CommitSeq);
+    }
+    // 通用定稿水位：同号 / 旧号 / 无号事件拿它当「上一句」。
+    // 定稿时刻取**封段瞬间的有声水位**而不是 `.completed` 回来的时刻：解码慢一段
+    // 不代表用户还在说，拿晚到的 now 会把紧接着的续说判成静音（R5-1/H19）。
+    const now = this.ports.now();
+    const voicedAt = this.ports.lastVoicedAtMs();
+    const clockMismatch = !Number.isFinite(voicedAt) || Math.abs(voicedAt - now) > CLOCK_MISMATCH_MS;
+    if (clockMismatch) {
+      // 没有音频证据 / 两把时钟不同源：保持原行为，定稿时刻就是现在。
+      // 量级差由 `gatedByVoicing()` 报一次 `clock-mismatch`，不在这里重复报。
+      this.lastSentenceAtMs = now;
+    } else {
+      // 只取当前有声水位，绝不用旧号的封段水位 —— 否则会把旧号拖回去。
+      this.lastSentenceAtMs = Math.min(now, voicedAt);
+    }
+    // 新号基线：只有严格变大的下一号才用它。该号有封段水位时取那个时刻
+    // （这一句真正说完的瞬间），否则退回通用定稿水位；同样绝不倒退。
+    if (clockMismatch) {
+      if (advancesCommit) {
+        this.lastAcceptedCommitVoicedAtMs = now;
+      } else if (commitSeq === undefined) {
+        this.lastAcceptedCommitVoicedAtMs = Math.max(this.lastAcceptedCommitVoicedAtMs, now);
+      }
+    } else if (advancesCommit) {
+      const committedVoicedAt = commitSeq === undefined ? undefined : this.commitVoicedAt.get(commitSeq);
+      if (committedVoicedAt !== undefined && Math.abs(committedVoicedAt - now) <= CLOCK_MISMATCH_MS) {
+        this.lastAcceptedCommitVoicedAtMs = Math.min(now, committedVoicedAt);
+      } else {
+        this.lastAcceptedCommitVoicedAtMs = this.lastSentenceAtMs;
+      }
+    }
+    if (commitSeq === undefined) {
+      this.lastAcceptedCommitVoicedAtMs = Math.max(
+        this.lastAcceptedCommitVoicedAtMs,
+        this.lastSentenceAtMs,
+      );
     }
     // 只在**同一个号**内配对：这一号有没有预提交 partial、定稿是不是说岔了，
     // 全由 tracker 回答。跨号绝不产生候选。
@@ -258,9 +359,6 @@ export class AsrFront {
     if (text.trim() !== '') {
       this.ports.emitAsr(text, true);
     }
-    // 后面的 partial 拿它当「上一句」：这之后还有没有新的有声帧，决定那些 partial
-    // 是真插话还是重复解码（见 `barge-voicing.ts`）
-    this.lastSentenceAtMs = this.ports.now();
     // 打断有两处入口（中间结果 / 定稿），日志必须都打 —— 否则统计打断率会漏掉
     // 「短促插话只出定稿」那一半，真机上就是 4 次里少记 1 次。
     if (this.ports.generation() !== genBefore) {

@@ -413,6 +413,21 @@ export class AnnounceFsm {
 }
 
 /**
+ * 已出队、但尚未确认出声的一条尝试（`opening_mic` 或 `await speakAnnounce`
+ * 期间）的内部记录。
+ *
+ * `pendingReenqueue` 是 S3.1 的单槽续播：同一 `announceId` 的 Outbox 条目在
+ * 本条在途期间被同步迁回 `pending` 时，先暂存在这里（最新一条覆盖旧值），
+ * 等本条正常 `'spoken'` 结算后由 `flush()` 排回队首。`clear()` / `dispose()` /
+ * `drainUnsent()` 推进代次或丢弃活动条后，该槽随记录一起作废，绝不复活。
+ */
+interface ActiveAnnounceAttempt {
+  readonly item: AnnounceItem;
+  drained: boolean;
+  pendingReenqueue: AnnounceItem | null;
+}
+
+/**
  * 播报队列的唯一执行者。
  *
  * 一个实例只有一条播报协程：相位是 `opening_mic` / `speaking` 时所有重入都
@@ -432,9 +447,10 @@ export class AnnounceScheduler {
   /**
    * 已经取出、但**尚未确认出声**的那一条尝试（`opening_mic` 或 `await speakAnnounce`
    * 期间）。`drained` 记录该条是否已被 `drainUnsent()` 交给旧兼容取回，避免后续
-   * `clear()` 误把它按 `dropped` 再结算一次。
+   * `clear()` 误把它按 `dropped` 再结算一次；`pendingReenqueue` 是 S3.1 的
+   * 同 `announceId` 续播单槽（不占队列、不计 `pendingCount`）。
    */
-  private activeAttempt: { readonly item: AnnounceItem; drained: boolean } | null = null;
+  private activeAttempt: ActiveAnnounceAttempt | null = null;
   /** 是否已经向 `onAnnounce(true, ...)` 发过「有货」信号（非忙态 `clear()` 据此释放）。 */
   private announceSignaled = false;
   /**
@@ -509,9 +525,27 @@ export class AnnounceScheduler {
       : speechOrItem;
     // S4.3：投递身份按 `announceId` 去重；同一 task/attempt 的不同播报是 1:N，
     // 必须都允许入队。无 `announceId` 的 legacy 条目不做去重（无法安全判定重复）。
-    if (this.hasAnnounceInFlight(item.announceId)) {
-      this.options.log(`  播报    重复 announceId 已在播或排队，忽略 ${item.announceId ?? ''}`);
-      return;
+    if (item.announceId !== undefined && item.announceId !== '') {
+      // S3.1 第一步：队列里已有同一身份 —— 严格去重，绝不因在途续播槽而重复入队。
+      if (this.queue.some((entry) => entry.announceId === item.announceId)) {
+        this.options.log(`  播报    重复 announceId 已在播或排队，忽略 ${item.announceId}`);
+        return;
+      }
+      // S3.1 第二步：在途同身份。Outbox 把部分投递迁回 `pending` 后会同步重入，
+      // 接入了 `shouldSkipAnnounce` 的调用方允许单槽暂存，等本条正常结算后回灌；
+      // 未接的旧调用方保持原去重忽略。
+      const active = this.activeAttempt;
+      if (active !== null && active.item.announceId === item.announceId) {
+        if (this.options.shouldSkipAnnounce === undefined) {
+          this.options.log(`  播报    重复 announceId 已在播或排队，忽略 ${item.announceId}`);
+          return;
+        }
+        // 最新覆盖旧值：不入队、不改 `pendingCount`、不触发 `flush`。是否重播由
+        // 本条结算时再问一次 `shouldSkipAnnounce`（已 delivered / dismissed 则丢弃）。
+        active.pendingReenqueue = item;
+        this.options.log('  播报    在途同一 announceId 续播暂存，待本条结算后排回队首');
+        return;
+      }
     }
     const now = this.options.clock.now();
     const priorityRemaining = this.activePriorityRemainingMs(now);
@@ -714,7 +748,11 @@ export class AnnounceScheduler {
         const attemptGeneration = this.fsm.generation;
         /** 仅跟踪用户主动 `clear()`；`dispose()` / `drainUnsent()` 不递增它。 */
         const attemptClearGeneration = this.fsm.clearGeneration;
-        const attemptRecord = { item, drained: false };
+        const attemptRecord: ActiveAnnounceAttempt = {
+          item,
+          drained: false,
+          pendingReenqueue: null,
+        };
         // `deferred` 由 `speak` 在 `'defer'` 时置位；两条开麦分支共用后面的结算。
         let deferred = false;
         /** `speakAnnounce` 抛出的错误。失败不等于结算：条目还要排回队首。 */
@@ -917,6 +955,40 @@ export class AnnounceScheduler {
           break;
         }
         spokeAny = true;
+        // S3.1/S3.2：本条已正常出声并越过「代次失配 / 失败 / deferred / 开麦未
+        // 开口」四个提前退出分支，才允许把在途期间的续播单槽回灌。先回灌再清
+        // 优先门控：续播属于同一目标，不能让门控在它前面提前放行。
+        const pendingReenqueue = attemptRecord.pendingReenqueue;
+        if (pendingReenqueue !== null) {
+          attemptRecord.pendingReenqueue = null;
+          // S3.2：`shouldSkipAnnounce` 回调可能同步重入 `enqueue()`，把同一
+          // `announceId` 的新版本写进队列。入队前后都要看队列，避免旧版本
+          // 再排回队首造成同 ID 双播。
+          const pendingAnnounceId = pendingReenqueue.announceId;
+          const hasSameIdInQueue = (): boolean => pendingAnnounceId !== undefined
+            && pendingAnnounceId !== ''
+            && this.queue.some((entry) => entry.announceId === pendingAnnounceId);
+          if (hasSameIdInQueue()) {
+            this.options.log(`  播报    队列已有同 announceId 的更新条目，丢弃旧在途续播 ${pendingAnnounceId ?? ''}`);
+          } else {
+            const skip = this.options.shouldSkipAnnounce?.(pendingReenqueue) === true;
+            if (this.fsm.disposed || attemptGeneration !== this.fsm.generation) {
+              // `shouldSkipAnnounce` 回调同步触发了 clear / drain / dispose：代次已变，
+              // 丢弃暂存并立即退出当前批循环，避免复活已失效播报（S3.3）。
+              break;
+            }
+            if (skip) {
+              // Outbox 已 delivered / dismissed：在途重复入队，静默丢弃不重播。
+              this.options.log(`  播报    在途续播已结算，丢弃 ${pendingReenqueue.announceId ?? ''}`);
+            } else if (hasSameIdInQueue()) {
+              // 回调自身重入写入了更新的同 ID 条目：旧单槽丢弃，让新版正常播。
+              this.options.log(`  播报    在途续播已被队列内更新条目取代，丢弃 ${pendingAnnounceId ?? ''}`);
+            } else {
+              this.requeueAtHead(pendingReenqueue);
+              this.options.log('  播报    在途续播已排回队首，等待后续批循环 / 安静窗重试');
+            }
+          }
+        }
         // 目标已正常播完、队列里也没有同 taskId 待播项：立刻放行门控，
         // 让同批排在后面的普通条目紧接着 FIFO 连播。
         this.clearPriorityIfTargetExhausted(item);
@@ -1283,13 +1355,6 @@ export class AnnounceScheduler {
     }
   }
 
-  /** 该 `announceId` 是否仍挂在正在播的活动条或队列里。无 id 的 legacy 条目不算。 */
-  private hasAnnounceInFlight(announceId: string | undefined): boolean {
-    if (announceId === undefined || announceId === '') return false;
-    if (this.activeAttempt?.item.announceId === announceId) return true;
-    return this.queue.some((item) => item.announceId === announceId);
-  }
-
   /**
    * 将未出声条目排回队首，同时维持 `queue.length <= maxQueue` 硬上限。
    * 若队首已有匹配当前未过期优先门控的目标条目，普通条目必须插在优先前缀之后，
@@ -1318,9 +1383,7 @@ export class AnnounceScheduler {
    * 这条尝试已经确认要出声 / 确认出过声：它不再是「未确认在途」。
    * 只清自己那一槽，避免迟到的旧尝试误伤新入队的条目。
    */
-  private clearActiveUnconfirmed(
-    record: { readonly item: AnnounceItem; drained: boolean },
-  ): void {
+  private clearActiveUnconfirmed(record: ActiveAnnounceAttempt): void {
     if (this.activeAttempt === record) {
       this.activeAttempt = null;
     }

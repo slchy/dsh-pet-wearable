@@ -234,13 +234,15 @@ function openForeground(router: TurnRouter, turn: number, text = '前台问题')
 }
 
 test('P2.1 collectExternalMcpTools 过滤白名单、畸形名和非 MCP 工具并排序去重', () => {
-  assert.deepEqual(guard.DEFAULT_ALLOWED_MCP_SERVERS, ['camera', 'session']);
+  assert.deepEqual(guard.DEFAULT_ALLOWED_MCP_SERVERS, ['camera', 'session', 'memory', 'sessions']);
   const schemas = [
     { name: 'mcp__zeta__lookup' },
     { name: 'mcp__alpha__search' },
     { name: 'mcp__zeta__lookup' },
     { name: 'mcp__camera__take_photo' },
     { name: 'mcp__session__end_session' },
+    { name: 'mcp__memory__remember' },
+    { name: 'mcp__sessions__search_sessions' },
     { name: 'mcp__bad space__x' },
     { name: 'mcp__missing_separator' },
     { name: 'subagent' },
@@ -260,8 +262,14 @@ test('P2.1 collectExternalMcpTools 过滤白名单、畸形名和非 MCP 工具�
   assert.deepEqual(
     guard.collectExternalMcpTools(schemas, { allowedServers: ['zeta', 'custom', ''] }),
     {
-      toolNames: ['mcp__alpha__search', 'mcp__camera__take_photo', 'mcp__session__end_session'],
-      serverNames: ['alpha', 'camera', 'session'],
+      toolNames: [
+        'mcp__alpha__search',
+        'mcp__camera__take_photo',
+        'mcp__memory__remember',
+        'mcp__session__end_session',
+        'mcp__sessions__search_sessions',
+      ],
+      serverNames: ['alpha', 'camera', 'memory', 'session', 'sessions'],
     },
   );
 });

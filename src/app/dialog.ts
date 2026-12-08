@@ -364,8 +364,14 @@ export class DialogRuntime {
       onTurnFinished: () => {
         this.execute(this.core.dispatch({ type: 'turnFinished' }));
         this.notifyState();
-        // 本轮结束，后台任务的播报可以接着放
-        void this.flushAnnounce();
+        // 本轮结束，后台任务的播报可以接着放。**队列里还有下一轮时不许放**：
+        // 无麦克风播报会在下一轮 `beginTurn` 之前抢先开播，或与下一轮重叠；
+        // 等串行队列归零后由 `enqueueTurn` / `enqueueCapture` 共用的
+        // `releaseQueuedSlot()` 补刷（S2.2）—— 被 `isStale(ticket)` 跳过、
+        // 替换或取消的排队任务不会走到这里。
+        if (this.queued <= 1) {
+          void this.flushAnnounce();
+        }
       },
       log: options.log,
     });
@@ -675,9 +681,23 @@ export class DialogRuntime {
     }).catch((error: Error) => {
       console.error(`  ✗ 队列任务失败（不影响后续）: ${error.message}`);
     }).finally(() => {
-      this.queued -= 1;
+      this.releaseQueuedSlot();
     });
     return this.serialChain;
+  }
+
+  /**
+   * 串行队列让出一个槽位（`enqueueTurn` / `enqueueCapture` 共用）。
+   *
+   * 归零且已回到 `listening` 时补刷一次播报：被 `isStale(ticket)` 跳过的排队轮、
+   * 被替换 / 取消的排队拍照，或没有后续轮收尾的排队任务，都不会走到
+   * `onTurnFinished`；不在这里补刷，待播公告就永久饿死（S2.2）。
+   */
+  private releaseQueuedSlot(): void {
+    this.queued -= 1;
+    if (this.queued === 0 && !this.disposed && this.core.fsm.state === 'listening') {
+      void this.flushAnnounce();
+    }
   }
 
   /** 取走「被打断的那两段」并拼成给模型的注记（一次性）。 */
@@ -766,7 +786,7 @@ export class DialogRuntime {
     }).catch((error: Error) => {
       console.error(`  ✗ 拍照任务失败（不影响后续）: ${error.message}`);
     }).finally(() => {
-      this.queued -= 1;
+      this.releaseQueuedSlot();
     });
   }
 

@@ -131,13 +131,18 @@ test('S7.1b 非 MCP 工具在主对话和子代理中均放行', () => {
   }
 });
 
-test('默认 MCP 白名单是冻结的 camera 与 session', () => {
-  assert.deepEqual(DEFAULT_ALLOWED_MCP_SERVERS, ['camera', 'session']);
+test('默认 MCP 白名单是冻结的本机设备、会话与记忆服务', () => {
+  assert.deepEqual(DEFAULT_ALLOWED_MCP_SERVERS, ['camera', 'session', 'memory', 'sessions']);
   assert.equal(Object.isFrozen(DEFAULT_ALLOWED_MCP_SERVERS), true);
 });
 
 test('S7.1c 默认、自定义和显式空白名单只放行配置中的 MCP 服务', () => {
-  for (const toolName of ['mcp__camera__take_photo', 'mcp__session__end_session']) {
+  for (const toolName of [
+    'mcp__camera__take_photo',
+    'mcp__session__end_session',
+    'mcp__memory__remember',
+    'mcp__sessions__search_sessions',
+  ]) {
     assert.equal(evaluateMainAgentMcpGuard({ name: toolName }), undefined);
     assert.equal(
       evaluateMainAgentMcpGuard(executionWithHeader(toolName, { origin: 'subagent' })),
@@ -160,7 +165,12 @@ test('S7.1c 默认、自定义和显式空白名单只放行配置中的 MCP 服
   );
 
   const emptyConfig = { allowedServers: [] };
-  for (const toolName of ['mcp__camera__take_photo', 'mcp__session__end_session']) {
+  for (const toolName of [
+    'mcp__camera__take_photo',
+    'mcp__session__end_session',
+    'mcp__memory__remember',
+    'mcp__sessions__search_sessions',
+  ]) {
     assertMainAgentRefusal(evaluateMainAgentMcpGuard({ name: toolName }, emptyConfig), toolName);
   }
 });
@@ -277,6 +287,8 @@ test('S7.3b Cordis profile 末尾挂载 MCP 子代理守卫和本机白名单', 
       '        allowedServers:',
       '          - camera',
       '          - session',
+      '          - memory',
+      '          - sessions',
     ].join('\n'),
     '守卫节点缩进与字段必须严格对齐',
   );

@@ -11,7 +11,7 @@
  */
 export const name = 'mcp-subagent-guard';
 export const inject = ['tools'];
-export const DEFAULT_ALLOWED_MCP_SERVERS = Object.freeze(['camera', 'session']);
+export const DEFAULT_ALLOWED_MCP_SERVERS = Object.freeze(['camera', 'session', 'memory', 'sessions']);
 export const VOICE_REPORT_TOOL_NAME = 'voice_report';
 export const VOICE_REPORT_EMOTIONS = Object.freeze([
   '开心', '得意', '惊讶', '平静', '担心', '委屈', '生气', '厌恶',
