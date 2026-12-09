@@ -1,12 +1,15 @@
 /**
- * 控制面控制帧的「本地写入回执」。
+ * Omni 控制面的本地写入回执与有序队列语义。
  *
- * 约定（本文件定义的契约）：
+ * 契约：
  * - `ControlPlaneDeps.send` 返回 `true` 表示这一帧已经写进本端 socket；
  *   返回 `false` 表示没写进去（socket 关闭、底层吞错、显式拒绝）。
  *   省略返回值（旧的 void 发送端）沿用旧语义，按已写入处理。
  * - 底层抛异常与返回 `false` 同义，控制面必须自己适配，不许把异常抛给调用方。
- * - 只有确认写进去的条目才能出队/清 `dynamicContextDirty`；没确认的必须按原顺序保留。
+ * - 只有确认写进去的条目才能出队 / 清 `dynamicContextDirty`；没确认的必须留队。
+ * - 工具回执与回注是有序队列：按入队顺序逐条写，某条未确认就立即停止本轮，
+ *   后面的条目一帧都不发。失败项及其后续原样留队，下次从首个未确认项开始按原顺序
+ *   补发；已确认的前缀不重发。
  * - 这里只谈本地写入，不是服务端业务确认：一批里写成功的帧只结算自己，
  *   不能替被拒的 `session.update` 清脏，也不能把整批当成成功。
  */
@@ -21,7 +24,6 @@ type SendVerdict = 'accept' | 'reject' | 'throw' | 'legacy';
 
 interface Attempt {
   readonly key: string;
-  readonly payload: Record<string, unknown>;
   readonly verdict: SendVerdict;
 }
 
@@ -65,7 +67,7 @@ function harness(options: {
       const frame = payload as Record<string, unknown>;
       const verdict = options.verdict?.(frame, call) ?? 'accept';
       call += 1;
-      attempts.push({ key: frameKey(frame), payload: frame, verdict });
+      attempts.push({ key: frameKey(frame), verdict });
       if (verdict === 'throw') {
         throw new Error('底层 socket 写入失败');
       }
@@ -115,6 +117,70 @@ function assertAcceptedOnce(attempts: readonly Attempt[], key: string): void {
   assert.equal(accepted.length, 1, `${key} 应恰好本地写入成功一次`);
 }
 
+type QueueKind = 'tool' | 'inject';
+
+interface QueueFixture {
+  readonly keys: readonly string[];
+  enqueue(plane: ControlPlane, index: number): void;
+  retained(plane: ControlPlane): readonly unknown[];
+  expected(from: number): readonly unknown[];
+}
+
+/** 工具回执与回注共用同一套入队/留队断言形状，只有字段名不同。 */
+function queueFixture(kind: QueueKind): QueueFixture {
+  if (kind === 'tool') {
+    const entries = [
+      { callId: 'call_a', output: 'A' },
+      { callId: 'call_b', output: 'B' },
+      { callId: 'call_c', output: 'C' },
+    ] as const;
+    return {
+      keys: entries.map((one) => `output:${one.callId}`),
+      enqueue: (plane, index) => {
+        const entry = entries[index];
+        if (entry === undefined) {
+          assert.fail(`工具回执 fixture 缺少第 ${index} 项`);
+        }
+        plane.sendFunctionCallOutput(entry.callId, entry.output);
+      },
+      retained: (plane) => [...plane.pendingToolOutputs],
+      expected: (from) => entries.slice(from),
+    };
+  }
+  const texts = ['旁注一', '旁注二', '旁注三'] as const;
+  return {
+    keys: texts.map((text) => `inject:${text}`),
+    enqueue: (plane, index) => {
+      const text = texts[index];
+      if (text === undefined) {
+        assert.fail(`回注 fixture 缺少第 ${index} 项`);
+      }
+      plane.pushInject(text);
+    },
+    retained: (plane) => [...plane.injects],
+    expected: (from) => texts.slice(from),
+  };
+}
+
+interface QueueScenario {
+  readonly label: string;
+  readonly kind: QueueKind;
+  readonly verdict: 'reject' | 'throw';
+  /** 失败发生在队头（0）还是第二条（1）；后面的条目都不许越过它先发。 */
+  readonly failAt: 0 | 1;
+}
+
+const QUEUE_SCENARIOS: readonly QueueScenario[] = [
+  { label: '工具回执 · 队头被拒', kind: 'tool', verdict: 'reject', failAt: 0 },
+  { label: '工具回执 · 第二条被拒', kind: 'tool', verdict: 'reject', failAt: 1 },
+  { label: '工具回执 · 队头抛异常', kind: 'tool', verdict: 'throw', failAt: 0 },
+  { label: '工具回执 · 第二条抛异常', kind: 'tool', verdict: 'throw', failAt: 1 },
+  { label: '回注 · 队头被拒', kind: 'inject', verdict: 'reject', failAt: 0 },
+  { label: '回注 · 第二条被拒', kind: 'inject', verdict: 'reject', failAt: 1 },
+  { label: '回注 · 队头抛异常', kind: 'inject', verdict: 'throw', failAt: 0 },
+  { label: '回注 · 第二条抛异常', kind: 'inject', verdict: 'throw', failAt: 1 },
+];
+
 test('本地写入被拒：工具回执、删项、回注都留在队列，动态事实不清脏', () => {
   const h = harness({ verdict: () => 'reject' });
 
@@ -135,6 +201,78 @@ test('本地写入被拒：工具回执、删项、回注都留在队列，动�
     '四类控制帧都要真的尝试写入，不能因为前一类被拒就静默跳过',
   );
 });
+
+for (const scenario of QUEUE_SCENARIOS) {
+  test(`有序队列（${scenario.label}）：失败即停，恢复后从首个未确认项按序补发`, () => {
+    const fixture = queueFixture(scenario.kind);
+    const failKey = fixture.keys[scenario.failAt];
+    if (failKey === undefined) {
+      assert.fail(`队列表缺少失败位置 ${scenario.failAt}`);
+    }
+    let failing = true;
+    const h = harness({
+      gate: BUSY,
+      verdict: (payload) => (
+        failing && frameKey(payload) === failKey ? scenario.verdict : 'accept'
+      ),
+    });
+
+    for (let index = 0; index < fixture.keys.length; index += 1) {
+      fixture.enqueue(h.plane, index);
+    }
+    assert.equal(h.attempts.length, 0, '忙时只入队，一条都不写');
+
+    h.setGate(READY);
+    const errors: unknown[] = [];
+    captureErrors(() => { h.plane.flushReady(); }, errors);
+
+    assert.deepEqual(errors, [], '拒绝或抛异常都不能穿出 ControlPlane');
+    assert.deepEqual(
+      h.attempts.map((one) => one.key),
+      fixture.keys.slice(0, scenario.failAt + 1),
+      '队头失败后必须立即停止，本轮后面的条目一帧都不发',
+    );
+    assert.equal(
+      h.attempts.slice(0, scenario.failAt).every((one) => one.verdict === 'accept'),
+      true,
+      '失败前的条目都已在本地确认',
+    );
+    assert.equal(h.attempts.at(-1)?.verdict, scenario.verdict, '失败的那一帧要如实记成未写入');
+    assert.equal(
+      h.attempts.filter((one) => one.key === failKey).length,
+      1,
+      '失败项本轮只尝试一次，不能自己重试',
+    );
+    assert.deepEqual(
+      fixture.retained(h.plane),
+      fixture.expected(scenario.failAt),
+      '失败项及它后面的条目必须按原顺序原样留队',
+    );
+
+    failing = false;
+    const mark = h.attempts.length;
+    h.plane.flushReady();
+    assert.deepEqual(
+      h.attempts.slice(mark).map((one) => one.key),
+      fixture.keys.slice(scenario.failAt),
+      '恢复后从首个未确认项开始，按原顺序补发它和后面的条目',
+    );
+    assert.deepEqual(fixture.retained(h.plane), [], '全部确认后才能清空队列');
+    for (const key of fixture.keys) {
+      assertAcceptedOnce(h.attempts, key);
+    }
+    assertNoResendAfterAccept(h.attempts);
+    assert.equal(
+      h.attempts.length,
+      fixture.keys.length + 1,
+      '除失败项补发一次外，不许多余尝试',
+    );
+
+    const settled = h.attempts.length;
+    h.plane.flushReady();
+    assert.equal(h.attempts.length, settled, '已确认项不许再发');
+  });
+}
 
 test('拒绝后重试只补未确认项：已写入的帧不再重发，被拒项原样补发', () => {
   const rejected = new Set(['output:call_b']);
@@ -253,6 +391,35 @@ test('兼容旧的 void 发送端：没有回执时按已写入处理', () => {
   assert.equal(h.plane.dynamicContextDirty, false);
   assert.equal(h.plane.sentDynamicContext, '旧事实');
   assert.equal(h.attempts.length, 2);
+});
+
+test('正常写入对照：flushReady 按固定顺序各写一次，全部确认后不重发', () => {
+  const h = harness({ gate: BUSY });
+
+  h.plane.sendFunctionCallOutput('call_1', '1');
+  h.plane.sendFunctionCallOutput('call_2', '2');
+  h.plane.pushInject('旁注一');
+  h.plane.pushInject('旁注二');
+  h.setGate(READY);
+  h.plane.flushReady();
+
+  assert.deepEqual(
+    h.attempts.map((one) => one.key),
+    [
+      'output:call_1',
+      'output:call_2',
+      'inject:旁注一',
+      'inject:旁注二',
+    ],
+    '正常路径必须按 flushReady 的固定顺序各写一次',
+  );
+  assert.equal(h.attempts.every((one) => one.verdict === 'accept'), true);
+  assert.deepEqual(h.plane.pendingToolOutputs, []);
+  assert.deepEqual(h.plane.injects, []);
+
+  const mark = h.attempts.length;
+  h.plane.flushReady();
+  assert.equal(h.attempts.length, mark, '已确认项不许重发');
 });
 
 class FakeWs {

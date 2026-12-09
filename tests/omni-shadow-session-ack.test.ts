@@ -1,24 +1,16 @@
 /**
- * 生产装配：`OmniShadow` 的首帧 `session.update` 只有在
- * `this.send(...) === true`（真的写进本端 socket）时，才允许
- * `ControlPlane.markSessionSynced()`。
+ * OmniShadow 的控制面写入回执：首帧 `session.update` 的本地确认，以及工具回执、
+ * 删项、动态事实在 socket 写失败后的留队与补发。
  *
- * 真实装配里 `this.send` 原样返回 `OmniSocket.send` 的布尔回执。如果
- * `sendSessionUpdate` 不看这个回执就无条件清脏：
- *
- *     this.send(this.control.sessionPayload());
- *     this.control.markSessionSynced();
- *
- * 那么首帧写失败（socket 关闭 / 底层吞错）时，`dynamicContextDirty` 会被
- * 假成功清掉，`sentDynamicContext` 还会被记成「已发过」。之后同值的动态事实
- * 刷新走 `updateDynamicContext` 的早退分支，永远补不出去 —— 服务端手里一份
- * 动态事实都没有，本地却认为同步完成。
- *
- * 这里不开网络、不跑模型：用 `OmniShadow` 自己的 `socketFactory` 注入可控
- * socket，先在 connecting 阶段放入动态事实，再让首帧 `session.update` 在底层
- * 抛错（`OmniSocket` 收口成 `false`），恢复写入并模拟握手完成。断言 dirty
- * 仍在、下一次就绪必须补发带最新动态槽的整份 session。无故障对照证明探针
- * 本身不会制造「什么都不发」的假红。
+ * 契约：
+ * - `OmniShadow` 把 `OmniSocket.send` 的布尔回执原样交给 `ControlPlane`：`true`
+ *   才是本端写进去了；`false`（socket 未建连、已摘掉、底层抛错）一律留队。
+ * - 首帧 `session.update` 只有在回执为 `true` 时才标记已同步。写失败保留脏标记，
+ *   下一次 `flushReady`（握手完成）补发最新一整份 session —— 含动态槽、
+ *   `turn_detection` 与 tools，不是局部 instructions 更新。
+ * - 首帧失败期间动态事实继续变化时，只保留并补发最新一份；旧值不得混进补发帧。
+ * - 已确认的帧不重发；同值动态事实在成功写出后不重发。
+ * - 这里只谈本地写入，不代表服务端已处理。
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -28,6 +20,12 @@ import type { RealtimeSocket } from '../src/omni/types.ts';
 
 interface SentFrame {
   type: string;
+  item_id?: string;
+  item?: {
+    type?: string;
+    call_id?: string;
+    output?: string;
+  };
   session?: {
     instructions?: string;
     turn_detection?: null;
@@ -101,14 +99,55 @@ function harness() {
     log: () => {},
     socketFactory: () => socket as unknown as RealtimeSocket,
   });
-  return { socket, shadow };
+  return {
+    socket,
+    shadow,
+    ready(): void {
+      shadow.start();
+      socket.open();
+      socket.message({ type: 'session.updated' });
+    },
+  };
 }
 
-function types(attempts: readonly Attempt[]): string[] {
-  return attempts.map((one) => one.frame.type);
+/** 把一帧压成稳定身份，便于断言「同一项有没有被重发」。 */
+function frameKey(frame: SentFrame): string {
+  if (frame.type === 'conversation.item.delete') {
+    return `delete:${frame.item_id ?? ''}`;
+  }
+  if (frame.item?.type === 'function_call_output') {
+    return `output:${frame.item.call_id ?? ''}`;
+  }
+  return frame.type;
 }
 
-test('首帧 session.update 写入失败不得标记已同步：dirty 保留，重新就绪补发整份动态槽', () => {
+function keys(attempts: readonly Attempt[]): string[] {
+  return attempts.map((one) => frameKey(one.frame));
+}
+
+function instructionsOf(attempt: Attempt | undefined): string {
+  return attempt?.frame.session?.instructions ?? '';
+}
+
+/** 补发的必须是整份 session：动态槽、`turn_detection`、tools 缺一不可。 */
+function assertFullSession(attempt: Attempt | undefined, facts: string, label: string): void {
+  if (attempt === undefined) {
+    assert.fail(`${label}：必须真的尝试写 session.update`);
+  }
+  assert.equal(attempt.wrote, true, `${label}：必须真的写进 socket`);
+  assert.ok(
+    instructionsOf(attempt).endsWith(`\n\n${facts}`),
+    `${label}：instructions 必须以最新动态事实结尾`,
+  );
+  assert.equal(
+    attempt.frame.session?.turn_detection,
+    null,
+    `${label}：必须是整份 session，不能只改 instructions`,
+  );
+  assert.equal(attempt.frame.session?.tools?.length, 1, `${label}：整份 session 的 tools 不能丢`);
+}
+
+test('首帧 session.update 写入失败不得标记已同步：dirty 保留，握手完成补发整份动态槽', () => {
   const h = harness();
   try {
     h.shadow.start();
@@ -119,16 +158,11 @@ test('首帧 session.update 写入失败不得标记已同步：dirty 保留，�
     // 首帧握手写入失败。OmniSocket.send 会接住异常并返回 false。
     h.socket.failSend = true;
     h.socket.open();
-    assert.deepEqual(
-      types(h.socket.attempts),
-      ['session.update'],
-      '首帧必须真的尝试写 session.update',
-    );
+    assert.deepEqual(keys(h.socket.attempts), ['session.update'], '首帧必须真的尝试写 session.update');
     assert.equal(h.socket.attempts[0]?.wrote, false, '首帧必须真的写失败');
     assert.equal(h.socket.sent.length, 0, '写失败的首帧不能混进成功写入');
-    assert.match(
-      h.socket.attempts[0]?.frame.session?.instructions ?? '',
-      /\n\nfacts$/,
+    assert.ok(
+      instructionsOf(h.socket.attempts[0]).endsWith('\n\nfacts'),
       '首帧请求本身带着 connecting 期间攒下的动态事实',
     );
 
@@ -140,83 +174,20 @@ test('首帧 session.update 写入失败不得标记已同步：dirty 保留，�
 
     const recovered = h.socket.attempts.slice(mark);
     assert.deepEqual(
-      types(recovered),
+      keys(recovered),
       ['session.update'],
-      '首帧没写进去，重新就绪必须补发一次整份 session.update',
+      '首帧没写进去，握手完成必须补发一次整份 session.update',
     );
-    assert.equal(
-      recovered.every((one) => one.wrote),
-      true,
-      '补发必须真的写进本端 socket',
-    );
-
-    const retried = recovered[0]?.frame;
-    assert.match(
-      retried?.session?.instructions ?? '',
-      /\n\nfacts$/,
-      '补发的 session.update 必须带最新动态事实',
-    );
-    assert.equal(
-      retried?.session?.turn_detection,
-      null,
-      '补发的必须是整份 session，不是局部 instructions update',
-    );
-    assert.equal(
-      retried?.session?.tools?.length,
-      1,
-      '整份 session 里的 tools 不能丢',
-    );
+    assertFullSession(recovered[0], 'facts', '补发');
 
     // 补发成功之后才允许标记同步：同值刷新不应再发。
     const after = h.socket.attempts.length;
     h.shadow.updateDynamicContext('facts');
-    assert.deepEqual(
-      h.socket.attempts.slice(after),
-      [],
-      '成功补发后同值刷新不应再发（说明标记发生在 true 之后）',
+    assert.equal(
+      h.socket.attempts.length,
+      after,
+      '成功补发后同值刷新不应再发（说明标记发生在回执为 true 之后）',
     );
-  } finally {
-    h.shadow.stop();
-  }
-});
-
-test('无故障对照：首帧写成功即算同步，同值不重发；新值补发整份 session', () => {
-  const h = harness();
-  try {
-    h.shadow.start();
-    h.shadow.updateDynamicContext('base');
-
-    h.socket.open();
-    assert.deepEqual(types(h.socket.attempts), ['session.update']);
-    assert.equal(h.socket.attempts[0]?.wrote, true, '无故障时首帧应写成功');
-    assert.match(
-      h.socket.attempts[0]?.frame.session?.instructions ?? '',
-      /\n\nbase$/,
-      '首帧必须带 base 动态事实',
-    );
-
-    // 握手完成，但首帧已经成功；同值动态事实不该再发。
-    h.socket.message({ type: 'session.updated' });
-    const mark = h.socket.attempts.length;
-    h.shadow.updateDynamicContext('base');
-    assert.deepEqual(
-      h.socket.attempts.slice(mark),
-      [],
-      '首帧成功写出的同值动态事实不重发',
-    );
-
-    // 新值必须补整份 session，而不是只改 instructions。
-    h.shadow.updateDynamicContext('facts');
-    const updates = h.socket.attempts.slice(mark);
-    assert.deepEqual(types(updates), ['session.update']);
-    assert.equal(updates[0]?.wrote, true);
-    assert.match(
-      updates[0]?.frame.session?.instructions ?? '',
-      /\n\nfacts$/,
-      '新动态事实必须写进 instructions',
-    );
-    assert.equal(updates[0]?.frame.session?.turn_detection, null);
-    assert.equal(updates[0]?.frame.session?.tools?.length, 1);
   } finally {
     h.shadow.stop();
   }
@@ -231,11 +202,16 @@ test('首帧失败后动态事实继续更新：恢复时只补最新一份整�
     // 首帧带着 v1 写失败，说明服务端没收到 v1。
     h.socket.failSend = true;
     h.socket.open();
-    assert.deepEqual(types(h.socket.attempts), ['session.update']);
+    assert.deepEqual(keys(h.socket.attempts), ['session.update']);
     assert.equal(h.socket.attempts[0]?.wrote, false);
 
-    // 还没恢复时事实又变了：单槽只留最新一份。
+    // 还没恢复时事实又变了：单槽只留最新一份，且此时仍未就绪，不发帧。
     h.shadow.updateDynamicContext('v2');
+    assert.deepEqual(
+      keys(h.socket.attempts),
+      ['session.update'],
+      '写失败且未就绪时只攒最新值，不另发控制帧',
+    );
 
     h.socket.failSend = false;
     const mark = h.socket.attempts.length;
@@ -243,23 +219,181 @@ test('首帧失败后动态事实继续更新：恢复时只补最新一份整�
 
     const recovered = h.socket.attempts.slice(mark);
     assert.deepEqual(
-      types(recovered),
+      keys(recovered),
       ['session.update'],
       '重新就绪只补发一次，不能把 v1 和 v2 各发一遍',
     );
-    assert.equal(recovered.every((one) => one.wrote), true);
-    assert.match(
-      recovered[0]?.frame.session?.instructions ?? '',
-      /\n\nv2$/,
-      '补发的必须是恢复时的最新完整动态槽',
-    );
+    assertFullSession(recovered[0], 'v2', '补发');
     assert.equal(
-      (recovered[0]?.frame.session?.instructions ?? '').includes('v1'),
+      instructionsOf(recovered[0]).includes('v1'),
       false,
       '旧值 v1 不能覆盖或混进补发帧',
     );
-    assert.equal(recovered[0]?.frame.session?.turn_detection, null);
-    assert.equal(recovered[0]?.frame.session?.tools?.length, 1);
+  } finally {
+    h.shadow.stop();
+  }
+});
+
+test('生产接线：底层写失败的控制帧不丢，socket 恢复后只补未确认项', () => {
+  const h = harness();
+  try {
+    h.ready();
+
+    // 无故障时先写成功一组。恢复后它们绝不能被重发。
+    h.shadow.sendFunctionCallOutput('call_ok', '已确认回执');
+    h.shadow.deleteItems(['item_ok']);
+    h.shadow.updateDynamicContext('base');
+
+    assert.deepEqual(
+      h.socket.sent.map(frameKey),
+      [
+        'session.update',
+        'output:call_ok',
+        'delete:item_ok',
+        'session.update',
+      ],
+      '对照：无故障时三类控制帧都应一次写进 socket',
+    );
+
+    // 从此刻起底层写入全部失败。OmniSocket.send 会把异常收口成 false。
+    const failMark = h.socket.attempts.length;
+    h.socket.failSend = true;
+    h.shadow.sendFunctionCallOutput('call_fail', '未确认回执');
+    h.shadow.deleteItems(['item_fail']);
+    h.shadow.updateDynamicContext('facts');
+
+    const failed = h.socket.attempts.slice(failMark);
+    assert.deepEqual(
+      keys(failed),
+      ['output:call_fail', 'delete:item_fail', 'session.update'],
+      '故障注入必须真的走到这三类控制帧的本地写入',
+    );
+    assert.equal(
+      failed.every((one) => !one.wrote),
+      true,
+      '这一轮三次写入都必须失败',
+    );
+    assert.deepEqual(
+      h.socket.sent.map(frameKey),
+      [
+        'session.update',
+        'output:call_ok',
+        'delete:item_ok',
+        'session.update',
+      ],
+      '失败的三帧不许混进成功写入',
+    );
+
+    // 恢复底层写入。新的工具回执/删项各自触发一次同队列冲刷；
+    // 动态事实用同值再调一次 —— 只有脏标记还在时才发得出去。
+    h.socket.failSend = false;
+    const recoverMark = h.socket.attempts.length;
+    h.shadow.sendFunctionCallOutput('call_new', '新回执');
+    h.shadow.deleteItems(['item_new']);
+    h.shadow.updateDynamicContext('facts');
+
+    const recovered = h.socket.attempts.slice(recoverMark);
+    assert.deepEqual(
+      keys(recovered),
+      [
+        'output:call_fail',
+        'output:call_new',
+        'delete:item_fail',
+        'delete:item_new',
+        'session.update',
+      ],
+      '恢复后只补未确认项：先补失败的工具回执/删项，再补脏的动态事实',
+    );
+    assert.equal(
+      recovered.every((one) => one.wrote),
+      true,
+      '恢复后的补发都应写成功',
+    );
+    assertFullSession(recovered.at(-1), 'facts', '补发的 session.update');
+
+    // 已确认项一次都不能重发。
+    for (const key of ['output:call_ok', 'delete:item_ok']) {
+      assert.equal(
+        h.socket.attempts.filter((one) => frameKey(one.frame) === key).length,
+        1,
+        `${key} 已写成功，不该重发`,
+      );
+    }
+    assert.equal(
+      h.socket.sent.filter((frame) => frame.type === 'session.update').length,
+      3,
+      '成功写出的 session.update 只有握手、base、facts 各一次',
+    );
+  } finally {
+    h.shadow.stop();
+  }
+});
+
+test('无故障对照：首帧成功即已同步；控制帧各写一次，同值动态事实与已确认项不重发', () => {
+  const h = harness();
+  try {
+    h.shadow.start();
+    h.shadow.updateDynamicContext('base');
+    assert.equal(h.socket.attempts.length, 0, 'connecting 阶段不发控制帧');
+
+    h.socket.open();
+    assert.deepEqual(keys(h.socket.attempts), ['session.update'], '首帧只发一次 session.update');
+    assertFullSession(h.socket.attempts[0], 'base', '首帧');
+
+    // 首帧成功必须已经标记同步；否则 session.updated 会在这里补发一遍。
+    h.socket.message({ type: 'session.updated' });
+    const synced = h.socket.attempts.length;
+    h.shadow.updateDynamicContext('base');
+    assert.equal(
+      h.socket.attempts.length,
+      synced,
+      '首帧成功写出的同值动态事实不重发',
+    );
+
+    h.shadow.sendFunctionCallOutput('call_1', '回执');
+    h.shadow.deleteItems(['item_1']);
+    assert.deepEqual(
+      keys(h.socket.attempts.slice(synced)),
+      ['output:call_1', 'delete:item_1'],
+      '无故障时工具回执与删项都应立即写一次',
+    );
+    assert.equal(
+      h.socket.attempts.slice(synced).every((one) => one.wrote),
+      true,
+      '无故障时不允许出现失败尝试',
+    );
+
+    const mark = h.socket.attempts.length;
+    h.shadow.updateDynamicContext('facts');
+    assert.deepEqual(
+      keys(h.socket.attempts.slice(mark)),
+      ['session.update'],
+      '新的动态事实必须补发整份 session',
+    );
+    assertFullSession(h.socket.attempts[mark], 'facts', '新动态事实');
+
+    // 同值刷新 + 新帧：已确认项不应被重新写入。
+    const afterFacts = h.socket.attempts.length;
+    h.shadow.sendFunctionCallOutput('call_2', '第二条');
+    h.shadow.deleteItems(['item_2']);
+    h.shadow.updateDynamicContext('facts');
+    assert.deepEqual(
+      keys(h.socket.attempts.slice(afterFacts)),
+      ['output:call_2', 'delete:item_2'],
+      '同值动态事实不发；已确认的工具回执/删项不重发',
+    );
+    for (const key of ['output:call_1', 'delete:item_1']) {
+      assert.equal(
+        h.socket.attempts.filter((one) => frameKey(one.frame) === key).length,
+        1,
+        `${key} 已写成功，不该重发`,
+      );
+    }
+    assert.equal(
+      h.socket.sent.filter((frame) => frame.type === 'session.update').length,
+      2,
+      '无故障对照只应有握手 + 一次动态事实',
+    );
   } finally {
     h.shadow.stop();
   }

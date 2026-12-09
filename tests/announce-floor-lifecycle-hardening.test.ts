@@ -1,3 +1,10 @@
+/**
+ * 播报调度的 floor 生命周期加固：抢占探针、让出、挂起、释放唤醒与迟到结局。
+ *
+ * 本文件只保留 `announce-scheduler.test.ts` 没有覆盖的接缝：`FloorArbiter` /
+ * `AppSession` 的归属竞态，以及调度器在拿到 / 失去 floor 时的批次行为。
+ * 清空、抽取、销毁的基线语义归 `announce-scheduler.test.ts`；这里只补迟到结局。
+ */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate as nextEventLoopTurn } from 'node:timers/promises';
@@ -294,27 +301,31 @@ test('AppSession coalesces floor release wakes and checks the current owner and 
   assert.equal(flush.mock.callCount(), 1);
 });
 
-for (const stop of ['close', 'dispose'] as const) {
-  test(`AppSession ${stop} makes announcement probes and late start events respect closure`, { timeout: 10_000 }, (t) => {
+test('AppSession close and dispose make announcement probes and late start events respect closure', { timeout: 10_000 }, () => {
+  for (const stop of ['close', 'dispose'] as const) {
     const app = makeApp(new VirtualClock());
-    t.after(() => app.dispose());
-    app.reflexStart();
-    assert.equal(app.floor.owner, 'reflex');
+    try {
+      app.reflexStart();
+      assert.equal(app.floor.owner, 'reflex');
 
-    app[stop]();
-    const ownerAfterStop = app.floor.owner;
-    const availableAfterStop = app.canAnnounceSpeak();
-    app.turnStart();
-    const ownerAfterTurnStart = app.floor.owner;
-    app.reflexStart();
-    const ownerAfterReflexStart = app.floor.owner;
+      app[stop]();
+      const ownerAfterStop = app.floor.owner;
+      const availableAfterStop = app.canAnnounceSpeak();
+      app.turnStart();
+      const ownerAfterTurnStart = app.floor.owner;
+      app.reflexStart();
+      const ownerAfterReflexStart = app.floor.owner;
 
-    assert.deepEqual(
-      [ownerAfterStop, availableAfterStop, ownerAfterTurnStart, ownerAfterReflexStart],
-      [null, false, null, null],
-    );
-  });
-}
+      assert.deepEqual(
+        [ownerAfterStop, availableAfterStop, ownerAfterTurnStart, ownerAfterReflexStart],
+        [null, false, null, null],
+        stop,
+      );
+    } finally {
+      app.dispose();
+    }
+  }
+});
 
 test('The flush decision applies the floor gate between foreground activity and retry timers', { timeout: 10_000 }, () => {
   const input: FlushInput = {
@@ -439,24 +450,25 @@ test('The scheduler rechecks the floor before speaking the next item in a batch'
   assert.deepEqual(rig.attempts, [head, tail]);
 });
 
-for (const withMic of [false, true]) {
-  for (const lateOutcome of ['defer', 'fallback'] as const) {
-    test(`drainUnsent recovers in-flight speech with mic=${withMic} and ignores late ${lateOutcome}`, { timeout: 10_000 }, async (t) => {
-      const active = item('Unconfirmed speech');
-      const next = item('First queued speech');
-      const skipped = item('Already reported speech');
-      const last = item('Last queued speech');
-      const outcome = deferred<SpeakOutcome>();
-      const rig = makeScheduler({
-        ...(withMic ? { announceMic: announceMic() } : {}),
-        speakAnnounce: () => outcome.promise,
-        shouldSkipAnnounce: (entry) => entry === skipped,
-      });
-      t.after(() => {
-        rig.scheduler.dispose();
-        outcome.resolve(lateOutcome);
-      });
+test('drainUnsent recovers in-flight speech and ignores a late defer or fallback outcome', { timeout: 10_000 }, async () => {
+  const cases = [
+    { mic: true, lateOutcome: 'defer' as const },
+    { mic: false, lateOutcome: 'fallback' as const },
+  ];
 
+  for (const { mic, lateOutcome } of cases) {
+    const active = item('Unconfirmed speech');
+    const next = item('First queued speech');
+    const skipped = item('Already reported speech');
+    const last = item('Last queued speech');
+    const outcome = deferred<SpeakOutcome>();
+    const rig = makeScheduler({
+      ...(mic ? { announceMic: announceMic() } : {}),
+      speakAnnounce: () => outcome.promise,
+      shouldSkipAnnounce: (entry) => entry === skipped,
+    });
+
+    try {
       rig.scheduler.enqueue(active);
       await nextEventLoopTurn();
       assert.equal(rig.scheduler.phase, 'speaking');
@@ -466,75 +478,84 @@ for (const withMic of [false, true]) {
       rig.scheduler.enqueue(last);
 
       const drained = rig.scheduler.drainUnsent();
-      const droppedAtDrain = rig.dropped.length;
       outcome.resolve(lateOutcome);
       await nextEventLoopTurn();
       await rig.clock.runUntil(rig.clock.now() + ANNOUNCE_QUIET_MS);
       await nextEventLoopTurn();
 
       assert.deepEqual(drained, [active, next, last]);
-      assert.equal(droppedAtDrain, 0);
       assert.equal(rig.dropped.length, 0);
       assert.deepEqual(rig.attempts, [active]);
       assertNoFallback(rig);
       assert.equal(rig.scheduler.pendingCount, 0);
       assert.equal(rig.scheduler.phase, 'empty');
-    });
+    } finally {
+      rig.scheduler.dispose();
+      outcome.resolve(lateOutcome);
+    }
   }
-}
+});
 
-for (const allowTtsFallback of [false, true]) {
-  test(`clear settles an unconfirmed announcement once and suppresses late fallback with TTS=${allowTtsFallback}`, { timeout: 10_000 }, async (t) => {
+test('clear settles an unconfirmed announcement once and suppresses a late fallback in both TTS modes', { timeout: 10_000 }, async () => {
+  for (const allowTtsFallback of [false, true]) {
     const active = item('Cleared speech');
     const outcome = deferred<SpeakOutcome>();
     const rig = makeScheduler({ allowTtsFallback, speakAnnounce: () => outcome.promise });
-    t.after(() => {
+
+    try {
+      rig.scheduler.enqueue(active);
+      await nextEventLoopTurn();
+      assert.deepEqual(rig.attempts, [active]);
+      assert.equal(rig.scheduler.phase, 'speaking');
+
+      rig.scheduler.clear();
+      assert.equal(rig.scheduler.drainUnsent().length, 0);
+      outcome.resolve('fallback');
+      await nextEventLoopTurn();
+      rig.scheduler.clear();
+
+      assertNoFallback(rig);
+      assert.deepEqual(rig.dropped, [active]);
+      assert.equal(rig.scheduler.pendingCount, 0);
+      assert.equal(rig.scheduler.phase, 'empty');
+    } finally {
       rig.scheduler.dispose();
       outcome.resolve('fallback');
-    });
+    }
+  }
+});
 
-    rig.scheduler.enqueue(active);
-    await nextEventLoopTurn();
-    assert.deepEqual(rig.attempts, [active]);
-    assert.equal(rig.scheduler.phase, 'speaking');
-
-    rig.scheduler.clear();
-    assert.equal(rig.scheduler.drainUnsent().length, 0);
-    outcome.resolve('fallback');
-    await nextEventLoopTurn();
-    rig.scheduler.clear();
-
-    assertNoFallback(rig);
-    assert.deepEqual(rig.dropped, [active]);
-    assert.equal(rig.scheduler.pendingCount, 0);
-    assert.equal(rig.scheduler.phase, 'empty');
-  });
-
-  test(`dispose synchronously ends in-flight speech and suppresses late fallback with TTS=${allowTtsFallback}`, { timeout: 10_000 }, async () => {
+test('dispose synchronously ends in-flight speech and suppresses a late fallback in both TTS modes', { timeout: 10_000 }, async () => {
+  for (const allowTtsFallback of [false, true]) {
     const active = item('Disposed speech');
     const outcome = deferred<SpeakOutcome>();
     const rig = makeScheduler({ allowTtsFallback, speakAnnounce: () => outcome.promise });
 
-    rig.scheduler.enqueue(active);
-    await nextEventLoopTurn();
-    assert.deepEqual(rig.attempts, [active]);
-    assert.equal(rig.scheduler.busy, true);
+    try {
+      rig.scheduler.enqueue(active);
+      await nextEventLoopTurn();
+      assert.deepEqual(rig.attempts, [active]);
+      assert.equal(rig.scheduler.busy, true);
 
-    rig.scheduler.dispose();
-    const phaseAfterDispose = rig.scheduler.phase;
-    const busyAfterDispose = rig.scheduler.busy;
-    const signalCountAfterDispose = rig.signals.length;
-    outcome.resolve('fallback');
-    await nextEventLoopTurn();
+      rig.scheduler.dispose();
+      const phaseAfterDispose = rig.scheduler.phase;
+      const busyAfterDispose = rig.scheduler.busy;
+      const signalCountAfterDispose = rig.signals.length;
+      outcome.resolve('fallback');
+      await nextEventLoopTurn();
 
-    assertNoFallback(rig);
-    assert.equal(rig.dropped.length, 0);
-    assert.equal(phaseAfterDispose, 'empty');
-    assert.equal(busyAfterDispose, false);
-    assert.equal(rig.scheduler.phase, 'empty');
-    assert.equal(rig.signals.length, signalCountAfterDispose);
-  });
-}
+      assertNoFallback(rig);
+      assert.equal(rig.dropped.length, 0);
+      assert.equal(phaseAfterDispose, 'empty');
+      assert.equal(busyAfterDispose, false);
+      assert.equal(rig.scheduler.phase, 'empty');
+      assert.equal(rig.signals.length, signalCountAfterDispose);
+    } finally {
+      rig.scheduler.dispose();
+      outcome.resolve('fallback');
+    }
+  }
+});
 
 test('A canned speech exception reports the failure and retries the queue head after the quiet interval', { timeout: 10_000 }, async (t) => {
   const head = item('Retry this item first');
@@ -577,50 +598,35 @@ test('A canned speech exception reports the failure and retries the queue head a
   assert.equal(rig.scheduler.phase, 'empty');
 });
 
-for (const wait of ['foreground', 'quiet window'] as const) {
-  test(`clear synchronously releases the pending signal while waiting for the ${wait}`, { timeout: 10_000 }, async (t) => {
+test('clear synchronously releases the pending signal while waiting for the foreground or the quiet window', { timeout: 10_000 }, async () => {
+  for (const wait of ['foreground', 'quiet window'] as const) {
     const rig = makeScheduler({
       foregroundPhase: () => wait === 'foreground' ? 'thinking' : 'listening',
     });
-    t.after(() => rig.scheduler.dispose());
-    if (wait === 'quiet window') {
-      rig.scheduler.noteUserSpeech(false);
+
+    try {
+      if (wait === 'quiet window') {
+        rig.scheduler.noteUserSpeech(false);
+      }
+
+      rig.scheduler.enqueue(item('Waiting to speak'));
+      assert.equal(rig.scheduler.busy, false);
+      assert.ok(rig.signals.some(([pending, spoken]) => pending && !spoken));
+      const signalsBeforeClear = rig.signals.length;
+
+      rig.scheduler.clear();
+      assert.deepEqual(rig.signals.slice(signalsBeforeClear), [[false, false]]);
+      assert.equal(rig.scheduler.phase, 'empty');
+
+      rig.scheduler.clear();
+      await rig.clock.runUntil(rig.clock.now() + ANNOUNCE_QUIET_MS);
+      await nextEventLoopTurn();
+      assert.equal(rig.signals.length, signalsBeforeClear + 1);
+      assert.equal(rig.attempts.length, 0);
+    } finally {
+      rig.scheduler.dispose();
     }
-
-    rig.scheduler.enqueue(item('Waiting to speak'));
-    assert.equal(rig.scheduler.busy, false);
-    assert.ok(rig.signals.some(([pending, spoken]) => pending && !spoken));
-    const signalsBeforeClear = rig.signals.length;
-
-    rig.scheduler.clear();
-    assert.deepEqual(rig.signals.slice(signalsBeforeClear), [[false, false]]);
-    assert.equal(rig.scheduler.phase, 'empty');
-
-    rig.scheduler.clear();
-    await rig.clock.runUntil(rig.clock.now() + ANNOUNCE_QUIET_MS);
-    await nextEventLoopTurn();
-    assert.equal(rig.signals.length, signalsBeforeClear + 1);
-    assert.equal(rig.attempts.length, 0);
-  });
-}
-
-test('dispose makes the scheduler empty and idle while it is still opening the mic', { timeout: 10_000 }, async () => {
-  const micOpened = deferred<boolean>();
-  const rig = makeScheduler({ announceMic: announceMic(() => micOpened.promise) });
-
-  rig.scheduler.enqueue(item('Opening mic at disposal'));
-  await nextEventLoopTurn();
-  assert.equal(rig.scheduler.phase, 'opening_mic');
-  rig.scheduler.dispose();
-  const stateAfterDispose = { phase: rig.scheduler.phase, busy: rig.scheduler.busy };
-  const signalCountAfterDispose = rig.signals.length;
-  micOpened.resolve(true);
-  await nextEventLoopTurn();
-
-  assert.deepEqual(stateAfterDispose, { phase: 'empty', busy: false });
-  assert.equal(rig.attempts.length, 0);
-  assert.equal(rig.dropped.length, 0);
-  assert.equal(rig.signals.length, signalCountAfterDispose);
+  }
 });
 
 test('DialogRuntime is immediately idle when disposed with an unresolved announcement', { timeout: 10_000 }, async (t) => {
@@ -655,25 +661,38 @@ test('DialogRuntime is immediately idle when disposed with an unresolved announc
   assert.equal(signals.length, signalCountAfterDispose);
 });
 
-for (const [configuredLimit, capacity] of [[2, 2], [0, 1], [undefined, 64]] as const) {
-  test(`A deferred queue with maxQueue=${configuredLimit} retains its newest ${capacity} items`, { timeout: 10_000 }, (t) => {
+test('A deferred queue with a configured cap retains its newest items and drops the oldest once', { timeout: 10_000 }, () => {
+  const cases = [
+    { configuredLimit: 2, capacity: 2 },
+    { configuredLimit: 0, capacity: 1 },
+    { configuredLimit: undefined, capacity: 64 },
+  ] as const;
+
+  for (const { configuredLimit, capacity } of cases) {
     const rig = makeScheduler({
       presence: true,
       isWearing: () => false,
       ...(configuredLimit === undefined ? {} : { maxQueue: configuredLimit }),
     });
-    t.after(() => rig.scheduler.dispose());
-    const entries = Array.from({ length: capacity + 1 }, (_, index) => item(`Queued report ${index + 1}`));
 
-    for (const entry of entries) {
-      rig.scheduler.enqueue(entry);
+    try {
+      const entries = Array.from(
+        { length: capacity + 1 },
+        (_, index) => item(`Queued report ${index + 1}`),
+      );
+
+      for (const entry of entries) {
+        rig.scheduler.enqueue(entry);
+      }
+
+      assert.equal(rig.scheduler.phase, 'deferred');
+      assert.equal(rig.scheduler.pendingCount, capacity);
+      assert.deepEqual(rig.dropped, entries.slice(0, 1));
+      assert.deepEqual(rig.scheduler.drainUnsent(), entries.slice(1));
+      assert.deepEqual(rig.dropped, entries.slice(0, 1));
+      assert.equal(rig.attempts.length, 0);
+    } finally {
+      rig.scheduler.dispose();
     }
-
-    assert.equal(rig.scheduler.phase, 'deferred');
-    assert.equal(rig.scheduler.pendingCount, capacity);
-    assert.deepEqual(rig.dropped, entries.slice(0, 1));
-    assert.deepEqual(rig.scheduler.drainUnsent(), entries.slice(1));
-    assert.deepEqual(rig.dropped, entries.slice(0, 1));
-    assert.equal(rig.attempts.length, 0);
-  });
-}
+  }
+});

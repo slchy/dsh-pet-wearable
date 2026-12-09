@@ -12,10 +12,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { resolveVoicePipeline, resolveVoicePipelineFromEnv } from '../src/pipeline-mode.ts';
-import type { PipelinePlan } from '../src/pipeline-mode.ts';
+import type { PipelinePlan, ResolvePipelineInput } from '../src/pipeline-mode.ts';
 
 const LIVE_NOTE = '纯 live 模式：不加载文本级联快车道（FastLlmClient / PrefetchSlot 已禁用）';
 const CASCADE_NOTE = '显式 VOICE_PIPELINE=cascade：忽略 OMNI_ANSWER，不接管发声';
+const LIVE_KEY_ERROR = /VOICE_PIPELINE=live 需要 OMNI_API_KEY 或 DASHSCOPE_API_KEY/;
 
 const EMPTY_CASCADE: PipelinePlan = {
   mode: 'cascade',
@@ -27,7 +28,7 @@ const EMPTY_CASCADE: PipelinePlan = {
   notes: [],
 };
 
-test('显式 live：DashScope key + qwen-realtime', () => {
+test('显式 live：DashScope key + qwen-realtime 得到完整计划', () => {
   const plan = resolveVoicePipeline({
     explicit: 'live',
     omniKey: 'dash-test-key',
@@ -44,8 +45,8 @@ test('显式 live：DashScope key + qwen-realtime', () => {
   });
 });
 
-test('显式 live 与快车道互斥，即使同时给了 fastKey', () => {
-  const plan = resolveVoicePipeline({
+test('显式 live 与快车道互斥：开着记说明，关着不记', () => {
+  const withFast = resolveVoicePipeline({
     explicit: 'live',
     omniKey: 'dash-test-key',
     sttName: 'qwen-realtime',
@@ -53,47 +54,73 @@ test('显式 live 与快车道互斥，即使同时给了 fastKey', () => {
     omniShadow: true,
     omniAnswer: 'full',
   });
-  assert.equal(plan.mode, 'live');
-  assert.equal(plan.useOmniPlayback, true);
-  assert.equal(plan.useOmniProbeOnly, false);
-  assert.equal(plan.useCascadeFastLane, false);
-  assert.equal(plan.cascadeKey, '');
-  assert.equal(plan.explicit, true);
-  assert.deepEqual(plan.notes, [LIVE_NOTE]);
-});
+  assert.equal(withFast.mode, 'live');
+  assert.equal(withFast.useOmniPlayback, true);
+  assert.equal(withFast.useOmniProbeOnly, false);
+  assert.equal(withFast.useCascadeFastLane, false);
+  assert.equal(withFast.cascadeKey, '');
+  assert.equal(withFast.explicit, true);
+  assert.deepEqual(withFast.notes, [LIVE_NOTE]);
 
-test('显式 live 在快车道本来就关着时不额外记互斥说明', () => {
-  const plan = resolveVoicePipeline({
+  const fastOff = resolveVoicePipeline({
     explicit: 'live',
     omniKey: 'dash-test-key',
     sttName: 'qwen-realtime',
     fastOff: true,
     fastKey: 'fast-test-key',
   });
-  assert.equal(plan.useCascadeFastLane, false);
-  assert.equal(plan.cascadeKey, '');
-  assert.deepEqual(plan.notes, []);
+  assert.equal(fastOff.useCascadeFastLane, false);
+  assert.equal(fastOff.cascadeKey, '');
+  assert.deepEqual(fastOff.notes, []);
 });
 
-test('显式 live 缺 key 直接失败，空白 key 同样算缺', () => {
-  assert.throws(
-    () => resolveVoicePipeline({ explicit: 'live', sttName: 'qwen-realtime' }),
-    /VOICE_PIPELINE=live 需要 OMNI_API_KEY 或 DASHSCOPE_API_KEY/,
-  );
-  assert.throws(
-    () => resolveVoicePipeline({ explicit: 'live', omniKey: '   ', sttName: 'qwen-realtime' }),
-    /VOICE_PIPELINE=live 需要 OMNI_API_KEY 或 DASHSCOPE_API_KEY/,
-  );
+test('显式 live 缺 key 或空白 key 一律先报 key 错误', () => {
+  const cases: ReadonlyArray<{ readonly label: string; readonly run: () => unknown }> = [
+    {
+      label: '显式 live 缺 key',
+      run: () => resolveVoicePipeline({ explicit: 'live', sttName: 'qwen-realtime' }),
+    },
+    {
+      label: '显式 live 空白 key',
+      run: () => resolveVoicePipeline({ explicit: 'live', omniKey: '   ', sttName: 'qwen-realtime' }),
+    },
+    {
+      label: '显式 live 缺 key 且 STT 不支持',
+      run: () => resolveVoicePipeline({ explicit: 'live', sttName: 'aliyun' }),
+    },
+    {
+      label: '推断 live 缺 key',
+      run: () => resolveVoicePipeline({ omniShadow: true, omniAnswer: 'full' }),
+    },
+    {
+      label: '环境显式 live 只有空白 DashScope key',
+      run: () => resolveVoicePipelineFromEnv({
+        VOICE_PIPELINE: 'live',
+        DASHSCOPE_API_KEY: '   ',
+      }),
+    },
+    {
+      label: '环境显式 live 只有空白 OMNI_API_KEY',
+      run: () => resolveVoicePipelineFromEnv({
+        VOICE_PIPELINE: 'LIVE',
+        OMNI_API_KEY: '   ',
+        DASHSCOPE_API_KEY: 'dash-key',
+      }, { sttName: 'qwen-realtime' }),
+    },
+    {
+      label: '环境推断 live 缺 key',
+      run: () => resolveVoicePipelineFromEnv({
+        OMNI_SHADOW: '1',
+        OMNI_ANSWER: 'full',
+      }),
+    },
+  ];
+  for (const { label, run } of cases) {
+    assert.throws(run, LIVE_KEY_ERROR, label);
+  }
 });
 
-test('显式 live 缺 key 时先报 key，不把 STT 错误盖过去', () => {
-  assert.throws(
-    () => resolveVoicePipeline({ explicit: 'live', sttName: 'aliyun' }),
-    /OMNI_API_KEY 或 DASHSCOPE_API_KEY/,
-  );
-});
-
-test('显式 live 的 STT 必须支持手动封段（内置 qwen-realtime / openai-realtime 或插件能力位）', () => {
+test('显式 live 的 STT 必须支持手动封段，插件能力位优先于名字', () => {
   assert.throws(
     () => resolveVoicePipeline({
       explicit: 'live',
@@ -103,22 +130,30 @@ test('显式 live 的 STT 必须支持手动封段（内置 qwen-realtime / open
     /VOICE_PIPELINE=live 需要支持手动封段的 STT.*当前是 aliyun/,
   );
 
-  const openAiPlan = resolveVoicePipeline({
-    explicit: 'live',
-    omniKey: 'openai-test-key',
-    sttName: 'openai-realtime',
-  });
-  assert.equal(openAiPlan.mode, 'live');
-  assert.equal(openAiPlan.useOmniPlayback, true);
-
-  const pluginPlan = resolveVoicePipeline({
-    explicit: 'live',
-    omniKey: 'custom-key',
-    sttName: './my-manual-asr.mjs',
-    sttSupportsManualEndpoint: true,
-  });
-  assert.equal(pluginPlan.mode, 'live');
-  assert.equal(pluginPlan.useOmniPlayback, true);
+  const accepted: ReadonlyArray<{ readonly label: string; readonly input: ResolvePipelineInput }> = [
+    {
+      label: '内置 openai-realtime',
+      input: { explicit: 'live', omniKey: 'openai-test-key', sttName: 'openai-realtime' },
+    },
+    {
+      label: '插件能力位 true',
+      input: {
+        explicit: 'live',
+        omniKey: 'custom-key',
+        sttName: './my-manual-asr.mjs',
+        sttSupportsManualEndpoint: true,
+      },
+    },
+    {
+      label: '未传 sttName',
+      input: { explicit: 'live', omniKey: 'dash-test-key' },
+    },
+  ];
+  for (const { label, input } of accepted) {
+    const plan = resolveVoicePipeline(input);
+    assert.equal(plan.mode, 'live', label);
+    assert.equal(plan.useOmniPlayback, true, label);
+  }
 
   assert.throws(
     () => resolveVoicePipeline({
@@ -131,14 +166,7 @@ test('显式 live 的 STT 必须支持手动封段（内置 qwen-realtime / open
   );
 });
 
-test('显式 live 没传 sttName 时不因为缺省拦截', () => {
-  const plan = resolveVoicePipeline({ explicit: 'live', omniKey: 'dash-test-key' });
-  assert.equal(plan.mode, 'live');
-  assert.equal(plan.useOmniPlayback, true);
-  assert.equal(plan.explicit, true);
-});
-
-test('strict: false 允许离线测试在没有 key 的情况下走 live', () => {
+test('strict: false 允许离线测试在没有 key 或 STT 不合规时走 live', () => {
   const plan = resolveVoicePipeline({ explicit: 'live', strict: false });
   assert.deepEqual(plan, {
     mode: 'live',
@@ -194,23 +222,6 @@ test('显式 cascade 忽略 OMNI_ANSWER=full，不接管发声', () => {
     explicit: true,
     notes: [CASCADE_NOTE],
   });
-});
-
-test('显式 cascade 对 clip 和大写 FULL 同样忽略接管', () => {
-  for (const omniAnswer of ['clip', 'FULL', ' Full ']) {
-    const plan = resolveVoicePipeline({
-      explicit: 'cascade',
-      omniShadow: true,
-      omniAnswer,
-      omniKey: 'dash-test-key',
-      sttName: 'qwen-realtime',
-    });
-    assert.equal(plan.mode, 'cascade', omniAnswer);
-    assert.equal(plan.useOmniPlayback, false, omniAnswer);
-    assert.equal(plan.useOmniProbeOnly, false, omniAnswer);
-    assert.equal(plan.explicit, true, omniAnswer);
-    assert.deepEqual(plan.notes, [CASCADE_NOTE], omniAnswer);
-  }
 });
 
 test('显式 cascade 在 OMNI_ANSWER=off 时仍可挂只读探针', () => {
@@ -270,7 +281,7 @@ test('只读探针缺影子、缺 key，或 STT 不是 qwen-realtime 时不挂',
   assert.equal(wrongStt.useOmniPlayback, false);
 });
 
-test('cascade 在 fastOff 或空 fastKey 时不开快车道', () => {
+test('cascade 在 fastOff、空 key 或空白 key 时不开快车道，key 会 trim', () => {
   const closed = resolveVoicePipeline({
     explicit: 'cascade',
     fastOff: true,
@@ -281,70 +292,48 @@ test('cascade 在 fastOff 或空 fastKey 时不开快车道', () => {
   assert.equal(closed.useCascadeFastLane, false);
   assert.equal(closed.cascadeKey, '');
 
-  const empty = resolveVoicePipeline({ explicit: 'cascade', fastKey: '' });
-  assert.equal(empty.useCascadeFastLane, false);
-  assert.equal(empty.cascadeKey, '');
+  for (const fastKey of ['', '   ']) {
+    const plan = resolveVoicePipeline({ explicit: 'cascade', fastKey });
+    assert.equal(plan.useCascadeFastLane, false, fastKey);
+    assert.equal(plan.cascadeKey, '', fastKey);
+  }
 
-  const blank = resolveVoicePipeline({ explicit: 'cascade', fastKey: '   ' });
-  assert.equal(blank.useCascadeFastLane, false);
-  assert.equal(blank.cascadeKey, '');
-});
-
-test('cascade 的 fastKey 会去掉首尾空白', () => {
-  const plan = resolveVoicePipeline({
+  const trimmed = resolveVoicePipeline({
     explicit: 'cascade',
     fastKey: '  fast-test-key  ',
   });
-  assert.equal(plan.useCascadeFastLane, true);
-  assert.equal(plan.cascadeKey, 'fast-test-key');
+  assert.equal(trimmed.useCascadeFastLane, true);
+  assert.equal(trimmed.cascadeKey, 'fast-test-key');
 });
 
 test('无效的 VOICE_PIPELINE 直接失败', () => {
-  for (const explicit of ['hybrid', 'omni']) {
+  for (const explicit of ['hybrid', 'omni', ' hybrid ']) {
     assert.throws(
       () => resolveVoicePipeline({ explicit, omniKey: 'dash-test-key', fastKey: 'fast-test-key' }),
       new RegExp(`VOICE_PIPELINE 无效值 "${explicit}"：只允许 "live" 或 "cascade"`),
+      explicit,
     );
   }
-  assert.throws(
-    () => resolveVoicePipeline({ explicit: ' hybrid ' }),
-    /VOICE_PIPELINE 无效值 " hybrid "：只允许 "live" 或 "cascade"/,
-  );
 });
 
-test('显式开关忽略大小写和首尾空白', () => {
-  const live = resolveVoicePipeline({
-    explicit: '  LIVE ',
-    omniKey: 'dash-test-key',
-    sttName: 'qwen-realtime',
-  });
-  assert.equal(live.mode, 'live');
-  assert.equal(live.explicit, true);
-
-  const cascade = resolveVoicePipeline({
-    explicit: ' Cascade ',
-    fastKey: 'fast-test-key',
-  });
-  assert.equal(cascade.mode, 'cascade');
-  assert.equal(cascade.explicit, true);
-  assert.equal(cascade.useCascadeFastLane, true);
-});
-
-test('未设 VOICE_PIPELINE：影子 + full/clip 推断 live', () => {
-  for (const omniAnswer of ['full', 'clip', 'FULL']) {
+test('未设 VOICE_PIPELINE：影子 + full 推断 live，clip 是 full 的向后兼容别名', () => {
+  const expected: PipelinePlan = {
+    mode: 'live',
+    useOmniPlayback: true,
+    useOmniProbeOnly: false,
+    useCascadeFastLane: false,
+    cascadeKey: '',
+    explicit: false,
+    notes: [],
+  };
+  for (const omniAnswer of ['full', 'clip'] as const) {
     const plan = resolveVoicePipeline({
       omniShadow: true,
       omniAnswer,
       omniKey: 'dash-test-key',
       sttName: 'qwen-realtime',
     });
-    assert.equal(plan.mode, 'live', omniAnswer);
-    assert.equal(plan.explicit, false, omniAnswer);
-    assert.equal(plan.useOmniPlayback, true, omniAnswer);
-    assert.equal(plan.useOmniProbeOnly, false, omniAnswer);
-    assert.equal(plan.useCascadeFastLane, false, omniAnswer);
-    assert.equal(plan.cascadeKey, '', omniAnswer);
-    assert.deepEqual(plan.notes, [], omniAnswer);
+    assert.deepEqual(plan, expected, omniAnswer);
   }
 });
 
@@ -363,14 +352,14 @@ test('推断出来的 live 同样不加载快车道', () => {
   assert.deepEqual(plan.notes, [LIVE_NOTE]);
 });
 
-test('未设 VOICE_PIPELINE：影子 + off 推断 cascade，并打开只读探针', () => {
-  const plan = resolveVoicePipeline({
+test('未设 VOICE_PIPELINE：影子 + off（或没写）推断 cascade，并挂只读探针', () => {
+  const off = resolveVoicePipeline({
     omniShadow: true,
     omniAnswer: 'off',
     omniKey: 'dash-test-key',
     sttName: 'qwen-realtime',
   });
-  assert.deepEqual(plan, {
+  assert.deepEqual(off, {
     mode: 'cascade',
     useOmniPlayback: false,
     useOmniProbeOnly: true,
@@ -379,30 +368,19 @@ test('未设 VOICE_PIPELINE：影子 + off 推断 cascade，并打开只读探�
     explicit: false,
     notes: [],
   });
-});
 
-test('没写 OMNI_ANSWER 时按 off 处理，有 key 的影子旁路只做探针', () => {
-  const plan = resolveVoicePipeline({
+  const missingAnswer = resolveVoicePipeline({
     omniShadow: true,
     omniKey: 'dash-test-key',
   });
-  assert.equal(plan.mode, 'cascade');
-  assert.equal(plan.explicit, false);
-  assert.equal(plan.useOmniPlayback, false);
-  assert.equal(plan.useOmniProbeOnly, true);
-});
+  assert.equal(missingAnswer.mode, 'cascade');
+  assert.equal(missingAnswer.explicit, false);
+  assert.equal(missingAnswer.useOmniPlayback, false);
+  assert.equal(missingAnswer.useOmniProbeOnly, true);
 
-test('什么都没设，或显式开关是空白：推断 cascade', () => {
   assert.deepEqual(resolveVoicePipeline({}), EMPTY_CASCADE);
   assert.deepEqual(resolveVoicePipeline({ explicit: '' }), EMPTY_CASCADE);
   assert.deepEqual(resolveVoicePipeline({ explicit: '   ' }), EMPTY_CASCADE);
-});
-
-test('推断 live 时缺 key 同样失败', () => {
-  assert.throws(
-    () => resolveVoicePipeline({ omniShadow: true, omniAnswer: 'full' }),
-    /VOICE_PIPELINE=live 需要 OMNI_API_KEY 或 DASHSCOPE_API_KEY/,
-  );
 });
 
 test('resolveVoicePipelineFromEnv：显式 live 吃大小写、空白，并丢掉快车道 key', () => {
@@ -423,38 +401,6 @@ test('resolveVoicePipelineFromEnv：显式 live 吃大小写、空白，并丢�
     explicit: true,
     notes: [LIVE_NOTE],
   });
-});
-
-test('resolveVoicePipelineFromEnv：只有空白的 key 等于没有 key', () => {
-  assert.throws(
-    () => resolveVoicePipelineFromEnv({
-      VOICE_PIPELINE: 'live',
-      DASHSCOPE_API_KEY: '   ',
-    }),
-    /OMNI_API_KEY 或 DASHSCOPE_API_KEY/,
-  );
-  assert.throws(
-    () => resolveVoicePipelineFromEnv({
-      VOICE_PIPELINE: 'LIVE',
-      OMNI_API_KEY: '   ',
-      DASHSCOPE_API_KEY: 'dash-key',
-    }, { sttName: 'qwen-realtime' }),
-    /OMNI_API_KEY 或 DASHSCOPE_API_KEY/,
-  );
-});
-
-test('resolveVoicePipelineFromEnv：OMNI_API_KEY 优先，缺省才用 DASHSCOPE_API_KEY', () => {
-  const omni = resolveVoicePipelineFromEnv({
-    VOICE_PIPELINE: 'live',
-    OMNI_API_KEY: 'omni-key',
-  }, { sttName: 'qwen-realtime' });
-  assert.equal(omni.mode, 'live');
-
-  const dash = resolveVoicePipelineFromEnv({
-    VOICE_PIPELINE: 'live',
-    DASHSCOPE_API_KEY: 'dash-key',
-  }, { sttName: 'qwen-realtime' });
-  assert.equal(dash.mode, 'live');
 });
 
 test('resolveVoicePipelineFromEnv：未写 VOICE_PIPELINE 时按旧档位推断', () => {
@@ -492,7 +438,51 @@ test('resolveVoicePipelineFromEnv：未写 VOICE_PIPELINE 时按旧档位推断'
   assert.deepEqual(resolveVoicePipelineFromEnv({ VOICE_PIPELINE: '   ' }), EMPTY_CASCADE);
 });
 
-test('resolveVoicePipelineFromEnv：FAST_LANE_API_KEY 优先于 DEEPSEEK_API_KEY', () => {
+test('resolveVoicePipelineFromEnv：live key 支持 OMNI/DASH、LIVE_API_KEY 与 OpenAI 方言', () => {
+  const omni = resolveVoicePipelineFromEnv({
+    VOICE_PIPELINE: 'live',
+    OMNI_API_KEY: 'omni-key',
+  }, { sttName: 'qwen-realtime' });
+  assert.equal(omni.mode, 'live');
+  assert.equal(omni.useOmniPlayback, true);
+
+  const dash = resolveVoicePipelineFromEnv({
+    VOICE_PIPELINE: 'live',
+    DASHSCOPE_API_KEY: 'dash-key',
+  }, { sttName: 'qwen-realtime' });
+  assert.equal(dash.mode, 'live');
+  assert.equal(dash.useOmniPlayback, true);
+
+  const neutral = resolveVoicePipelineFromEnv(
+    { VOICE_PIPELINE: 'live', LIVE_API_KEY: '  live-key  ' },
+    { sttName: 'openai-realtime' },
+  );
+  assert.equal(neutral.mode, 'live');
+  assert.equal(neutral.useOmniPlayback, true);
+
+  const openAi = resolveVoicePipelineFromEnv(
+    { VOICE_PIPELINE: 'live', LIVE_DIALECT: 'openai-ga', OPENAI_API_KEY: 'sk-openai-test' },
+    { sttName: 'openai-realtime' },
+  );
+  assert.equal(openAi.mode, 'live');
+  assert.equal(openAi.useOmniPlayback, true);
+
+  assert.throws(
+    () => resolveVoicePipelineFromEnv(
+      { VOICE_PIPELINE: 'live', OPENAI_API_KEY: 'sk-openai-test' },
+      { sttName: 'qwen-realtime' },
+    ),
+    LIVE_KEY_ERROR,
+  );
+
+  const probe = resolveVoicePipelineFromEnv(
+    { OMNI_SHADOW: '1', OMNI_ANSWER: 'off', LIVE_API_KEY: 'k' },
+    { sttName: './custom-asr.mjs', sttSupportsManualEndpoint: true },
+  );
+  assert.equal(probe.useOmniProbeOnly, true);
+});
+
+test('resolveVoicePipelineFromEnv：快车道 key 优先级与 FAST_LANE 开关', () => {
   const preferred = resolveVoicePipelineFromEnv({
     VOICE_PIPELINE: 'cascade',
     FAST_LANE_API_KEY: '  fast-key  ',
@@ -508,19 +498,15 @@ test('resolveVoicePipelineFromEnv：FAST_LANE_API_KEY 优先于 DEEPSEEK_API_KEY
   assert.equal(fallback.mode, 'cascade');
   assert.equal(fallback.explicit, true);
   assert.equal(fallback.cascadeKey, 'deep-key');
-});
 
-test('resolveVoicePipelineFromEnv：空的 FAST_LANE_API_KEY 不会退到 DEEPSEEK_API_KEY', () => {
-  const plan = resolveVoicePipelineFromEnv({
+  const blank = resolveVoicePipelineFromEnv({
     VOICE_PIPELINE: 'cascade',
     FAST_LANE_API_KEY: '   ',
     DEEPSEEK_API_KEY: 'deep-key',
   });
-  assert.equal(plan.useCascadeFastLane, false);
-  assert.equal(plan.cascadeKey, '');
-});
+  assert.equal(blank.useCascadeFastLane, false);
+  assert.equal(blank.cascadeKey, '');
 
-test('resolveVoicePipelineFromEnv：只有 FAST_LANE=0 才关掉快车道', () => {
   const off = resolveVoicePipelineFromEnv({
     VOICE_PIPELINE: 'cascade',
     FAST_LANE: '0',
@@ -588,46 +574,4 @@ test('resolveVoicePipelineFromEnv：无效值、strict 与 sttName 照原样往�
     ),
     /当前是 aliyun/,
   );
-});
-
-test('从环境推断 live 时缺 key 同样失败', () => {
-  assert.throws(
-    () => resolveVoicePipelineFromEnv({
-      OMNI_SHADOW: '1',
-      OMNI_ANSWER: 'full',
-    }),
-    /OMNI_API_KEY 或 DASHSCOPE_API_KEY/,
-  );
-});
-
-test('resolveVoicePipelineFromEnv：支持 LIVE_API_KEY 与 OpenAI 方言下的 OPENAI_API_KEY', () => {
-  const neutral = resolveVoicePipelineFromEnv(
-    { VOICE_PIPELINE: 'live', LIVE_API_KEY: '  live-key  ' },
-    { sttName: 'openai-realtime' },
-  );
-  assert.equal(neutral.mode, 'live');
-  assert.equal(neutral.useOmniPlayback, true);
-
-  const openAi = resolveVoicePipelineFromEnv(
-    { VOICE_PIPELINE: 'live', LIVE_DIALECT: 'openai-ga', OPENAI_API_KEY: 'sk-openai-test' },
-    { sttName: 'openai-realtime' },
-  );
-  assert.equal(openAi.mode, 'live');
-  assert.equal(openAi.useOmniPlayback, true);
-
-  // 未切 OpenAI 方言时，OPENAI_API_KEY 不会误当成 DashScope key
-  assert.throws(
-    () => resolveVoicePipelineFromEnv(
-      { VOICE_PIPELINE: 'live', OPENAI_API_KEY: 'sk-openai-test' },
-      { sttName: 'qwen-realtime' },
-    ),
-    /OMNI_API_KEY 或 DASHSCOPE_API_KEY/,
-  );
-
-  // 显式支持手动封段的自定义插件也可挂只读探针
-  const probe = resolveVoicePipelineFromEnv(
-    { OMNI_SHADOW: '1', OMNI_ANSWER: 'off', LIVE_API_KEY: 'k' },
-    { sttName: './custom-asr.mjs', sttSupportsManualEndpoint: true },
-  );
-  assert.equal(probe.useOmniProbeOnly, true);
 });

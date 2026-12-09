@@ -125,8 +125,16 @@ function metricFor(
   return events.find((event) => event['seq'] === seq && typeof event['seal_s'] === 'number');
 }
 
+function sealSeconds(events: readonly Record<string, unknown>[], seq: number): number {
+  const value = metricFor(events, seq)?.['seal_s'];
+  if (typeof value !== 'number') {
+    assert.fail(`seq ${seq} 缺少 seal_s`);
+  }
+  return value;
+}
+
 test('忙时封段按 FIFO 隔离音频与指标', { timeout: 10_000 }, () => {
-  assert.equal(MAX_PENDING_SEALS, 8);
+  assert.ok(MAX_PENDING_SEALS >= 2);
 
   const harness = makeShadow();
   harness.ready();
@@ -134,6 +142,8 @@ test('忙时封段按 FIFO 隔离音频与指标', { timeout: 10_000 }, () => {
   const bytesA = Buffer.alloc(320, 0x41);
   const bytesB = Buffer.alloc(320, 0x42);
   const bytesC = Buffer.alloc(640, 0x43);
+  assert.equal(bytesA.length, bytesB.length);
+  assert.equal(bytesC.length, 2 * bytesB.length);
   feedAndSeal(harness, 1, bytesA);
   feedAndSeal(harness, 2, bytesB);
   feedAndSeal(harness, 3, bytesC);
@@ -146,7 +156,9 @@ test('忙时封段按 FIFO 隔离音频与指标', { timeout: 10_000 }, () => {
   let before = harness.socket.sent.length;
   responseDone(harness.socket);
 
-  assert.equal(metricFor(harness.events, 1)?.['seal_s'], 0.01);
+  // seal_s 只承诺与音频字节长度成正比，不绑定具体时钟刻度。
+  const sealA = sealSeconds(harness.events, 1);
+  assert.ok(sealA > 0);
   assert.deepEqual(audioPayloads(harness.socket.sent.slice(before)), [bytesB]);
   assert.equal(framesOfType(harness.socket.sent.slice(before), 'input_audio_buffer.commit').length, 1);
   assert.equal(framesOfType(harness.socket.sent.slice(before), 'response.create').length, 1);
@@ -154,17 +166,17 @@ test('忙时封段按 FIFO 隔离音频与指标', { timeout: 10_000 }, () => {
   before = harness.socket.sent.length;
   responseDone(harness.socket);
 
-  const metricB = metricFor(harness.events, 2);
-  assert.ok(metricB);
-  assert.equal(metricB['seal_s'], 0.01);
+  const sealB = sealSeconds(harness.events, 2);
+  assert.ok(sealB > 0);
+  assert.equal(sealB, sealA);
   assert.deepEqual(audioPayloads(harness.socket.sent.slice(before)), [bytesC]);
   assert.equal(framesOfType(harness.socket.sent.slice(before), 'input_audio_buffer.commit').length, 1);
   assert.equal(framesOfType(harness.socket.sent.slice(before), 'response.create').length, 1);
 
   responseDone(harness.socket);
-  const metricC = metricFor(harness.events, 3);
-  assert.ok(metricC);
-  assert.equal(metricC['seal_s'], 0.02);
+  const sealC = sealSeconds(harness.events, 3);
+  assert.ok(sealC > 0);
+  assert.ok(Math.abs(sealC - 2 * sealB) < 1e-6);
 });
 
 test('封段队列满时淘汰最早段并保留最新段', { timeout: 10_000 }, () => {

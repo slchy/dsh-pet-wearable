@@ -1,4 +1,4 @@
-﻿/**
+/**
  * omni 一体化车道（客户端这一侧）。
  *
  * 这里只验客户端行为 —— 计时口径、闭嘴（mute）、忙时排队、延迟删、回注。
@@ -145,6 +145,82 @@ function finishSoon(work: Promise<unknown>, ms = 400): Promise<'done' | 'timeout
       reject(error);
     });
   });
+}
+
+type ShadowHarness = ReturnType<typeof make>;
+type TextOpener = (shadow: OmniShadow, text: string) => AgentAudioAnswer | null;
+
+/** connecting 期间回注只排队；首次 session.updated 进 ready 时统一冲刷。 */
+function startWithQueuedInject(
+  h: ShadowHarness,
+  canOpen: (shadow: OmniShadow) => boolean,
+): void {
+  h.shadow.start();
+  h.socket.open();
+  h.shadow.injectAnswer('灯关了吗', '已经关掉了。');
+  assert.equal(h.socket.count('conversation.item.create'), 0);
+  h.socket.message({ type: 'session.updated' });
+  assert.equal(h.socket.count('conversation.item.create'), 1);
+  assert.match(h.socket.sent.at(-1)?.item?.content?.[0]?.text ?? '', /已经关掉了/);
+  assert.equal(canOpen(h.shadow), true);
+}
+
+/** 文本出口的统一协议形状：user 输入项 + 音频/文本回复。 */
+function assertTextOpenFrames(h: ShadowHarness, mark: number, text: string): void {
+  const frames = h.socket.sent.slice(mark);
+  assert.deepEqual(frames.map((frame) => frame.type), [
+    'conversation.item.create',
+    'response.create',
+  ]);
+  assert.equal(frames[0]?.item?.role, 'user');
+  assert.equal(frames[0]?.item?.content?.[0]?.type, 'input_text');
+  assert.equal(frames[0]?.item?.content?.[0]?.text, text);
+  assert.deepEqual(frames[1]?.response, { modalities: ['audio', 'text'] });
+}
+
+/** 没人听过的孤儿回复留到下一次开口，按助手项、用户项的顺序删。 */
+function beginOrphanTextOpen(
+  h: ShadowHarness,
+  open: TextOpener,
+  text: string,
+): void {
+  h.ready();
+  h.shadow.restart([Buffer.alloc(MS * 40)]);
+  h.shadow.seal(1, 10);
+  h.socket.message({ type: 'conversation.item.created', item: { id: 'orphan_user', role: 'user' } });
+  h.socket.message({
+    type: 'response.done',
+    response: { status: 'completed', output: [{ id: 'orphan_asst', role: 'assistant' }] },
+  });
+  assert.equal(h.socket.count('conversation.item.delete'), 0, '孤儿留到下一次开口再删');
+  assert.equal(h.events.length, 1);
+
+  const mark = h.socket.sent.length;
+  assert.ok(open(h.shadow, text));
+  const frames = h.socket.sent.slice(mark);
+  assert.deepEqual(frames.map((frame) => frame.type), [
+    'conversation.item.delete',
+    'conversation.item.delete',
+    'conversation.item.create',
+    'response.create',
+  ]);
+  assert.deepEqual(
+    frames.slice(0, 2).map((frame) => frame.item_id),
+    ['orphan_asst', 'orphan_user'],
+  );
+  assert.equal(frames[2]?.item?.content?.[0]?.text, text);
+}
+
+/** 忙时文本出口返回 null，且不提前放出排队的回注。 */
+function refuseBusyText(h: ShadowHarness, open: TextOpener, text: string): void {
+  h.ready();
+  h.shadow.restart([Buffer.alloc(MS * 40)]);
+  h.shadow.seal(1, 10);
+  h.shadow.injectAnswer('灯关了吗', '已经关掉了。');
+  assert.equal(h.socket.count('conversation.item.create'), 0, '忙时回注只排队');
+  const sent = h.socket.sent.length;
+  assert.equal(open(h.shadow, text), null);
+  assert.equal(h.socket.sent.length, sent, '拒绝时不许把排队的回注提前发出去');
 }
 
 test('一轮正常：字段齐、audio_ms 从封段算起', () => {
@@ -1067,15 +1143,7 @@ test('canSpeakBackground 只在完全空闲的 ready 上为真', () => {
 
 test('speakFromText：就绪时已冲掉排队回注，再开汇报，流式音频和转写，done 回到 ready', async () => {
   const h = make('full');
-  h.shadow.start();
-  h.socket.open();
-  // 还在 connecting：回注只能排队。首次 session.updated 进入 ready 时统一冲刷。
-  h.shadow.injectAnswer('灯关了吗', '已经关掉了。');
-  assert.equal(h.socket.count('conversation.item.create'), 0);
-  h.socket.message({ type: 'session.updated' });
-  assert.equal(h.socket.count('conversation.item.create'), 1);
-  assert.match(h.socket.sent.at(-1)?.item?.content?.[0]?.text ?? '', /已经关掉了/);
-  assert.equal(h.shadow.canSpeakBackground(), true);
+  startWithQueuedInject(h, (shadow) => shadow.canSpeakBackground());
 
   const mark = h.socket.sent.length;
   const answer = h.shadow.speakFromText('用一两句告诉哥：灯已经关了。', {
@@ -1083,27 +1151,18 @@ test('speakFromText：就绪时已冲掉排队回注，再开汇报，流式音�
     query: '关灯',
   });
   assert.ok(answer);
-  const frames = h.socket.sent.slice(mark);
-  assert.deepEqual(frames.map((frame) => frame.type), [
-    'conversation.item.create',
-    'response.create',
-  ]);
-  const prompt = frames[0]?.item;
-  assert.equal(prompt?.role, 'user');
-  assert.equal(prompt?.content?.[0]?.type, 'input_text');
-  assert.equal(prompt?.content?.[0]?.text, '用一两句告诉哥：灯已经关了。');
-  assert.deepEqual(frames[1]?.response, { modalities: ['audio', 'text'] });
+  assertTextOpenFrames(h, mark, '用一两句告诉哥：灯已经关了。');
 
   assert.equal(h.shadow.currentState, 'busy');
   assert.equal(h.shadow.willServe(), false, '后台汇报不是用户这一轮的答案');
   assert.equal(h.shadow.claim(), null);
   assert.equal(h.shadow.explain().turn_seqs, 0, '不许把汇报记成一次用户封段');
 
-  assert.equal(answer!.transcript(), '');
+  assert.equal(answer.transcript(), '');
   h.socket.message({ type: 'response.audio_transcript.delta', delta: '灯' });
-  assert.equal(answer!.transcript(), '灯');
+  assert.equal(answer.transcript(), '灯');
   h.socket.message({ type: 'response.text.delta', delta: '关好了' });
-  assert.equal(answer!.transcript(), '灯关好了');
+  assert.equal(answer.transcript(), '灯关好了');
   h.socket.message({ type: 'response.audio.delta', delta: Buffer.alloc(480).toString('base64') });
   h.socket.message({
     type: 'response.done',
@@ -1118,7 +1177,7 @@ test('speakFromText：就绪时已冲掉排队回注，再开汇报，流式音�
   });
 
   const got: Buffer[] = [];
-  for await (const chunk of answer!.chunks) {
+  for await (const chunk of answer.chunks) {
     got.push(chunk);
   }
   assert.equal(got.length, 1);
@@ -1131,32 +1190,7 @@ test('speakFromText：就绪时已冲掉排队回注，再开汇报，流式音�
 
 test('speakFromText 先删没人听过的孤儿回复，再开汇报', () => {
   const h = make('full');
-  h.ready();
-  h.shadow.restart([Buffer.alloc(MS * 40)]);
-  h.shadow.seal(1, 10);
-  h.socket.message({ type: 'conversation.item.created', item: { id: 'orphan_user', role: 'user' } });
-  h.socket.message({
-    type: 'response.done',
-    response: { status: 'completed', output: [{ id: 'orphan_asst', role: 'assistant' }] },
-  });
-  assert.equal(h.socket.count('conversation.item.delete'), 0, '孤儿留到下一次开口再删');
-  assert.equal(h.events.length, 1);
-
-  const mark = h.socket.sent.length;
-  const answer = h.shadow.speakFromText('结果是灯关了');
-  assert.ok(answer);
-  const frames = h.socket.sent.slice(mark);
-  assert.deepEqual(frames.map((frame) => frame.type), [
-    'conversation.item.delete',
-    'conversation.item.delete',
-    'conversation.item.create',
-    'response.create',
-  ]);
-  assert.deepEqual(
-    frames.slice(0, 2).map((frame) => frame.item_id),
-    ['orphan_asst', 'orphan_user'],
-  );
-  assert.equal(frames[2]?.item?.content?.[0]?.text, '结果是灯关了');
+  beginOrphanTextOpen(h, (shadow, text) => shadow.speakFromText(text), '结果是灯关了');
   h.socket.message({ type: 'response.done', response: { status: 'completed' } });
   assert.equal(h.events.length, 1, '汇报的 done 不能再记一条用户 seal');
   assert.equal(h.events[0]?.['seq'], 1);
@@ -1164,14 +1198,7 @@ test('speakFromText 先删没人听过的孤儿回复，再开汇报', () => {
 
 test('speakFromText：忙或有脏音频时返回 null，一帧都不发', () => {
   const busy = make('full');
-  busy.ready();
-  busy.shadow.restart([Buffer.alloc(MS * 40)]);
-  busy.shadow.seal(1, 10);
-  busy.shadow.injectAnswer('灯关了吗', '已经关掉了。');
-  assert.equal(busy.socket.count('conversation.item.create'), 0, '忙时回注只排队');
-  const busySent = busy.socket.sent.length;
-  assert.equal(busy.shadow.speakFromText('汇报'), null);
-  assert.equal(busy.socket.sent.length, busySent, '拒绝时不许把排队的回注提前发出去');
+  refuseBusyText(busy, (shadow, text) => shadow.speakFromText(text), '汇报');
 
   const dirty = make('full');
   dirty.ready();
@@ -1561,28 +1588,13 @@ test('canAnswerText 只在车道开着且 ready、没有在途回复时为真', 
 
 test('answerFromText：就绪时已冲掉回注，再以 user 源开答，claim 和后台取消都拿不走', () => {
   const h = make('full');
-  h.shadow.start();
-  h.socket.open();
-  h.shadow.injectAnswer('灯关了吗', '已经关掉了。');
-  assert.equal(h.socket.count('conversation.item.create'), 0);
-  h.socket.message({ type: 'session.updated' });
-  assert.equal(h.socket.count('conversation.item.create'), 1);
-  assert.match(h.socket.sent.at(-1)?.item?.content?.[0]?.text ?? '', /已经关掉了/);
-  assert.equal(h.shadow.canAnswerText(), true);
+  startWithQueuedInject(h, (shadow) => shadow.canAnswerText());
   assert.equal(h.shadow.willServe(), false, '没有封段时 willServe 仍是 false');
 
   const mark = h.socket.sent.length;
   const answer = h.shadow.answerFromText('  今天星期几  ');
   assert.ok(answer);
-  const frames = h.socket.sent.slice(mark);
-  assert.deepEqual(frames.map((frame) => frame.type), [
-    'conversation.item.create',
-    'response.create',
-  ]);
-  assert.equal(frames[0]?.item?.role, 'user');
-  assert.equal(frames[0]?.item?.content?.[0]?.type, 'input_text');
-  assert.equal(frames[0]?.item?.content?.[0]?.text, '  今天星期几  ');
-  assert.deepEqual(frames[1]?.response, { modalities: ['audio', 'text'] });
+  assertTextOpenFrames(h, mark, '  今天星期几  ');
   assert.equal(h.shadow.currentState, 'busy');
   assert.equal(h.shadow.canAnswerText(), false);
   assert.equal(h.shadow.willServe(), false);
@@ -1611,45 +1623,13 @@ test('answerFromText：空文本、车道关掉、忙着时返回 null，一帧�
   assert.equal(off.socket.count('response.create'), 0);
 
   const busy = make('full');
-  busy.ready();
-  busy.shadow.restart([Buffer.alloc(MS * 40)]);
-  busy.shadow.seal(1, 10);
-  busy.shadow.injectAnswer('灯关了吗', '已经关掉了。');
-  assert.equal(busy.socket.count('conversation.item.create'), 0, '忙时回注只排队');
-  const busySent = busy.socket.sent.length;
-  assert.equal(busy.shadow.answerFromText('今天星期几'), null);
-  assert.equal(busy.socket.sent.length, busySent, '拒绝时不许把排队的回注提前发出去');
+  refuseBusyText(busy, (shadow, text) => shadow.answerFromText(text), '今天星期几');
   assert.equal(busy.socket.count('response.create'), 1);
 });
 
 test('answerFromText 先删没人听过的孤儿回复，再开答', () => {
   const h = make('full');
-  h.ready();
-  h.shadow.restart([Buffer.alloc(MS * 40)]);
-  h.shadow.seal(1, 10);
-  h.socket.message({ type: 'conversation.item.created', item: { id: 'orphan_user', role: 'user' } });
-  h.socket.message({
-    type: 'response.done',
-    response: { status: 'completed', output: [{ id: 'orphan_asst', role: 'assistant' }] },
-  });
-  assert.equal(h.socket.count('conversation.item.delete'), 0);
-  assert.equal(h.events.length, 1);
-
-  const mark = h.socket.sent.length;
-  const answer = h.shadow.answerFromText('今天星期几');
-  assert.ok(answer);
-  const frames = h.socket.sent.slice(mark);
-  assert.deepEqual(frames.map((frame) => frame.type), [
-    'conversation.item.delete',
-    'conversation.item.delete',
-    'conversation.item.create',
-    'response.create',
-  ]);
-  assert.deepEqual(
-    frames.slice(0, 2).map((frame) => frame.item_id),
-    ['orphan_asst', 'orphan_user'],
-  );
-  assert.equal(frames[2]?.item?.content?.[0]?.text, '今天星期几');
+  beginOrphanTextOpen(h, (shadow, text) => shadow.answerFromText(text), '今天星期几');
   assert.equal(h.events.length, 1, '开答本身先不记 seal，等 response.done');
 });
 
@@ -2128,38 +2108,6 @@ test('updateDynamicContext：单槽合并、去重，并发完整 session 配置
   assert.equal(offSession?.instructions, 'BASE\n\n只是事实');
   assert.equal(offSession?.tools, undefined);
   assert.equal(offSession?.turn_detection, null);
-});
-
-test('回到 ready 时控制帧按删除、工具回执、动态事实、回注的顺序冲刷', () => {
-  const h = make('full');
-  h.shadow.start();
-  h.socket.open();
-  h.shadow.deleteItems(['pend_del', '', 'pend_del']);
-  h.shadow.sendFunctionCallOutput('call_q', '回执');
-  h.shadow.updateDynamicContext('动态事实');
-  h.shadow.injectAnswer('问', '答');
-  assert.equal(h.socket.count('conversation.item.create'), 0);
-  assert.equal(h.socket.count('conversation.item.delete'), 0);
-  assert.equal(h.socket.count('session.update'), 1, '握手那一份还没有动态事实');
-  const mark = h.socket.sent.length;
-  h.socket.message({ type: 'session.updated' });
-  const tail = h.socket.sent.slice(mark);
-  assert.deepEqual(tail.map((frame) => {
-    if (frame.type === 'conversation.item.delete') return `delete:${frame.item_id}`;
-    if (frame.item?.type === 'function_call_output') return `output:${frame.item.call_id}`;
-    if (frame.type === 'session.update') return 'session.update';
-    if (frame.type === 'conversation.item.create') return 'inject';
-    return frame.type;
-  }), [
-    'delete:pend_del',
-    'output:call_q',
-    'session.update',
-    'inject',
-  ]);
-  assert.match(tail[2]?.session?.instructions ?? '', /\n\n动态事实$/);
-  assert.equal(tail[2]?.session?.turn_detection, null);
-  assert.equal(tail[2]?.session?.tools?.[0]?.name, 'delegate_to_assistant');
-  assert.match(tail[3]?.item?.content?.[0]?.text ?? '', /答/);
 });
 
 test('临时 prompt user 在 done 时删掉，answerFromText 的用户真话留下', () => {

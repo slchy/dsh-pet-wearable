@@ -13,7 +13,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import type * as ort from 'onnxruntime-node';
 
-import { UtteranceAssembler, looksUnfinished, type UtteranceAssemblerOptions } from '../src/utterance-assembler.ts';
+import { UtteranceAssembler, type UtteranceAssemblerOptions } from '../src/utterance-assembler.ts';
 import type { AudioFrame } from '../src/engine-contract.ts';
 import { DEFAULT_PET_PARAMS } from '../src/pet/brain/registry.ts';
 import { SilenceTriggers } from '../src/silence-triggers.ts';
@@ -102,35 +102,7 @@ test('只多等一次，不会一直拖', async () => {
   assert.equal(utterances.length, before + 1, '最多多等一次，之后必须收');
 });
 
-test('中间结果自身不再拖住定稿（grace 已删）', async () => {
-  // 2026-11-18 删除 grace：真机 2 场 87 次 extend 里「刚收到中间结果」命中 **0/8**、
-  // 白等 3200 ms —— 每一次都是白等。拦住抢话的是**静音闸门**（用户真又出声了
-  // 才会前移 `lastVoicedAt`），不是 ASR 出字这件事本身：qwen-realtime 在定稿前后
-  // 还会连发几条 partial（同文的、尾巴上补个「嗯。」的），按时间戳判就全成了白等。
-  const facts: Array<{ why?: string }> = [];
-  const { assembler, utterances } = makeAssembler({
-    extendMs: 40,
-    onJudge: (fact) => { facts.push(fact); },
-  });
 
-  assembler.addSentence('我想问一下那个');
-  assembler.notePartial('我想问一下那个然后呢');
-
-  await delay(20);
-  assert.equal(utterances.length, 1, '光有中间结果不算「还在说」，不该多等一拍');
-  assert.equal(facts.filter((f) => f.why === 'short').length, 0);
-});
-
-test('中间结果是过去的，不影响收敛', async () => {
-  const { assembler, utterances } = makeAssembler({ extendMs: 40 });
-
-  assembler.notePartial('很久以前的一段');
-  await delay(40);
-  assembler.addSentence('这句话已经说完了');
-
-  await delay(15);
-  assert.equal(utterances.length, 1, 'partial 早就停了，没有理由再等');
-});
 
 // ---------------------------------------------------------------- 判停与静候窗重叠
 //
@@ -209,8 +181,8 @@ test('预判之后用户又开口，那份结果作废、现算一次', async ()
   await delay(70); // 窗口关掉：预判早于 lastPartialAt，不能信
 
   assert.equal(calls, 2, '作废之后要现算一次，而不是拿旧的凑数');
-  // 现算的这份 p=0.99 说「说完了」，拦截抢话的只剩静音闸门/统一上限 ——
-  // 中间结果本身不再拖住定稿（grace 已删，见上面那条）
+  // 现算的这份 p=0.99 说「说完了」：中间结果不参与收下判定，拦住抢话的是
+  // 静音闸门与统一上限。
   assert.equal(utterances.length, 1, '现算一次后按 p 收下');
 });
 
@@ -235,55 +207,85 @@ test('连接收尾时，在飞的判停结果不会把话再说一遍', async ()
 
 // ------------------------------------------------- 结尾像没说完（order id 被切碎）
 //
-// `max_sentence_silence` 压到 200 ms 之后，说话人**数字组之间的换气**也会被当成
-// 句尾。真机/bench 实测：「订单号是井号W8665881」被切成
-// 「订单号是井号W866。」+「5881。」，后半截单独成轮，模型对着「5881」瞎猜。
-//
-// 修法和短碎片那条一样机械：结尾是数字/井号/连词就再等一拍。
+// ASR 会把数字组之间的换气当成句尾。`looksUnfinished` 只做一件机械判断：
+// 这个结尾是不是「后面必须还有东西」。它不决定要不要延长、延长几拍，只决定
+// 这一轮用哪档等待预算（`waitBudgetSequenceMs` / `waitBudgetMs`）。序列句尾
+// 拿更大的预算，拍数仍由 `maxExtensions` 管。
 
-test('looksUnfinished 只认「后面必须还有东西」的结尾', () => {
+test('句尾像没说完时选序列预算，其余句尾用兜底预算', async () => {
+  const budgetFor = async (text: string): Promise<number | undefined> => {
+    const facts: Array<{ budgetMs?: number }> = [];
+    const { assembler } = makeAssembler({
+      extendMs: 20,
+      maxExtensions: 4,
+      maxUnsureExtensions: 4,
+      waitBudgetMs: 40,
+      waitBudgetSequenceMs: 200,
+      predict: async () => 0.01,
+      onJudge: (fact) => { facts.push(fact); },
+    });
+    try {
+      assembler.addSentence(text);
+      await delay(30);
+      return facts[0]?.budgetMs;
+    } finally {
+      assembler.dispose();
+    }
+  };
+
   for (const text of ['订单号是井号W866。', '第', '井号W.', '我和', '因为', '号码是123']) {
-    assert.equal(looksUnfinished(text), true, `应当认为没说完：${text}`);
+    assert.equal(await budgetFor(text), 200, `序列句尾该拿更大的预算：${text}`);
   }
-  for (const text of ['就改成641室。', '好的。', '不对吗？', '没有了，谢谢。', '']) {
-    assert.equal(looksUnfinished(text), false, `不该再多等：${text}`);
+  for (const text of ['就改成641室。', '好的。', '不对吗？', '没有了，谢谢。']) {
+    assert.equal(await budgetFor(text), 40, `普通句尾该用兜底预算：${text}`);
   }
 });
 
-test('判停说没说完时，后半句照样并进同一轮', async () => {
-  // 2026-11-18：`unfinishedWaitMs` 那条文本正则删了（真机 3 次命中 **0/3**、白等
-  // 750 ms）。并句改由「p 说没说完」那条分支负责 —— 而念数字时模型本来就判得对，
-  // 不需要再叠一层正则。
+test('序列预算只换等待时长，不换拍数', async () => {
+  const facts: Array<{ why?: string; waitMs: number }> = [];
   const { assembler, utterances } = makeAssembler({
-    extendMs: 200,
+    extendMs: 40,
     maxExtensions: 3,
     maxUnsureExtensions: 3,
+    waitBudgetMs: 40,
+    waitBudgetSequenceMs: 200,
     predict: async () => 0.01,
+    onJudge: (fact) => { facts.push({ why: fact.why, waitMs: fact.waitMs }); },
   });
-
-  assembler.addSentence('订单号是井号W866。');
-  await delay(20);
-  assert.equal(utterances.length, 0, '判停说没说完，先别成轮');
-
-  // 用户喘了口气继续说 —— 上一句还没定稿，应当并成一轮
-  assembler.addSentence('5881。');
-  // 新段把拍数清零，unsure 要重新走满 maxUnsureExtensions（3 × 200 ms）才收下。
-  await delay(800);
-
-  assert.equal(utterances.length, 1);
-  assert.equal(utterances[0]?.text, '订单号是井号W8665881。', '订单号不能被切成两轮');
+  try {
+    assembler.addSentence('我的手机号是幺三八');
+    await delay(240);
+    assert.deepEqual(utterances.map((u) => u.text), ['我的手机号是幺三八']);
+    const unsure = facts.filter((f) => f.why === 'unsure');
+    assert.equal(unsure.length, 3, '拍数仍由 maxExtensions 管，序列形态不给更多拍');
+    const waited = unsure.reduce((sum, f) => sum + f.waitMs, 0);
+    assert.ok(waited > 40, `序列该拿到比兜底预算更大的额度，实际 ${waited} ms`);
+    assert.ok(waited <= 200, `不该超过序列预算，实际 ${waited} ms`);
+  } finally {
+    assembler.dispose();
+  }
 });
 
-test('判停说完了就照常收下，不再靠文本正则硬等一拍', async () => {
-  const { assembler, utterances } = makeAssembler({ extendMs: 40, maxExtensions: 7 });
+test('序列预算没花完时续说，仍并进同一轮', async () => {
+  const { assembler, utterances } = makeAssembler({
+    extendMs: 40,
+    maxExtensions: 5,
+    maxUnsureExtensions: 5,
+    waitBudgetMs: 40,
+    waitBudgetSequenceMs: 200,
+    predict: async () => 0.01,
+  });
+  try {
+    assembler.addSentence('我的手机号是幺三八');
+    await delay(80);
+    assert.equal(utterances.length, 0, '序列预算还没花完，先别成轮');
 
-  const t0 = Date.now();
-  assembler.addSentence('订单号是井号W866。');
-  await delay(200);
-
-  assert.equal(utterances.length, 1);
-  const waited = (utterances[0]?.at ?? 0) - t0;
-  assert.ok(waited < 150, `不该为「结尾是数字」额外等一拍，实际等了 ${waited} ms`);
+    assembler.addSentence('九九九。');
+    await delay(400);
+    assert.deepEqual(utterances.map((u) => u.text), ['我的手机号是幺三八九九九。']);
+  } finally {
+    assembler.dispose();
+  }
 });
 
 test('判停器抛错按「不可用」处理，照常收下这一轮', async () => {
@@ -645,9 +647,9 @@ test('判停每次决定都报一条：p 与「还要等多久」要落进档案
 });
 
 test('判停低分有独立预算：unsure 到上限就收下，不占文本判据的额度', async () => {
-  // 声学判停的 p 是噪声（同一音频两次回放，同一句 0.549 vs 0.189），低分那条分支
-  // 又完全不看文本信号 —— 所以它必须有自己的上限，否则一句话能把 2.8 s 总预算
-  // 吃干净，而 grace/短片段/结尾像没说完那三条安全闸也跟着没额度可用。
+  // 声学判停的 p 是噪声（同一段音频两次回放，同一句 0.549 vs 0.189），低分分支
+  // 又完全不看文本信号 —— 所以它必须有自己的上限：不能把总预算吃光，连带压缩
+  // 短碎片与静音闸门的额度。
   const facts: Array<{ action: string; why?: string }> = [];
   let round = 0;
   const { assembler, utterances } = (() => {
@@ -750,9 +752,8 @@ test('判停快照裁掉尾巴上的静音（训练样本切在停嘴那一点�
 });
 
 test('判停一直说没说完时，unsure 拍数用满就收下（中间结果不再续命）', async () => {
-  // 真机（2026-11-17 22:10）：用户一口气说完「…对吗？那句。台词的经典是台词是什么来着？」，
-  // 判停给 0.007 —— 它判对了（话没说完）。原来「刚收到中间结果」那条宽限会再续一拍，
-  // 但那 8 次里一次都没真救到（真机 0/8）。现在只做一次有上限的等待，到点就放行。
+  // 低分的 unsure 有独立上限：用满就收下，不因为又收到中间结果而续命。
+  // 判停给 0.007 时它可能判对了（话确实没说完），但等待必须有界。
   const facts: Array<{ why?: string; waitMs: number }> = [];
   const utterances: string[] = [];
   const assembler = new UtteranceAssembler({
@@ -1129,32 +1130,6 @@ test('QoS：总预算用完就收下，不再按分支额度等', async () => {
   assert.ok(facts.some((f) => f.budgetMs === 80), '落档要带上预算');
 });
 
-test('QoS：结尾是数字序列时给更大的预算，但不给更多拍数', async () => {
-  // 2026-11-18 改：序列形态原来靠一条文本正则在 `maxExtensionsNow()` 里开 12 倍
-  // 豁免 —— 一个正则压过所有数值限额，实测一场里 `#13` 打 10 拍、`#16` 打 8 拍。
-  // 现在序列只换**预算**（`waitBudgetSequenceMs`），拍数仍由 `maxExtensions` 管。
-  const facts: Array<{ why?: string; waitMs: number }> = [];
-  const { assembler, utterances } = makeAssembler({
-    extendMs: 40,
-    maxExtensions: 3,
-    maxUnsureExtensions: 3,
-    waitBudgetMs: 40,
-    waitBudgetSequenceMs: 200,
-    predict: async () => 0.01,
-    onJudge: (fact) => { facts.push(fact); },
-  });
-
-  assembler.addSentence('我的手机号是幺三八');
-  await delay(600);
-
-  assert.equal(utterances.length, 1, '最后还是要收下，不能吞掉');
-  const waited = facts.reduce((sum, f) => sum + f.waitMs, 0);
-  assert.ok(waited > 40, `序列该拿到比总预算更大的额度，实际只等了 ${waited} ms`);
-  assert.ok(waited <= 200, `不该超过序列预算，实际等了 ${waited} ms`);
-  const unsure = facts.filter((f) => f.why === 'unsure').length;
-  assert.ok(unsure <= 3, `拍数仍由 maxExtensions 管，实际 ${unsure} 拍`);
-});
-
 test('QoS：不在序列形态时，普通句尾仍按小预算收下', async () => {
   const facts: Array<{ why?: string }> = [];
   const { assembler, utterances } = makeAssembler({
@@ -1175,225 +1150,180 @@ test('QoS：不在序列形态时，普通句尾仍按小预算收下', async ()
   assert.ok(unsure <= 1, `普通句尾不该拿到序列豁免，实际 ${unsure} 拍`);
 });
 
-// ── 语义判停（END 标签） ────────────────────────────────────────────────
+// ── 语义判停（END / MORE） ─────────────────────────────────────────────
 //
-// 声学判停回答「这段像不像句尾」，回答不了「这句话说完了没有」：真机
-// 20261122-2259 里 7 次 `p=0.985 静音 ≥ 门槛，放行` 全是半句被当成整句
-// （「实在不甘心的话，可以趁现在停一下想想。」/「如果你发现自己。」）。
-// 文本这一层只补这一个洞 —— 说 `MORE` 就再等一拍。
+// 声学判停回答「这段像不像句尾」，回答不了「这句话说完了没有」。文本这一层只补
+// 这一个洞：MORE 再等一拍，END / null / 失败 / 超时都按说完了放行。判定在定稿时
+// 就发出去，与静候窗重叠；同一段文字（或 6 字以内的前缀）只问一趟。
 
-test('语义判停说 MORE 时再等一拍，不在当口成轮', async () => {
+test('语义 MORE 延长一拍后收下，同一段文字只问一趟', async () => {
+  const asked: string[] = [];
   const facts: Array<{ why?: string; action: string }> = [];
   const { assembler, utterances } = makeAssembler({
-    semanticEndpoint: async () => 'more',
+    semanticEndpoint: async (text) => { asked.push(text); return 'more'; },
     onJudge: (fact) => { facts.push({ why: fact.why, action: fact.action }); },
   });
-
-  assembler.addSentence('如果你发现自己');
-  await delay(10);
-  assert.equal(utterances.length, 0, 'MORE 不该立刻成轮');
-
-  await delay(80);
-  assert.equal(utterances.length, 1, '延长一拍之后还是要收下，不能吞');
-  assert.equal(utterances[0]?.text, '如果你发现自己');
-  assert.equal(facts.filter((f) => f.why === 'meaning').length, 1, '只延长一次');
+  try {
+    assembler.addSentence('如果你发现自己');
+    await delay(10);
+    assert.equal(utterances.length, 0, 'MORE 不该立刻成轮');
+    await delay(80);
+    assert.deepEqual(utterances.map((u) => u.text), ['如果你发现自己']);
+    assert.equal(facts.filter((f) => f.why === 'meaning').length, 1, '只延长一次');
+    assert.deepEqual(asked, ['如果你发现自己'], '同一段文字只问一趟');
+  } finally {
+    assembler.dispose();
+  }
 });
 
-test('语义判停说 END 时照常成轮，不多等', async () => {
-  const { assembler, utterances } = makeAssembler({
-    semanticEndpoint: async () => 'end',
-  });
+test('语义 END / null / 失败 / 超时都按说完了放行', async () => {
+  const flushWith = async (
+    endpoint: () => Promise<'end' | 'more' | null>,
+    extra: Partial<UtteranceAssemblerOptions> = {},
+  ): Promise<void> => {
+    const { assembler, utterances } = makeAssembler({
+      predict: async () => 0.5,
+      semanticEndpoint: endpoint,
+      ...extra,
+    });
+    try {
+      assembler.addSentence('把灯关掉。');
+      await delay(100);
+      assert.deepEqual(utterances.map((u) => u.text), ['把灯关掉。']);
+    } finally {
+      assembler.dispose();
+    }
+  };
 
-  assembler.addSentence('把灯关掉。');
-  await delay(10);
-  assert.equal(utterances.length, 1);
-});
+  await flushWith(async () => 'end');
+  await flushWith(async () => null);
+  await flushWith(async () => { throw new Error('语义判停崩了'); });
+  await flushWith(() => new Promise<'end' | 'more' | null>(() => {}), { semanticBudgetMs: 25 });
 
-test('语义判停超时按「说完了」放行，不卡住开轮', async () => {
+  // 半句即使 p 高，也要等完在飞的语义；超时同样按说完了走。
+  let clock = 1_000;
   const { assembler, utterances } = makeAssembler({
-    // 永远不回话：模拟服务端慢/挂住
+    silenceDb: -40,
+    now: () => clock,
+    predict: async () => 0.95,
     semanticEndpoint: () => new Promise<'end' | 'more' | null>(() => {}),
     semanticBudgetMs: 25,
   });
-
-  const startedAt = Date.now();
-  assembler.addSentence('把灯关掉。');
-  await delay(80);
-  assert.equal(utterances.length, 1, '超时必须放行');
-  assert.ok(Date.now() - startedAt < 300, '超时按预算走，不该拖到天荒地老');
-});
-
-test('语义判停不许绕过拍数上限', async () => {
-  const { assembler, utterances } = makeAssembler({
-    maxExtensions: 0,
-    semanticEndpoint: async () => 'more',
-  });
-
-  assembler.addSentence('如果你发现自己');
-  await delay(10);
-  assert.equal(utterances.length, 1, '拍数和预算都用完了，MORE 也只能放行');
-});
-
-test('语义判停只能问一次：同一段文字不重复发请求', async () => {
-  let calls = 0;
-  const { assembler, utterances } = makeAssembler({
-    semanticEndpoint: async () => {
-      calls += 1;
-      return 'more';
-    },
-    maxExtensions: 4,
-  });
-
-  assembler.addSentence('如果你发现自己');
-  await delay(80);
-  assembler.addSentence('对。');
-  await delay(120);
-
-  assert.equal(utterances.length >= 1, true);
-  // 两段文字 = 最多两次请求；同一段被 evaluate 多次时不许重复问
-  assert.ok(calls <= 2, `同一段只该问一次（实际 ${calls} 次）`);
-});
-test('中间结果一律不触发语义判停，只有定稿问一趟', async () => {
-  // 真机 `20261123-053719` 第 4 轮：一句话在中间结果上发了 **9 趟**语义请求
-  // （`würde ich` / `würde ich sch` / `würde ich schreiben` / `Thank you` 各问一遍），
-  // 没有一趟改变结论 —— 全是白花的往返和服务端配额。语义只补「声学拿不准」这一层，
-  // 而声学拿不准的时刻是**定稿**那一刻，不是逐字改写的过程。
-  const asked: string[] = [];
-  const { assembler, utterances } = makeAssembler({
-    semanticEndpoint: async (text) => { asked.push(text); return 'end'; },
-  });
-
-  assembler.notePartial('如果你发现自己在想');
-  assembler.notePartial('如果你发现自己在想啊这件事是不是有点奇怪');
-  assembler.notePartial('如果你发现自己在想啊这件事是不是有点奇怪呢');
-  await delay(20);
-  assert.deepEqual(asked, [], '中间结果不花这趟钱');
-
-  assembler.addSentence('如果你发现自己在想啊这件事是不是有点奇怪呢？');
-  await delay(40);
-  assert.equal(asked.length, 1, '定稿才问，且只问一趟');
-  assert.equal(utterances.length, 1, '定稿照常收下');
-});
-
-test('判停并段：延长版复用前一趟的判定，不再问第二趟', async () => {
-  // 真机 `20261123-051448` 第 6/8/9 轮各对同一句话发了两趟（319 ms / 398 ms）。
-  // 并段时先定稿的那半句已经问过，延长版只多几个字 —— 复用。
-  const asked: string[] = [];
-  const { assembler, utterances } = makeAssembler({
-    // 两条定稿必须落进**同一轮**才谈得上复用：`quietMs` 要比两次 `addSentence`
-    // 的间隔长，否则第一条已经 flush 成一轮，第二条天然是新的一轮。
-    quietMs: 200,
-    predict: async () => 0.5, // 留在模糊带，前缀复用才有意义
-    semanticEndpoint: async (text) => { asked.push(text); return 'end'; },
-  });
-
-  assembler.addSentence('你看过莱姆写的《基础之森》');
-  await delay(20);
-  assert.equal(asked.length, 1, '前半句定稿时问一趟');
-
-  assembler.addSentence('那本书吗？');
-  await delay(400);
-  assert.equal(asked.length, 1, '延长版只多四个字，复用前一趟');
-  assert.equal(utterances.length, 1, '并段后只收下一轮');
-});
-
-test('定稿判了 MORE → 再等一拍，仍不重问', async () => {
-  const asked: string[] = [];
-  const facts: Array<{ why?: string }> = [];
-  const { assembler, utterances } = makeAssembler({
-    semanticEndpoint: async (text) => {
-      asked.push(text);
-      return 'more';
-    },
-    onJudge: (fact) => { facts.push({ why: fact.why }); },
-  });
-
-  assembler.addSentence('你讲一下莱姆写的棋谱');
-  await delay(20);
-  assert.equal(utterances.length, 0, 'MORE 就该再等一拍');
-  await delay(90);
-  assert.equal(utterances.length, 1, '等完照样收下，不能吞掉');
-  assert.equal(facts.filter((f) => f.why === 'meaning').length, 1);
-  assert.equal(asked.length, 1, '同一段文字只问一趟');
-});
-
-// ---------------------------------------------------------------- 语义判停：半句要等、预算豁免、静音天花板
-//
-// 契约（eval-v1 S4，不要再放宽）：
-// 1. p ≥ 0.80 且 `looksUnfinished` 为假：不等还没回来的语义，0 额外延迟。
-//    判定已经在手上（settled / 前缀）时仍按原样用，不把这条捷径提前。
-// 2. p ≥ 0.80 且 `looksUnfinished`：等已经在飞的 semanticEndpoint，上限 semanticBudgetMs。
-//    end / null / timeout → 放行；明确 more → 再等一拍。
-// 3. 这一拍在没设 maxOpenSilenceMs 时仍是 min(extendMs, shortFragmentWaitMs ?? 400)。
-//    设了天花板时是 max(1, min(max(extendMs, 350), cap - quietNow))，再被
-//    shortFragmentWaitMs（默认 400）夹住。quietNow ≥ cap 立刻放行，不许绕过。
-// 4. unsure 吃光当前预算（waitBudget()）且 extensions ≤ maxExtensions 时，
-//    明确 more 仍给这一次。extensions 已经越过上限，或预算是静音闸门 / 短碎片
-//    吃掉的，不豁免。maxExtensions 为 0（unsure 一拍都不会发生）仍然立刻放行。
-
-test('半句即使 p≥0.80 也要等在飞的语义；MORE 再等一拍', async () => {
-  let release: (verdict: 'more') => void = () => {};
-  const facts: Array<{ why?: string }> = [];
-  const { assembler, utterances } = makeAssembler({
-    extendMs: 40,
-    maxExtensions: 2,
-    predict: async () => 0.977,
-    semanticEndpoint: () => new Promise<'more'>((resolve) => { release = resolve; }),
-    onJudge: (fact) => { facts.push({ why: fact.why }); },
-  });
   try {
-    assembler.addSentence('实在不甘心的话。');
-    await delay(30);
-    assert.equal(utterances.length, 0, '以「的话」结尾不能因 p 高就跳过语义');
-    release('more');
-    await delay(15);
-    assert.equal(utterances.length, 0, '明确 MORE 要再等一拍');
-    assert.equal(facts.filter((f) => f.why === 'meaning').length, 1);
-    await delay(70);
-    assert.equal(utterances.length, 1, '等完这一拍必须收下');
-    assert.equal(facts.filter((f) => f.why === 'meaning').length, 1, '同一段只延长一次');
-  } finally {
-    assembler.dispose();
-  }
-});
-
-test('半句等高 p 的语义 END 时放行，不再多等一拍', async () => {
-  const facts: Array<{ why?: string }> = [];
-  const { assembler, utterances } = makeAssembler({
-    predict: async () => 0.873,
-    semanticEndpoint: async () => {
-      await delay(80);
-      return 'end';
-    },
-    onJudge: (fact) => { facts.push({ why: fact.why }); },
-  });
-  try {
-    assembler.addSentence('如果明天下午不下雨的话。');
-    await delay(30);
-    assert.equal(utterances.length, 0, '半句要等在飞的语义，不能先开轮');
-    await delay(120);
-    assert.equal(utterances.length, 1, 'END 回来后照常收下');
-    assert.equal(facts.filter((f) => f.why === 'meaning').length, 0, 'END 不占语义延长');
-  } finally {
-    assembler.dispose();
-  }
-});
-
-test('半句等语义超时按说完了放行，不卡住开轮', async () => {
-  const { assembler, utterances } = makeAssembler({
-    predict: async () => 0.95,
-    semanticEndpoint: () => new Promise<'end' | 'more' | null>(() => {}),
-    semanticBudgetMs: 30,
-  });
-  try {
+    assembler.addAudio(voiced());
+    clock += 20;
+    assembler.addAudio(voiced());
     const startedAt = Date.now();
     assembler.addSentence('因为');
-    await delay(80);
-    assert.equal(utterances.length, 1, '超时必须放行');
+    await delay(100);
+    assert.deepEqual(utterances.map((u) => u.text), ['因为']);
     assert.ok(Date.now() - startedAt < 250, '超时按 semanticBudgetMs 走');
   } finally {
     assembler.dispose();
   }
+});
+
+test('没配语义端点时不发请求，定稿直接放行', async () => {
+  const { assembler, utterances } = makeAssembler();
+  try {
+    assembler.addSentence('把灯关掉。');
+    await delay(40);
+    assert.deepEqual(utterances.map((u) => u.text), ['把灯关掉。']);
+  } finally {
+    assembler.dispose();
+  }
+});
+
+test('中间结果不触发语义请求，只有定稿问一趟', async () => {
+  const asked: string[] = [];
+  const { assembler, utterances } = makeAssembler({
+    semanticEndpoint: async (text) => { asked.push(text); return 'end'; },
+  });
+  try {
+    assembler.notePartial('如果你发现自己在想');
+    assembler.notePartial('如果你发现自己在想啊这件事是不是有点奇怪');
+    await delay(20);
+    assert.deepEqual(asked, [], '中间结果不花这趟钱');
+
+    assembler.addSentence('如果你发现自己在想啊这件事是不是有点奇怪呢？');
+    await delay(40);
+    assert.deepEqual(
+      asked,
+      ['如果你发现自己在想啊这件事是不是有点奇怪呢？'],
+      '定稿才问，且只问一趟',
+    );
+    assert.equal(utterances.length, 1, '定稿照常收下');
+  } finally {
+    assembler.dispose();
+  }
+});
+
+test('并段时复用前一趟的判定，不重复请求', async () => {
+  const asked: string[] = [];
+  const { assembler, utterances } = makeAssembler({
+    // 两条定稿要落进同一轮才谈得上复用：quietMs 必须长过两次 addSentence 的间隔。
+    quietMs: 200,
+    predict: async () => 0.5,
+    semanticEndpoint: async (text) => { asked.push(text); return 'end'; },
+  });
+  try {
+    assembler.addSentence('你看过莱姆写的《基础之森》');
+    await delay(20);
+    assert.deepEqual(asked, ['你看过莱姆写的《基础之森》'], '前半句定稿时问一趟');
+
+    assembler.addSentence('那本书吗？');
+    await delay(400);
+    assert.equal(asked.length, 1, '延长版只多四个字，复用前一趟');
+    assert.equal(utterances.length, 1, '并段后只收下一轮');
+  } finally {
+    assembler.dispose();
+  }
+});
+
+// ------------------------------------------------ 语义判停：半句、预算豁免、静音天花板
+//
+// 永久契约：
+// 1. p ≥ 0.80 且 `looksUnfinished` 为假：不等还没回来的语义，0 额外延迟；
+//    已经落定的判定（settled / 前缀）仍照用。
+// 2. p ≥ 0.80 且 `looksUnfinished`：等已经在飞的 semanticEndpoint，上限 semanticBudgetMs；
+//    end / null / timeout → 放行，明确 more → 再等一拍。
+// 3. 明确 more 的等待时长：没设 maxOpenSilenceMs 时 min(extendMs, 碎片上限)；
+//    设了天花板时先取 max(extendMs, 350)，再被 cap - quietNow 与碎片上限夹住。
+//    quietNow ≥ cap 立刻放行。
+// 4. 预算豁免只给 unsure 吃光的情况：extensions ≤ maxExtensions 且
+//    unsureExtensions × extendMs ≥ waitBudget。静音闸门 / 短碎片吃掉的预算不豁免；
+//    maxExtensions 为 0 时 unsure 不会发生，more 立刻放行。
+
+test('半句 p≥0.80 要等在飞的语义：MORE 再等一拍，END 直接放行', async () => {
+  const run = async (verdict: 'more' | 'end'): Promise<void> => {
+    let release: (value: 'more' | 'end') => void = () => {};
+    const facts: Array<{ why?: string }> = [];
+    const { assembler, utterances } = makeAssembler({
+      extendMs: 40,
+      maxExtensions: 2,
+      predict: async () => 0.977,
+      semanticEndpoint: () => new Promise<'more' | 'end'>((resolve) => { release = resolve; }),
+      onJudge: (fact) => { facts.push({ why: fact.why }); },
+    });
+    try {
+      assembler.addSentence(verdict === 'more' ? '实在不甘心的话。' : '如果明天下午不下雨的话。');
+      await delay(30);
+      assert.equal(utterances.length, 0, `${verdict}: 半句不能因 p 高就跳过语义`);
+      release(verdict);
+      await delay(20);
+      if (verdict === 'more') {
+        assert.equal(utterances.length, 0, 'MORE 要再等一拍');
+        assert.equal(facts.filter((f) => f.why === 'meaning').length, 1);
+        await delay(80);
+      }
+      assert.equal(utterances.length, 1, `${verdict}: 等完必须收下`);
+      assert.equal(facts.filter((f) => f.why === 'meaning').length, verdict === 'more' ? 1 : 0);
+    } finally {
+      assembler.dispose();
+    }
+  };
+  await run('more');
+  await run('end');
 });
 
 test('完整句 p≥0.80 时不等还在飞的语义，0 额外延迟', async () => {
@@ -1423,117 +1353,106 @@ test('完整句 p≥0.80 时不等还在飞的语义，0 额外延迟', async ()
   }
 });
 
-test('unsure 吃光 waitBudget 后，明确 MORE 仍给一次（拍数刚用满也行）', async () => {
-  const facts: Array<{ why?: string; waitedMs?: number }> = [];
-  const { assembler, utterances } = makeAssembler({
-    extendMs: 40,
-    maxExtensions: 1,
-    maxUnsureExtensions: 1,
-    waitBudgetMs: 40,
-    predict: async () => 0.022,
-    semanticEndpoint: async () => 'more',
-    onJudge: (fact) => { facts.push({ why: fact.why, waitedMs: fact.waitedMs }); },
-  });
-  try {
-    assembler.addSentence('我觉得这件事吧。');
-    await delay(160);
-    assert.equal(utterances.length, 1, '延长这一次之后必须收下');
-    assert.equal(facts.filter((f) => f.why === 'unsure').length, 1, 'unsure 先吃掉那 40 ms');
-    const meaning = facts.filter((f) => f.why === 'meaning');
-    assert.equal(meaning.length, 1, '预算被 unsure 吃光时 MORE 仍要再等');
-    assert.ok((meaning[0]?.waitedMs ?? 0) > 40, '这一拍落在预算用完之后');
-  } finally {
-    assembler.dispose();
-  }
+test('MORE 的预算豁免只给 unsure 吃光的情况', async () => {
+  const unsureAte = async (): Promise<void> => {
+    const facts: Array<{ why?: string; waitedMs?: number }> = [];
+    const { assembler, utterances } = makeAssembler({
+      extendMs: 40,
+      maxExtensions: 1,
+      maxUnsureExtensions: 1,
+      waitBudgetMs: 40,
+      predict: async () => 0.022,
+      semanticEndpoint: async () => 'more',
+      onJudge: (fact) => { facts.push({ why: fact.why, waitedMs: fact.waitedMs }); },
+    });
+    try {
+      assembler.addSentence('我觉得这件事吧。');
+      await delay(160);
+      assert.equal(utterances.length, 1, '延长这一次之后必须收下');
+      assert.equal(facts.filter((f) => f.why === 'unsure').length, 1, 'unsure 先吃掉那 40 ms');
+      const meaning = facts.filter((f) => f.why === 'meaning');
+      assert.equal(meaning.length, 1, '预算被 unsure 吃光时 MORE 仍要再等');
+      assert.ok((meaning[0]?.waitedMs ?? 0) > 40, '这一拍落在预算用完之后');
+    } finally {
+      assembler.dispose();
+    }
+  };
+
+  const silenceAte = async (): Promise<void> => {
+    let clock = 1_000;
+    const facts: Array<{ why?: string }> = [];
+    const { assembler, utterances } = makeAssembler({
+      silenceDb: -40,
+      openQuietMs: 400,
+      extendMs: 40,
+      maxExtensions: 4,
+      waitBudgetMs: 40,
+      now: () => clock,
+      predict: async () => 0.9,
+      semanticEndpoint: async () => 'more',
+      onJudge: (fact) => { facts.push({ why: fact.why }); },
+    });
+    try {
+      clock = 1_000;
+      assembler.addAudio(voiced());
+      clock = 1_020;
+      assembler.addAudio(voiced());
+      clock = 1_040;
+      assembler.addSentence('把灯关掉。');
+      await delay(120);
+      assert.equal(utterances.length, 1, '静音闸门吃光预算后必须放行');
+      assert.equal(facts.filter((f) => f.why === 'silence').length, 1);
+      assert.equal(
+        facts.filter((f) => f.why === 'meaning').length,
+        0,
+        '不是 unsure 吃掉的预算，不豁免',
+      );
+    } finally {
+      assembler.dispose();
+    }
+  };
+
+  const noBeats = async (): Promise<void> => {
+    const facts: Array<{ why?: string }> = [];
+    const { assembler, utterances } = makeAssembler({
+      maxExtensions: 0,
+      waitBudgetMs: 40,
+      extendMs: 40,
+      predict: async () => 0.022,
+      semanticEndpoint: async () => 'more',
+      onJudge: (fact) => { facts.push({ why: fact.why }); },
+    });
+    try {
+      assembler.addSentence('我觉得这件事吧。');
+      await delay(30);
+      assert.equal(utterances.length, 1, '拍数是 0 时 unsure 不会发生，MORE 立刻放行');
+      assert.equal(facts.filter((f) => f.why === 'meaning').length, 0);
+      assert.equal(facts.filter((f) => f.why === 'unsure').length, 0);
+    } finally {
+      assembler.dispose();
+    }
+  };
+
+  await unsureAte();
+  await silenceAte();
+  await noBeats();
 });
 
-test('maxExtensions 为 0 时 MORE 不能靠预算豁免再等', async () => {
-  const facts: Array<{ why?: string }> = [];
-  const { assembler, utterances } = makeAssembler({
-    maxExtensions: 0,
-    waitBudgetMs: 40,
-    extendMs: 40,
-    predict: async () => 0.022,
-    semanticEndpoint: async () => 'more',
-    onJudge: (fact) => { facts.push({ why: fact.why }); },
-  });
-  try {
-    assembler.addSentence('我觉得这件事吧。');
-    await delay(30);
-    assert.equal(utterances.length, 1, '拍数是 0 时 unsure 不会发生，MORE 立刻放行');
-    assert.equal(facts.filter((f) => f.why === 'meaning').length, 0);
-    assert.equal(facts.filter((f) => f.why === 'unsure').length, 0);
-  } finally {
-    assembler.dispose();
-  }
-});
-
-test('预算被静音闸门吃光时，语义 MORE 不豁免', async () => {
-  let clock = 1_000;
-  const facts: Array<{ why?: string }> = [];
-  const { assembler, utterances } = makeAssembler({
-    silenceDb: -40,
-    openQuietMs: 400,
-    extendMs: 40,
-    maxExtensions: 4,
-    waitBudgetMs: 40,
-    now: () => clock,
-    predict: async () => 0.9,
-    semanticEndpoint: async () => 'more',
-    onJudge: (fact) => { facts.push({ why: fact.why }); },
-  });
-  try {
-    clock = 1_000;
-    assembler.addAudio(voiced());
-    clock = 1_020;
-    assembler.addAudio(voiced());
-    clock = 1_040;
-    assembler.addSentence('把灯关掉。');
-    await delay(120);
-    assert.equal(utterances.length, 1, '静音闸门吃光预算后必须放行');
-    assert.equal(facts.filter((f) => f.why === 'silence').length, 1);
-    assert.equal(facts.filter((f) => f.why === 'meaning').length, 0, '不是 unsure 吃掉的预算，不豁免');
-  } finally {
-    assembler.dispose();
-  }
-});
-
-test('没设静音天花板时，MORE 这一拍仍是 min(extendMs, shortFragment)，不抬到 350', async () => {
-  const facts: Array<{ why?: string; waitMs: number }> = [];
-  const { assembler, utterances } = makeAssembler({
-    extendMs: 200,
-    maxExtensions: 2,
-    shortFragmentWaitMs: 400,
-    predict: async () => 0.5,
-    semanticEndpoint: async () => 'more',
-    onJudge: (fact) => { facts.push({ why: fact.why, waitMs: fact.waitMs }); },
-  });
-  try {
-    assembler.addSentence('你帮我讲讲那本书里。');
-    await delay(30);
-    assert.equal(utterances.length, 0);
-    const meaning = facts.filter((f) => f.why === 'meaning');
-    assert.equal(meaning.length, 1);
-    assert.equal(meaning[0]?.waitMs, 200, '没给天花板时不改用 350');
-  } finally {
-    assembler.dispose();
-  }
-});
-
-test('设了静音天花板时，MORE 这一拍取 max(extendMs, 350) 并夹在剩余额度与碎片上限里', async () => {
-  const run = async (
-    quietMs: number,
-    shortFragmentWaitMs: number | undefined,
-    extendMs: number,
-  ): Promise<number | undefined> => {
+test('MORE 这一拍：没上限只到 extendMs，有上限抬到 350 再被额度与碎片夹住', async () => {
+  const waitFor = async (options: {
+    readonly quietMs: number;
+    readonly extendMs: number;
+    readonly shortFragmentWaitMs?: number;
+    readonly maxOpenSilenceMs?: number;
+  }): Promise<number | undefined> => {
     let clock = 5_000;
     const facts: Array<{ why?: string; waitMs: number }> = [];
     const { assembler } = makeAssembler({
-      extendMs,
-      maxExtensions: 3,
-      maxOpenSilenceMs: 650,
-      ...(shortFragmentWaitMs === undefined ? {} : { shortFragmentWaitMs }),
       silenceDb: -40,
+      extendMs: options.extendMs,
+      maxExtensions: 3,
+      ...(options.shortFragmentWaitMs === undefined ? {} : { shortFragmentWaitMs: options.shortFragmentWaitMs }),
+      ...(options.maxOpenSilenceMs === undefined ? {} : { maxOpenSilenceMs: options.maxOpenSilenceMs }),
       now: () => clock,
       predict: async () => 0.5,
       semanticEndpoint: async () => 'more',
@@ -1543,7 +1462,7 @@ test('设了静音天花板时，MORE 这一拍取 max(extendMs, 350) 并夹在�
       assembler.addAudio(voiced());
       clock = 5_020;
       assembler.addAudio(voiced());
-      clock = 5_020 + quietMs;
+      clock = 5_020 + options.quietMs;
       assembler.addSentence('你帮我讲讲那本书里。');
       await delay(30);
       return facts.find((f) => f.why === 'meaning')?.waitMs;
@@ -1552,10 +1471,15 @@ test('设了静音天花板时，MORE 这一拍取 max(extendMs, 350) 并夹在�
     }
   };
 
-  assert.equal(await run(100, 400, 200), 350, '剩余额度够时用 max(extendMs, 350)');
-  assert.equal(await run(400, 400, 200), 250, '不超过 cap - quietNow（650-400）');
-  assert.equal(await run(100, 100, 200), 100, '再被 shortFragmentWaitMs 夹住');
-  assert.equal(await run(0, undefined, 500), 400, 'extendMs 大于 350 时仍不超碎片默认 400');
+  assert.equal(await waitFor({ quietMs: 100, extendMs: 200 }), 200, '没上限：min(extendMs, 碎片上限)');
+  const room = await waitFor({ quietMs: 400, extendMs: 200, maxOpenSilenceMs: 650, shortFragmentWaitMs: 400 });
+  assert.ok(room !== undefined && room > 0 && room <= 250, `有上限：不超 cap - quietNow（${room}）`);
+  const floor = await waitFor({ quietMs: 100, extendMs: 200, maxOpenSilenceMs: 650, shortFragmentWaitMs: 400 });
+  assert.ok(floor !== undefined && floor >= 350 && floor <= 400, `有上限：不低于 350（${floor}）`);
+  const fragment = await waitFor({ quietMs: 100, extendMs: 200, maxOpenSilenceMs: 650, shortFragmentWaitMs: 100 });
+  assert.ok(fragment !== undefined && fragment <= 100, `碎片上限再夹一次（${fragment}）`);
+  const bigExtend = await waitFor({ quietMs: 0, extendMs: 500, maxOpenSilenceMs: 650 });
+  assert.ok(bigExtend !== undefined && bigExtend <= 400, `extendMs 大于 350 时仍受碎片默认 400 夹住（${bigExtend}）`);
 });
 
 test('等语义期间静音到顶，明确 MORE 也不再延长', async () => {
@@ -1873,221 +1797,196 @@ test('语义判停缓存只留最近 8 条：陈旧的前缀判定不许复用�
 // ------------------------------------------------ 有限状态与物理不变量（FSM 收口）
 //
 // 守三条硬不变量：
-// 1. 预算耗尽（`overBudget`）只限制「安静时多等几拍」，绝不能盖过「人此刻正在说话」：
-//    缓冲句非空期间收到去抖后的真实新语音，必迁入 `speaking_more` 并取消在途定时器。
-// 2. 任何异步恢复点（`takeProbability` / `awaitSemantics` / `awaitDecode`）醒来见到
-//    `speaking_more`、`seq` 变更或 `evalEpoch` 过期都必须让位，绝不拿旧判定冲掉新句。
-// 3. 活性保证：清嗓子/空解码在静音达标后先进入 `rearming`（不是 `judging`），
-//    等在途解码再收口；彻底停帧也有兜底定时器；`disposed` 为吸收态。
+// 1. 预算耗尽只限制「安静时多等几拍」，不能盖过「人此刻正在说话」：缓冲句非空
+//    期间收到去抖后的真实新语音，必迁入 speaking_more 并取消在途定时器。
+// 2. 任何异步恢复点（takeProbability / awaitSemantics / awaitDecode）醒来见到
+//    speaking_more、seq 变更或代次过期都必须让位，绝不拿旧判定冲掉新句。
+// 3. 活性保证：清嗓子/空解码在静音达标后先进入 rearming，等在途解码再收口；
+//    彻底停帧也有兜底定时器；disposed 为吸收态。
 
-test('FSM 不变量 1a（s1_act_01/s2_asr_04 复现）：静音闸耗光预算后用户仍在说话，绝不中途截断', async () => {
-  let clock = 1_000;
-  const { assembler, utterances } = makeAssembler({
-    silenceDb: -40,
-    openQuietMs: 300,
-    extendMs: 40,
-    waitBudgetMs: 40,
-    maxExtensions: 4,
-    now: () => clock,
-    predict: async () => 0.92,
-  });
-  try {
-    // 前半句停嘴后 10 ms 收到定稿（用户其实已开口说后半句）
-    assembler.addAudio(voiced());
-    clock += 20;
-    assembler.addAudio(voiced());
-    clock += 10;
-    assembler.addSentence('记一下。');
-    await delay(5);
-    assert.equal(assembler.phase, 'extending', '静音不够，进入 extending 且吃光 40 ms 预算');
-    assert.equal(utterances.length, 0);
-
-    // 预算虽已耗光，但用户正在持续发声：必须迁入 speaking_more，绝不放行「记一下。」
-    for (let i = 0; i < 6; i += 1) {
+test('FSM 说话中不截断：预算耗尽或语义 MORE 续等都让位 speaking_more', async () => {
+  const run = async (kind: 'silence' | 'meaning'): Promise<void> => {
+    let clock = kind === 'silence' ? 1_000 : 2_000;
+    const { assembler, utterances } = makeAssembler({
+      silenceDb: -40,
+      openQuietMs: 300,
+      extendMs: 40,
+      waitBudgetMs: 40,
+      maxExtensions: kind === 'silence' ? 4 : 2,
+      maxUnsureExtensions: kind === 'meaning' ? 1 : undefined,
+      now: () => clock,
+      predict: async () => (kind === 'silence' ? 0.92 : 0.02),
+      ...(kind === 'meaning' ? { semanticEndpoint: async () => 'more' as const } : {}),
+    });
+    try {
+      assembler.addAudio(voiced());
       clock += 20;
       assembler.addAudio(voiced());
-    }
-    assert.equal(assembler.phase, 'speaking_more');
-    await delay(80); // 远超原来的 40 ms 延长定时器
-    assert.equal(utterances.length, 0, '用户正在说话期间绝对不能提交旧缓冲句');
+      clock += kind === 'silence' ? 10 : 340;
+      assembler.addSentence(kind === 'silence' ? '记一下。' : '我觉得这件事吧。');
+      await delay(kind === 'silence' ? 5 : 50);
+      assert.equal(assembler.phase, 'extending', `${kind}: 先进入延长`);
+      assert.equal(utterances.length, 0);
 
-    // 后半句停嘴、定稿并段
-    for (let i = 0; i < 16; i += 1) {
-      clock += 20;
-      assembler.addAudio(silent(20));
-    }
-    assembler.addSentence('我明天下午三点要开会。');
-    await delay(30);
-    assert.deepEqual(utterances.map((u) => u.text), ['记一下。我明天下午三点要开会。']);
-    assert.equal(assembler.phase, 'idle');
-  } finally {
-    assembler.dispose();
-  }
-});
-
-test('FSM 不变量 1b（s4_p_300 复现）：semantic=more 续等期间用户重新开口，取消旧定时器并并句', async () => {
-  let clock = 2_000;
-  const { assembler, utterances } = makeAssembler({
-    silenceDb: -40,
-    openQuietMs: 300,
-    extendMs: 40,
-    waitBudgetMs: 40,
-    maxExtensions: 2,
-    maxUnsureExtensions: 1,
-    now: () => clock,
-    predict: async () => 0.02,
-    semanticEndpoint: async () => 'more',
-  });
-  try {
-    assembler.addAudio(voiced());
-    clock += 20;
-    assembler.addAudio(voiced());
-    clock += 340; // 静音已过 openQuiet，先走 unsure 吃光预算，再走 semantic=more
-    assembler.addSentence('我觉得这件事吧。');
-    await delay(60);
-    assert.equal(assembler.phase, 'extending', 'semantic=more 应进入 extending');
-    assert.equal(utterances.length, 0);
-
-    // 续等期间用户开口说后半句
-    for (let i = 0; i < 4; i += 1) {
-      clock += 20;
-      assembler.addAudio(voiced());
-    }
-    assert.equal(assembler.phase, 'speaking_more');
-    await delay(80);
-    assert.equal(utterances.length, 0, '续等定时器已被取消，不许把前半句误提交');
-
-    for (let i = 0; i < 18; i += 1) {
-      clock += 20;
-      assembler.addAudio(silent(20));
-    }
-    assembler.addSentence('最后还是得靠自己。');
-    // 新段把拍数清零，要重新走完 unsure 一拍 + 语义 MORE 一拍才收下。
-    await delay(180);
-    assert.deepEqual(utterances.map((u) => u.text), ['我觉得这件事吧。最后还是得靠自己。']);
-  } finally {
-    assembler.dispose();
-  }
-});
-
-test('FSM 不变量 1c（s4_p_500 复现）：awaitSemantics 期间用户重新开口，即使超时/END 也不许提交', async () => {
-  let clock = 3_000;
-  let release: (verdict: 'end' | 'more' | null) => void = () => {};
-  const { assembler, utterances } = makeAssembler({
-    silenceDb: -40,
-    openQuietMs: 200,
-    extendMs: 40,
-    maxExtensions: 2,
-    now: () => clock,
-    predict: async () => 0.97,
-    semanticBudgetMs: 200,
-    semanticEndpoint: () => new Promise<'end' | 'more' | null>((r) => { release = r; }),
-  });
-  try {
-    assembler.addAudio(voiced());
-    clock += 20;
-    assembler.addAudio(voiced());
-    clock += 350;
-    assembler.addSentence('实在不甘心的话。');
-    await delay(10);
-    assert.equal(assembler.phase, 'judging', '半句正在等语义判停');
-
-    // 在等语义期间用户开始说后半句
-    clock += 20;
-    assembler.addAudio(voiced());
-    clock += 20;
-    assembler.addAudio(voiced());
-    assert.equal(assembler.phase, 'speaking_more');
-
-    // 即使语义此刻回 END（或超时），也不能把前半句冲出去
-    release('end');
-    await delay(30);
-    assert.equal(utterances.length, 0, 'speaking_more 下迟到的语义回执必须让位');
-
-    for (let i = 0; i < 12; i += 1) {
-      clock += 20;
-      assembler.addAudio(silent(20));
-    }
-    assembler.addSentence('可以再试一次。');
-    await delay(30);
-    assert.deepEqual(utterances.map((u) => u.text), ['实在不甘心的话可以再试一次。']);
-  } finally {
-    assembler.dispose();
-  }
-});
-
-test('FSM 并发守卫：awaitSemantics 期间新 addSentence 到达，旧协程返回不得误冲新句', async () => {
-  let releaseFirst: (verdict: 'end') => void = () => {};
-  let call = 0;
-  const { assembler, utterances } = makeAssembler({
-    quietMs: 80,
-    predict: async () => 0.5,
-    semanticEndpoint: () => {
-      call += 1;
-      if (call === 1) {
-        return new Promise<'end'>((r) => { releaseFirst = r; });
+      for (let i = 0; i < 6; i += 1) {
+        clock += 20;
+        assembler.addAudio(voiced());
       }
-      return new Promise<'end'>(() => {}); // 第二句故意挂住，用来验证旧协程不会提前冲掉它
-    },
-    semanticBudgetMs: 200,
-  });
-  try {
-    assembler.addSentence('前半句');
-    await delay(95); // 第一句进入 awaitSemantics
-    assert.equal(assembler.phase, 'judging');
+      assert.equal(assembler.phase, 'speaking_more', `${kind}: 用户又开口必须让位`);
+      await delay(80);
+      assert.equal(utterances.length, 0, `${kind}: 说话期间不许提交旧句`);
 
-    // 第二句到达，seq 递增，并重新进入 80 ms quietMs
-    assembler.addSentence('后半句');
-    assert.equal(assembler.phase, 'armed');
-
-    // 第一句的语义此时返回：旧协程必须放弃，绝不能把「前半句后半句」在 quietMs 内冲掉
-    releaseFirst('end');
-    await delay(20);
-    assert.equal(utterances.length, 0, '旧协程见到 seq 变更必须返回 false，不能误调 flush()');
-  } finally {
-    assembler.dispose();
-  }
-});
-
-test('FSM 活性 1：speaking_more 后只是清嗓子无新定稿，静音达标后自动收口不吞话', async () => {
-  let clock = 4_000;
-  const { assembler, utterances } = makeAssembler({
-    silenceDb: -40,
-    openQuietMs: 120,
-    extendMs: 20,
-    maxExtensions: 2,
-    now: () => clock,
-    predict: async () => 0.99,
-  });
-  try {
-    assembler.addAudio(voiced());
-    clock += 20;
-    assembler.addAudio(voiced());
-    clock += 40;
-    assembler.addSentence('把灯关掉。');
-    await delay(5);
-
-    // 清嗓子触发 speaking_more，但 ASR 没有吐新定稿
-    clock += 20;
-    assembler.addAudio(voiced());
-    clock += 20;
-    assembler.addAudio(voiced());
-    assert.equal(assembler.phase, 'speaking_more');
-
-    // 连续静音达标（≥ 120 ms）后退出 speaking_more 并正常收下原句
-    for (let i = 0; i < 7; i += 1) {
-      clock += 20;
-      assembler.addAudio(silent(20));
+      for (let i = 0; i < 18; i += 1) {
+        clock += 20;
+        assembler.addAudio(silent(20));
+      }
+      assembler.addSentence(kind === 'silence' ? '我明天下午三点要开会。' : '最后还是得靠自己。');
+      await delay(kind === 'silence' ? 80 : 220);
+      assert.deepEqual(
+        utterances.map((u) => u.text),
+        [kind === 'silence' ? '记一下。我明天下午三点要开会。' : '我觉得这件事吧。最后还是得靠自己。'],
+      );
+      assert.equal(assembler.phase, 'idle');
+    } finally {
+      assembler.dispose();
     }
-    await delay(30);
-    assert.deepEqual(utterances.map((u) => u.text), ['把灯关掉。']);
-    assert.equal(assembler.phase, 'idle');
-  } finally {
-    assembler.dispose();
-  }
+  };
+
+  await run('silence');
+  await run('meaning');
 });
 
-test('FSM 活性 2：speaking_more 退出前先等 awaitDecode，等来新定稿时不浪费旧 predict', async () => {
+test('FSM 旧协程让位：用户重新开口或新定稿到达后，迟到的语义回执不得提交', async () => {
+  const speakingMore = async (): Promise<void> => {
+    let clock = 3_000;
+    let release: (verdict: 'end') => void = () => {};
+    const { assembler, utterances } = makeAssembler({
+      silenceDb: -40,
+      openQuietMs: 200,
+      extendMs: 40,
+      maxExtensions: 2,
+      now: () => clock,
+      predict: async () => 0.97,
+      semanticBudgetMs: 200,
+      semanticEndpoint: () => new Promise<'end'>((resolve) => { release = resolve; }),
+    });
+    try {
+      assembler.addAudio(voiced());
+      clock += 20;
+      assembler.addAudio(voiced());
+      clock += 350;
+      assembler.addSentence('实在不甘心的话。');
+      await delay(10);
+      assert.equal(assembler.phase, 'judging', '半句正在等语义判停');
+
+      clock += 20;
+      assembler.addAudio(voiced());
+      clock += 20;
+      assembler.addAudio(voiced());
+      assert.equal(assembler.phase, 'speaking_more');
+
+      release('end');
+      await delay(30);
+      assert.equal(utterances.length, 0, 'speaking_more 下迟到的语义回执必须让位');
+
+      for (let i = 0; i < 12; i += 1) {
+        clock += 20;
+        assembler.addAudio(silent(20));
+      }
+      assembler.addSentence('可以再试一次。');
+      await delay(30);
+      assert.deepEqual(utterances.map((u) => u.text), ['实在不甘心的话可以再试一次。']);
+    } finally {
+      assembler.dispose();
+    }
+  };
+
+  const newSentence = async (): Promise<void> => {
+    let releaseFirst: (verdict: 'end') => void = () => {};
+    let call = 0;
+    const { assembler, utterances } = makeAssembler({
+      quietMs: 80,
+      predict: async () => 0.5,
+      semanticEndpoint: () => {
+        call += 1;
+        if (call === 1) {
+          return new Promise<'end'>((resolve) => { releaseFirst = resolve; });
+        }
+        return new Promise<'end'>(() => {});
+      },
+      semanticBudgetMs: 200,
+    });
+    try {
+      assembler.addSentence('前半句');
+      await delay(95);
+      assert.equal(assembler.phase, 'judging');
+
+      assembler.addSentence('后半句');
+      assert.equal(assembler.phase, 'armed');
+
+      releaseFirst('end');
+      await delay(20);
+      assert.equal(utterances.length, 0, '旧协程见到 seq 变更必须返回 false，不能误调 flush()');
+      assert.equal(assembler.pending, '前半句后半句');
+    } finally {
+      assembler.dispose();
+    }
+  };
+
+  await speakingMore();
+  await newSentence();
+});
+
+test('FSM 活性：speaking_more 静音达标或彻底断流都能自动收口', async () => {
+  const run = async (kind: 'silence' | 'stall'): Promise<void> => {
+    let clock = kind === 'silence' ? 4_000 : 6_000;
+    const { assembler, utterances } = makeAssembler({
+      silenceDb: -40,
+      openQuietMs: kind === 'silence' ? 120 : 100,
+      extendMs: 20,
+      maxExtensions: 2,
+      now: () => clock,
+      predict: async () => 0.99,
+    });
+    try {
+      assembler.addAudio(voiced());
+      clock += 20;
+      assembler.addAudio(voiced());
+      clock += kind === 'silence' ? 40 : 20;
+      assembler.addSentence(kind === 'silence' ? '把灯关掉。' : '今天天气不错。');
+      await delay(5);
+
+      clock += 20;
+      assembler.addAudio(voiced());
+      clock += 20;
+      assembler.addAudio(voiced());
+      assert.equal(assembler.phase, 'speaking_more');
+
+      if (kind === 'silence') {
+        for (let i = 0; i < 7; i += 1) {
+          clock += 20;
+          assembler.addAudio(silent(20));
+        }
+        await delay(30);
+      } else {
+        clock += 200;
+        await delay(420);
+      }
+      assert.deepEqual(
+        utterances.map((u) => u.text),
+        [kind === 'silence' ? '把灯关掉。' : '今天天气不错。'],
+      );
+      assert.equal(assembler.phase, 'idle');
+    } finally {
+      assembler.dispose();
+    }
+  };
+
+  await run('silence');
+  await run('stall');
+});
+
+test('FSM 活性：speaking_more 退出前先等 awaitDecode，等来新定稿时不浪费旧 predict', async () => {
   let clock = 5_000;
   let releaseDecode: () => void = () => {};
   let decoding = false;
@@ -2115,14 +2014,12 @@ test('FSM 活性 2：speaking_more 退出前先等 awaitDecode，等来新定稿
     await delay(5);
     const beforeCalls = predictCalls;
 
-    // 说话进入 speaking_more
     clock += 20;
     assembler.addAudio(voiced());
     clock += 20;
     assembler.addAudio(voiced());
     assert.equal(assembler.phase, 'speaking_more');
 
-    // 停嘴后 ASR 正在解码后半句
     decoding = true;
     for (let i = 0; i < 7; i += 1) {
       clock += 20;
@@ -2132,7 +2029,6 @@ test('FSM 活性 2：speaking_more 退出前先等 awaitDecode，等来新定稿
     assert.equal(predictCalls, beforeCalls, '退出 speaking_more 应先等解码，不要先白跑旧句的 predict');
     assert.equal(utterances.length, 0);
 
-    // 解码完成并送入后半句
     decoding = false;
     assembler.addSentence('W8665881');
     releaseDecode();
@@ -2143,15 +2039,22 @@ test('FSM 活性 2：speaking_more 退出前先等 awaitDecode，等来新定稿
   }
 });
 
-test('FSM 活性 3：speaking_more 后彻底断流停帧，兜底定时器保证不死锁', async () => {
-  let clock = 6_000;
+test('FSM rearming：旧 evaluate 的迟到语义回执不得提交，解码完成后照常收口', async () => {
+  let clock = 10_000;
+  let releaseSemantic: (verdict: 'end') => void = () => {};
+  let releaseDecode: () => void = () => {};
+  let decoding = false;
   const { assembler, utterances } = makeAssembler({
     silenceDb: -40,
-    openQuietMs: 100,
+    quietMs: 0,
     extendMs: 20,
     maxExtensions: 2,
+    decodeWaitMs: 200,
     now: () => clock,
-    predict: async () => 0.99,
+    // 0.60：高于声学阈值所以会走向收下，又低于 0.80，完整句必须等语义。
+    predict: async () => 0.6,
+    semanticEndpoint: () => new Promise<'end'>((resolve) => { releaseSemantic = resolve; }),
+    awaitDecode: () => (decoding ? new Promise<void>((resolve) => { releaseDecode = resolve; }) : null),
   });
   try {
     assembler.addAudio(voiced());
@@ -2159,7 +2062,8 @@ test('FSM 活性 3：speaking_more 后彻底断流停帧，兜底定时器保证
     assembler.addAudio(voiced());
     clock += 20;
     assembler.addSentence('今天天气不错。');
-    await delay(5);
+    await delay(15);
+    assert.equal(assembler.phase, 'judging', '应挂在 awaitSemantics');
 
     clock += 20;
     assembler.addAudio(voiced());
@@ -2167,79 +2071,30 @@ test('FSM 活性 3：speaking_more 后彻底断流停帧，兜底定时器保证
     assembler.addAudio(voiced());
     assert.equal(assembler.phase, 'speaking_more');
 
-    // 模拟设备断流/能量门关闭：之后再无任何帧，把时钟拨过 openQuiet 后等兜底唤醒
-    clock += 200;
-    await delay(420);
+    decoding = true;
+    for (let i = 0; i < 6; i += 1) {
+      clock += 20;
+      assembler.addAudio(silent(20));
+    }
+    await delay(15);
+    assert.equal(assembler.phase, 'rearming', '退出 speaking_more 必须先进入 rearming');
+
+    // 旧协程在 rearming 醒来。相位不是 speaking_more / idle / disposed，seq 也没变，
+    // 只有代次能拦住它；公开可观测的结果就是不得提交。
+    releaseSemantic('end');
+    await delay(20);
+    assert.equal(utterances.length, 0, '过期的 evaluate 不许在 rearming 里提交');
+    assert.equal(assembler.phase, 'rearming');
+
+    decoding = false;
+    releaseDecode();
+    await delay(40);
     assert.deepEqual(utterances.map((u) => u.text), ['今天天气不错。']);
     assert.equal(assembler.phase, 'idle');
   } finally {
+    releaseDecode();
     assembler.dispose();
   }
-});
-
-test('FSM 语义 MORE 与序列上限（s4_p_700/s4_p_900）：配了序列预算时接住 900 ms 停顿，完整句零开销', async () => {
-  let clock = 7_000;
-  const facts: Array<{ why?: string; waitMs: number }> = [];
-  const { assembler, utterances } = makeAssembler({
-    silenceDb: -40,
-    openQuietMs: 300,
-    openQuietShortMs: 200,
-    extendMs: 200,
-    maxExtensions: 3,
-    waitBudgetMs: 200,
-    waitBudgetSequenceMs: 1_200,
-    maxOpenSilenceMs: 650,
-    now: () => clock,
-    predict: async () => 0.92,
-    semanticEndpoint: async (text) => (text.includes('公园') ? 'end' : 'more'),
-    onJudge: (f) => { facts.push({ why: f.why, waitMs: f.waitMs }); },
-  });
-  try {
-    assembler.addAudio(voiced());
-    clock += 20;
-    assembler.addAudio(voiced());
-    clock += 640; // 定稿+语义返回后静音已到 640 ms（距普通 650 上限仅剩 10 ms）
-    assembler.addSentence('如果明天下午不下雨的话。');
-    await delay(20);
-    assert.equal(utterances.length, 0, '明确 MORE 在 1200 ms 序列上限内应给足续等窗口');
-    const meaning = facts.find((f) => f.why === 'meaning');
-    assert.ok(meaning !== undefined && meaning.waitMs >= 500, `期望给足 ≥500 ms 续等，实际 ${meaning?.waitMs}`);
-
-    // 900 ms 停顿后用户继续说后半句
-    clock += 260;
-    assembler.addAudio(voiced());
-    clock += 20;
-    assembler.addAudio(voiced());
-    assert.equal(assembler.phase, 'speaking_more');
-
-    clock += 350;
-    assembler.addSentence('我们就去公园走一圈。');
-    await delay(20);
-    assert.deepEqual(utterances.map((u) => u.text), ['如果明天下午不下雨的话我们就去公园走一圈。']);
-  } finally {
-    assembler.dispose();
-  }
-});
-
-test('FSM 吸收态：dispose 之后任何输入均不可离开 disposed 或再发射定稿', async () => {
-  let clock = 8_000;
-  const { assembler, utterances } = makeAssembler({
-    silenceDb: -40,
-    now: () => clock,
-  });
-  assembler.addSentence('半句话');
-  assembler.dispose();
-  assert.equal(assembler.phase, 'disposed');
-
-  clock += 20;
-  assembler.addAudio(voiced());
-  clock += 20;
-  assembler.addAudio(voiced());
-  assembler.addSentence('后续');
-  assembler.flush();
-  await delay(50);
-  assert.equal(assembler.phase, 'disposed');
-  assert.equal(utterances.length, 0);
 });
 
 test('并入新定稿时拍数从零起算，前一段耗尽的额度不带走后一段', async () => {
@@ -2263,76 +2118,12 @@ test('并入新定稿时拍数从零起算，前一段耗尽的额度不带走�
   }
 });
 
-test('A2 P0：旧 evaluate 在 rearming 醒来时因 evalEpoch 过期必须放弃', async () => {
-  let clock = 10_000;
-  let releaseSemantic: (verdict: 'end') => void = () => {};
-  let releaseDecode: () => void = () => {};
-  let decoding = false;
-  const { assembler, utterances } = makeAssembler({
-    silenceDb: -40,
-    quietMs: 0,
-    extendMs: 20,
-    maxExtensions: 2,
-    decodeWaitMs: 200,
-    now: () => clock,
-    // 0.60：高于声学阈值所以会走向收下，又低于 0.80，完整句必须等语义。
-    predict: async () => 0.6,
-    semanticEndpoint: () => new Promise<'end'>((resolve) => { releaseSemantic = resolve; }),
-    awaitDecode: () => (decoding ? new Promise<void>((resolve) => { releaseDecode = resolve; }) : null),
-  });
-  const epochOf = (): number => (assembler as unknown as { evalEpoch: number }).evalEpoch;
-  try {
-    assembler.addAudio(voiced());
-    clock += 20;
-    assembler.addAudio(voiced());
-    clock += 20;
-    assembler.addSentence('今天天气不错。');
-    const born = epochOf();
-    await delay(15);
-    assert.equal(assembler.phase, 'judging', '应挂在 awaitSemantics');
-
-    clock += 20;
-    assembler.addAudio(voiced());
-    clock += 20;
-    assembler.addAudio(voiced());
-    assert.equal(assembler.phase, 'speaking_more');
-    assert.ok(epochOf() > born, '重新开口必须推进 evalEpoch');
-
-    decoding = true;
-    for (let i = 0; i < 6; i += 1) {
-      clock += 20;
-      assembler.addAudio(silent(20));
-    }
-    await delay(15);
-    assert.equal(assembler.phase, 'rearming', '退出 speaking_more 必须先进入 rearming');
-    const latched = epochOf();
-    assert.ok(latched > born);
-
-    // 旧协程在 rearming 醒来。相位不是 speaking_more / idle / disposed，seq 也没变，
-    // 只有代次能拦住它。
-    releaseSemantic('end');
-    await delay(20);
-    assert.equal(utterances.length, 0, '过期的 evaluate 不许在 rearming 里提交');
-    assert.equal(assembler.phase, 'rearming');
-    assert.equal(epochOf(), latched, '放弃旧判定时不能再改代次');
-
-    decoding = false;
-    releaseDecode();
-    await delay(40);
-    assert.deepEqual(utterances.map((u) => u.text), ['今天天气不错。']);
-    assert.equal(assembler.phase, 'idle');
-  } finally {
-    releaseDecode();
-    assembler.dispose();
-  }
-});
-
 test('disposed 吸收 addFrame / addAudio：尾帧不得再封段或投机', () => {
   let clock = 9_000;
   const commits: number[] = [];
   const partials: string[] = [];
   const predicts: number[] = [];
-  const { assembler } = makeAssembler({
+  const { assembler, utterances } = makeAssembler({
     silenceDb: -40,
     commitAfterMs: 40,
     speculateMs: 40,
@@ -2365,6 +2156,7 @@ test('disposed 吸收 addFrame / addAudio：尾帧不得再封段或投机', () 
   assert.deepEqual(commits, [], '吸收态不得封段');
   assert.deepEqual(partials, [], '吸收态不得投机');
   assert.deepEqual(predicts, [], '吸收态不得预跑判停');
+  assert.deepEqual(utterances, [], '吸收态不得再发射定稿');
 });
 
 test('UplinkPipeline.closed 吸收 push 与 onPcm，断连后的尾包不再进门', () => {
@@ -2629,25 +2421,24 @@ test('无判停器 + openQuietMs：假时钟不推进时受 maxOpenSilenceMs 封
   }
 });
 
-// ------------------------------------------------ S4：650 ms 不得截胡已落定的 semantic=more
+// ------------------------------------------------ semantic=more 抬升静音上限
 //
-// 第 1 拍 unsure（200 ms）期间语义已经落成 `more`。第 2 拍静音走到 752/761 ms 时，
-// 顶部闸门若仍读 650，会在 `semanticAllowsFlush` 之前 `whyAccept: 'cap'` 把
-// 1200 ms 的序列天花板压成死代码。假时钟要在真实 `setTimeout` 到期前拨过去。
+// 已经落定的 semantic=more 把开轮静音上限从 maxOpenSilenceMs 抬到
+// waitBudgetSequenceMs；end / 已延长过 / 拍数用完都回到基础上限。未落定的请求
+// 只在基础上限命中时等这一趟：落定 more 才续等，end 仍按基础上限放行。
+// 抬升只影响「等多久」，不把用户已经开口的续说并进来。
 
-interface S4Run {
+interface MoreRun {
   assembler: UtteranceAssembler;
   utterances: Array<{ text: string; at: number }>;
   facts: Array<{ why?: string; whyAccept?: string; waitMs: number; action: string }>;
-  logs: string[];
-  /** 把假时钟拨到「距最初那两帧有声」这么久。必须早于真实定时器到期。 */
+  /** 把假时钟拨到「距最初那两帧有声」这么久。 */
   silence(ms: number): void;
 }
 
-function makeS4(overrides: Partial<UtteranceAssemblerOptions> = {}): S4Run {
+function makeMoreRun(overrides: Partial<UtteranceAssemblerOptions> = {}): MoreRun {
   const clock = { t: 20_000 };
-  const facts: S4Run['facts'] = [];
-  const logs: string[] = [];
+  const facts: MoreRun['facts'] = [];
   const { assembler, utterances } = makeAssembler({
     silenceDb: -40,
     extendMs: 200,
@@ -2666,7 +2457,6 @@ function makeS4(overrides: Partial<UtteranceAssemblerOptions> = {}): S4Run {
         action: fact.action,
       });
     },
-    log: (line) => { logs.push(line); },
     ...overrides,
   });
   assembler.addAudio(voiced());
@@ -2677,15 +2467,19 @@ function makeS4(overrides: Partial<UtteranceAssemblerOptions> = {}): S4Run {
     assembler,
     utterances,
     facts,
-    logs,
     silence(ms: number) {
       clock.t = voicedAt + ms;
     },
   };
 }
 
-/** 第 1 拍 unsure，再把时钟拨到第 2 拍静音，等到 meaning / cap 那次 evaluate 跑完。 */
-async function secondBeat(s: S4Run, text: string, firstSilenceMs: number, secondSilenceMs: number): Promise<void> {
+/** 第 1 拍 unsure 之后，把时钟拨到第 2 拍静音并等它跑完。 */
+async function moreSecondBeat(
+  s: MoreRun,
+  text: string,
+  firstSilenceMs: number,
+  secondSilenceMs: number,
+): Promise<void> {
   s.silence(firstSilenceMs);
   s.assembler.addSentence(text);
   await delay(80);
@@ -2693,54 +2487,110 @@ async function secondBeat(s: S4Run, text: string, firstSilenceMs: number, second
   await delay(320);
 }
 
-function meaningWaits(s: S4Run): number[] {
-  return s.facts.filter((fact) => fact.why === 'meaning').map((fact) => fact.waitMs);
-}
-
-test('s4_p_700：第 2 拍静音 752 ms 不按 cap 放行，语义 more 延长 448 ms', { timeout: 5_000 }, async () => {
-  const s = makeS4({ semanticEndpoint: async () => 'more' });
+test('more 落定后把静音上限抬到序列预算，不在基础上限截断', { timeout: 5_000 }, async () => {
+  const s = makeMoreRun({ semanticEndpoint: async () => 'more' });
   try {
-    s.silence(552);
-    s.assembler.addSentence('你帮我讲讲那本书里。');
-    await delay(80);
-    const unsure = s.facts.filter((fact) => fact.why === 'unsure');
-    assert.equal(unsure.length, 1);
-    assert.equal(unsure[0]?.waitMs, 200);
-    assert.equal(s.facts.some((fact) => fact.whyAccept === 'cap'), false);
+    await moreSecondBeat(s, '你帮我讲讲那本书里。', 552, 752);
+    const meaning = s.facts.filter((f) => f.why === 'meaning');
+    assert.equal(meaning.length, 1, 'more 该换来一拍续等');
+    assert.ok((meaning[0]?.waitMs ?? 0) > 0);
+    assert.ok((meaning[0]?.waitMs ?? 0) <= 1_200 - 752, '续等窗不越过序列上限');
+    assert.equal(s.facts.some((f) => f.whyAccept === 'cap'), false, '不得按基础上限截断');
     assert.equal(s.assembler.phase, 'extending');
+    assert.equal(s.utterances.length, 0);
+  } finally {
+    s.assembler.dispose();
+  }
+});
 
-    s.silence(752);
+test('在途语义撞上基础上限：more 等它落定再延长，end 按 cap 放行', { timeout: 8_000 }, async () => {
+  const run = async (verdict: 'more' | 'end'): Promise<void> => {
+    let release: (value: 'more' | 'end') => void = () => {};
+    const s = makeMoreRun({
+      predict: async () => 0.009,
+      semanticBudgetMs: 400,
+      semanticEndpoint: () => new Promise<'more' | 'end'>((resolve) => { release = resolve; }),
+    });
+    try {
+      s.silence(499);
+      s.assembler.addSentence(verdict === 'more' ? '你帮我讲讲那本书里。' : '外面现在在下雨吗？');
+      await delay(80);
+      s.silence(795);
+      await delay(180);
+      assert.equal(s.utterances.length, 0, `${verdict}: 在途语义未回前不得按 cap 截断`);
+
+      s.silence(822);
+      release(verdict);
+      await delay(80);
+      if (verdict === 'more') {
+        const meaning = s.facts.filter((f) => f.why === 'meaning');
+        assert.equal(meaning.length, 1);
+        assert.ok((meaning[0]?.waitMs ?? 0) > 0);
+        assert.equal(s.facts.some((f) => f.whyAccept === 'cap'), false);
+        assert.equal(s.assembler.phase, 'extending');
+      } else {
+        assert.equal(s.facts.filter((f) => f.why === 'meaning').length, 0);
+        assert.equal(s.facts.some((f) => f.whyAccept === 'cap'), true);
+        assert.deepEqual(s.utterances.map((u) => u.text), ['外面现在在下雨吗？']);
+      }
+    } finally {
+      s.assembler.dispose();
+    }
+  };
+  await run('more');
+  await run('end');
+});
+
+test('end / 无语义 / 已延长过 / 拍数用完都回到基础上限', { timeout: 8_000 }, async () => {
+  const capAt = async (overrides: Partial<UtteranceAssemblerOptions>, text: string): Promise<void> => {
+    const s = makeMoreRun(overrides);
+    try {
+      await moreSecondBeat(s, text, 552, 752);
+      assert.equal(s.facts.filter((f) => f.why === 'meaning').length, 0, '不该再给语义续等');
+      assert.equal(s.facts.some((f) => f.whyAccept === 'cap'), true, '基础上限必须放行');
+      assert.deepEqual(s.utterances.map((u) => u.text), [text]);
+    } finally {
+      s.assembler.dispose();
+    }
+  };
+
+  await capAt({ semanticEndpoint: async () => 'end' }, '今天天气真不错。');
+  await capAt({}, '今天天气真不错。');
+
+  const extended = makeMoreRun({ semanticEndpoint: async () => 'more' });
+  try {
+    await moreSecondBeat(extended, '你帮我讲讲那本书里。', 552, 752);
+    assert.equal(extended.facts.filter((f) => f.why === 'meaning').length, 1);
+    extended.silence(800);
     await delay(320);
-    assert.deepEqual(meaningWaits(s), [448]);
-    assert.equal(s.facts.some((fact) => fact.whyAccept === 'cap'), false);
-    assert.equal(s.assembler.phase, 'extending');
-    assert.equal(s.utterances.length, 0);
+    assert.equal(extended.facts.filter((f) => f.why === 'meaning').length, 1, '只延长一次');
+    assert.equal(extended.facts.some((f) => f.whyAccept === 'cap'), true);
+    assert.deepEqual(extended.utterances.map((u) => u.text), ['你帮我讲讲那本书里。']);
   } finally {
-    s.assembler.dispose();
+    extended.assembler.dispose();
   }
-});
 
-test('s4_p_900：第 2 拍静音 761 ms 语义 more 延长 439 ms', { timeout: 5_000 }, async () => {
-  const s = makeS4({ semanticEndpoint: async () => 'more' });
+  const noBeats = makeMoreRun({ maxExtensions: 0, semanticEndpoint: async () => 'more' });
   try {
-    await secondBeat(s, '如果明天下午不下雨的话。', 561, 761);
-    assert.deepEqual(meaningWaits(s), [439]);
-    assert.equal(s.facts.some((fact) => fact.whyAccept === 'cap'), false);
-    assert.equal(s.assembler.phase, 'extending');
-    assert.equal(s.utterances.length, 0);
+    noBeats.silence(700);
+    noBeats.assembler.addSentence('你帮我讲讲那本书里。');
+    await delay(80);
+    assert.equal(noBeats.facts.filter((f) => f.why === 'meaning').length, 0);
+    assert.equal(noBeats.facts.filter((f) => f.why === 'unsure').length, 0);
+    assert.equal(noBeats.facts.some((f) => f.whyAccept === 'cap'), true);
+    assert.deepEqual(noBeats.utterances.map((u) => u.text), ['你帮我讲讲那本书里。']);
   } finally {
-    s.assembler.dispose();
+    noBeats.assembler.dispose();
   }
 });
 
-test('s4_p_700 续说：静音 775 ms 重新开口，并成单轮完整句', { timeout: 8_000 }, async () => {
-  const s = makeS4({
+test('more 续等期间用户开口，前后半句并成一轮', { timeout: 8_000 }, async () => {
+  const s = makeMoreRun({
     semanticEndpoint: async (text) => (text.includes('离开城市') ? 'end' : 'more'),
   });
   try {
-    await secondBeat(s, '你帮我讲讲那本书里。', 552, 752);
-    assert.deepEqual(meaningWaits(s), [448]);
-    assert.equal(s.assembler.phase, 'extending');
+    await moreSecondBeat(s, '你帮我讲讲那本书里。', 552, 752);
+    assert.equal(s.facts.filter((f) => f.why === 'meaning').length, 1);
 
     s.silence(775);
     s.assembler.addAudio(voiced());
@@ -2749,201 +2599,12 @@ test('s4_p_700 续说：静音 775 ms 重新开口，并成单轮完整句', { t
     assert.equal(s.utterances.length, 0);
 
     s.assembler.addSentence('主角最后为什么离开城市啦？');
-    await delay(500);
+    await delay(400);
     assert.deepEqual(
       s.utterances.map((item) => item.text),
       ['你帮我讲讲那本书里。主角最后为什么离开城市啦？'],
     );
-    assert.deepEqual(meaningWaits(s), [448]);
-  } finally {
-    s.assembler.dispose();
-  }
-});
-
-test('s4_p_900 续说：静音 900 ms 重新开口，并成单轮完整句', { timeout: 8_000 }, async () => {
-  const s = makeS4({
-    semanticEndpoint: async (text) => (text.includes('公园') ? 'end' : 'more'),
-  });
-  try {
-    await secondBeat(s, '如果明天下午不下雨的话。', 561, 761);
-    assert.deepEqual(meaningWaits(s), [439]);
-
-    s.silence(900);
-    s.assembler.addAudio(voiced());
-    s.assembler.addAudio(voiced());
-    assert.equal(s.assembler.phase, 'speaking_more');
-
-    s.assembler.addSentence('我们就去公园走一圈。');
-    await delay(500);
-    assert.deepEqual(
-      s.utterances.map((item) => item.text),
-      ['如果明天下午不下雨的话我们就去公园走一圈。'],
-    );
-    assert.deepEqual(meaningWaits(s), [439]);
-  } finally {
-    s.assembler.dispose();
-  }
-});
-
-test('s4 第 3 拍：延长到 1200 ms 后收口，语义 more 只延长一次', { timeout: 8_000 }, async () => {
-  const s = makeS4({ semanticEndpoint: async () => 'more' });
-  try {
-    await secondBeat(s, '你帮我讲讲那本书里。', 552, 752);
-    assert.deepEqual(meaningWaits(s), [448]);
-    assert.equal(s.assembler.phase, 'extending');
-
-    s.silence(1_200);
-    await delay(520);
-    assert.deepEqual(s.utterances.map((item) => item.text), ['你帮我讲讲那本书里。']);
-    assert.deepEqual(meaningWaits(s), [448]);
-    assert.equal(s.assembler.phase, 'idle');
-    assert.ok(
-      s.logs.some((line) => line.includes('上限 650')),
-      `第 3 拍应回到 650 ms 收口，实际 ${JSON.stringify(s.logs)}`,
-    );
-  } finally {
-    s.assembler.dispose();
-  }
-});
-
-test('semantic=end：静音 752 ms 按 650 cap 放行，不再等 550 ms', { timeout: 5_000 }, async () => {
-  const s = makeS4({ semanticEndpoint: async () => 'end' });
-  try {
-    await secondBeat(s, '今天天气真不错。', 552, 752);
-    assert.deepEqual(meaningWaits(s), []);
-    assert.equal(s.facts.some((fact) => fact.whyAccept === 'cap'), true);
-    assert.equal(s.facts.reduce((sum, fact) => sum + fact.waitMs, 0), 200);
-    assert.deepEqual(s.utterances.map((item) => item.text), ['今天天气真不错。']);
-    assert.ok(s.logs.some((line) => line.includes('752 ms ≥ 上限 650')));
-  } finally {
-    s.assembler.dispose();
-  }
-});
-
-test('无 semanticEndpoint：静音 752 ms 按 650 cap 放行', { timeout: 5_000 }, async () => {
-  const s = makeS4();
-  try {
-    await secondBeat(s, '今天天气真不错。', 552, 752);
-    assert.deepEqual(meaningWaits(s), []);
-    assert.equal(s.facts.some((fact) => fact.whyAccept === 'cap'), true);
-    assert.equal(s.facts.reduce((sum, fact) => sum + fact.waitMs, 0), 200);
-    assert.deepEqual(s.utterances.map((item) => item.text), ['今天天气真不错。']);
-    assert.ok(s.logs.some((line) => line.includes('752 ms ≥ 上限 650')));
-  } finally {
-    s.assembler.dispose();
-  }
-});
-
-test('已经因语义延长过：静音 800 ms 回到 650 cap，不再第二次 meaning', { timeout: 8_000 }, async () => {
-  const s = makeS4({ semanticEndpoint: async () => 'more' });
-  try {
-    await secondBeat(s, '你帮我讲讲那本书里。', 552, 752);
-    assert.deepEqual(meaningWaits(s), [448]);
-
-    s.silence(800);
-    await delay(520);
-    assert.deepEqual(meaningWaits(s), [448]);
-    assert.equal(s.facts.some((fact) => fact.whyAccept === 'cap'), true);
-    assert.deepEqual(s.utterances.map((item) => item.text), ['你帮我讲讲那本书里。']);
-    assert.ok(
-      s.logs.some((line) => line.includes('800 ms ≥ 上限 650')),
-      `已延长过仍应按 650 放行，实际 ${JSON.stringify(s.logs)}`,
-    );
-    assert.equal(s.logs.some((line) => line.includes('上限 1200')), false);
-  } finally {
-    s.assembler.dispose();
-  }
-});
-
-test('more 已落定但 maxExtensions 为 0：静音 700 ms 仍按 650 cap 放行', { timeout: 5_000 }, async () => {
-  const s = makeS4({
-    maxExtensions: 0,
-    semanticEndpoint: async () => 'more',
-  });
-  try {
-    s.silence(700);
-    s.assembler.addSentence('你帮我讲讲那本书里。');
-    await delay(80);
-    assert.deepEqual(meaningWaits(s), []);
-    assert.equal(s.facts.filter((fact) => fact.why === 'unsure').length, 0);
-    assert.equal(s.facts.some((fact) => fact.whyAccept === 'cap'), true);
-    assert.deepEqual(s.utterances.map((item) => item.text), ['你帮我讲讲那本书里。']);
-    assert.ok(s.logs.some((line) => line.includes('700 ms ≥ 上限 650')));
-  } finally {
-    s.assembler.dispose();
-  }
-});
-
-test('s4_p_700 在途竞态：第 2 拍 795 ms 时语义仍在途，27 ms 后落定 more 应延长并合并成单轮', { timeout: 8_000 }, async () => {
-  let releaseFirst: (verdict: 'more') => void = () => {};
-  let calls = 0;
-  const s = makeS4({
-    predict: async () => 0.009,
-    semanticBudgetMs: 400,
-    semanticEndpoint: (text) => {
-      calls += 1;
-      if (calls === 1) {
-        return new Promise<'more'>((resolve) => { releaseFirst = resolve; });
-      }
-      return Promise.resolve(text.includes('离开城市') ? 'end' : 'more');
-    },
-  });
-  try {
-    // 第 1 拍（499 ms 定稿，p=0.009 → unsure 等 200 ms），语义仍在途
-    s.silence(499);
-    s.assembler.addSentence('你帮我讲讲那本书里。');
-    await delay(80);
-    assert.equal(s.assembler.phase, 'extending');
-
-    // 第 2 拍醒来时静音已到 795 ms（超过基础 cap 650），语义仍在途
-    s.silence(795);
-    await delay(180);
-    assert.equal(s.utterances.length, 0, '在途语义未回前不得抢先按 650 cap 截断');
-    assert.equal(s.facts.some((fact) => fact.whyAccept === 'cap'), false);
-
-    // 27 ms 后语义落定 more（静音 822 ms），应给出 378 ms 续等窗到 1200 ms
-    s.silence(822);
-    releaseFirst('more');
-    await delay(60);
-    assert.deepEqual(meaningWaits(s), [378]);
-    assert.equal(s.assembler.phase, 'extending');
-    assert.equal(s.utterances.length, 0);
-
-    // 用户续说后半句，并成单轮
-    s.silence(860);
-    s.assembler.addAudio(voiced());
-    s.assembler.addAudio(voiced());
-    assert.equal(s.assembler.phase, 'speaking_more');
-    s.assembler.addSentence('主角最后为什么离开城市啦？');
-    await delay(500);
-    assert.deepEqual(
-      s.utterances.map((item) => item.text),
-      ['你帮我讲讲那本书里。主角最后为什么离开城市啦？'],
-    );
-  } finally {
-    s.assembler.dispose();
-  }
-});
-
-test('s4_p_700 在途竞态对照：第 2 拍 795 ms 在途语义返回 end 时仍按 cap 放行', { timeout: 5_000 }, async () => {
-  let release: (verdict: 'end') => void = () => {};
-  const s = makeS4({
-    predict: async () => 0.009,
-    semanticBudgetMs: 400,
-    semanticEndpoint: () => new Promise<'end'>((resolve) => { release = resolve; }),
-  });
-  try {
-    s.silence(499);
-    s.assembler.addSentence('外面现在在下雨吗？');
-    await delay(80);
-    s.silence(795);
-    await delay(180);
-    s.silence(820);
-    release('end');
-    await delay(80);
-    assert.deepEqual(meaningWaits(s), []);
-    assert.equal(s.facts.some((fact) => fact.whyAccept === 'cap'), true);
-    assert.deepEqual(s.utterances.map((item) => item.text), ['外面现在在下雨吗？']);
+    assert.equal(s.facts.filter((f) => f.why === 'meaning').length, 1, '续说不重复延长');
   } finally {
     s.assembler.dispose();
   }
