@@ -3408,8 +3408,8 @@ export class BackgroundTaskBus {
   /**
    * S8.1b / S2-3：原生终局落账后挂一条有界回退计时器，等主会话自发轮正文。
    *
-   * `completed`：正文优先级为缓存中的完整进度 > 原生 `detail`（先按信封 fail-closed
-   * 清理）；正文为空或畸形时一律不挂计时器，绝不合成占位词。
+   * `completed`：正文默认取缓存中的完整进度，仅当原生 `detail`（先按信封 fail-closed
+   * 清理）明显更完整时改用 `detail`；正文为空或畸形时一律不挂计时器，绝不合成占位词。
    *
    * `failed`：忽略缓存进度，正文一律由 {@link classifyBackendError} 生成安全中文
    * 播报；即使 `detail` 缺失、为空或畸形也必能挂上回退，由定时器兜底开口。
@@ -3468,7 +3468,9 @@ export class BackgroundTaskBus {
   /**
    * 解析原生终局回退正文。
    *
-   * `completed` 保持 S8.1b 契约：畸形信封 fail-closed，返回 `undefined`。
+   * `completed` 保持 S8.1b 契约：畸形信封 fail-closed，返回 `undefined`；
+   * 有缓存进度时默认用缓存，仅当清理后的终局 `detail` 明显更完整（至少两倍长、
+   * 不短于 40 字且未被缓存包含）才改用 `detail`，保住多项汇总不丢前几项（S4-2/S8.1a）。
    * `failed` 不读缓存进度，先按结构化/已知后端错误分类生成中文口播；若归为 `unknown`
    * 且 `detail` 是干净合法的中文人话说明（不含 `request_id`/堆栈等机器噪声），保留
    * 原生清理后的中文说明（兼容 S8.1b）；其余（缺失/空串/畸形信封/纯英文或带 `request_id`）
@@ -3500,8 +3502,21 @@ export class BackgroundTaskBus {
       return speakable(classified.userSpeech, undefined, undefined);
     }
     const cached = this.nativeProgressSpeech.get(`${taskId}:${attemptId}`);
-    if (cached !== undefined && cached.clean.trim() !== '') return cached;
-    return this.parseCleanNativeDetail(taskId, attemptId, detail);
+    const cleanDetail = this.parseCleanNativeDetail(taskId, attemptId, detail);
+    if (cached !== undefined && cached.clean.trim() !== '') {
+      // S8.1a 的默认胜者是缓存进度：只有终局 detail 明显更完整（至少两倍长、
+      // 不短于 40 字、且未被缓存包含）时才改用它，避免截断尾段或短句反超完整汇总。
+      if (
+        cleanDetail !== undefined
+        && cleanDetail.clean.length >= cached.clean.length * 2
+        && cleanDetail.clean.length >= 40
+        && !cached.clean.includes(cleanDetail.clean)
+      ) {
+        return cleanDetail;
+      }
+      return cached;
+    }
+    return cleanDetail;
   }
 
   /** 解析单条原生 `detail`（剥离合法信封与情绪标签；空串或畸形信封 fail-closed 返回 `undefined`）。 */

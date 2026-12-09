@@ -238,6 +238,8 @@ export const LIVE_BACKEND_TASK_DIRECTIVE =
   + '1. 无需工具的纯记忆 / 纯追问仅限当前对话上文或 MEMORY.md 里已经明说的事实与简单闲聊，直接输出简洁事实结论；'
   + '只要挂载了对应的 MCP 工具（mcp__*）且涉及外部事实、档案或业务查询，必须调用对应工具（外部查询走 subagent），严禁凭参数记忆跳过工具直接作答；'
   + '2. 后台 subagent / job 完成后系统自动唤醒的回调轮，直接汇总并输出最终简洁事实结论，不要再次派发；'
+  + '多项查询汇总时逐项将每条核心结论完整保留，不得遗漏前几项或只报最后一项；'
+  + '回调轮禁止重新派发 subagent，也禁止重复调用查询工具；'
   + '若 subagent-settled 通知与刚播报过的 agent-message 内容重复、无新增结论，直接输出 [ASYNC] 不要复述；'
   + '3. 用户明确取消后台任务时，直接调用 interrupt_agent / job_kill 停掉。'
   + '4. 仅限本机即时设备、会话控制与记忆工具（end_session、take_photo、take_photo_hq、remember、search_sessions）直接在主对话同步调用并直接返回结果；其余一律异步派给 subagent，派发后只输出 [ASYNC]。'

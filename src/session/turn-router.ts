@@ -1520,6 +1520,20 @@ export class TurnRouter {
       // 宿主明确说「子代理被中止」：这不是终局完成证据，不能拿去当播报归属，
       // 也不能让取消通知压过同轮真正的完成通知。
       if (kind === 'subagent-settled' && isCancelledSubagentNotice(data)) return;
+      // 同一宿主终局通知可能被重复投递：`user/message.data.id` 是通知级幂等键，
+      // 同 child 同非空 noticeId 已在证据里时原样返回，不重复覆盖、不增项。
+      if (
+        kind === 'subagent-settled'
+        && noticeId !== undefined
+        && noticeId !== ''
+        && this.announceEvidences.some((item) => (
+          item.targetId === targetId
+          && item.sourceKind === 'subagent-settled'
+          && item.noticeId === noticeId
+        ))
+      ) {
+        return;
+      }
       const evidence: AnnounceEvidence = {
         targetId,
         kind: 'continuable_subagent',

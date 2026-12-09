@@ -383,23 +383,45 @@ function nonEmptyString(value: unknown): string | undefined {
   return trimmed === '' ? undefined : trimmed;
 }
 
+/** `assistantMessageText` 的递归深度上限：宿主载荷不可信，绝不无界下钻。 */
+const ASSISTANT_MESSAGE_MAX_DEPTH = 8;
+
 /**
- * `subagent.finished.lastAssistantMessage` 可能是字符串，也可能是真实的
- * `[{ type: 'text', text: '…' }]` 文本块数组；后者拼合后只在非空时带回。
+ * `subagent.finished.lastAssistantMessage` 可能是字符串、文本块数组，或带
+ * `content` / `text` 的嵌套消息对象；只在非空时带回。
+ *
+ * 数组只收 `{ type: 'text', text: string }` 块，逐块 `nonEmptyString` 后用
+ * `'\n'` 拼接 —— 既不会把相邻文本块无分隔粘在一起，也不会混入图片块或空串。
+ * 普通对象优先递归读 `content`（字符串或块数组），其次读非空 `text`。
+ * `depth` / `visiting` 只防宿主给出环或超深嵌套：沿当前递归路径判断，退出时释放。
  */
-function assistantMessageText(value: unknown): string | undefined {
+function assistantMessageText(
+  value: unknown,
+  depth = 0,
+  visiting: WeakSet<object> = new WeakSet<object>(),
+): string | undefined {
   if (typeof value === 'string') return nonEmptyString(value);
-  if (!Array.isArray(value)) return undefined;
-  const parts: string[] = [];
-  for (const block of value) {
-    if (block === null || typeof block !== 'object') continue;
-    const item = block as Record<string, unknown>;
-    if (item['type'] !== 'text') continue;
-    const text = item['text'];
-    if (typeof text === 'string') parts.push(text);
+  if (Array.isArray(value)) {
+    const parts: string[] = [];
+    for (const block of value) {
+      const item = asRecord(block);
+      if (item === undefined || item['type'] !== 'text') continue;
+      const text = nonEmptyString(item['text']);
+      if (text !== undefined) parts.push(text);
+    }
+    return parts.length === 0 ? undefined : parts.join('\n');
   }
-  if (parts.length === 0) return undefined;
-  return nonEmptyString(parts.join(''));
+  if (depth >= ASSISTANT_MESSAGE_MAX_DEPTH) return undefined;
+  const record = asRecord(value);
+  if (record === undefined || visiting.has(record)) return undefined;
+  visiting.add(record);
+  try {
+    const content = assistantMessageText(record['content'], depth + 1, visiting);
+    if (content !== undefined) return content;
+    return nonEmptyString(record['text']);
+  } finally {
+    visiting.delete(record);
+  }
 }
 
 /** 只认出主会话的几类通知。别的方法、坏帧都丢掉。 */
@@ -417,7 +439,18 @@ export function classifySessionFrame(note: JsonRpcNotice): SessionFrame | null {
     const agentId = nonEmptyString(note.params['agentId']);
     const status = nonEmptyString(note.params['status']);
     const stopReason = nonEmptyString(note.params['stopReason']);
-    const lastAssistantMessage = assistantMessageText(note.params['lastAssistantMessage']);
+    const lastMsg = assistantMessageText(note.params['lastAssistantMessage']);
+    // 宿主有时把多项目结论只放在 `summary` / `result`；它们是 `lastAssistantMessage`
+    // 之外的候选来源，但绝不能覆盖更完整、或已经包含自身的最后消息。
+    const fallbackSummary = assistantMessageText(note.params['summary'])
+      ?? assistantMessageText(note.params['result']);
+    const lastAssistantMessage = lastMsg === undefined
+      ? fallbackSummary
+      : fallbackSummary !== undefined
+        && fallbackSummary.length > lastMsg.length
+        && !lastMsg.includes(fallbackSummary)
+        ? fallbackSummary
+        : lastMsg;
     return {
       kind: 'subagent_finished',
       parentSessionId,
