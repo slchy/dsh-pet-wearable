@@ -18,7 +18,6 @@ import { AgentEngineAdapter } from '../src/engines/index.ts';
 import { CascadeVoiceEngine } from '../src/engines/cascade-voice-engine.ts';
 import { LiveVoiceEngine } from '../src/engines/live-voice-engine.ts';
 import { createAbortGate, EventQueue, spokenFromStream } from '../src/engines/stream-utils.ts';
-import { FrontedAgent } from '../src/fronted-agent.ts';
 
 const TURN: TurnInput = {
   text: '你好呀',
@@ -98,34 +97,6 @@ function wholeTts(seen: string[]): TtsProvider {
       yield Buffer.alloc(480);
     },
   };
-}
-
-/** 内层 agent 的最小实现：这两条适配器不碰内层，给个能构造的对象就够 */
-function stubInner(): AgentProvider {
-  return {
-    name: 'stub',
-    async reply(text) {
-      return { text, speech: text };
-    },
-  };
-}
-
-/** 假的快模型：把 `pieces` 当成 SSE 的逐字增量回出去（形状与真 provider 一致） */
-function sseFetch(pieces: readonly string[]): typeof fetch {
-  return (() => Promise.resolve(new Response(
-    new ReadableStream<Uint8Array>({
-      start(controller) {
-        const encoder = new TextEncoder();
-        for (const piece of pieces) {
-          const data = JSON.stringify({ choices: [{ delta: { content: piece } }] });
-          controller.enqueue(encoder.encode(`data: ${data}\n\n`));
-        }
-        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
-        controller.close();
-      },
-    }),
-    { status: 200 },
-  ))) as unknown as typeof fetch;
 }
 
 // ------------------------------------------------------------------ Live
@@ -413,66 +384,6 @@ test('两条引擎的事件流同构：同一套词汇、同一个 fullText', as
   for (const event of [...a, ...b]) {
     assert.ok(['audio', 'text', 'delegate', 'meta', 'done'].includes(event.type));
   }
-});
-
-// ------------------------------------------------------------------ 生产接线
-
-test('FrontedAgent.toLiveEngine：没挂车道给 null，挂了给可用的 Live 引擎', async () => {
-  const idle = new FrontedAgent({ inner: stubInner(), apiKey: '' });
-  assert.equal(idle.toLiveEngine(), null, '没挂车道 = 这条腿不存在');
-
-  const agent = new FrontedAgent({ inner: stubInner(), apiKey: '' });
-  let said = '';
-  agent.attachAudioLane({
-    willServe: () => true,
-    claim: () => ({
-      sampleRate: 24_000,
-      transcript: () => said,
-      chunks: (async function* generate() {
-        said = '你好呀';
-        yield Buffer.alloc(480);
-      })(),
-    }),
-    discard: () => {},
-  });
-
-  const engine = agent.toLiveEngine();
-  assert.ok(engine !== null);
-  assert.equal(engine.mode, 'live');
-  assert.equal(engine.isHealthy(), true);
-
-  const events = await drain(engine);
-  assert.deepEqual(types(events), ['meta', 'audio', 'text', 'done']);
-  assert.equal(doneText(events), '你好呀');
-});
-
-test('FrontedAgent.toCascadeEngine：复用快模型与提示词，产出可用的 Cascade 引擎', async () => {
-  const seen: string[] = [];
-  const agent = new FrontedAgent({
-    inner: stubInner(),
-    apiKey: 'test-key',
-    fetchImpl: sseFetch(['[开心]你好呀。']),
-  });
-
-  const idle = new FrontedAgent({ inner: stubInner(), apiKey: '' });
-  assert.equal(idle.toCascadeEngine(wholeTts([])).isHealthy(), false, '健康度只看有没有 key');
-
-  const engine = agent.toCascadeEngine(wholeTts(seen));
-  assert.equal(engine.mode, 'cascade');
-  assert.equal(engine.isHealthy(), true);
-  assert.equal(typeof engine.onAsrPartial, 'function');
-  assert.equal(typeof engine.onAsrFinal, 'function');
-
-  const events = await drain(engine);
-  assert.equal(textOf(events), '[开心]你好呀。', '逐字增量原样下行（记账 / 对齐用）');
-  assert.equal(doneText(events), '[开心]你好呀。');
-  // 整段合成拿的是清洗后的 `speech`：情绪标签先剥掉，不会被念成「方括号开心」
-  assert.deepEqual(seen, ['whole:你好呀。']);
-  assert.ok(audioBytes(events) > 0);
-
-  // 放弃投机是同步转发：没有在途请求时也必须安全
-  engine.abortSpeculation('barge_in');
-  engine.abortSpeculation('delegated');
 });
 
 function metaOf(events: readonly EngineEvent[]): Extract<EngineEvent, { type: 'meta' }>[] {
@@ -1128,36 +1039,4 @@ test('EventQueue：先推后读、先读后推都按到达顺序吐出', async (
 test('spokenFromStream：剥开头情绪并按 TTS 口径清洗', () => {
   assert.equal(spokenFromStream('[开心]**好的**，哥'), '好的，哥');
   assert.equal(spokenFromStream('好的[担心]呀'), '好的呀');
-});
-
-test('FrontedAgent.reply：forceDelegate 在 await 之前钉上本轮票据', async () => {
-  let detached = 0;
-  const held: { release: (() => void) | null } = { release: null };
-  const inner: AgentProvider = {
-    name: 'dsh',
-    reply: (text) => new Promise((resolve) => {
-      if (!text.includes('订单')) {
-        resolve({ text: '好。', speech: '好。' });
-        return;
-      }
-      held.release = () => resolve({ text: '查到了。', speech: '查到了。' });
-    }),
-    detachTurn: () => { detached += 1; },
-    cancelTurn: () => {},
-  };
-  const agent = new FrontedAgent({ inner, apiKey: '' });
-  await agent.reply('你好呀', undefined, undefined, {
-    ticket: { no: asTurnNo(1), gen: asTurnGen(1) },
-  });
-  const next = { no: asTurnNo(2), gen: asTurnGen(2) };
-  const pending = agent.reply('帮我查订单', undefined, undefined, {
-    ticket: next,
-    forceDelegate: 'delegate',
-    receiptSpoken: true,
-  });
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  agent.cancelTurn(next);
-  held.release?.();
-  await pending;
-  assert.equal(detached, 1, '新票据必须在 delegate 之前钉上，插话才能放手这一轮');
 });

@@ -4,7 +4,7 @@
  * 一半的断言在验证「**不该**开口时确实没开口」—— 这个模块最怕的不是沉默，
  * 是太勤。另一半在验证扩展面：决断表必须填满，计划必须自洽。
  *
- * 行为对照：`tests/pet-timing.test.ts`。唯一**故意不同**的一条是
+ * 与旧版 `PetTiming` 唯一**故意不同**的一条是
  * `wearing === null`（ADR-0001 §9：读不到就不主动开口）。
  */
 import assert from 'node:assert/strict';
@@ -17,6 +17,7 @@ import { PetBrain } from '../src/pet/brain/brain.ts';
 import { PHASES, TRIGGERS, planFor, validatePlan } from '../src/pet/brain/registry.ts';
 import type { Interrupt, PetInput, PetIntent, PetState, PhaseId } from '../src/pet/brain/types.ts';
 import { PetSession } from '../src/pet/brain/session.ts';
+import { DEFAULT_PET_TIMING } from '../src/pet/pet-timing.ts';
 import { VirtualClock } from '../src/pet/sim/clock.ts';
 
 const MIN = 60_000;
@@ -849,3 +850,9 @@ function emptyWorld(): Parameters<typeof TRIGGERS[number]['plan']>[0] {
     awaySince: null,
   };
 }
+
+test('DEFAULT_PET_TIMING：默认参数保持克制（宁可少说）', () => {
+  assert.ok(DEFAULT_PET_TIMING.greetAfterAwayMs >= 3 * MIN, '离场不足 3 分钟不该打招呼');
+  assert.ok(DEFAULT_PET_TIMING.chatterAfterIdleMs >= 15 * MIN, '搭话门槛不该低于 15 分钟');
+  assert.ok(DEFAULT_PET_TIMING.minProactiveGapMs > 0, '两个主动动作之间必须有间隔');
+});

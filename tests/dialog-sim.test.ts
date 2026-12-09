@@ -1,37 +1,34 @@
 /**
  * 对话环在虚拟时间上跑通（ADR-0002 §10.7）。
  *
- * 这三/四条场景证明：用户说话 → agent → TTS → 下发、播放中被插话、拍照问答、
- * 拍照超时，都不需要设备、不需要网络、不用真等音频播完。
+ * 全量场景遍历在 `tb-s5-runtime-evidence.test.ts`；这里只留一条确定性冒烟：
+ * 同一条 `DIALOG_SCENARIOS` 场景跑两遍，下发时刻必须完全一致。
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { DIALOG_SCENARIOS, runDialogScenarios } from '../src/pet/sim/dialog-scenarios.ts';
-import { DialogSim } from '../src/pet/sim/dialog.ts';
 import { GLASSES_CAPABILITIES } from '../src/devices/presets.ts';
+import { DIALOG_SCENARIOS } from '../src/pet/sim/dialog-scenarios.ts';
+import { DialogSim } from '../src/pet/sim/dialog.ts';
 
-test('全部对话场景通过', async () => {
-  const results = await runDialogScenarios();
-  assert.deepEqual(results.filter((result) => !result.ok), [], '有对话场景失败');
-  assert.equal(results.length, DIALOG_SCENARIOS.length);
-});
+const CAPS = {
+  ...GLASSES_CAPABILITIES,
+  presence: true,
+  power: true,
+  summon: true,
+  listenStart: true,
+  // 场景里不认播放回执（`played` 的真机值由手机自报，仿真档要保持可控）。
+  played: false,
+};
 
-test('对话：同一句在虚拟时间里可复现（时间戳稳定）', async () => {
-  const caps = {
-    ...GLASSES_CAPABILITIES,
-    presence: true,
-    power: true,
-    summon: true,
-    listenStart: true,
-  };
-  const first = new DialogSim({ caps, reply: { text: '嗯。' } });
-  const second = new DialogSim({ caps, reply: { text: '嗯。' } });
+test('DIALOG_SCENARIOS：同一场景在虚拟时间里可复现（时间戳稳定）', async () => {
+  const scenario = DIALOG_SCENARIOS[0];
+  assert.ok(scenario !== undefined, '至少要有一条对话场景');
+  const first = new DialogSim({ caps: CAPS, ...scenario.sim });
+  const second = new DialogSim({ caps: CAPS, ...scenario.sim });
   try {
-    await first.utterance('你好');
-    await first.until(5_000);
-    await second.utterance('你好');
-    await second.until(5_000);
+    await scenario.run(first);
+    await scenario.run(second);
     assert.deepEqual(first.downlink.sent, second.downlink.sent, '同一输入必须给出同一串下发时刻');
   } finally {
     await first.close();
