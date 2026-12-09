@@ -944,26 +944,3 @@ test('CascadeLedgerBridge isolates concurrent awaiting turns by sequence and bri
   assert.deepEqual(spoken, ['target-only phase-b speech']);
   assert.deepEqual(ledger.outbox.listPending().map((item) => item.payload.speech), ['target-only phase-b speech']);
 });
-
-test('R1 source structures contain no per-caller unbound staging fields or counters', () => {
-  const sources = [
-    new URL('../src/background-task-bus.ts', import.meta.url),
-    new URL('../src/pipelines/live-orchestrator.ts', import.meta.url),
-    new URL('../src/pipelines/cascade-ledger-bridge.ts', import.meta.url),
-  ].map((path) => readFileSync(path, 'utf8'));
-  const removedStructures = [
-    'hasPendingExternalHandoff',
-    'clearStagedNativeCancellationsIfIdle',
-    'pendingCallback',
-    'pendingNativeCancelled',
-    'externalHandoffPending',
-    'pendingNativeSettled',
-  ];
-  for (const source of sources) {
-    for (const structure of removedStructures) {
-      assert.equal(source.includes(structure), false, `${structure} must be removed from R1 callers`);
-    }
-  }
-  const inboxSource = readFileSync(new URL('../src/unbound-host-event-inbox.ts', import.meta.url), 'utf8');
-  assert.doesNotMatch(inboxSource, /from\s+['"]node:/u, 'the inbox must remain usable in browser bundles');
-});

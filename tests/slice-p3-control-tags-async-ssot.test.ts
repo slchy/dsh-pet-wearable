@@ -268,21 +268,7 @@ test('P3.1 只剥离重复情绪标签并保留原意头与普通方括号', () 
   assert.equal(stripDuplicateLeadingEmotion('[笑]', '[开心]你好'), '[开心]你好');
 });
 
-for (const path of [
-  '../src/agent.ts',
-  '../src/session/turn-router.ts',
-  '../src/background-task-bus.ts',
-  '../src/subagent-continuation.ts',
-]) {
-  test(`P3.1 ${path} 不保留重复控制正则且复用共享模块`, async () => {
-    const source = await readFile(new URL(path, import.meta.url), 'utf8');
-    const duplicateDefinitions = /\bconst\s+(?:CANONICAL_USER_TAG|ASYNC_HANDOFF_TAG|ASYNC_DISPATCH_TAG|ASYNC_ONLY|DANGLING_PREFIX_TAIL|SPONTANEOUS_DANGLING_TAIL)\s*=/u;
-    assert.equal(duplicateDefinitions.exec(source)?.[0], undefined, path);
-    assert.match(source, /from\s*['"]\.{1,2}\/control-tags\.ts['"]/u);
-  });
-}
-
-test('P3.1 共享控制标签模块的依赖限定为 emotion', async () => {
+test('P3.1 共享控制标签模块只依赖叶子层 emotion，不反向依赖上层模块', async () => {
   const controlTags = await readFile(new URL('../src/control-tags.ts', import.meta.url), 'utf8');
   const imports = [...controlTags.matchAll(/\b(?:from\s*|import\s*(?:\(\s*)?)['"]([^'"]+)['"]/gu)];
   assert.ok(imports.length > 0);

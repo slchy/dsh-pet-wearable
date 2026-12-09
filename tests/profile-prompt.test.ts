@@ -140,38 +140,12 @@ const FAST_LANE_EMOTION_KEYS = [
   'sulk',
 ] as const satisfies readonly Emotion[];
 
-test('快车道六个情绪标签从 EMOTION_LABELS 派生，不另写一份中文', () => {
-  const tags = FAST_LANE_EMOTION_KEYS.map((key) => `[${EMOTION_LABELS[key]}]`).join(' ');
+test('快车道六个情绪标签与 EMOTION_LABELS 对齐', () => {
   const fastLane = FAST_LANE_PERSONA_HEADER.join('\n');
-  const persona = readFileSync(new URL('../src/persona.ts', import.meta.url), 'utf8');
-  assert.ok(
-    fastLane.includes(`从这六个里选：${tags}。`),
-    '快车道情绪枚举必须等于 EMOTION_LABELS 里那六个 key 的标签',
-  );
+  for (const key of FAST_LANE_EMOTION_KEYS) {
+    const tag = `[${EMOTION_LABELS[key]}]`;
+    assert.ok(fastLane.includes(tag), `快车道人设头缺少 ${key} 的标签 ${tag}`);
+  }
   assert.equal(fastLane.includes(`[${EMOTION_LABELS.angry}]`), false);
   assert.equal(fastLane.includes(`[${EMOTION_LABELS.disgust}]`), false);
-  assert.equal(
-    persona.includes(tags),
-    false,
-    'persona.ts 里不应再手写那一串中文标签',
-  );
-});
-
-test('快车道四条系统提示词只在 persona.ts 定义', () => {
-  const names = [
-    'SYSTEM_PROMPT_WITH_DELEGATE',
-    'SYSTEM_PROMPT_PLAIN',
-    'TASK_RULE',
-    'TASK_RULE_PLAIN',
-  ];
-  const persona = readFileSync(new URL('../src/persona.ts', import.meta.url), 'utf8');
-  const fronted = readFileSync(new URL('../src/fronted-agent.ts', import.meta.url), 'utf8');
-  const cascade = readFileSync(new URL('../src/pipelines/cascade-agent.ts', import.meta.url), 'utf8');
-  for (const name of names) {
-    assert.match(persona, new RegExp(`export const ${name}\\b`));
-    assert.equal(fronted.includes(`const ${name}`), false, `fronted-agent.ts 又定义了 ${name}`);
-    assert.equal(cascade.includes(`const ${name}`), false, `cascade-agent.ts 又定义了 ${name}`);
-    assert.ok(fronted.includes(name), `fronted-agent.ts 应该引用 ${name}`);
-    assert.ok(cascade.includes(name), `cascade-agent.ts 应该引用 ${name}`);
-  }
 });

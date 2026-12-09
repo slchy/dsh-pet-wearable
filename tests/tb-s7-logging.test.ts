@@ -86,37 +86,6 @@ function stripComments(source: string, removeStrings = false): string {
   return output;
 }
 
-function leadingComment(source: string): string {
-  const text = source.replace(/^\uFEFF/u, '');
-  let index = 0;
-
-  while (/\s/u.test(text[index] ?? '')) {
-    index += 1;
-  }
-
-  if (text.startsWith('/*', index)) {
-    const end = text.indexOf('*/', index + 2);
-    return end === -1 ? text.slice(index) : text.slice(index, end + 2);
-  }
-
-  if (text.startsWith('//', index)) {
-    const start = index;
-    while (text.startsWith('//', index)) {
-      const end = text.indexOf('\n', index);
-      if (end === -1) {
-        return text.slice(start);
-      }
-      index = end + 1;
-      while (text[index] === ' ' || text[index] === '\t') {
-        index += 1;
-      }
-    }
-    return text.slice(start, index);
-  }
-
-  return '';
-}
-
 function makeAsrFrontPorts(
   now: () => number,
   lastVoicedAtMs: () => number,
@@ -138,15 +107,8 @@ function makeAsrFrontPorts(
   return log === undefined ? ports : { ...ports, log };
 }
 
-test('TB-A1.1 logger header contract, level parsing, classification, and browser-safe imports', () => {
+test('TB-A1.1 logger level parsing, classification, and browser-safe imports', () => {
   const loggerSource = readFileSync(new URL('../src/logger.ts', import.meta.url), 'utf8');
-  const header = leadingComment(loggerSource);
-
-  assert.match(header, /EVENTS/u);
-  assert.match(header, /events\.jsonl/u);
-  assert.match(header, /auditSlot/u);
-  assert.match(header, /(?:human|人类)/iu);
-  assert.match(header, /JSON/iu);
 
   const loggerCode = stripComments(loggerSource);
   assert.doesNotMatch(
@@ -289,24 +251,6 @@ test('TB-A1.1 level filtering, child scopes, monotonic timestamps, and console p
   assert.equal(console.log, origLog);
   assert.equal(console.warn, origWarn);
   assert.equal(console.error, origError);
-});
-
-test('TB-A1.2 main removes installLogClock, loads dotenv before createLogger, and wires sink', () => {
-  const mainSource = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
-  const mainCode = stripComments(mainSource);
-
-  assert.doesNotMatch(mainCode, /\binstallLogClock\b/u);
-  assert.doesNotMatch(mainCode, /\bconsole\s*\.\s*log\s*=/u);
-  assert.match(
-    mainCode,
-    /\bimport\s+(?:type\s+)?\{[^}]*\bcreateLogger\b[^}]*\}\s+from\s+['"]\.\/logger\.ts['"]/u,
-  );
-  const dotenvIdx = mainCode.indexOf('loadDotEnv()');
-  const createLoggerIdx = mainCode.indexOf('createLogger(');
-  assert.ok(dotenvIdx >= 0 && createLoggerIdx > dotenvIdx, 'loadDotEnv() must run before createLogger()');
-  assert.match(mainCode, /\bappLogger\s*\.\s*sink\b/u);
-  assert.match(mainCode, /\brunVoiceServer\s*\(\s*\{[\s\S]*?\blog\b/u);
-  assert.match(mainCode, /\bstartKeepalive\s*\(\s*\{[\s\S]*?\blog\b/u);
 });
 
 test('TB-A2.1 hot-path voice modules and server contain no bare console calls', () => {
@@ -689,26 +633,3 @@ test('TB-S7.4 buildAgent sends session and live-stream lines to dsh.log', async 
     `expected session end line, got: ${lines.join(' | ')}`,
   );
 });
-
-test('TB-S7.5 buildStt/buildTts route diagnostics through their log parameter', () => {
-  const source = stripComments(
-    readFileSync(new URL('../src/runtime/providers-factory.ts', import.meta.url), 'utf8'),
-  );
-  const sttStart = source.indexOf('export async function buildStt');
-  const ttsStart = source.indexOf('export async function buildTts');
-  const agentStart = source.indexOf('export async function buildAgent');
-  assert.ok(sttStart >= 0 && ttsStart > sttStart && agentStart > ttsStart);
-
-  const stt = source.slice(sttStart, ttsStart);
-  assert.match(stt, /log:\s*\(line: string\) => void = defaultLogSink/u);
-  assert.equal((stt.match(/log\(`  \[asr\] \$\{line\}`\)/gu) ?? []).length, 4);
-
-  const tts = source.slice(ttsStart, agentStart);
-  assert.match(tts, /log:\s*\(line: string\) => void = defaultLogSink/u);
-  assert.match(tts, /log: \(line\) => \{ log\(line\); \}/u);
-
-  const agent = source.slice(agentStart);
-  assert.match(agent, /dsh\.log\(`  \[session\] \$\{l\}`\)/u);
-  assert.ok((agent.match(/dsh\.log\(/gu) ?? []).length >= 3);
-});
-

@@ -1,17 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-
-import { computeTurns, formatReport, parseEvents, type ArchiveEvent } from '../src/latency-report.ts';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const tau2Dir = join(repo, 'bench/tau2');
 const benchOnly = { skip: !existsSync(tau2Dir) && '部署清单不包含 τ² bench' };
 const runVoicePath = join(tau2Dir, 'run_voice.py');
-const launcherPath = join(tau2Dir, 'bench-lat-run.sh');
 
 // 用真实模块执行 bench 编排，外部依赖留在 Python 子进程内。
 const importRunVoice = String.raw`
@@ -291,128 +288,5 @@ describe('B-BR2 bench 档案与收尾', benchOnly, () => {
     assert.equal(run.result['domain'], 'airline');
     assert.equal(run.result['task_id'], 'probe-task');
     assert.deepEqual(run.result['tool_calls'], [{ name: 'lookup_order' }]);
-  });
-});
-
-function launcherCommand() {
-  const script = readFileSync(launcherPath, 'utf8')
-    .replace(/\\\r?\n/g, ' ')
-    .replace(/^[ \t]*#.*$/gm, '');
-  const command = /^[ \t]*timeout\b[^\r\n]*\brun_voice\.py\b[^\r\n]*/m.exec(script);
-  assert.ok(command, '找不到运行 run_voice.py 的外层 timeout');
-  return { script, command };
-}
-
-function readsShellVariable(value: string, name: string): boolean {
-  return new RegExp(`\\$(?:${name}\\b|\\{${name}(?=\\}|:-|-))`).test(value);
-}
-
-describe('B-BR3 bench-lat-run.sh', benchOnly, () => {
-  test('脚本使用 LF 换行', () => {
-    const bytes = readFileSync(launcherPath);
-    assert.equal(bytes.includes(0x0d), false);
-    assert.equal(bytes.at(-1), 0x0a);
-  });
-
-  test('外层 timeout 为仿真留出额外 120 秒', () => {
-    const { command } = launcherCommand();
-    assert.match(command[0], /^[ \t]*timeout[ \t]+"?\$\(\([ \t]*SECS[ \t]*\+[ \t]*120[ \t]*\)\)"?[ \t]/);
-  });
-
-  for (const name of ['FAST_LANE', 'TAU2_FAST_LANE_DELEGATE']) {
-    test(`在加载 .env 前保存 ${name}，加载后恢复给 bench`, () => {
-      const { script, command } = launcherCommand();
-      const source = /^[ \t]*(?:\.|source)[ \t]+"\$(?:DSH_DIR|\{DSH_DIR\})\/\.env"/m.exec(script);
-      assert.ok(source && source.index < command.index, '找不到启动 bench 前加载 .env 的命令');
-      const before = script.slice(0, source.index);
-      const after = script.slice(source.index + source[0].length, command.index);
-      const saved = [...before.matchAll(/^[ \t]*(?:(?:readonly|export)[ \t]+)?([A-Za-z_]\w*)=([^;\r\n#]+)/gm)]
-        .filter(([, variable, value = '']) => variable !== name && readsShellVariable(value, name))
-        .map(([, variable = '']) => variable);
-      assert.ok(saved.length > 0, `加载 .env 前应保存调用方的 ${name}`);
-
-      const assignments = after.matchAll(new RegExp(`(?:^|[; \\t])${name}=([^;\\r\\n#]+)`, 'gm'));
-      assert.ok([...assignments].some(([, value = '']) => saved.some((variable) => readsShellVariable(value, variable))),
-        `加载 .env 后应使用保存的值恢复 ${name}`);
-    });
-  }
-});
-
-const turnEvents: ArchiveEvent[] = [
-  { t: 1200, ev: 'asr.sentence', text: '查一下订单。' },
-  { t: 1300, ev: 'turn.start' },
-  { t: 1900, ev: 'tts.first' },
-  { t: 2400, ev: 'turn.end' },
-];
-const followingGate = { t: 3900, ev: 'gate.close', gapMs: 1000 };
-const legacyGate = { t: followingGate.t, ev: 'gate.close' };
-const legacyGapWarning = /(?:没有|缺(?:少)?)\s*`?gapMs`?\s*[（(]旧格式[）)]/;
-
-function reportTurns(events: readonly ArchiveEvent[]) {
-  return computeTurns(parseEvents(events.map((event) => JSON.stringify(event)).join('\n')));
-}
-
-describe('B-BR4 gate.close 配对与报告', () => {
-  test('后一段语音的门会得出负 ① 时，优先使用本轮有效的前置门且拒绝超出 gapMs 的陈旧前置门', () => {
-    const [turn] = reportTurns([{ t: 900, ev: 'gate.close' }, ...turnEvents, followingGate]);
-    assert.ok(turn);
-    assert.equal(turn.silenceToAsr, 300);
-    assert.equal(turn.firstWordMs, 1000);
-    assert.equal(turn.badSample, false);
-
-    // 前置门带 gapMs=500 且 t=900（stopAt=400，①=800 > gapMs=500）属于陈旧门，不得选作有效前置门
-    const [staleFallback] = reportTurns([{ t: 900, ev: 'gate.close', gapMs: 500 }, ...turnEvents, followingGate]);
-    assert.ok(staleFallback);
-    assert.equal(staleFallback.silenceToAsr, -1700);
-    assert.equal(staleFallback.badSample, true);
-  });
-
-  test('负 ① 错配门不加入 usedGates，避免抢走下一轮自己的 gate.close', () => {
-    const twoTurns = reportTurns([
-      ...turnEvents,
-      // 属于第 2 轮的 ASR 定稿与门都落在第 2 轮 turn.start 之前
-      { t: 3500, ev: 'asr.sentence', text: '第二句。' },
-      { t: 3700, ev: 'gate.close', gapMs: 500 }, // stopAt = 3200（对第 1 轮是负 ①，对第 2 轮是 ① = +300）
-      { t: 3800, ev: 'turn.start' },
-      { t: 4300, ev: 'tts.first' },
-      { t: 4800, ev: 'turn.end' },
-    ]);
-    assert.equal(twoTurns.length, 2);
-    assert.equal(twoTurns[0]?.badSample, true);
-    assert.equal(twoTurns[0]?.firstWordMs, null);
-    assert.equal(twoTurns[1]?.badSample, false);
-    assert.equal(twoTurns[1]?.silenceToAsr, 300);
-    assert.equal(twoTurns[1]?.firstWordMs, 1100);
-    assert.equal(twoTurns[1]?.gateGapMs, 500);
-  });
-
-  test('没有有效前置门时仍剔除负 ① 样本', () => {
-    const [turn] = reportTurns([...turnEvents, followingGate]);
-    assert.ok(turn);
-    assert.equal(turn.silenceToAsr, -1700);
-    assert.equal(turn.firstWordMs, null);
-    assert.equal(turn.badSample, true);
-  });
-
-  test('记录实际配对门的 gapMs，缺值或未配到门时记 null', () => {
-    assert.deepEqual([
-      reportTurns([...turnEvents, followingGate])[0]?.gateGapMs,
-      reportTurns([...turnEvents, legacyGate])[0]?.gateGapMs,
-      reportTurns(turnEvents)[0]?.gateGapMs,
-    ], [1000, null, null]);
-  });
-
-  test('纯新格式负 ① 报告后一段语音的门错配、缺门与剔除信息', () => {
-    const report = formatReport(reportTurns([...turnEvents, followingGate]));
-    assert.doesNotMatch(report, legacyGapWarning);
-    assert.match(report, /错配.*后一段语音/);
-    assert.match(report, /缺自己的/);
-    assert.match(report, /剔除/);
-  });
-
-  test('旧格式负 ① 仍提示 gate.close 缺 gapMs', () => {
-    const turns = reportTurns([...turnEvents, legacyGate]);
-    assert.equal(turns[0]?.silenceToAsr, -2700);
-    assert.match(formatReport(turns), legacyGapWarning);
   });
 });

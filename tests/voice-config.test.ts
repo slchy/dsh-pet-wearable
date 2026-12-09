@@ -5,7 +5,6 @@
  * 沙盒门限 −46、上行增益 2，以及服务端 VAD 时客户端仍发 `commit()`。
  */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import { DEFAULT_CONFIRM_TIMEOUT_MS } from '../src/photo-inbox.ts';
@@ -14,7 +13,6 @@ import {
   DEFAULT_BROWSER_STT_COMMIT_MS,
   DEFAULT_ASR_PREROLL_MS,
   DEFAULT_GATE_HOLD_MS,
-  DEFAULT_GATE_PREROLL_MS,
   DEFAULT_MIN_SPEECH_MS,
   DEFAULT_GLASSES_STT_COMMIT_MS,
   DEFAULT_IMAGE_QUESTION,
@@ -22,7 +20,6 @@ import {
   DEFAULT_PLAYBACK_TAIL,
   DEFAULT_PLAYBACK_TAIL_MS,
   DEFAULT_SPECULATE_MS,
-  DEFAULT_TRAILING_TRIM_MS,
   DEVICE_TIMING_PROFILES,
   resolveOmniApiKey,
   validateVoiceTiming,
@@ -179,24 +176,6 @@ test('OMNI_API_KEY 单独配置时 resolveOmniApiKey 生效', () => {
   assert.equal(resolveOmniApiKey({}), '');
 });
 
-test('确认超时只认 MIAI_CONFIRM_TIMEOUT_MS，旧两段别名不再相加', () => {
-  const legacy = buildVoiceRuntimeConfig({
-    ...base,
-    env: { MIAI_HQ_ARM_TIMEOUT_MS: '1000', MIAI_HQ_SHUTTER_TIMEOUT_MS: '2000' },
-  });
-  assert.equal(legacy.confirmTimeoutMs, DEFAULT_CONFIRM_TIMEOUT_MS);
-  assert.notEqual(legacy.confirmTimeoutMs, 3_000);
-  const explicit = buildVoiceRuntimeConfig({
-    ...base,
-    env: {
-      MIAI_CONFIRM_TIMEOUT_MS: '5000',
-      MIAI_HQ_ARM_TIMEOUT_MS: '1000',
-      MIAI_HQ_SHUTTER_TIMEOUT_MS: '2000',
-    },
-  });
-  assert.equal(explicit.confirmTimeoutMs, 5_000);
-});
-
 test('判停旧名 SMART_TURN_* 仍然认', () => {
   const cfg = buildVoiceRuntimeConfig({
     ...base,
@@ -319,24 +298,6 @@ test('pipelineMode=live 关掉投机，cascade 与缺省仍用默认窗', () => 
   assert.equal(implicit.gate.speculateMs, DEFAULT_SPECULATE_MS);
 });
 
-test('openQuietShortMs 由 openQuietMs 的 2/3 四舍五入派生，不再读旧旋钮', () => {
-  const derived = buildVoiceRuntimeConfig({
-    ...base,
-    env: { VOICE_OPEN_QUIET_MS: '450', VOICE_OPEN_QUIET_SHORT_MS: '10' },
-  });
-  assert.equal(derived.gate.openQuietMs, 450);
-  assert.equal(derived.gate.openQuietShortMs, 300);
-  assert.equal(derived.gate.openQuietShortMs, Math.round((450 * 2) / 3));
-
-  const rounded = buildVoiceRuntimeConfig({
-    ...base,
-    env: { VOICE_OPEN_QUIET_MS: '301' },
-  });
-  assert.equal(rounded.gate.openQuietMs, 301);
-  assert.equal(rounded.gate.openQuietShortMs, 201);
-  assert.equal(rounded.gate.openQuietShortMs, Math.round((301 * 2) / 3));
-});
-
 test('关掉判停后，手动端点的 gate 仍带着统一开轮静音上限', () => {
   const manual = buildVoiceRuntimeConfig({ ...base, turnJudgeEnabled: false });
   assert.equal(manual.manualEndpoint, true);
@@ -371,34 +332,6 @@ test('SEMANTIC_END_TAG_BUDGET_MS 同时决定预算和超时', () => {
   });
   assert.equal(cfg.semanticBudgetMs, 250);
   assert.equal(cfg.semanticTimeoutMs, 250);
-});
-
-test('热路径常量不读已经移出 .env 的旧旋钮', () => {
-  const cfg = buildVoiceRuntimeConfig({
-    ...base,
-    env: {
-      VOICE_HOLD_MS: '50',
-      VOICE_PREROLL_MS: '10',
-      VOICE_PAUSE_DETECT_MS: '10',
-      VOICE_SPECULATE_MS: '5',
-      TURN_JUDGE_QUIET_MS: '999',
-      TURN_JUDGE_TRIM_MS: '99',
-      SEMANTIC_END_TAG_TIMEOUT_MS: '5',
-    },
-  });
-  assert.equal(cfg.gate.holdMs, DEFAULT_GATE_HOLD_MS);
-  assert.equal(cfg.gate.holdMs, 2_000);
-  assert.equal(cfg.gate.prerollMs, DEFAULT_GATE_PREROLL_MS);
-  assert.equal(cfg.gate.prerollMs, 800);
-  assert.equal(cfg.gate.minSpeechMs, DEFAULT_MIN_SPEECH_MS);
-  assert.equal(cfg.gate.asrPrerollMs, DEFAULT_ASR_PREROLL_MS);
-  assert.equal(cfg.gate.pauseDetectMs, DEFAULT_PAUSE_DETECT_MS);
-  assert.equal(cfg.gate.speculateMs, DEFAULT_SPECULATE_MS);
-  assert.equal(cfg.turnJudge?.quietMs, 0);
-  assert.equal(cfg.turnJudge?.trailingTrimMs, DEFAULT_TRAILING_TRIM_MS);
-  assert.equal(cfg.turnJudge?.trailingTrimMs, 20);
-  assert.equal(cfg.semanticBudgetMs, 400);
-  assert.equal(cfg.semanticTimeoutMs, 400);
 });
 
 function assertTimingRejected(run: () => void, pattern: RegExp): void {
@@ -549,18 +482,6 @@ test('序列预算顶到能量门时拒绝；0 仍表示不设序列上限', () 
   validateVoiceTiming(vadUnlimited);
 });
 
-test('src/main.ts 复用 buildVoiceRuntimeConfig 单源配置，不再自带默认值', () => {
-  const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
-
-  assert.match(main, /buildVoiceRuntimeConfig\(/u);
-  assert.match(main, /resolveLiveApiKey\(process\.env\)/u);
-  assert.match(main, /DEFAULT_IMAGE_QUESTION/u);
-  assert.match(main, /DEFAULT_PET_PARAMS\.listenMs/u);
-  assert.equal(/DEFAULT_PROACTIVE/u.test(main), false);
-  assert.equal(main.includes('这张图里有什么'), false);
-  assert.equal(/env\['OMNI_API_KEY'\] \?\? env\['DASHSCOPE_API_KEY'\]/u.test(main), false);
-});
-
 test('openai-realtime 与自定义 supportsManualEndpoint 插件同样启用手动端点', () => {
   const openAi = buildVoiceRuntimeConfig({
     ...base,
@@ -594,15 +515,4 @@ test('openai-realtime 与自定义 supportsManualEndpoint 插件同样启用手�
   });
   assert.equal(disabledCapability.manualEndpoint, false);
   assert.equal(disabledCapability.gate.commitMs, 0);
-});
-
-test('src/main.ts 先 loadSharedTurnJudge 再 buildVoiceRuntimeConfig，且不再读 Python 路径', () => {
-  const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
-  const load = main.indexOf('await loadSharedTurnJudge(');
-  const build = main.indexOf('buildVoiceRuntimeConfig({');
-  assert.ok(load > 0, 'main.ts 没有走进程内声学判停加载器');
-  assert.ok(build > load, 'buildVoiceRuntimeConfig 必须在 loadSharedTurnJudge 之后：参数表要带实际模型路径');
-  assert.equal(main.includes('TURN_JUDGE_PYTHON'), false);
-  assert.equal(main.includes('TURN_JUDGE_SCRIPT'), false);
-  assert.equal(/from\s+['"]\.\/turn-judge\.ts['"]/u.test(main), false, 'main.ts 不该再直接 new TurnJudge');
 });

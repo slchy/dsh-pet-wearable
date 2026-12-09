@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
@@ -453,15 +454,6 @@ test('P2.2 voice_report 非法参数在 concludeTurn 前失败', async () => {
   }
 });
 
-test('P2.3 删除旧文本启发式并在 session 分发链调用结构化观察', () => {
-  const routerSource = readFileSync(new URL('../src/session/turn-router.ts', import.meta.url), 'utf8');
-  const sessionSource = readFileSync(new URL('../src/session.ts', import.meta.url), 'utf8');
-  for (const forbidden of ['NO_OP_META_REMARK', 'isNoOpMetaRemark', 'isRedundantSpontaneousRecap']) {
-    assert.equal(routerSource.includes(forbidden), false, `源码不应保留 ${forbidden}`);
-  }
-  assert.match(sessionSource, /observeStructuredReport\s*\(/u);
-});
-
 test('P2.3 前台结构化 voice_report 覆盖自由文本并锁存到本轮结束', () => {
   const router = new TurnRouter();
   openForeground(router, 1);
@@ -569,11 +561,16 @@ test('P2.3 错误或非法 voice_report 结果不污染已有正文', () => {
 
 });
 
-test('P2.3 DshSession 前台轮分发 tool/result 并保护结构化正文', () => {
+test('P2.3 DshSession 前台轮分发 tool/result 并保护结构化正文', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'slice-p2-'));
   const session = new DshSession({
-    workDir: process.cwd(),
-    sessionFile: join(process.cwd(), 'session-p2-test.json'),
+    workDir: dir,
+    sessionFile: join(dir, 'session-p2-test.json'),
     log: () => {},
+  });
+  t.after(() => {
+    session.stop();
+    rmSync(dir, { recursive: true, force: true });
   });
   const internal = noticeSession(session);
   internal.openSessionId = 'p2-main-session';
@@ -591,12 +588,17 @@ test('P2.3 DshSession 前台轮分发 tool/result 并保护结构化正文', () 
   session.stop();
 });
 
-test('P2.3 DshSession 自发轮以结构化汇报为权威，后续自由文本不能覆盖', () => {
+test('P2.3 DshSession 自发轮以结构化汇报为权威，后续自由文本不能覆盖', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'slice-p2-'));
   {
     const session = new DshSession({
-      workDir: process.cwd(),
-      sessionFile: join(process.cwd(), 'session-p2-test.json'),
+      workDir: dir,
+      sessionFile: join(dir, 'session-p2-test.json'),
       log: () => {},
+    });
+    t.after(() => {
+      session.stop();
+      rmSync(dir, { recursive: true, force: true });
     });
     const internal = noticeSession(session);
     internal.openSessionId = 'p2-main-session';
@@ -646,9 +648,14 @@ test('P2.3 DshSession 自发轮以结构化汇报为权威，后续自由文本�
   }
 });
 
-test('P2.3 DshSession 自发轮支持无 meta 的 JSON 回退', () => {
+test('P2.3 DshSession 自发轮支持无 meta 的 JSON 回退', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'slice-p2-'));
   {
-    const session = new DshSession({ workDir: process.cwd(), sessionFile: join(process.cwd(), 'session-p2-test.json'), log: () => {} });
+    const session = new DshSession({ workDir: dir, sessionFile: join(dir, 'session-p2-test.json'), log: () => {} });
+    t.after(() => {
+      session.stop();
+      rmSync(dir, { recursive: true, force: true });
+    });
     const internal = noticeSession(session);
     internal.openSessionId = 'p2-main-session';
     const announcements: string[] = [];

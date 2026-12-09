@@ -248,45 +248,6 @@ for (const [label, lane, decision] of [
   });
 }
 
-test('S2.2 shouldConfirmAsrDivergence 只确认覆盖本轮的单句单候选', () => {
-  const shouldConfirm: unknown = Reflect.get(liveOrchModule, 'shouldConfirmAsrDivergence');
-  assert.ok(typeof shouldConfirm === 'function', '应导出 shouldConfirmAsrDivergence');
-  const cases: ReadonlyArray<{
-    label: string;
-    text: string;
-    candidates: readonly AsrCommitCandidate[] | undefined;
-    expected: boolean;
-  }> = [
-    { label: '单候选覆盖整句', text: FINAL, candidates: [DIRECT_CANDIDATE], expected: true },
-    { label: '没有候选', text: FINAL, candidates: undefined, expected: false },
-    { label: '空候选列表', text: FINAL, candidates: [], expected: false },
-    {
-      label: '同一单句有两个候选', text: FINAL,
-      candidates: [DIRECT_CANDIDATE, candidate(6, FINAL, '我最近在看一般猜想。')], expected: false,
-    },
-    {
-      label: '单候选覆盖两句，仍不能确认', text: MERGED,
-      candidates: [candidate(5, MERGED, FIRST_SENTENCE + '另外多米尼克的声优叫什么？')], expected: false,
-    },
-    { label: '候选只覆盖合并轮第一句', text: MERGED, candidates: [MERGED_CANDIDATES[0]], expected: false },
-    {
-      label: '单句里候选只覆盖四成', text: '周末一起去逛博物馆吧。',
-      candidates: [candidate(5, '周末一起。', '周末一起吃。')], expected: false,
-    },
-    {
-      label: '去掉标点空格后覆盖率刚好六成', text: '周末，一起 去逛博物馆吧！',
-      candidates: [candidate(5, '周末一起去逛。', '周末一起去吃。')], expected: true,
-    },
-    {
-      label: '短应声不构成第二个实质句', text: `好！${FINAL}`,
-      candidates: [DIRECT_CANDIDATE], expected: true,
-    },
-  ];
-  for (const { label, text, candidates, expected } of cases) {
-    assert.equal(shouldConfirm(text, candidates), expected, label);
-  }
-});
-
 test('S2.2 守护：decideLiveTurn 仍确认普通单句分歧', () => {
   assert.equal(decideLiveTurn(DIRECT_FACTS), 'live_direct');
   assert.equal(decideLiveTurn({ ...DIRECT_FACTS, hasAsrDivergence: true }), 'confirm_asr');

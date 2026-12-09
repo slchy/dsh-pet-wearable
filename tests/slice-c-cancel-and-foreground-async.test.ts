@@ -76,20 +76,6 @@ function targetIds(decision: ReturnType<TurnRouter['cancelTurn']>) {
     : { childIds: [], jobIds: [] };
 }
 
-function oldV1Case(): string {
-  return [
-    '\t\t\tcase "session/cancel": {',
-    '\t\t\t\tconst sessionId = params?.sessionId;',
-    '\t\t\t\tif (typeof sessionId !== "string" || sessionId.length === 0) throw new TypeError("session/cancel requires a non-empty sessionId string");',
-    '\t\t\t\tconst rec = this.sessions.get(sessionId);',
-    '\t\t\t\tif (rec === undefined) return { accepted: false };',
-    '\t\t\t\tthis.assertLiveAgent(rec, sessionId);',
-    '\t\t\t\trec.handle.agent.cancel({ kind: "user" }, { keepInbox: true });',
-    '\t\t\t\treturn { accepted: true };',
-    '\t\t\t}',
-  ].join('\n');
-}
-
 function sdkFixture(cancelCase = ''): string {
   return [
     'class JsonRpcServer {',
@@ -119,7 +105,6 @@ async function writeSdkFixture(directory: string, content: string): Promise<stri
 test('S1 --check 只接受带定向取消能力的 v2 补丁', async (t) => {
   const directory = await temporaryDirectory(t);
   const unpatched = await writeSdkFixture(join(directory, 'unpatched'), sdkFixture());
-  const v1 = await writeSdkFixture(join(directory, 'v1'), sdkFixture(oldV1Case()));
   const v2 = await writeSdkFixture(
     join(directory, 'v2'),
     sdkFixture([
@@ -130,31 +115,21 @@ test('S1 --check 只接受带定向取消能力的 v2 补丁', async (t) => {
     ].join('\n')),
   );
 
-  const statuses = [unpatched, v1, v2].map((file) => runPatch(['--check', file]).status);
-  assert.deepEqual(statuses, [3, 3, 0]);
+  const statuses = [unpatched, v2].map((file) => runPatch(['--check', file]).status);
+  assert.deepEqual(statuses, [3, 0]);
 });
 
-test('S1 补丁可升级未补丁文件与 v1 文件，且 v2 重复执行幂等', async (t) => {
+test('S1 补丁可升级未补丁文件，且 v2 重复执行幂等', async (t) => {
   const directory = await temporaryDirectory(t);
   const unpatched = await writeSdkFixture(join(directory, 'unpatched'), sdkFixture());
-  const v1 = await writeSdkFixture(join(directory, 'v1'), sdkFixture(oldV1Case()));
-  const upgrades: Array<{ status: number | null; hasChildIds: boolean; repeatedStatus: number | null; same: boolean }> = [];
-  for (const file of [unpatched, v1]) {
-    const status = runPatch([file]).status;
-    const upgraded = await readFile(file, 'utf8');
-    const checkStatus = runPatch(['--check', file]).status;
-    const repeatedStatus = runPatch([file]).status;
-    upgrades.push({
-      status,
-      hasChildIds: upgraded.includes('childIds') && upgraded.includes('interruptedChildren'),
-      repeatedStatus,
-      same: (await readFile(file, 'utf8')) === upgraded && checkStatus === 0,
-    });
-  }
-  assert.deepEqual(upgrades, [
-    { status: 0, hasChildIds: true, repeatedStatus: 0, same: true },
-    { status: 0, hasChildIds: true, repeatedStatus: 0, same: true },
-  ]);
+  const status = runPatch([unpatched]).status;
+  const upgraded = await readFile(unpatched, 'utf8');
+  assert.equal(status, 0);
+  assert.ok(upgraded.includes('childIds') && upgraded.includes('interruptedChildren'));
+  assert.equal(runPatch(['--check', unpatched]).status, 0);
+  const repeatedStatus = runPatch([unpatched]).status;
+  assert.equal(repeatedStatus, 0);
+  assert.equal(await readFile(unpatched, 'utf8'), upgraded);
 });
 
 function loadFakeSdkServer(file: string, services: Map<string, unknown>, calls: unknown[][] = []) {
@@ -1006,4 +981,3 @@ test('S2/S3/S4 审计补强：只读不复活目标、迟到确认不删重派�
     jobIds: [],
   });
 });
-

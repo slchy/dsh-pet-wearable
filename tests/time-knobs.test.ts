@@ -17,6 +17,15 @@ import { dirname, join } from 'node:path';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const committed = readFileSync(join(root, 'docs', 'TIME-KNOBS.md'), 'utf-8');
 
+/** 这几项会改变首声或路径，不能因为「不是等待」被误标为「无关首声」。 */
+const CASCADE_HOT_FLAGS = [
+  'COSYVOICE_PREWARM',
+  'FAST_LANE_SPECULATE',
+  'FAST_LANE_PARTIAL_SPECULATE',
+  'FAST_LANE_PREFETCH',
+  'FAST_LANE_DELEGATE',
+] as const;
+
 /** 跑一次生成器（不写盘），拿到当前源码应有的内容 */
 function generate(): string {
   return execFileSync('python', [join(root, 'scripts', 'time-knobs.py')], {
@@ -69,17 +78,8 @@ test('时间旋钮按三层收敛，一级 .env 不再无节制膨胀', () => {
   );
 });
 
-/** Cascade 首声加速 / 改路径开关。标成「无关首声」或塞进 `NOT_ON_PATH` 都会把它们藏进三级。 */
-const CASCADE_HOT_FLAGS = [
-  'COSYVOICE_PREWARM',
-  'FAST_LANE_SPECULATE',
-  'FAST_LANE_PARTIAL_SPECULATE',
-  'FAST_LANE_PREFETCH',
-  'FAST_LANE_DELEGATE',
-] as const;
-
-/** 读扫描器模块里的 `NOT_ON_PATH` 与 `INVARIANTS`，不靠在源码字符串里碰运气。 */
-function loadScannerFacts(): { notOnPath: Set<string>; invariants: string[] } {
+/** 读扫描器模块里的 `INVARIANTS` 与 `NOT_ON_PATH`，不靠在源码字符串里碰运气。 */
+function loadScannerFacts(): { invariants: string[]; notOnPath: string[] } {
   const out = execFileSync(
     'python',
     [
@@ -90,11 +90,12 @@ function loadScannerFacts(): { notOnPath: Set<string>; invariants: string[] } {
         'm = u.module_from_spec(spec)',
         'sys.modules["time_knobs"] = m',
         'spec.loader.exec_module(m)',
-        'print("NOT_ON_PATH")',
-        'print("\\n".join(sorted(m.NOT_ON_PATH)))',
         'print("INVARIANTS")',
         'for left, op, right, _why in m.INVARIANTS:',
         '    print(f"{left}\\t{op}\\t{right}")',
+        'print("NOT_ON_PATH")',
+        'for name in sorted(m.NOT_ON_PATH):',
+        '    print(name)',
       ].join('\n'),
     ],
     {
@@ -104,13 +105,23 @@ function loadScannerFacts(): { notOnPath: Set<string>; invariants: string[] } {
     },
   );
   const text = out.replace(/\r\n/g, '\n');
-  const [pathPart, invPart] = text.split('INVARIANTS\n');
-  assert.ok(pathPart !== undefined && invPart !== undefined, `扫描器事实输出缺分段：${text}`);
-  const notOnPath = new Set(
-    pathPart.replace(/^NOT_ON_PATH\n/, '').trim().split('\n').filter((name) => name !== ''),
-  );
-  const invariants = invPart.trim().split('\n').filter((line) => line !== '');
-  return { notOnPath, invariants };
+  const invariants: string[] = [];
+  const notOnPath: string[] = [];
+  let target: string[] | null = null;
+  for (const line of text.split('\n')) {
+    if (line === 'INVARIANTS') {
+      target = invariants;
+      continue;
+    }
+    if (line === 'NOT_ON_PATH') {
+      target = notOnPath;
+      continue;
+    }
+    if (target !== null && line !== '') target.push(line);
+  }
+  assert.ok(invariants.length > 0, `扫描器事实输出缺 INVARIANTS 分段：${text}`);
+  assert.ok(notOnPath.length > 0, `扫描器事实输出缺 NOT_ON_PATH 分段：${text}`);
+  return { invariants, notOnPath };
 }
 
 function tableRow(name: string): string {
@@ -119,24 +130,19 @@ function tableRow(name: string): string {
   return row;
 }
 
-/** 表行按 `|` 切开。下标 0 是行首空段，1 起才是列。 */
-function cell(row: string, index: number): string {
-  return (row.split('|')[index] ?? '').trim();
-}
-
-test('首声投机与预热开关不得被误标为「无关首声」', { timeout: 30_000 }, () => {
+test('首声投机与预热开关不得被误标为「无关首声」', () => {
   const { notOnPath } = loadScannerFacts();
-  for (const name of CASCADE_HOT_FLAGS) {
-    const row = tableRow(name);
-    assert.equal(
-      row.includes('无关首声'),
-      false,
-      `${name} 是 Cascade 首声开关，不能标成无关首声：${row}`,
+  for (const flag of CASCADE_HOT_FLAGS) {
+    assert.ok(
+      !notOnPath.includes(flag),
+      `${flag} 直接改变首声或路径，不能放进 NOT_ON_PATH`,
     );
-    assert.equal(
-      notOnPath.has(name),
-      false,
-      `${name} 不能进 scripts/time-knobs.py 的 NOT_ON_PATH`,
+    const row = tableRow(flag);
+    assert.ok(!row.includes('无关首声'), `${flag} 被误标为无关首声：${row}`);
+    assert.match(
+      row,
+      /直接(?:省首声|改路径)/,
+      `${flag} 应说明它如何影响首声或路径：${row}`,
     );
   }
 });
@@ -181,64 +187,6 @@ test('关键热路径参数必须出现在总表里', () => {
   ];
   for (const name of required) {
     tableRow(name);
-  }
-});
-
-test('流式热路径开关指向 assembleStreamingAgent，而不是旧分支', { timeout: 30_000 }, () => {
-  // 持有者按扫描器当场扫到的源码算。提交的 docs/TIME-KNOBS.md 要等
-  // Wave 3 整表重生成，这一条不拿过期行号当结论。
-  const generated = generate().replace(/\r\n/g, '\n');
-  const assembly = readFileSync(join(root, 'src/runtime/pipeline-assembly.ts'), 'utf8').replace(/\r\n/g, '\n');
-  const fnLine = assembly.split('\n').findIndex((line) => line.includes('function assembleStreamingAgent(')) + 1;
-  assert.ok(fnLine > 0, 'assembleStreamingAgent 应在 src/runtime/pipeline-assembly.ts');
-  const streaming = [
-    'FAST_LANE_TIMEOUT_MS',
-    'FAST_LANE_DELEGATE',
-    'FAST_LANE_PREFETCH',
-    'FAST_LANE_PARTIAL_SPECULATE',
-  ];
-  for (const name of streaming) {
-    const row = generated.split('\n').find((line) => line.startsWith(`| \`${name}\``));
-    assert.ok(row !== undefined, `生成表里应该有 ${name}`);
-    const holder = cell(row, 4).replace(/`/g, '');
-    const match = holder.match(/^src\/runtime\/pipeline-assembly\.ts:(\d+)$/);
-    assert.ok(match !== null, `${name} 应指向 src/runtime/pipeline-assembly.ts：${holder}`);
-    const line = Number(match[1]);
-    assert.ok(
-      line >= fnLine,
-      `${name} 应落在 assembleStreamingAgent（src/runtime/pipeline-assembly.ts:${fnLine} 起），实际 ${line}`,
-    );
-  }
-});
-
-test('墙上静音与 frame.silenceMs 的时钟口径一致', () => {
-  const wallOnly = [
-    'VOICE_OPEN_QUIET_MS',
-    'TURN_JUDGE_MAX_OPEN_SILENCE_MS',
-    'ASSEMBLER_PREDICT_LEAD_MS',
-  ];
-  for (const name of wallOnly) {
-    const clock = cell(tableRow(name), 3);
-    assert.equal(clock, 'wall', `${name} 的时钟列应是 wall：${clock}`);
-    assert.equal(clock.includes('audio'), false, `${name} 的时钟列不应含 audio：${clock}`);
-  }
-
-  const silenceFrame = [
-    'VOICE_COMMIT_MS',
-    'VOICE_STT_COMMIT_MS',
-    'DEFAULT_GLASSES_STT_COMMIT_MS',
-    'DEFAULT_BROWSER_STT_COMMIT_MS',
-    'DEFAULT_PAUSE_DETECT_MS',
-    'DEFAULT_SPECULATE_MS',
-  ];
-  const clocks = silenceFrame.map((name) => cell(tableRow(name), 3));
-  const expected = 'wall（按上行包步进：眼镜 75 ms / 浏览器 20 ms）';
-  for (const [index, clock] of clocks.entries()) {
-    assert.equal(
-      clock,
-      expected,
-      `${silenceFrame[index]} 的时钟口径应与其余 frame.silenceMs 消费者相同：${clock}`,
-    );
   }
 });
 

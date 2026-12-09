@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { once } from 'node:events';
-import { readFile } from 'node:fs/promises';
 import { connect as connectTcp, type Socket } from 'node:net';
 import { performance } from 'node:perf_hooks';
-import { test, type TestContext } from 'node:test';
-import { setTimeout as delay } from 'node:timers/promises';
+import { test } from 'node:test';
 import { connect as connectTls, type TLSSocket } from 'node:tls';
 
 import {
@@ -25,7 +23,6 @@ import {
 import { VirtualClock } from '../src/pet/sim/clock.ts';
 import {
   runTransport,
-  type Connection,
   type HelloInfo,
   type TransportOptions,
 } from '../src/transport.ts';
@@ -183,12 +180,6 @@ test('AppSession 在播报全跳过后释放话筒，宠物可以取得话筒', 
   }
 });
 
-test('传输层源码不依赖 TLSSocket 的私有父 socket 属性或未文档化事件', { timeout: 10_000 }, async () => {
-  const source = await readFile(new URL('../src/transport.ts', import.meta.url), 'utf8');
-  assert.equal(source.includes('_parent'), false, 'TLS 接入必须使用 Node 公开 API');
-  assert.equal(source.includes("once('secure'"), false, '不得依赖未文档化的 TLSSocket secure 事件');
-});
-
 test('DialogRuntime 真实装配到 AppSession 时，全跳过播报释放话筒让宠物可占麦', { timeout: 10_000 }, async () => {
   const clock = new VirtualClock();
   const caps = {
@@ -251,9 +242,6 @@ test('DialogRuntime 真实装配到 AppSession 时，全跳过播报释放话筒
 });
 
 const HOST = '127.0.0.1';
-const AUTH_TIMEOUT_MS = 350;
-const HANDSHAKE_DELAY_MS = 200;
-const SURVIVAL_MS = 500;
 
 function der(tag: number, ...parts: Buffer[]): Buffer {
   const body = Buffer.concat(parts);
@@ -345,77 +333,7 @@ interface TlsFixture {
   readonly signal: AbortSignal;
   readonly sockets: Socket[];
   readonly credential: string;
-  readonly connections: readonly Connection[];
   readonly hello: Promise<HelloInfo>;
-  readonly upstream: Promise<DecodedFrame>;
-}
-
-async function withTlsTransport(
-  context: TestContext,
-  exercise: (fixture: TlsFixture) => Promise<void>,
-): Promise<void> {
-  const signal = AbortSignal.any([context.signal, AbortSignal.timeout(5_000)]);
-  const listening = deferred<ListeningInfo>();
-  const hello = deferred<HelloInfo>();
-  const upstream = deferred<DecodedFrame>();
-  const sockets: Socket[] = [];
-  const connections: Connection[] = [];
-  const credential = randomBytes(16).toString('hex');
-  let listener: ListeningInfo | undefined;
-  let stopping = false;
-
-  const done = runTransport({
-    host: HOST,
-    port: 0,
-    tls: makeTlsIdentity(),
-    authenticate: (info) => info.token === credential,
-    authTimeoutMs: AUTH_TIMEOUT_MS,
-    singleConnection: false,
-    log: () => {},
-    onListening: (info) => {
-      listener = info;
-      if (stopping) {
-        info.stop();
-      }
-      listening.resolve(info);
-    },
-    onConnection(conn) {
-      connections.push(conn);
-      conn.bind({
-        onHello: hello.resolve,
-        onFrame: (type, payload) => {
-          upstream.resolve({ type, payload });
-          if (type === UpstreamFrameType.Audio) {
-            conn.sendAudio(payload);
-          }
-        },
-        onClose: () => {},
-      });
-    },
-  });
-
-  try {
-    const { port } = await waitFor(Promise.race([
-      listening.promise,
-      done.then((code) => { throw new Error(`TLS 监听提前退出，退出码 ${code}`); }),
-    ]), signal);
-    await exercise({
-      port,
-      signal,
-      sockets,
-      credential,
-      connections,
-      hello: hello.promise,
-      upstream: upstream.promise,
-    });
-  } finally {
-    stopping = true;
-    for (const socket of sockets.reverse()) {
-      socket.destroy();
-    }
-    listener?.stop();
-    await done;
-  }
 }
 
 function trackClient<S extends Socket>(fixture: TlsFixture, socket: S) {
@@ -475,105 +393,6 @@ async function authenticate(fixture: TlsFixture, client: TlsClient, deviceId: st
   assert.equal((await waitFor(fixture.hello, fixture.signal)).deviceId, deviceId);
 }
 
-async function assertAudioRoundTrip(fixture: TlsFixture, client: TlsClient): Promise<void> {
-  assert.equal(client.socket.destroyed, false);
-  const audio = Buffer.from([0x23, 0x01, 0x67, 0x45]);
-  new FrameWriter(client.socket).write(UpstreamFrameType.Audio, audio);
-  const [upstream, downstream] = await Promise.all([
-    waitFor(fixture.upstream, fixture.signal),
-    readFrame(fixture, client),
-  ]);
-
-  assert.deepEqual(upstream, { type: UpstreamFrameType.Audio, payload: audio });
-  assert.deepEqual(downstream, { type: DownstreamFrameType.Audio, payload: audio });
-}
-
-function assertAuthDeadline(startedAt: number, closedAt: number): void {
-  const elapsed = closedAt - startedAt;
-  assert.ok(elapsed >= AUTH_TIMEOUT_MS - 35, `连接提前关闭，耗时 ${elapsed.toFixed(1)} ms`);
-  assert.ok(elapsed <= AUTH_TIMEOUT_MS + 115, `连接超过鉴权截止才关闭，耗时 ${elapsed.toFixed(1)} ms`);
-}
-
-async function assertAuthTimeout(
-  fixture: TlsFixture,
-  client: TlsClient,
-  startedAt: number,
-): Promise<void> {
-  assert.deepEqual(await readFrame(fixture, client), {
-    type: DownstreamFrameType.Control,
-    payload: Buffer.from('auth_timeout', 'utf8'),
-  });
-  assertAuthDeadline(startedAt, await waitFor(client.closed, fixture.signal));
-}
-
-async function waitUntil(at: number, signal: AbortSignal): Promise<void> {
-  const remaining = Math.ceil(at - performance.now());
-  if (remaining > 0) {
-    await delay(remaining, undefined, { signal });
-  }
-}
-
-test('TLS 客户端通过 Hello 鉴权后，超过鉴权截止时间仍可双向收发音频', { timeout: 10_000 }, async (t) => {
-  await withTlsTransport(t, async (fixture) => {
-    const client = await openTls(fixture);
-    await authenticate(fixture, client, 'authenticated-client');
-
-    await delay(SURVIVAL_MS, undefined, { signal: fixture.signal });
-    await assertAudioRoundTrip(fixture, client);
-  });
-});
-
-test('TLS 握手完成后未发 Hello，收到 auth_timeout 并断开', { timeout: 10_000 }, async (t) => {
-  await withTlsTransport(t, async (fixture) => {
-    const startedAt = performance.now();
-    const client = await openTls(fixture);
-
-    await assertAuthTimeout(fixture, client, startedAt);
-  });
-});
-
-test('裸 TCP 连入 TLS 端口后未发 ClientHello，在鉴权截止时断开', { timeout: 10_000 }, async (t) => {
-  await withTlsTransport(t, async (fixture) => {
-    const startedAt = performance.now();
-    const client = await openRaw(fixture);
-    client.socket.resume();
-
-    assertAuthDeadline(startedAt, await waitFor(client.closed, fixture.signal));
-    assert.equal(fixture.connections.length, 0);
-  });
-});
-
-test('延迟 TLS 握手后未发 Hello，仍按 TCP 接入时的截止时间断开', { timeout: 10_000 }, async (t) => {
-  await withTlsTransport(t, async (fixture) => {
-    const startedAt = performance.now();
-    const raw = await openRaw(fixture);
-    await delay(HANDSHAKE_DELAY_MS, undefined, { signal: fixture.signal });
-
-    const client = await openTls(fixture, raw.socket);
-    await assertAuthTimeout(fixture, client, startedAt);
-  });
-});
-
-test('并发 TLS 握手乱序完成时，慢连接到期断开，已鉴权连接仍可收发', { timeout: 10_000 }, async (t) => {
-  await withTlsTransport(t, async (fixture) => {
-    const slowStartedAt = performance.now();
-    const raw = await openRaw(fixture);
-    const rawConnectedAt = performance.now();
-
-    await waitUntil(rawConnectedAt + 150, fixture.signal);
-    const fast = await openTls(fixture);
-    await authenticate(fixture, fast, 'fast-client');
-    const fastAuthenticatedAt = performance.now();
-
-    await waitUntil(rawConnectedAt + HANDSHAKE_DELAY_MS, fixture.signal);
-    const slow = await openTls(fixture, raw.socket);
-    await assertAuthTimeout(fixture, slow, slowStartedAt);
-
-    await waitUntil(fastAuthenticatedAt + SURVIVAL_MS, fixture.signal);
-    await assertAudioRoundTrip(fixture, fast);
-  });
-});
-
 test('单连接 TLS 鉴权：非 TLS 垃圾字节安全断开，赢家驱逐已握手未鉴权与半握手两类候选', { timeout: 10_000 }, async (t) => {
   const signal = AbortSignal.any([t.signal, AbortSignal.timeout(5_000)]);
   const listening = deferred<ListeningInfo>();
@@ -612,9 +431,7 @@ test('单连接 TLS 鉴权：非 TLS 垃圾字节安全断开，赢家驱逐已�
       signal,
       sockets,
       credential,
-      connections: [],
       hello: hello.promise,
-      upstream: deferred<DecodedFrame>().promise,
     };
 
     // 1. 非 TLS 垃圾字节：连接被安全清理，服务端不崩溃

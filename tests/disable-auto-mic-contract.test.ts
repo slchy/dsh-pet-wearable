@@ -4,8 +4,7 @@
  * 三组断言：
  *
  * 1. **S1 零自动开麦**：`VoiceConnection.start()` 不再在就绪后等 1.5 s 去拉设备，
- *    空等 10 s 也不许发 `listen.start`；同时死导出（`INITIAL_LISTEN_MS` /
- *    `CAPTURE_GRACE_MS` / `shouldWakeOnReady`）必须从模块面上消失。
+ *    空等 10 s 也不许发 `listen.start`。
  * 2. **S2 相位收敛**：`MicController` 只接受显式 `listen.start` 进入 `opening`；
  *    `idle` 下的上行音频不能把相位顶成 `open`；`listen.stop` 必须把 `open` 收回
  *    `idle`，回到 `idle` 后的尾包也不许再触发 `onOpened`。
@@ -31,14 +30,12 @@ import {
 } from '../src/providers.ts';
 import { startToolControl } from '../src/tool-control.ts';
 import type { Connection, ConnectionHandlers } from '../src/transport.ts';
-import * as micMod from '../src/voice/mic-phase.ts';
 import { MicController, type MicPorts } from '../src/voice/mic-phase.ts';
 import {
   VoiceConnection,
   type VoiceService,
   type VoiceSessionOptions,
 } from '../src/voice-session.ts';
-import * as sessionMod from '../src/voice-session.ts';
 
 /** 眼镜基线：支持 `listen.start`，并上报佩戴状态（S1 与后续佩戴门控都按这条能力走）。 */
 const CAPS: DeviceCapabilities = {
@@ -116,31 +113,6 @@ function makeOptions(agent: AgentProvider, clock: VirtualClock): VoiceSessionOpt
 function countOp(calls: Array<Record<string, unknown>>, op: string): number {
   return calls.reduce((sum, call) => sum + (call['op'] === op ? 1 : 0), 0);
 }
-
-// ---------------------------------------------------------------- S1 死导出
-
-test('S1 死导出：模块面上不再有连接就绪自动开麦的常量与判据', () => {
-  assert.equal(
-    'INITIAL_LISTEN_MS' in micMod,
-    false,
-    'INITIAL_LISTEN_MS 必须删除（连接就绪不再主动开麦）',
-  );
-  assert.equal(
-    'CAPTURE_GRACE_MS' in micMod,
-    false,
-    'CAPTURE_GRACE_MS 必须删除（不再有 1.5 s 宽限观察窗）',
-  );
-  assert.equal(
-    'shouldWakeOnReady' in micMod,
-    false,
-    'shouldWakeOnReady 必须删除（就绪自动开麦的判据整体退场）',
-  );
-  assert.equal(
-    'shouldWakeOnReady' in sessionMod,
-    false,
-    'src/voice-session.ts 不许再重导出 shouldWakeOnReady',
-  );
-});
 
 // ---------------------------------------------------------------- S1 行为
 

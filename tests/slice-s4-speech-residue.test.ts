@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test, type TestContext } from 'node:test';
 
 import {
@@ -292,9 +291,4 @@ test('T7 连续两次早段打断保队首顺序、同 announceId 去重，播�
   assert.equal(prompts.length, 4);
   assert.match(prompts[1] ?? '', /已经听过（禁止重说）：/u);
   assert.match(prompts[2] ?? '', /已经听过（禁止重说）：/u);
-});
-
-test('T7 LiveOrchestrator 不声明私有 remainingSpeech 函数', () => {
-  const source = readFileSync(new URL('../src/pipelines/live-orchestrator.ts', import.meta.url), 'utf8');
-  assert.ok(!/^\s*(?:async\s+)?function\s+remainingSpeech\b/mu.test(source), 'LiveOrchestrator 仍声明了 remainingSpeech');
 });

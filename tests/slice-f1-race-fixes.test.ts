@@ -1,6 +1,5 @@
-/** 永久契约：ASR 因果定稿、轮间播报调度、在途公告续播与本机 MCP 白名单。 */
+/** 永久契约：ASR 因果定稿、轮间播报调度与在途公告续播。 */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test, type TestContext } from 'node:test';
 
 import { asCommitSeq } from '../src/causal.ts';
@@ -15,15 +14,6 @@ import { VirtualClock } from '../src/pet/sim/clock.ts';
 import { LiveOrchestrator } from '../src/pipelines/live-orchestrator.ts';
 import type { AgentAudioAnswer, TtsProvider } from '../src/providers.ts';
 import { AsrFront, type AsrFrontPorts } from '../src/voice/asr-front.ts';
-
-const guard = await import(new URL('../mcp/mcp-subagent-guard.mjs', import.meta.url).href) as {
-  readonly DEFAULT_ALLOWED_MCP_SERVERS: readonly string[];
-  readonly collectExternalMcpTools: (schemas: unknown, config?: unknown) => {
-    readonly toolNames: string[];
-    readonly serverNames: string[];
-  };
-  readonly evaluateMainAgentMcpGuard: (execution: unknown, config?: unknown) => string | undefined;
-};
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -747,86 +737,4 @@ test('S3.3 无 shouldSkipAnnounce 时在途同 ID 与队列内重复仍严格去
   active.resolve(undefined);
   await clock.drain();
   assert.equal(speakCount, 2, '没有 shouldSkipAnnounce 的旧调用方继续忽略在途重复');
-});
-
-test('S4.1 默认本机 MCP 服务白名单固定且不可变', () => {
-  assert.deepEqual(guard.DEFAULT_ALLOWED_MCP_SERVERS, ['camera', 'session', 'memory', 'sessions']);
-  assert.equal(Object.isFrozen(guard.DEFAULT_ALLOWED_MCP_SERVERS), true);
-});
-
-test('S4.3 主对话直接放行本机记忆与会话检索工具', () => {
-  const localTools = ['mcp__memory__remember', 'mcp__sessions__search_sessions'];
-  for (const name of localTools) {
-    assert.equal(guard.evaluateMainAgentMcpGuard({ name }), undefined, `${name} 属于本机记忆能力`);
-  }
-});
-
-test('S4.3 memory 与 sessions 工具从主对话外部 MCP 拒绝目录中排除', () => {
-  const localTools = ['mcp__memory__remember', 'mcp__sessions__search_sessions'];
-  assert.deepEqual(
-    guard.collectExternalMcpTools([
-      ...localTools.map((name) => ({ name })),
-      { name: 'mcp__camera__take_photo' },
-      { name: 'mcp__session__end_session' },
-      { name: 'mcp__jio__jio_sw_1' },
-      { name: 'mcp__search__web_lookup' },
-    ]),
-    {
-      toolNames: ['mcp__jio__jio_sw_1', 'mcp__search__web_lookup'],
-      serverNames: ['jio', 'search'],
-    },
-  );
-});
-
-test('S4.3 其余外部 MCP 仍拒绝主对话并放行子代理', () => {
-  for (const name of ['mcp__jio__jio_sw_1', 'mcp__search__web_lookup']) {
-    const refusal = guard.evaluateMainAgentMcpGuard({ name });
-    assert.ok(refusal?.includes('subagent'), `主对话应拒绝 ${name}`);
-    assert.equal(
-      guard.evaluateMainAgentMcpGuard({ name, agent: { session: { header: { origin: 'subagent' } } } }),
-      undefined,
-      `子代理应放行 ${name}`,
-    );
-  }
-});
-
-test('S4.2 Cordis profile 守卫严格配置四个本机服务', () => {
-  const profile = readFileSync(new URL('../mcp/profile.cordis.yml', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-  const sections = profile.split(/\n(?=- )/u).filter((section) => section.trim() !== '');
-  const guardSection = sections.find((section) => section.includes('id: mcp-subagent-guard'));
-  assert.ok(guardSection);
-  assert.equal(
-    guardSection.trimEnd(),
-    [
-      '- insert:',
-      '    - id: mcp-subagent-guard',
-      "      name: './mcp-subagent-guard.mjs'",
-      '      config:',
-      '        allowedServers:',
-      '          - camera',
-      '          - session',
-      '          - memory',
-      '          - sessions',
-    ].join('\n'),
-  );
-});
-
-test('S4.2 personaPrefix 与 personaSuffix 一致保留本机工具和 subagent 边界', () => {
-  const profile = readFileSync(new URL('../mcp/profile.cordis.yml', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-  const sections = profile.split(/\n(?=- )/u).filter((section) => section.trim() !== '');
-  const systemBlock = sections.find((section) => section.includes('- id: system-prompt')) ?? '';
-  const prefixMatch = systemBlock.match(/personaPrefix:\s*\|-\n([\s\S]*?)(?=\n\s+personaSuffix:\s*\|-)/u);
-  const suffixMatch = systemBlock.match(/personaSuffix:\s*\|-\n([\s\S]*?)$/u);
-  assert.ok(prefixMatch, 'personaPrefix 保留本机设备、会话與记忆工具例外');
-  assert.ok(suffixMatch, 'personaSuffix 保留近因 MCP 调用规则');
-  const prefix = prefixMatch[1] ?? '';
-  const suffix = suffixMatch[1] ?? '';
-  for (const tool of ['take_photo', 'end_session', 'remember', 'search_sessions']) {
-    assert.ok(prefix.includes(tool), `personaPrefix 应放行 ${tool}`);
-  }
-  for (const server of ['camera', 'session', 'memory', 'sessions']) {
-    assert.ok(suffix.includes(`mcp__${server}__*`), `personaSuffix 应放行 mcp__${server}__*`);
-  }
-  assert.match(suffix, /外部 `mcp__\*` 工具不得直接调用[\s\S]{0,80}subagent/iu);
-  assert.match(prefix, /外部查询[^\n]*subagent/iu);
 });

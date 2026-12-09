@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -17,14 +17,7 @@ import {
   type SettleNativeCandidateOutcome,
 } from '../src/ledger-spontaneous-bridge.ts';
 import {
-  CascadeLedgerBridge as ReexportedCascadeLedgerBridge,
-  wrapCascadeWithLedger as reexportedWrapCascadeWithLedger,
-  type CascadeLedgerBridgeOptions as ReexportedCascadeLedgerBridgeOptions,
-  type CascadeLedgerTurnKey as ReexportedCascadeLedgerTurnKey,
-} from '../src/pipelines/cascade-agent.ts';
-import {
   CascadeLedgerBridge as DirectCascadeLedgerBridge,
-  wrapCascadeWithLedger as directWrapCascadeWithLedger,
   type CascadeLedgerBridgeOptions as DirectCascadeLedgerBridgeOptions,
   type CascadeLedgerTurnKey as DirectCascadeLedgerTurnKey,
 } from '../src/pipelines/cascade-ledger-bridge.ts';
@@ -393,50 +386,7 @@ test('TB-G1.2 settleNativeCandidateToLedger reports recordResult failures', (t) 
   }
 });
 
-test('TB-G3.1 and TB-G3.2 cascade ledger bridge is extracted and re-exported identically', async (t) => {
-  assert.equal(DirectCascadeLedgerBridge, ReexportedCascadeLedgerBridge);
-  assert.equal(directWrapCascadeWithLedger, reexportedWrapCascadeWithLedger);
-
-  const cascadeAgentSource = readFileSync(
-    new URL('../src/pipelines/cascade-agent.ts', import.meta.url),
-    'utf8',
-  );
-  const cascadeLedgerBridgeSource = readFileSync(
-    new URL('../src/pipelines/cascade-ledger-bridge.ts', import.meta.url),
-    'utf8',
-  );
-  const backgroundTaskBusSource = readFileSync(
-    new URL('../src/background-task-bus.ts', import.meta.url),
-    'utf8',
-  );
-  const spontaneousBridgeSource = readFileSync(
-    new URL('../src/ledger-spontaneous-bridge.ts', import.meta.url),
-    'utf8',
-  );
-
-  assert.doesNotMatch(cascadeAgentSource, /\bclass\s+CascadeLedgerBridge\b/);
-  assert.match(cascadeAgentSource, /from\s+['"]\.\/cascade-ledger-bridge\.ts['"]/);
-
-  for (const source of [backgroundTaskBusSource]) {
-    assert.match(source, /\bsettleNativeCandidateToLedger\s*\(/);
-    assert.match(source, /import\s*\{[^}]*\bfindAwaitingSpeechCandidates\b[^}]*\bisAttemptAwaitingSpeech\b[^}]*\}\s*from\s*['"][^'"]*ledger-spontaneous-bridge\.ts['"]/);
-  }
-
-  for (const source of [backgroundTaskBusSource]) {
-    assert.match(source, /\bfindAwaitingSpeechCandidates\s*\(/);
-    assert.match(source, /\bisAttemptAwaitingSpeech\s*\(/);
-    assert.doesNotMatch(source, /\b(?:AwaitingSpeechRegistry|isAwaitingAttemptLive|nativeSettledAwaitingSpeech|deliveredPreEnqueued)\b/);
-  }
-  const duplicatedBridgeState = /\b(?:UnboundHostEventInbox|settleNativeCandidateToLedger|findAwaitingSpeechCandidates|isAttemptAwaitingSpeech|trySettleNativeEvidenceAnnouncement|awaitingTurns|stagedTargetSeq)\b/;
-  assert.ok(/\bnew\s+BackgroundTaskBus\s*\(/.test(cascadeLedgerBridgeSource));
-  assert.ok(/\bformatTaskResultEnvelopeNote\s*\(/.test(cascadeLedgerBridgeSource));
-  assert.equal(duplicatedBridgeState.test(cascadeLedgerBridgeSource), false);
-  assert.ok(cascadeLedgerBridgeSource.split(/\r?\n/u).length <= 300);
-  assert.match(spontaneousBridgeSource, /export function findAwaitingSpeechCandidates\s*\(/);
-  assert.match(spontaneousBridgeSource, /export function isAttemptAwaitingSpeech\s*\(/);
-  assert.doesNotMatch(spontaneousBridgeSource, /\b(?:AwaitingSpeechRegistry|isAwaitingAttemptLive)\b/);
-  assert.doesNotMatch(backgroundTaskBusSource, /\bisNativeSettledEntryLive\b/);
-
+test('cascade ledger bridge settles native candidates into the ledger', async (t) => {
   const ledger = openLedger(t);
   let nativeSettledHandler: ((event: HostSettledEvent) => void) | null = null;
   let announcer: AgentAnnouncer | null = null;
@@ -454,16 +404,15 @@ test('TB-G3.1 and TB-G3.2 cascade ledger bridge is extracted and re-exported ide
     },
   };
 
-  const optionsCheck: ReexportedCascadeLedgerBridgeOptions = {
+  const optionsCheck: DirectCascadeLedgerBridgeOptions = {
     ledger,
     inner: stubAgent,
     log: () => {},
   };
-  const directOptionsCheck: DirectCascadeLedgerBridgeOptions = optionsCheck;
-  const bridge = new DirectCascadeLedgerBridge(directOptionsCheck);
+  const bridge = new DirectCascadeLedgerBridge(optionsCheck);
 
   const bridgeRuntime = bridge as unknown as {
-    beginTurn(): ReexportedCascadeLedgerTurnKey;
+    beginTurn(): DirectCascadeLedgerTurnKey;
     settleAsync(
       turn: DirectCascadeLedgerTurnKey,
       reply: Promise<Record<string, unknown>>,

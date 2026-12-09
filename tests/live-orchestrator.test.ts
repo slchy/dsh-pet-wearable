@@ -2,9 +2,7 @@
  * Pure Live 编排：omni 是唯一前台，dsh 只在后台跑，插话不取消已答应的任务。
  */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 
 import { InMemoryBackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
 import { asCommitSeq, asTurnGen, asTurnNo, type TurnGen, type TurnNo } from '../src/causal.ts';
@@ -1420,17 +1418,6 @@ test('没封段的实时事实走 answerFromText，未委派音频不外泄并�
   await settle();
 });
 
-test('源码不接文本级联、不预跑、不撤回', () => {
-  const src = readFileSync(
-    fileURLToPath(new URL('../src/pipelines/live-orchestrator.ts', import.meta.url)),
-    'utf8',
-  );
-  const code = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
-  for (const token of ['FastLlmClient', 'PrefetchSlot', 'speculatePartial', 'rollbackTurn', 'prefetch(']) {
-    assert.equal(code.includes(token), false, token);
-  }
-});
-
 test('decideLiveTurn 把前台分支收成显式种类', () => {
   const base: LiveTurnFacts = {
     text: '你好呀',
@@ -2084,7 +2071,6 @@ test('专名问句提前收进守卫轮：前台未调工具时在首块前拦�
   assert.equal(call.text, '你知道班公秘吗？');
   const note = call.note ?? '';
   assert.ok(note.includes('[原意: 纠正后的用户原话]'));
-  assert.equal(note.includes('【听岔复核提示】'), false, '不再走事后听岔复核');
 
   dsh.release();
   await settle();

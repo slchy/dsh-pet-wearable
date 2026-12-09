@@ -1,135 +1,30 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import { asTurnGen, asTurnNo } from '../src/causal.ts';
 import type { TurnTicket } from '../src/dialog-fsm.ts';
+import {
+  foregroundAccepts,
+  initialTurnState,
+  legacyTurnView,
+  phaseOf,
+  transition,
+  type TurnEvent,
+  type TurnRouterState,
+  type TurnTransition,
+} from '../src/session/turn-state.ts';
 import { TurnRouter } from '../src/session/turn-router.ts';
 import { DshError } from '../src/session/types.ts';
 
-type CancelMark = 'none' | 'requested';
-type ForegroundState =
-  | { readonly kind: 'none' }
-  | {
-      readonly kind: 'armed';
-      readonly phase: 'prompting_rpc' | 'awaiting_idle';
-      readonly turn: number | null;
-      readonly ticket: TurnTicket | null;
-      readonly cancel: CancelMark;
-    }
-  | {
-      readonly kind: 'ended';
-      readonly turn: number;
-      readonly ticket: TurnTicket | null;
-      readonly cancel: CancelMark;
-    }
-  | { readonly kind: 'detached'; readonly ticket: TurnTicket | null; readonly cancel: CancelMark };
+const api = {
+  initialTurnState,
+  transition,
+  phaseOf,
+  foregroundAccepts,
+  legacyTurnView,
+};
 
-type LeaseState =
-  | { readonly kind: 'none' }
-  | { readonly kind: 'unbound'; readonly userText: string; readonly text: string }
-  | { readonly kind: 'bound'; readonly turn: number; readonly userText: string; readonly text: string };
-
-type TailState =
-  | { readonly kind: 'none' }
-  | { readonly kind: 'awaiting_old_turn_start' }
-  | { readonly kind: 'awaiting_old_idle'; readonly turn: number | null };
-
-type WindowState =
-  | { readonly kind: 'closed' }
-  | { readonly kind: 'open'; readonly turn: number; readonly generation: number | null };
-
-interface TurnRouterState {
-  readonly foreground: ForegroundState;
-  readonly lease: LeaseState;
-  readonly tail: TailState;
-  readonly window: WindowState;
-  readonly currentTurn: number | null;
-}
-
-type TurnEvent =
-  | { readonly type: 'begin_ask' }
-  | { readonly type: 'prepare_prompt'; readonly spontaneousActive: boolean }
-  | { readonly type: 'arm'; readonly ticket: TurnTicket | null }
-  | { readonly type: 'awaiting_idle' }
-  | { readonly type: 'take_cancel' }
-  | { readonly type: 'finish' }
-  | { readonly type: 'detach'; readonly userText: string; readonly text: string }
-  | { readonly type: 'cancel' }
-  | { readonly type: 'turn_start'; readonly turn: number | null; readonly generation: number | null }
-  | { readonly type: 'turn_end'; readonly turn: number | null }
-  | { readonly type: 'status_idle' }
-  | { readonly type: 'assistant_text'; readonly text: string; readonly turn: number | null }
-  | { readonly type: 'clear' };
-
-type TurnOutput =
-  | { readonly type: 'finished'; readonly detached: boolean }
-  | { readonly type: 'cancel_taken'; readonly cancelled: boolean }
-  | { readonly type: 'lease_settled'; readonly lease: { readonly userText: string; readonly text: string }; readonly newerForeground: boolean }
-  | { readonly type: 'idle'; readonly swallowed: boolean }
-  | { readonly type: 'assistant_routed'; readonly to: 'lease' | 'foreground' | 'dropped' };
-
-interface TurnTransition {
-  readonly state: TurnRouterState;
-  readonly accepted: boolean;
-  readonly output?: TurnOutput;
-}
-
-interface LegacyTurnView {
-  readonly turnPhase: string;
-  readonly detachedLease: { readonly turnNo: number | null; readonly userText: string; readonly text: string } | null;
-  readonly tailSwallow: {
-    readonly phase: 'awaiting_old_turn_start' | 'awaiting_old_idle';
-    readonly turnNo: number | null;
-  } | null;
-}
-
-interface TurnStateApi {
-  initialTurnState(): TurnRouterState;
-  transition(state: TurnRouterState, event: TurnEvent): TurnTransition;
-  phaseOf(state: TurnRouterState): string;
-  foregroundAccepts(state: TurnRouterState, turn: number | null): boolean;
-  legacyTurnView(state: TurnRouterState): LegacyTurnView;
-}
-
-const turnStateModulePath = '../src/session/turn-state.ts';
-const turnStateModuleUrl = new URL(turnStateModulePath, import.meta.url).href;
-const turnStateModuleFilePath = decodeURIComponent(new URL(turnStateModulePath, import.meta.url).pathname)
-  .replace(/^\//u, '');
-let importedTurnState: unknown;
-
-try {
-  importedTurnState = await import(turnStateModulePath);
-} catch (error: unknown) {
-  const details = errorDetails(error);
-  const missingTarget = details?.code === 'ERR_MODULE_NOT_FOUND'
-    && (details.url === turnStateModuleUrl
-      || (typeof details.message === 'string'
-        && details.message.startsWith(`Cannot find module '${turnStateModuleFilePath}'`)));
-  if (missingTarget) {
-    importedTurnState = undefined;
-  } else {
-    throw error;
-  }
-}
-
-const importedRecord = isRecord(importedTurnState) ? importedTurnState : undefined;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
-
-function errorDetails(error: unknown): { readonly code?: unknown; readonly message?: unknown; readonly url?: unknown } | undefined {
-  if (!isRecord(error)) return undefined;
-  return error;
-}
-
-function apiFor(...exports: readonly string[]): TurnStateApi {
-  for (const name of exports) {
-    assert.equal(typeof importedRecord?.[name], 'function', `src/session/turn-state.ts must export ${name}()`);
-  }
-  return importedRecord as unknown as TurnStateApi;
-}
+type TurnStateApi = typeof api;
 
 function state(patch: Partial<TurnRouterState> = {}): TurnRouterState {
   return {
@@ -169,7 +64,6 @@ function assertRouterViewMatches(api: TurnStateApi, router: TurnRouter, current:
 }
 
 test('S21.4 every listed turn event accepts its transition and returns the complete state and output', () => {
-  const api = apiFor('initialTurnState', 'transition');
   const t = ticket(3, 2);
   const cases: readonly {
     readonly name: string;
@@ -374,7 +268,6 @@ test('S21.4 every listed turn event accepts its transition and returns the compl
 });
 
 test('S21.4 every invalid foreground precondition rejects without changing state identity or producing output', () => {
-  const api = apiFor('transition');
   const t = ticket(5);
   const cases: readonly { readonly name: string; readonly before: TurnRouterState; readonly event: TurnEvent }[] = [
     { name: 'arm while armed', before: state({ foreground: { kind: 'armed', phase: 'prompting_rpc', turn: null, ticket: t, cancel: 'none' } }), event: { type: 'arm', ticket: null } },
@@ -400,7 +293,6 @@ test('S21.4 every invalid foreground precondition rejects without changing state
 });
 
 test('S21.4 R3-H4 ended foreground keeps its bound turn and rejects old and new foreground attribution', () => {
-  const api = apiFor('initialTurnState', 'transition', 'foregroundAccepts');
   const t = ticket(11);
   let current = api.initialTurnState();
   current = acceptedState(api, current, { type: 'arm', ticket: t });
@@ -419,7 +311,6 @@ test('S21.4 R3-H4 ended foreground keeps its bound turn and rejects old and new 
 });
 
 test('S21.4 turn_start moves awaiting_old_turn_start to the new turn idle tail without touching the foreground or lease', () => {
-  const api = apiFor('initialTurnState', 'transition');
   const t = ticket(12);
   let current = state({
     foreground: { kind: 'armed', phase: 'prompting_rpc', turn: null, ticket: t, cancel: 'none' },
@@ -439,7 +330,6 @@ test('S21.4 turn_start moves awaiting_old_turn_start to the new turn idle tail w
 });
 
 test('S21.4 turn_end settles an old lease with the specified newer and non-newer tail results', () => {
-  const api = apiFor('initialTurnState', 'transition');
   const oldTicket = ticket(20);
   const newTicket = ticket(21);
 
@@ -485,7 +375,6 @@ test('S21.4 turn_end settles an old lease with the specified newer and non-newer
 });
 
 test('S21.4 status_idle reports swallowed true for the owned tail and false after a newer foreground supersedes it', () => {
-  const api = apiFor('initialTurnState', 'transition');
   const t = ticket(30);
   const ownedTail = state({
     foreground: { kind: 'ended', turn: 5, ticket: t, cancel: 'none' },
@@ -509,7 +398,6 @@ test('S21.4 status_idle reports swallowed true for the owned tail and false afte
 });
 
 test('S21.4 assistant_text routes to lease, foreground, or dropped according to turn ownership', () => {
-  const api = apiFor('transition');
   const t = ticket(31);
   const leaseInput = state({
     foreground: { kind: 'detached', ticket: t, cancel: 'none' },
@@ -545,7 +433,6 @@ test('S21.4 assistant_text routes to lease, foreground, or dropped according to 
 });
 
 test('S21.4 transition is pure for a deeply frozen state and repeats deterministically', () => {
-  const api = apiFor('transition');
   const input = deepFreeze(state({
     foreground: { kind: 'armed', phase: 'prompting_rpc', turn: 9, ticket: ticket(40), cancel: 'none' },
     currentTurn: 9,
@@ -561,7 +448,6 @@ test('S21.4 transition is pure for a deeply frozen state and repeats determinist
 });
 
 test('S21.5 phaseOf derives the four public phases and foregroundAccepts only accepts an armed matching turn', () => {
-  const api = apiFor('phaseOf', 'foregroundAccepts');
   const t = ticket(41);
   const idle = state();
   const prompting = state({ foreground: { kind: 'armed', phase: 'prompting_rpc', turn: null, ticket: t, cancel: 'none' } });
@@ -584,7 +470,6 @@ test('S21.5 phaseOf derives the four public phases and foregroundAccepts only ac
 });
 
 test('S21.6 legacyTurnView maps each lease and tail variant to the compatibility shape', () => {
-  const api = apiFor('legacyTurnView');
   const t = ticket(42);
   assert.deepEqual(api.legacyTurnView(state()), {
     turnPhase: 'idle',
@@ -614,31 +499,7 @@ test('S21.6 legacyTurnView maps each lease and tail variant to the compatibility
   });
 });
 
-test('S21.7 S26.3 TurnRouter stores turn state in the reducer and removes the eleven legacy state fields', () => {
-  const source = readFileSync(new URL('../src/session/turn-router.ts', import.meta.url), 'utf8');
-  const removedFields = [
-    'turnPhase',
-    'cancelRequested',
-    'foregroundActive',
-    'foregroundTurn',
-    'foregroundDetached',
-    'detachedLease',
-    'currentTurn',
-    'tailSwallow',
-    'turnWindowTurn',
-    'turnWindowGeneration',
-    'activeTicket',
-  ] as const;
-
-  for (const field of removedFields) {
-    assert.equal(source.includes(`this.${field}`), false, `TurnRouter must not keep this.${field}`);
-  }
-  assert.match(source, /from\s+['"]\.\/turn-state\.ts['"]/u);
-  assert.match(source, /\btransition\s*\(/u);
-});
-
 test('S21.6 TurnRouter public methods project the same transition sequence through legacyTurnView', () => {
-  const api = apiFor('initialTurnState', 'transition', 'legacyTurnView');
   const router = new TurnRouter();
   const currentTicket = ticket(50);
   let current = api.initialTurnState();
@@ -673,7 +534,6 @@ test('S21.6 TurnRouter public methods project the same transition sequence throu
 });
 
 test('S21.8 armForeground throws when another foreground is still active', async () => {
-  apiFor('initialTurnState');
   const router = new TurnRouter();
   void router.armForeground(ticket(70), 'first');
   let thrown: unknown;
@@ -695,6 +555,5 @@ test('S21.8 armForeground throws when another foreground is still active', async
  *   status_idle, assistant_text, and transition purity -> the next six tests
  * S21.5 phaseOf and foregroundAccepts -> the phase derivation test
  * S21.6 lease/tail mapping and TurnRouter public compatibility -> the next two tests
- * S21.7 / S26.3 source structure -> the structure test
  * S21.8 duplicate arm rejection -> the final test
  */

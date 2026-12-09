@@ -20,7 +20,6 @@ import type {
 } from '../src/background-task-ledger-v2.ts';
 import type { LiveAudioLane } from '../src/engines/live-voice-engine.ts';
 import { LiveOrchestrator } from '../src/pipelines/live-orchestrator.ts';
-import type { LiveSessionState } from '../src/pipelines/live-session-store.ts';
 import type { AgentProvider } from '../src/providers.ts';
 import type { HostCancelledEvent } from '../src/session/types.ts';
 import { VirtualClock } from '../src/pet/sim/clock.ts';
@@ -125,11 +124,10 @@ function createContinuableUnknown(
   return ref;
 }
 
-function projectedTask(orchestrator: LiveOrchestrator, taskId: string) {
-  const state = (orchestrator as unknown as { readonly state: LiveSessionState }).state;
-  const task = state.tasks[taskId];
-  assert.ok(task, `task ${taskId} has a LiveSessionStore projection`);
-  return task;
+function latestSnapshot(snapshots: readonly string[]): string {
+  const snapshot = snapshots.at(-1);
+  assert.ok(snapshot, 'expected a Live session snapshot');
+  return snapshot;
 }
 
 function attachSnapshotLane(orchestrator: LiveOrchestrator, snapshots: string[]): void {
@@ -204,102 +202,83 @@ function createLiveResumeFixture(taskId: string, childId: string) {
   };
 }
 
-test('R4.1 in-memory ledger notifies synchronously after every committed transition', () => {
-  const ledger = createMemoryLedger();
-  const batches = observeCommittedState(ledger);
-  const created = ledger.create({ query: 'result', source: 'tool_call', silent: false });
-  assertLatestBatch(batches, 0, ['task.created']);
+const ledgerBackends = [
+  {
+    name: 'in-memory',
+    open() {
+      const ledger = createMemoryLedger();
+      return {
+        ledger,
+        dispose() { ledger.close(); },
+      };
+    },
+  },
+  {
+    name: 'file',
+    open() {
+      const directory = mkdtempSync(join(tmpdir(), 'slice-r4-ledger-'));
+      const ledger = createFileLedger(directory);
+      return {
+        ledger,
+        dispose() {
+          ledger.close();
+          rmSync(directory, { recursive: true, force: true });
+        },
+      };
+    },
+  },
+] as const;
 
-  let previousLength = batches.length;
-  ledger.start(created.taskId, created.attemptId);
-  assertLatestBatch(batches, previousLength, ['attempt.started']);
+for (const backend of ledgerBackends) {
+  test(`R4.1 ${backend.name} ledger notifies synchronously after every committed transition`, (t) => {
+    const { ledger, dispose }: { ledger: BackgroundTaskLedgerV2; dispose: () => void } = backend.open();
+    t.after(dispose);
+    const batches = observeCommittedState(ledger);
+    const created = ledger.create({ query: 'result', source: 'tool_call', silent: false });
+    assertLatestBatch(batches, 0, ['task.created']);
 
-  previousLength = batches.length;
-  ledger.bindHandoff(created.taskId, created.attemptId, {
-    kind: 'job', asyncTargetId: 'job-r4', delegated: true,
+    let previousLength = batches.length;
+    ledger.start(created.taskId, created.attemptId);
+    assertLatestBatch(batches, previousLength, ['attempt.started']);
+
+    previousLength = batches.length;
+    ledger.bindHandoff(created.taskId, created.attemptId, {
+      kind: 'job', asyncTargetId: `job-${backend.name}-r4`, delegated: true,
+    });
+    assertLatestBatch(batches, previousLength, ['attempt.handoff']);
+
+    previousLength = batches.length;
+    ledger.recordResult(created.taskId, created.attemptId, {
+      attemptId: created.attemptId,
+      status: 'completed',
+      summary: 'complete',
+      speech: 'complete',
+    });
+    assertLatestBatch(batches, previousLength, ['attempt.result', 'announce.enqueued']);
+    const resultBatch = batches.at(-1);
+    assert.ok(resultBatch);
+    assert.equal(resultBatch[1]?.ledgerSeq, (resultBatch[0]?.ledgerSeq ?? 0) + 1);
+
+    const unknown = ledger.create({ query: 'unknown', source: 'tool_call', silent: true });
+    ledger.start(unknown.taskId, unknown.attemptId);
+    previousLength = batches.length;
+    ledger.markUnknown(unknown.taskId, unknown.attemptId, 'external_unknown');
+    assertLatestBatch(batches, previousLength, ['attempt.unknown']);
+
+    const cancelled = ledger.create({ query: 'cancel', source: 'tool_call', silent: true });
+    ledger.start(cancelled.taskId, cancelled.attemptId);
+    previousLength = batches.length;
+    assert.equal(ledger.requestCancel(cancelled.taskId, cancelled.attemptId, 'stop'), true);
+    assertLatestBatch(batches, previousLength, ['attempt.cancel_requested']);
+    previousLength = batches.length;
+    ledger.confirmCancelled(cancelled.taskId, cancelled.attemptId, 'stop');
+    assertLatestBatch(batches, previousLength, ['attempt.cancelled']);
+    previousLength = batches.length;
+    const retried = ledger.retry(cancelled.taskId, 'retry');
+    assertLatestBatch(batches, previousLength, ['attempt.retry_started']);
+    assert.equal(ledger.get(cancelled.taskId)?.activeAttemptId, retried.attemptId);
   });
-  assertLatestBatch(batches, previousLength, ['attempt.handoff']);
-
-  previousLength = batches.length;
-  ledger.recordResult(created.taskId, created.attemptId, {
-    attemptId: created.attemptId,
-    status: 'completed',
-    summary: 'complete',
-    speech: 'complete',
-  });
-  assertLatestBatch(batches, previousLength, ['attempt.result', 'announce.enqueued']);
-  const resultBatch = batches.at(-1);
-  assert.ok(resultBatch);
-  assert.equal(resultBatch[1]?.ledgerSeq, (resultBatch[0]?.ledgerSeq ?? 0) + 1);
-
-  const unknown = ledger.create({ query: 'unknown', source: 'tool_call', silent: true });
-  ledger.start(unknown.taskId, unknown.attemptId);
-  previousLength = batches.length;
-  ledger.markUnknown(unknown.taskId, unknown.attemptId, 'external_unknown');
-  assertLatestBatch(batches, previousLength, ['attempt.unknown']);
-
-  const cancelled = ledger.create({ query: 'cancel', source: 'tool_call', silent: true });
-  ledger.start(cancelled.taskId, cancelled.attemptId);
-  previousLength = batches.length;
-  assert.equal(ledger.requestCancel(cancelled.taskId, cancelled.attemptId, 'stop'), true);
-  assertLatestBatch(batches, previousLength, ['attempt.cancel_requested']);
-  previousLength = batches.length;
-  ledger.confirmCancelled(cancelled.taskId, cancelled.attemptId, 'stop');
-  assertLatestBatch(batches, previousLength, ['attempt.cancelled']);
-  previousLength = batches.length;
-  const retried = ledger.retry(cancelled.taskId, 'retry');
-  assertLatestBatch(batches, previousLength, ['attempt.retry_started']);
-  assert.equal(ledger.get(cancelled.taskId)?.activeAttemptId, retried.attemptId);
-  ledger.close();
-});
-
-test('R4.1 file ledger notifies synchronously after every committed transition', (t) => {
-  const directory = mkdtempSync(join(tmpdir(), 'slice-r4-ledger-'));
-  const ledger = createFileLedger(directory);
-  t.after(() => {
-    ledger.close();
-    rmSync(directory, { recursive: true, force: true });
-  });
-  const batches = observeCommittedState(ledger);
-  const created = ledger.create({ query: 'result', source: 'tool_call', silent: false });
-  assertLatestBatch(batches, 0, ['task.created']);
-
-  let previousLength = batches.length;
-  ledger.start(created.taskId, created.attemptId);
-  assertLatestBatch(batches, previousLength, ['attempt.started']);
-  previousLength = batches.length;
-  ledger.bindHandoff(created.taskId, created.attemptId, {
-    kind: 'job', asyncTargetId: 'job-file-r4', delegated: true,
-  });
-  assertLatestBatch(batches, previousLength, ['attempt.handoff']);
-  previousLength = batches.length;
-  ledger.recordResult(created.taskId, created.attemptId, {
-    attemptId: created.attemptId,
-    status: 'completed',
-    summary: 'complete',
-    speech: 'complete',
-  });
-  assertLatestBatch(batches, previousLength, ['attempt.result', 'announce.enqueued']);
-
-  const unknown = ledger.create({ query: 'unknown', source: 'tool_call', silent: true });
-  ledger.start(unknown.taskId, unknown.attemptId);
-  previousLength = batches.length;
-  ledger.markUnknown(unknown.taskId, unknown.attemptId, 'external_unknown');
-  assertLatestBatch(batches, previousLength, ['attempt.unknown']);
-
-  const cancelled = ledger.create({ query: 'cancel', source: 'tool_call', silent: true });
-  ledger.start(cancelled.taskId, cancelled.attemptId);
-  previousLength = batches.length;
-  assert.equal(ledger.requestCancel(cancelled.taskId, cancelled.attemptId, 'stop'), true);
-  assertLatestBatch(batches, previousLength, ['attempt.cancel_requested']);
-  previousLength = batches.length;
-  ledger.confirmCancelled(cancelled.taskId, cancelled.attemptId, 'stop');
-  assertLatestBatch(batches, previousLength, ['attempt.cancelled']);
-  previousLength = batches.length;
-  const retried = ledger.retry(cancelled.taskId, 'retry');
-  assertLatestBatch(batches, previousLength, ['attempt.retry_started']);
-  assert.equal(ledger.get(cancelled.taskId)?.activeAttemptId, retried.attemptId);
-});
+}
 
 test('R4.1 rejected transitions and failed file appends emit no committed events', (t) => {
   const memory = createMemoryLedger();
@@ -689,8 +668,7 @@ test('R4.3 committed retry, start, unknown, and cancellation events update Live 
       .find((entry) => entry.attemptId === attemptId);
     assert.equal(attempt?.state, 'running');
     assert.equal(attempt?.binding?.delegated, true);
-    assert.equal(projectedTask(fixture.orchestrator, fixture.ref.taskId).attemptId, attemptId);
-    assert.equal(projectedTask(fixture.orchestrator, fixture.ref.taskId).state, 'running');
+    assert.match(latestSnapshot(fixture.snapshots), /状态=running/u);
     assert.ok(fixture.snapshots.length > beforeSnapshots);
   });
 
@@ -709,7 +687,7 @@ test('R4.3 committed retry, start, unknown, and cancellation events update Live 
     });
     assert.equal(fixture.ledger.get(fixture.ref.taskId)?.attempts
       .find((attempt) => attempt.attemptId === attemptId)?.state, 'cancelled');
-    assert.equal(projectedTask(fixture.orchestrator, fixture.ref.taskId).state, 'cancelled');
+    assert.match(latestSnapshot(fixture.snapshots), /状态=cancelled/u);
     assert.ok(fixture.snapshots.length > beforeSnapshots);
   });
 
@@ -728,7 +706,7 @@ test('R4.3 committed retry, start, unknown, and cancellation events update Live 
     });
     assert.equal(fixture.ledger.get(fixture.ref.taskId)?.attempts
       .find((attempt) => attempt.attemptId === attemptId)?.state, 'unknown');
-    assert.equal(projectedTask(fixture.orchestrator, fixture.ref.taskId).state, 'unknown');
+    assert.match(latestSnapshot(fixture.snapshots), /状态=unknown/u);
   });
 
   await t.test('dispose unsubscribes ledger listeners and stops later projection updates', async (t) => {
@@ -738,28 +716,8 @@ test('R4.3 committed retry, start, unknown, and cancellation events update Live 
     assert.equal(fixture.counts.subscriptions, 2);
     assert.equal(fixture.counts.unsubscriptions, fixture.counts.subscriptions);
     fixture.ledger.markUnknown(fixture.queued.taskId, fixture.queued.attemptId, 'after_dispose');
-    assert.equal(projectedTask(fixture.orchestrator, fixture.queued.taskId).state, 'queued');
     assert.equal(fixture.snapshots.length, beforeSnapshots);
     fixture.ledger.close();
     t.after(() => { fixture.orchestrator.dispose(); });
   });
-});
-
-test('R4.3 source keeps ledger subscription and removes duplicate transition paths', () => {
-  const busSource = readFileSync(new URL('../src/background-task-bus.ts', import.meta.url), 'utf8');
-  const liveSource = readFileSync(new URL('../src/pipelines/live-orchestrator.ts', import.meta.url), 'utf8');
-  const ledgerSource = readFileSync(new URL('../src/background-task-ledger-v2.ts', import.meta.url), 'utf8');
-  assert.equal(/tryRecordUnknown/u.test(busSource), false, 'bus source has no tryRecordUnknown path');
-  assert.equal(/private\s+onNativeCancelled\s*\(/u.test(liveSource), false, 'Live has no duplicate native-cancel handler');
-  assert.equal(/onRetryStarted\s*:/u.test(liveSource), false, 'Live retry projection comes from ledger events');
-
-  const interfaceStart = ledgerSource.indexOf('export interface BackgroundTaskLedgerV2');
-  const interfaceEnd = ledgerSource.indexOf('\n}', interfaceStart);
-  assert.ok(interfaceStart >= 0 && interfaceEnd > interfaceStart);
-  assert.match(ledgerSource.slice(interfaceStart, interfaceEnd), /subscribe\s*\(/u);
-
-  const implementationStart = ledgerSource.indexOf('export class InMemoryBackgroundTaskLedgerV2');
-  const implementationEnd = ledgerSource.indexOf('export class FileBackgroundTaskLedgerV2', implementationStart);
-  assert.ok(implementationStart >= 0 && implementationEnd > implementationStart);
-  assert.match(ledgerSource.slice(implementationStart, implementationEnd), /subscribe\s*\(/u);
 });

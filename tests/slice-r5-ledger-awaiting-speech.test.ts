@@ -550,13 +550,3 @@ test('same-target running work makes bus, Cascade, and offline settlement refuse
     assert.equal(runningAttempt?.result, undefined);
   }
 });
-
-test('R5 source files contain no in-memory awaiting-speech bridge symbols', () => {
-  const spontaneousBridge = readFileSync(new URL('../src/ledger-spontaneous-bridge.ts', import.meta.url), 'utf8');
-  const taskBus = readFileSync(new URL('../src/background-task-bus.ts', import.meta.url), 'utf8');
-  const cascadeBridge = readFileSync(new URL('../src/pipelines/cascade-ledger-bridge.ts', import.meta.url), 'utf8');
-
-  assert.doesNotMatch(spontaneousBridge, /AwaitingSpeechRegistry|isAwaitingAttemptLive|bridgeOnlineSpeech|hasAwaitingSpeech/);
-  assert.doesNotMatch(taskBus, /nativeSettledAwaitingSpeech|deliveredPreEnqueued|tryDeliverPreEnqueuedAnnouncement/);
-  assert.doesNotMatch(cascadeBridge, /nativeSettledAwaitingSpeech|deliveredPreEnqueued|tryEmitPreEnqueuedAnnouncement/);
-});

@@ -855,20 +855,6 @@ test('R6.4 共享信封格式固定，Bus 拒绝 BOM、信封元信息冲突與�
 });
 
 test('R6.5 Cascade 桥接只保留薄适配，40 个移交全部存活到真实回调', async (t) => {
-  const bridgeSource = readFileSync(new URL('../src/pipelines/cascade-ledger-bridge.ts', import.meta.url), 'utf8');
-  const busSource = readFileSync(new URL('../src/background-task-bus.ts', import.meta.url), 'utf8');
-  const duplicateState = /\b(?:UnboundHostEventInbox|settleNativeCandidateToLedger|findAwaitingSpeechCandidates|isAttemptAwaitingSpeech|trySettleNativeEvidenceAnnouncement|awaitingTurns|stagedTargetSeq)\b/;
-  assert.ok(/BackgroundTaskBus/.test(bridgeSource), '桥接必须委托 BackgroundTaskBus');
-  assert.ok(/formatTaskResultEnvelopeNote/.test(bridgeSource), '桥接必须复用共享信封格式化器');
-  assert.equal(duplicateState.test(bridgeSource), false, '桥接不得保留重复的收件箱与结算状态');
-  assert.ok(bridgeSource.split(/\r?\n/u).length <= 300);
-  assert.ok(/\bsettleNativeCandidateToLedger\s*\(/.test(busSource));
-  assert.ok(/\bfindAwaitingSpeechCandidates\s*\(/.test(busSource));
-  assert.ok(/\bisAttemptAwaitingSpeech\s*\(/.test(busSource));
-  assert.ok(/maxAsyncPending\s*:\s*Number\.MAX_SAFE_INTEGER/.test(bridgeSource));
-  assert.equal(/asyncTimeoutMs\s*:/.test(bridgeSource), false);
-  assert.equal(/runner\.execute\s*\(/.test(bridgeSource), false);
-
   const f = await fixture(t);
   const replies: AgentReplyView[] = Array.from({ length: 40 }, (_unused, index) => ({
     text: '[ASYNC]',

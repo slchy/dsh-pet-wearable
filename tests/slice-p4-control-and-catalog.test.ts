@@ -34,19 +34,6 @@ function assertNoStopIntent(text: string): void {
   assert.equal(isResumeRequest(text), false, text);
 }
 
-test('P4.1 stop classification uses compact clause parsing without filler or phrase enumerations', () => {
-  const source = readFileSync(new URL('../src/turn-router.ts', import.meta.url), 'utf8');
-  assert.ok(!/\bCANCEL_PREFIX_SOFTENERS\b/u.test(source), 'a filler-word whitelist is not part of stop classification');
-  assert.ok(!/\b(?:PAUSE|CANCEL|RESUME)_PHRASES\b/u.test(source), 'command grammar is not enumerated as Cartesian phrase arrays');
-
-  const parserStart = source.indexOf('export type StopIntent');
-  const parserEnd = source.indexOf('export function isPauseRequest', parserStart);
-  assert.ok(parserStart >= 0 && parserEnd > parserStart, 'stop intent parser remains in its public module');
-  const parser = source.slice(parserStart, parserEnd);
-  assert.match(parser, /\.split\s*\(/u, 'stop intent parsing is clause-based');
-  assert.match(parser, /clause/iu, 'the parser operates on clauses rather than a Cartesian phrase table');
-});
-
 test('P4.1 unseen short conversational preambles preserve the following unique stop intent', () => {
   const cases = [
     ['OK，继续说吧', 'resume'],

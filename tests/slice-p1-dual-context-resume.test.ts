@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -84,27 +84,6 @@ function interruptedAttempt(host: LiveOrchestrator, announceId: string) {
   assert.ok(attempt?.kind === 'interrupted');
   return attempt;
 }
-
-test('P1.1 语音残留模块只导出媒体截取和基础归一接口', () => {
-  assert.equal('computeSpeechResidue' in speechResidue, false);
-  assert.equal('SENTENCE_COVERAGE_THRESHOLD' in speechResidue, false);
-  assert.deepEqual(Object.keys(speechResidue).sort(), [
-    'CONSERVATIVE_CHARS_PER_SEC',
-    'DEFAULT_MAX_ALREADY_HEARD_CHARS',
-    'clipTranscriptByPlayback',
-    'collectAlreadyHeard',
-    'normalizeForCoverage',
-    'splitSpeechSentences',
-  ]);
-
-  const source = readFileSync(new URL('../src/speech-residue.ts', import.meta.url), 'utf8');
-  assert.doesNotMatch(source, /export\s+(?:interface|type)\s+SpeechResidue(?:Input|Result)\b/u);
-  assert.doesNotMatch(
-    source,
-    /computeSpeechResidue|SENTENCE_COVERAGE_THRESHOLD|SpeechResidueInput|SpeechResidueResult|COLON_LEAD|LIST_INTRO_|LEADING_ORDINAL|quotedParaphraseMatch|scoreSentenceInWindow/u,
-  );
-  assert.ok(source.trimEnd().split(/\r?\n/u).length <= 220);
-});
 
 test('P1.1 基础句切分、归一化和媒体时间前缀裁剪保持稳定', () => {
   assert.deepEqual(

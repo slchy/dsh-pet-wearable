@@ -1,17 +1,15 @@
 /**
- * `src/main.ts` 装配层的回归：纯函数判据、依赖形态，以及
+ * `src/main.ts` 装配层的回归：纯函数判据、入口自检，以及
  * `assembleStreamingAgent` 的运行时装配。
  *
  * 这一层出错的样子全是**静默**的：
  * - 少造一个 `FrontedAgent`，omni 车道整晚不接管（日志里只有「快车道 关」）；
  * - 审计槽位被旧连接摘掉，档案里从此没有任何 `agent.*` / `tts.*`；
- * - 顶层 `import` 回 `legacy-pipeline.ts`，每次启动多付 VAD/ONNX 的加载钱；
  * - 流式 `live` / `cascade` 焊错，旁路探针开始出声，或者后台汇报没进 Outbox。
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
@@ -46,7 +44,6 @@ import {
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const MAIN_TS = fileURLToPath(new URL('../src/main.ts', import.meta.url));
 const PIPELINE_TS = fileURLToPath(new URL('../src/runtime/pipeline-assembly.ts', import.meta.url));
-const PROVIDERS_TS = fileURLToPath(new URL('../src/runtime/providers-factory.ts', import.meta.url));
 
 // ---------------------------------------------------------------- 审计槽位
 
@@ -146,57 +143,6 @@ test('shouldCreateFrontedAgent：没有 qwen-flash key 也要为 omni 造装饰�
     shouldCreateFrontedAgent({ fastOff: false, fastKey: '', omniEnabled: false }).why,
     'no-key',
   );
-});
-
-// ---------------------------------------------------------------- 依赖形态
-
-test('main.ts 只在末尾按需加载 legacy-pipeline（顶层不许值导入）', () => {
-  const source = readFileSync(MAIN_TS, 'utf8');
-
-  // 值导入（含 `import { type X }` 这种混合写法）会把 silero-vad / onnxruntime-node
-  // 一起拉进每次启动；只允许 `import type`。
-  const valueImport = /^\s*import\s+(?!type\b)[^\n]*from\s+['"]\.\/legacy-pipeline\.ts['"]/mu;
-  assert.equal(
-    valueImport.test(source),
-    false,
-    'src/main.ts 顶层又值导入了 legacy-pipeline.ts —— 生产 --stt 启动会白白加载 VAD/ONNX',
-  );
-
-  const typeImport = /^\s*import\s+type\b[^\n]*from\s+['"]\.\/legacy-pipeline\.ts['"]/mu;
-  assert.equal(typeImport.test(source), true, '类型仍然需要（runReplay / runListen 的签名）');
-
-  assert.match(
-    source,
-    /await import\(\s*['"]\.\/legacy-pipeline\.ts['"]\s*\)/u,
-    '末尾的 --replay / 旧监听分支必须自己 await import 出来',
-  );
-});
-
-test('情绪模式默认值只有一处（cosyvoice.ts 的常量）', () => {
-  const source = readFileSync(PROVIDERS_TS, 'utf8');
-  assert.match(
-    source,
-    /DEFAULT_COSYVOICE_EMOTION_MODE/u,
-    'providers-factory.ts 又自己写死了默认情绪模式 —— 两处默认值迟早漂移',
-  );
-  // 老写法：直接与字面量比较，等于把默认值复制了一份
-  const drifted = /process\.env\['COSYVOICE_EMOTION_MODE'\]\s*===\s*'instruction'/u;
-  assert.equal(drifted.test(source), false, '必须 `?? DEFAULT_COSYVOICE_EMOTION_MODE` 之后再比');
-  assert.equal(/auditSlot/u.test(source), false, 'buildTts 不引用 CLI 单例 auditSlot');
-});
-
-test('src/runtime 不反向依赖 CLI main.ts', () => {
-  const dir = fileURLToPath(new URL('../src/runtime/', import.meta.url));
-  const names = readdirSync(dir).filter((name) => name.endsWith('.ts'));
-  assert.ok(names.length >= 6, `runtime 模块不全：${names.join(', ')}`);
-  for (const name of names) {
-    const text = readFileSync(join(dir, name), 'utf8');
-    assert.equal(
-      /from\s+['"](?:\.\.\/)+main\.ts['"]/u.test(text),
-      false,
-      `${name} 反向依赖了 src/main.ts`,
-    );
-  }
 });
 
 // ---------------------------------------------------------------- 入口自检

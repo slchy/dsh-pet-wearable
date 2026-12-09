@@ -510,52 +510,6 @@ test('S3 Cascade 收到 dsh 待查承诺后让催促轮继续进 dsh', async () 
   assert.equal(fastRequests.length, 0);
 });
 
-test('S4 持久账本启动与关闭均通过统一日志记录', async (t) => {
-  const main = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8');
-  const startup = main.slice(main.indexOf('let taskLedger:'), main.indexOf('const outbox: AnnouncementOutbox'));
-  const code = startup.replace(/\/\*[\s\S]*?\*\/|^[ \t]*\/\/[^\n]*/gm, '');
-  assert.match(code, /\blet\s+taskLedger\s*:\s*BackgroundTaskLedgerV2\s*;/u);
-  assert.match(code, /process\.env\[['"]MIAI_TASK_LEDGER_FILE['"]\]/u);
-  await t.test('打开并恢复后写一行带真实账本数据的启动摘要', () => {
-    const opening = /\b(?:const\s+)?(\w+)\s*=\s*FileBackgroundTaskLedgerV2\.open\(/u.exec(code);
-    assert.ok(opening?.[1]);
-    const opened = opening[1];
-    const recovered = new RegExp(`\\bconst\\s+(\\w+)\\s*=\\s*${opened}\\.markRecoveredUnknown\\(\\s*${opened}\\.processEpoch\\s*\\)`, 'u').exec(code.slice(opening.index));
-    assert.ok(recovered?.[1], '启动摘要需要拿到 markRecoveredUnknown 返回的恢复条目');
-    const onSuccess = code.split(/\}\s*catch\b/u)[0] ?? '';
-    const afterRecovery = onSuccess.slice(opening.index + recovered.index + recovered[0].length);
-    const logArgument = afterRecovery.match(/\blog\s*\(([\s\S]+?)\);/u)?.[1];
-    assert.ok(logArgument, '恢复完成后应经统一 log 输出');
-
-    const localValues = [...onSuccess.matchAll(/\bconst\s+(\w+)\s*=\s*([^;]+);/gu)]
-      .filter(([, name]) => name !== opened && new RegExp(`\\b${name}\\b`, 'u').test(logArgument))
-      .map(([, , value]) => value);
-    const formatterName = logArgument.match(/^\s*(\w+)\s*\(/u)?.[1];
-    const formatter = formatterName === undefined ? '' : main.match(new RegExp(
-      `^([ \\t]*)(?:export )?function ${formatterName}\\b[\\s\\S]*?^\\1\\}`, 'mu',
-    ))?.[0] ?? '';
-    const logged = [logArgument, ...localValues, formatter].join('\n');
-    assert.match(logged, /账本/u);
-    assert.doesNotMatch(logged, /\b(?:console\s*\.\s*log|Date\s*\.\s*now)\s*\(/u);
-    for (const [field, read] of [
-      ['路径', /\bledgerFile\b|\.file\b/u],
-      ['epoch', /\.processEpoch\b/u],
-      ['seq', /\.ledgerSeq\b/u],
-      ['任务数', /\.list\(\s*\)\s*\.length\b/u],
-      ['待播数', /\boutbox\.listPending\(\s*\)\s*\.length\b/u],
-      ['恢复数', new RegExp(`\\b${recovered[1]}\\.length\\b`, 'u')],
-    ] as const) {
-      assert.match(logged, read, `启动摘要应使用实际${field}`);
-    }
-  });
-  await t.test('显式关闭时写账本关闭说明', () => {
-    assert.match(code, /\belse\s*\{\s*taskLedger\s*=\s*new\s+InMemoryBackgroundTaskLedgerV2\s*\(\s*\)\s*;\s*log\s*\(\s*`账本\s+内存模式（MIAI_TASK_LEDGER_FILE=""，不写盘、不拿锁，epoch=\$\{taskLedger\.processEpoch\}）`\s*\)\s*;/u);
-  });
-  await t.test('账本启停段不绕过日志出口或读取墙钟', () => {
-    assert.doesNotMatch(code, /\b(?:console\s*\.\s*log|Date\s*\.\s*now)\s*\(/u);
-  });
-});
-
 test('S5 Cascade 记录 dsh 与快车道的路由理由和决策输入', async (t) => {
   for (const [why, lane, text, previous, forced] of [
     ['action', 'dsh', ORDER_QUERY, false, false],

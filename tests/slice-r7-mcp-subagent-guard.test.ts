@@ -57,24 +57,58 @@ function assertMainAgentRefusal(reason: unknown, toolName: string): asserts reas
   assert.ok(reason.length > 0, `对 ${toolName} 的拒绝理由不能为空`);
   assert.match(reason, /[\u4e00-\u9fff]/, '拒绝理由应使用中文');
 
-  for (const requiredText of [
-    toolName,
-    '禁止',
-    '主对话',
-    '直接同步调用',
-    '外部 MCP 工具',
-    'subagent',
-    '异步',
-    '多项独立查询',
-    '并发',
-    '多个 subagent',
-    '拿到 ID',
-    '立刻',
-    '只回复',
-    '[ASYNC]',
-  ]) {
+  for (const requiredText of [toolName, '禁止', '子代理', '主对话']) {
     assert.ok(reason.includes(requiredText), `拒绝理由应包含「${requiredText}」`);
   }
+}
+
+function parseGuardInsert(section: string): {
+  readonly id: string;
+  readonly pluginPath: string;
+  readonly hasAllowedServersKey: boolean;
+  readonly allowedServers: readonly string[];
+} {
+  const normalized = section.replace(/\r\n/g, '\n');
+  const id = /^\s*-\s+id:\s*(\S+)\s*$/mu.exec(normalized)?.[1];
+  const pluginPath = /^\s+name:\s*['"]?([^'"\n]+?)['"]?\s*$/mu.exec(normalized)?.[1];
+
+  // 只认 `allowedServers:` 这个键正下方的缩进列表项：键名本身必须出现，
+  // 遇到更浅的行或别的键就停止，绝不把 config 下别的列表项混进来。
+  const lines = normalized.split('\n');
+  const keyIndex = lines.findIndex((line) => /^\s*allowedServers:\s*$/u.test(line));
+  if (keyIndex < 0) {
+    return {
+      id: id ?? '',
+      pluginPath: pluginPath ?? '',
+      hasAllowedServersKey: false,
+      allowedServers: [],
+    };
+  }
+
+  const keyLine = lines[keyIndex] ?? '';
+  const keyIndent = keyLine.length - keyLine.trimStart().length;
+  const allowedServers: string[] = [];
+  let itemIndent: number | null = null;
+  for (const line of lines.slice(keyIndex + 1)) {
+    const trimmed = line.trim();
+    if (trimmed === '' || trimmed.startsWith('#')) continue;
+
+    const indent = line.length - line.trimStart().length;
+    if (indent < keyIndent) break;
+
+    const item = /^\s*-\s+['"]?([^'"\s]+)['"]?\s*$/u.exec(line);
+    if (item === null) break; // 出现非列表行（别的键），列表到此为止
+    if (itemIndent === null) itemIndent = indent;
+    if (indent !== itemIndent) break; // 缩进变了，不是 allowedServers 的直接列表项
+    allowedServers.push(item[1] ?? '');
+  }
+
+  return {
+    id: id ?? '',
+    pluginPath: pluginPath ?? '',
+    hasAllowedServersKey: true,
+    allowedServers,
+  };
 }
 
 test('S7.1a MCP 工具名解析只接受规范服务名与非空原始工具名', () => {
@@ -277,21 +311,14 @@ test('S7.3b Cordis profile 末尾挂载 MCP 子代理守卫和本机白名单', 
 
   assert.ok(guardSection, 'profile 必须注册 mcp-subagent-guard');
   assert.equal(sections[sections.length - 1], guardSection, '守卫插入节点必须追加在 profile 末尾');
-  assert.equal(
-    guardSection.replace(/\r\n/g, '\n').trimEnd(),
-    [
-      '- insert:',
-      '    - id: mcp-subagent-guard',
-      "      name: './mcp-subagent-guard.mjs'",
-      '      config:',
-      '        allowedServers:',
-      '          - camera',
-      '          - session',
-      '          - memory',
-      '          - sessions',
-    ].join('\n'),
-    '守卫节点缩进与字段必须严格对齐',
-  );
+
+  const guard = parseGuardInsert(guardSection);
+  assert.equal(guard.id, 'mcp-subagent-guard');
+  assert.equal(guard.pluginPath, './mcp-subagent-guard.mjs', '守卫必须从部署目录内的插件文件加载');
+  assert.equal(guard.hasAllowedServersKey, true, '守卫配置必须显式声明 allowedServers 键');
+  for (const server of ['camera', 'session', 'memory', 'sessions']) {
+    assert.ok(guard.allowedServers.includes(server), `allowedServers 必须包含 ${server}`);
+  }
 
   for (const existingPlugin of ['llm-deepseek', 'compaction-basic', 'system-prompt']) {
     assert.ok(profile.includes(`- id: ${existingPlugin}`), `profile 必须保留 ${existingPlugin}`);

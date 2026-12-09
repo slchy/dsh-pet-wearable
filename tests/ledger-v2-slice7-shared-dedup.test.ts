@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -892,15 +892,4 @@ test('S26.2 rejects retried multi-attempt tasks, non-delegated bindings, and sta
   } finally {
     enqueue.restore();
   }
-});
-
-test('S26.1 CLI TurnRouter uses shared host-notice-parser without raw background job regex', async () => {
-  const turnRouterSource = await readFile(
-    new URL('../src/session/turn-router.ts', import.meta.url),
-    'utf8',
-  );
-  const rawBackgroundJobRegex = String.raw`/\bbackground job\s+/`;
-
-  assert.equal(turnRouterSource.includes(rawBackgroundJobRegex), false);
-  assert.match(turnRouterSource, /host-notice-parser\.ts/u);
 });

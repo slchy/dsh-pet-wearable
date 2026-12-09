@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
 
 import { InMemoryAnnouncementOutbox } from '../src/announcement-outbox.ts';
 import type {
@@ -746,31 +744,4 @@ test('R2.4 announce settlement and native cancellation hooks are inert after dis
   assert.equal(ledger.cancelRequests, 0);
   assert.deepEqual(ledger.outbox.listAll(), outboxBefore);
   assert.equal(ledger.get('native-task')?.attempts[0]?.state, 'running');
-});
-
-test('R2.3 source removes effect replay state and legacy answer injection', () => {
-  const source = readFileSync(
-    fileURLToPath(new URL('../src/pipelines/live-orchestrator.ts', import.meta.url)),
-    'utf8',
-  );
-  const forbidden = [
-    'confirmedSnapshot',
-    'pendingSnapshot',
-    'confirmedCallIds',
-    'pendingToolOutputs',
-    'confirmedDeleteIds',
-    'pendingDeleteIds',
-    'flushPendingEffects',
-    'flushingPending',
-    'legacyUnspokenPushed',
-    'flushUnspoken',
-    'laneUsesSnapshot',
-    'injectAnswer',
-    'private disposed',
-    'signal.aborted || this.disposed',
-    'this.disposed || signal.aborted',
-  ];
-  for (const value of forbidden) {
-    assert.equal(source.includes(value), false, `orchestrator still contains ${value}`);
-  }
 });

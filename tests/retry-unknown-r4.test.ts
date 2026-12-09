@@ -125,7 +125,7 @@ function assertUnknown(
   return result;
 }
 
-test('S28.2.1 start failure marks the fresh attempt unknown', async (t) => {
+test('start failure marks the fresh attempt unknown', async (t) => {
   const f = await fixture(t);
   const old = seedRetryable(f.ledger, TASK);
   const ledger = wrappedLedger(f.ledger, {
@@ -144,9 +144,7 @@ test('S28.2.1 start failure marks the fresh attempt unknown', async (t) => {
   assert.match(unknown.reason, /start failure/u);
 });
 
-// Main（2026-12-01，规格 S28.7.4）：S28.2.2–S28.2.4 无具体复现，作者原稿中的这三条测试已由 Main 在锁定前删除。Slice 2 迁移只把账本端口切到 v2，保留其余测试的原始意图与断言。原稿：repair-logs/r4/codex/retry-unknown-r4.original.test.ts
-
-test('S28.2.5 non-accepted dispatch settles only a still-active fresh attempt as unknown', async (t) => {
+test('non-accepted dispatch settles only a still-active fresh attempt as unknown', async (t) => {
   const f = await fixture(t);
   for (const [index, outcome] of (['rejected', 'unknown'] as const).entries()) {
     const activeTaskId = `${TASK}-active-${index}`;
@@ -196,7 +194,7 @@ test('S28.2.5 non-accepted dispatch settles only a still-active fresh attempt as
   assertUnknown(unreadableResult, unreadableTaskId, unreadableOld.attemptId, f.ledger);
 });
 
-test('S28.2.6 established continuation exits retain their outcomes and close the fresh attempt', async (t) => {
+test('established continuation exits retain their outcomes and close the fresh attempt', async (t) => {
   const f = await fixture(t);
   const scenarios: ReadonlyArray<{
     readonly suffix: string;

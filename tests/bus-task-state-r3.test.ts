@@ -13,7 +13,6 @@
  * 它模拟的正是 v2 的真实语义，而不是旧 v1 账本。
  */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { setImmediate as flush } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 
@@ -168,18 +167,6 @@ test('S23.3 lifecycleStateOf 映射每个 phase，cancelling 对外为 running',
 test('S23.3 isTerminalBusPhase 只认 completed、failed、cancelled', async () => {
   const isTerminalBusPhase = await stateExport('isTerminalBusPhase');
   for (const [phase, , terminal] of lifecycleCases) assert.equal(isTerminalBusPhase(phase), terminal, JSON.stringify(phase));
-});
-
-test('S23.4 / S26.3 总线通过 transitionBusTask 迁移且移除旧调度标识', () => {
-  const source = readFileSync(new URL('../src/background-task-bus.ts', import.meta.url), 'utf8');
-  const forbidden = [
-    /\basyncPending\b/u, /\bunknownPending\b/u, /\bsilentQueue\b/u, /\bbyTurn\b/u,
-    /\bthis\s*\.\s*reportable\b/u, /\bcanMove\b/u, /\bprivate\s+running\b/u,
-  ];
-  assert.deepEqual({
-    forbidden: forbidden.filter((pattern) => pattern.test(source)).map((pattern) => pattern.source),
-    callsTransition: /\btransitionBusTask\s*\(/u.test(source),
-  }, { forbidden: [], callsTransition: true });
 });
 
 type TaskKey = readonly [taskId: string, attemptId: string];
@@ -641,7 +628,6 @@ test('S23.5.7 确认中的匹配回调只暂存，重入取消跳过 cancelling 
 // 覆盖矩阵（v2：handoff 在 attempt.binding，播报身份是 announceId）
 // S23.1–S23.2 → 纯迁移合法/非法组合、拒绝引用、prior 恢复
 // S23.3 → 生命周期映射、终态谓词
-// S23.4 / S26.3 → 唯一的源码文本检查，覆盖旧标识和 transitionBusTask 调用
 // S23.5.1 / R3-H7 → requestCancel 为 false 时不调用 rejectCancel 或 confirmCancelled
 // S23.5.3 / R3-H6 → abort、确认、lifecycle 的顺序，确认失败后写 unknown
 // S23.5.4 / R3-H6 → 宿主缺能力、接受、明确拒绝
