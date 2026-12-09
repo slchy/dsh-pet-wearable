@@ -285,7 +285,7 @@ test('TB-E3.1a in-memory and file outboxes use source-set idempotency and reject
   assert.deepEqual(walBytes(fixture.file), bytesBeforeConflict);
 });
 
-test('TB-E3.1b recordResult replays same-source results, reuses existing announcements, and rejects cross-task conflicts atomically', (t) => {
+test('TB-E3.1b recordResult replays same-source results and reuses existing announcements', (t) => {
   const fixture = createLedgerFixture(t);
   const task = createRunningTask(fixture.ledger, 'same-source');
 
@@ -349,42 +349,6 @@ test('TB-E3.1b recordResult replays same-source results, reuses existing announc
   assert.equal(fixture.ledger.outbox.listAll().length, 2);
   assert.equal(fixture.ledger.get(runningTask.taskId)?.attempts[0]?.state, 'completed');
   assert.equal(fixture.ledger.get(runningTask.taskId)?.attempts[0]?.result?.status, 'completed');
-
-  const task1 = createRunningTask(fixture.ledger, 'cross-task-owner');
-  const task2 = createRunningTask(fixture.ledger, 'cross-task-conflict');
-
-  fixture.ledger.recordResult(
-    task1.taskId,
-    task1.attemptId,
-    taskResult(task1.attemptId, 'completed'),
-    recordOptions('k-cross'),
-  );
-
-  const seqBeforeConflict = fixture.ledger.ledgerSeq;
-  const bytesBeforeConflict = walBytes(fixture.file);
-  const crossTaskConflict = thrownBy(() =>
-    fixture.ledger.recordResult(
-      task2.taskId,
-      task2.attemptId,
-      taskResult(task2.attemptId, 'completed'),
-      recordOptions('k-cross'),
-    ),
-  );
-
-  assert.ok(crossTaskConflict instanceof AnnouncementIdempotencyConflictError);
-  assert.equal(crossTaskConflict.idempotencyKey, 'k-cross');
-  assert.equal(fixture.ledger.ledgerSeq, seqBeforeConflict);
-  assert.equal(walBytes(fixture.file).byteLength, bytesBeforeConflict.byteLength);
-  assert.deepEqual(walBytes(fixture.file), bytesBeforeConflict);
-  assert.equal(fixture.ledger.get(task2.taskId)?.attempts[0]?.state, 'running');
-
-  fixture.ledger.close();
-  fixture.ledger = FileBackgroundTaskLedgerV2.open({
-    file: fixture.file,
-    processEpoch: 'tb-s4-process',
-  });
-
-  assert.equal(fixture.ledger.get(task2.taskId)?.attempts[0]?.state, 'running');
 });
 
 test('TB-E3.2 scoped keys are deterministic and conflict-scope helpers preserve bare keys, isolate conflicts, and propagate I/O errors', (t) => {

@@ -11,7 +11,6 @@ import {
 } from '../src/background-task-bus.ts';
 import { CascadeAgent } from '../src/pipelines/cascade-agent.ts';
 import { LiveOrchestrator } from '../src/pipelines/live-orchestrator.ts';
-import { initialTurnState, transition, type TurnEvent, type TurnRouterState } from '../src/session/turn-state.ts';
 import { SentencePump } from '../src/sentence-pump.ts';
 import type { AgentProvider, AgentReplyView, TtsProvider } from '../src/providers.ts';
 import type { TurnInput } from '../src/engine-contract.ts';
@@ -70,6 +69,7 @@ class PendingWriteFailureOutbox extends InMemoryAnnouncementOutbox {
 function liveHarness(outbox: InMemoryAnnouncementOutbox) {
   const logs: string[] = [];
   const audits: Array<{ readonly name: string; readonly data: Record<string, unknown> }> = [];
+  const snapshots: string[] = [];
   const inner = { reply: async () => ({ text: '', speech: '' }) } as unknown as AgentProvider;
   const orchestrator = new LiveOrchestrator({
     inner,
@@ -81,8 +81,9 @@ function liveHarness(outbox: InMemoryAnnouncementOutbox) {
   orchestrator.attachAudioLane({
     enqueueSpeech: () => answer,
     canSpeakBackground: () => true,
+    updateDynamicContext: (snapshot: string) => { snapshots.push(snapshot); },
   } as unknown as Parameters<LiveOrchestrator['attachAudioLane']>[0]);
-  return { orchestrator, logs, audits };
+  return { orchestrator, logs, audits, snapshots };
 }
 
 const interruptedPlayback = {
@@ -96,7 +97,7 @@ const interruptedPlayback = {
 for (const terminal of ['dismissed', 'delivered'] as const) {
   test(`S9.1a 已 ${terminal} 的在途打断视为已结算，记审计并同步部分注记`, async (t) => {
     const outbox = new TerminalWriteOutbox();
-    const { orchestrator, logs, audits } = liveHarness(outbox);
+    const { orchestrator, logs, audits, snapshots } = liveHarness(outbox);
     t.after(() => orchestrator.dispose());
     const partial = outbox.enqueue({
       sourceRefs: [],
@@ -109,10 +110,10 @@ for (const terminal of ['dismissed', 'delivered'] as const) {
       remainingText: '旧播报',
     });
     assert.equal(outbox.get(partial.announceId)?.status, 'partially_delivered');
-    const partialNotesBefore = (
-      orchestrator as unknown as { state: { readonly partialNotes: readonly { readonly announceId: string }[] } }
-    ).state.partialNotes;
-    assert.equal(partialNotesBefore.length, 0);
+    assert.equal(
+      snapshots.some((snapshot) => snapshot.includes(partial.announceId)),
+      false,
+    );
 
     const item: SpokenItem = { speech: '后台播报内容', query: '查询结果' };
     let targetId = '';
@@ -132,8 +133,6 @@ for (const terminal of ['dismissed', 'delivered'] as const) {
     assert.equal(outbox.get(targetId)?.status, terminal);
     assert.equal(result, 'spoken');
     assert.equal(logs.some((line) => line.includes('记录打断失败')), false);
-    const retries = (orchestrator as unknown as { unbackedCancelRetries: WeakMap<object, number> }).unbackedCancelRetries;
-    assert.equal(retries.get(item), undefined);
     assert.equal(
       audits.some((event) =>
         event.data.announce_id === targetId
@@ -141,26 +140,43 @@ for (const terminal of ['dismissed', 'delivered'] as const) {
         && event.data.interrupted === true),
       true,
     );
-    const partialNotes = (
-      orchestrator as unknown as { state: { readonly partialNotes: readonly { readonly announceId: string }[] } }
-    ).state.partialNotes;
-    assert.equal(partialNotes.some((note) => note.announceId === partial.announceId), true);
+    assert.equal(
+      snapshots.some((snapshot) =>
+        snapshot.includes(partial.announceId) && snapshot.includes('旧播报')),
+      true,
+    );
   });
 }
 
-test('S9.1b pending 写入失败仍首次 defer 并记录错误及重试计数', async (t) => {
+test('S9.1b pending 写入失败首次 defer，第二次只结算一次', async (t) => {
   const outbox = new PendingWriteFailureOutbox();
-  const { orchestrator, logs } = liveHarness(outbox);
+  const { orchestrator, logs, audits } = liveHarness(outbox);
   t.after(() => orchestrator.dispose());
   const item: SpokenItem = { speech: '后台播报内容', query: '查询结果' };
 
-  const result = await orchestrator.speakBackgroundReport(item, async () => interruptedPlayback);
-
-  assert.equal(outbox.listAll()[0]?.status, 'pending');
-  assert.equal(result, 'defer');
+  const first = await orchestrator.speakBackgroundReport(item, async () => interruptedPlayback);
+  const announcement = outbox.listAll()[0];
+  assert.ok(announcement);
+  assert.equal(announcement.status, 'pending');
+  assert.equal(first, 'defer');
   assert.equal(logs.some((line) => line.includes('记录打断失败')), true);
-  const retries = (orchestrator as unknown as { unbackedCancelRetries: WeakMap<object, number> }).unbackedCancelRetries;
-  assert.equal(retries.get(item), 1);
+  assert.equal(
+    audits.some((event) =>
+      event.data.announce_id === announcement.announceId
+      && event.data.outcome === 'defer_interrupted'),
+    true,
+  );
+
+  const second = await orchestrator.speakBackgroundReport(item, async () => interruptedPlayback);
+  assert.equal(second, 'spoken');
+  assert.equal(outbox.listAll().length, 1);
+  assert.equal(outbox.get(announcement.announceId)?.status, 'pending');
+  assert.deepEqual(
+    audits
+      .filter((event) => event.data.announce_id === announcement.announceId)
+      .map((event) => event.data.outcome),
+    ['defer_interrupted', 'interrupted_settled'],
+  );
 });
 
 function simpleCascade(inner: AgentProvider): CascadeAgent {
@@ -564,11 +580,6 @@ function handoffRunner(): BackgroundTaskRunner {
   };
 }
 
-function internalPhase(bus: BackgroundTaskBus, taskId: string): string | undefined {
-  const tasks = (bus as unknown as { tasks: Map<string, { phase: { kind: string } }> }).tasks;
-  return tasks.get(taskId)?.phase.kind;
-}
-
 for (const markUnknownFails of [false, true]) {
   test(`S11.2${markUnknownFails ? 'b' : 'a'} rejectCancel 失败${markUnknownFails ? '且 markUnknown 失败' : '后以 markUnknown 收敛'}`, async (t) => {
     const fixture = busHarness(t, handoffRunner(), { rejectCancelFails: true, markUnknownFails });
@@ -583,7 +594,14 @@ for (const markUnknownFails of [false, true]) {
     if (markUnknownFails) {
       assert.deepEqual(fixture.markUnknownCalls, [[key[0], key[1], 'cancel_reject_failed']]);
       assert.equal(handle.state(), 'running');
-      assert.equal(internalPhase(fixture.bus, key[0]), 'cancelling');
+      assert.deepEqual(fixture.bus.cancelTask(key[0], 'fixture_probe'), {
+        taskId: key[0],
+        attemptId: key[1],
+        query: 'fixture task',
+        status: 'rejected',
+        phase: 'cancelling',
+        reason: 'already_cancelling',
+      });
       assert.equal(fixture.getAttempt(key)?.state, 'running');
       assert.equal(fixture.getAttempt(key)?.cancelRequested, true);
       assert.equal(fixture.lifecycle.some((event) => event.type === 'unknown'), false);
@@ -596,83 +614,6 @@ for (const markUnknownFails of [false, true]) {
     }
   });
 }
-
-function apply(state: TurnRouterState, event: TurnEvent) {
-  return transition(state, event);
-}
-
-test('S12.1a 连续 detach 保留旧尾屏障，Q1 的迟到文本与 turn_end 不结算 Q2', () => {
-  let state = initialTurnState();
-  state = apply(state, { type: 'arm', ticket: null }).state;
-  state = apply(state, { type: 'turn_start', turn: 1, generation: null }).state;
-  state = apply(state, { type: 'detach', userText: 'Q1', text: '' }).state;
-  state = apply(state, { type: 'finish' }).state;
-  state = apply(state, { type: 'arm', ticket: null }).state;
-  state = apply(state, { type: 'detach', userText: 'Q2', text: '' }).state;
-
-  assert.deepEqual(state.lease, { kind: 'unbound', userText: 'Q2', text: '' });
-  assert.deepEqual(state.tail, { kind: 'awaiting_old_idle', turn: 1 });
-  const oldText = apply(state, { type: 'assistant_text', text: 'A1_final', turn: 1 });
-  assert.deepEqual(oldText.output, { type: 'assistant_routed', to: 'dropped' });
-  state = oldText.state;
-  const oldEnd = apply(state, { type: 'turn_end', turn: 1 });
-  assert.equal(oldEnd.output?.type, undefined);
-  assert.deepEqual(oldEnd.state.lease, { kind: 'unbound', userText: 'Q2', text: '' });
-
-  state = apply(oldEnd.state, { type: 'turn_start', turn: 2, generation: null }).state;
-  const newText = apply(state, { type: 'assistant_text', text: 'A2', turn: 2 });
-  assert.deepEqual(newText.output, { type: 'assistant_routed', to: 'lease' });
-  const newEnd = apply(newText.state, { type: 'turn_end', turn: 2 });
-  assert.deepEqual(newEnd.output, {
-    type: 'lease_settled',
-    lease: { userText: 'Q2', text: 'A2' },
-    newerForeground: false,
-  });
-});
-
-test('S12.1b lease 为 none 时 detach 仍回退绑定 currentTurn', () => {
-  let state = initialTurnState();
-  state = apply(state, { type: 'turn_start', turn: 7, generation: null }).state;
-  state = apply(state, { type: 'arm', ticket: null }).state;
-  state = apply(state, { type: 'detach', userText: 'Q', text: '' }).state;
-  assert.deepEqual(state.lease, { kind: 'bound', turn: 7, userText: 'Q', text: '' });
-});
-
-test('S12.1c 三连 detach 不把 Q3 绑定到仍未结束的旧轮', () => {
-  let state = initialTurnState();
-  state = apply(state, { type: 'arm', ticket: null }).state;
-  state = apply(state, { type: 'turn_start', turn: 1, generation: null }).state;
-  state = apply(state, { type: 'detach', userText: 'Q1', text: '' }).state;
-  state = apply(state, { type: 'finish' }).state;
-
-  state = apply(state, { type: 'arm', ticket: null }).state;
-  state = apply(state, { type: 'detach', userText: 'Q2', text: '' }).state;
-  assert.deepEqual(state.lease, { kind: 'unbound', userText: 'Q2', text: '' });
-  assert.deepEqual(state.tail, { kind: 'awaiting_old_idle', turn: 1 });
-  state = apply(state, { type: 'finish' }).state;
-
-  state = apply(state, { type: 'arm', ticket: null }).state;
-  state = apply(state, { type: 'detach', userText: 'Q3', text: '' }).state;
-  assert.equal(state.lease.kind, 'unbound');
-  if (state.lease.kind === 'unbound') assert.equal(state.lease.userText, 'Q3');
-  assert.deepEqual(state.tail, { kind: 'awaiting_old_idle', turn: 1 });
-
-  const oldText = apply(state, { type: 'assistant_text', text: 'T1 late reply', turn: 1 });
-  assert.deepEqual(oldText.output, { type: 'assistant_routed', to: 'dropped' });
-  const oldEnd = apply(oldText.state, { type: 'turn_end', turn: 1 });
-  assert.equal(oldEnd.output?.type, undefined);
-  assert.equal(oldEnd.state.lease.kind, 'unbound');
-  if (oldEnd.state.lease.kind === 'unbound') assert.equal(oldEnd.state.lease.userText, 'Q3');
-
-  const q3Start = apply(oldEnd.state, { type: 'turn_start', turn: 3, generation: null });
-  const q3Text = apply(q3Start.state, { type: 'assistant_text', text: 'Q3 reply', turn: 3 });
-  const q3End = apply(q3Text.state, { type: 'turn_end', turn: 3 });
-  assert.deepEqual(q3End.output, {
-    type: 'lease_settled',
-    lease: { userText: 'Q3', text: 'Q3 reply' },
-    newerForeground: false,
-  });
-});
 
 function sentencePumpFixture(synthesized: string[], logs: string[] = []) {
   return new SentencePump({

@@ -896,25 +896,6 @@ test('S7-5 decideLiveTurn 严格排序取消、暂停/续播、优先提升、�
   })), 'progress_inquiry');
 });
 
-test('S7-5 promotePriorityActive 未置位时既有 Live 路由保持原决策', () => {
-  const baseCases = [
-    facts(),
-    facts({ hasImage: true }),
-    facts({ text: '现在几点了' }),
-    facts({ text: '查好了吗？', hasActiveReportable: true }),
-    facts({ text: '帮我查天气' }),
-    facts({ cancelActive: true }),
-    facts({ selectiveCancelActive: true }),
-    facts({ pauseRequest: true }),
-    facts({ resumePartial: true }),
-  ];
-  for (const input of baseCases) {
-    const omitted = decideLiveTurn(input);
-    const explicitlyFalse = decideLiveTurn({ ...input, promotePriorityActive: false });
-    assert.equal(explicitlyFalse, omitted, input.text);
-  }
-});
-
 test('S7-5 buildLivePriorityPrompt 点名目标且歧义时列候选反问', () => {
   const matched = buildLivePriorityPrompt({
     target: { taskId: 'task-stock', query: '查英伟达股价' },

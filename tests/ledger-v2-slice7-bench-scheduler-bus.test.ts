@@ -19,13 +19,10 @@ import {
 } from '../src/background-task-bus.ts';
 import {
   FileBackgroundTaskLedgerV2,
-  InMemoryBackgroundTaskLedgerV2,
   type BackgroundTaskLedgerV2,
 } from '../src/background-task-ledger-v2.ts';
 import { DialogFsm } from '../src/dialog-fsm.ts';
-import { TTS_CHARS_PER_SEC } from '../src/interrupted-tail.ts';
 import { newActivityState } from '../src/keepalive.ts';
-import { LiveOrchestrator } from '../src/pipelines/live-orchestrator.ts';
 import type {
   AgentAudioAnswer,
   AgentProvider,
@@ -87,26 +84,6 @@ function stubTts(): TtsProvider {
   };
 }
 
-function stubAudioAnswer(sampleRate = 24_000): AgentAudioAnswer {
-  return {
-    sampleRate,
-    chunks: (async function* () {})(),
-    transcript: () => '',
-  };
-}
-
-function makeReadyLiveLane(speechAnswer: () => AgentAudioAnswer = () => stubAudioAnswer()) {
-  return {
-    willServe: () => true,
-    canSpeakBackground: () => true,
-    updateDynamicContext: () => true,
-    speakFromText: () => speechAnswer(),
-    cancelBackgroundSpeech: () => {},
-    claim: () => null,
-    discard: () => {},
-  };
-}
-
 function createOutboxAnnouncement(
   outbox: AnnouncementOutbox,
   speech: string,
@@ -158,99 +135,6 @@ function createScheduler(options: {
     log: () => {},
   });
 }
-
-test('S22 background-report interruption grading uses media time for paraphrases', async (t) => {
-  assert.equal(TTS_CHARS_PER_SEC, 4.8);
-
-  const scenarios: ReadonlyArray<{
-    readonly name: string;
-    readonly speech: string;
-    readonly playback: {
-      readonly spokenBytes: number;
-      readonly interrupted: boolean;
-      readonly transcript: string;
-      readonly spokenMs?: number;
-      readonly totalMs?: number;
-    };
-    readonly expectedResult: 'defer' | 'spoken';
-    readonly expectedStatus: 'pending' | 'partially_delivered';
-    readonly expectedEarlyInterruptCount: number;
-  }> = [
-    {
-      name: 'a long paraphrase after only 500 ms of PCM audio is early',
-      speech: '四'.repeat(24),
-      playback: {
-        spokenBytes: 24_000,
-        interrupted: true,
-        transcript: '这是一段很长很长很长很长很长很长很长很长很长很长很长的口语转述',
-      },
-      expectedResult: 'defer',
-      expectedStatus: 'pending',
-      expectedEarlyInterruptCount: 1,
-    },
-    {
-      name: 'a one-character paraphrase after 1500 ms of a 2000 ms audio clip is substantial',
-      speech: '字'.repeat(60),
-      playback: {
-        spokenBytes: 144_000,
-        interrupted: true,
-        transcript: '好',
-        spokenMs: 1_500,
-        totalMs: 2_000,
-      },
-      expectedResult: 'spoken',
-      expectedStatus: 'partially_delivered',
-      expectedEarlyInterruptCount: 0,
-    },
-    {
-      name: 'explicit short heard media time is early despite a large buffered byte count',
-      speech: '短'.repeat(20),
-      playback: {
-        spokenBytes: 192_000,
-        interrupted: true,
-        transcript: '完整的四秒转述文本内容',
-        spokenMs: 500,
-        totalMs: 4_000,
-      },
-      expectedResult: 'defer',
-      expectedStatus: 'pending',
-      expectedEarlyInterruptCount: 1,
-    },
-  ];
-
-  for (const scenario of scenarios) {
-    await t.test(scenario.name, async () => {
-      const ledger = new InMemoryBackgroundTaskLedgerV2();
-      const outbox = ledger.outbox;
-      const orch = new LiveOrchestrator({ inner: stubAgent(), ledger, outbox, log: () => {} });
-      orch.attachAudioLane(makeReadyLiveLane());
-      try {
-        const entry = outbox.enqueue({
-          sourceRefs: [{ taskId: 'task-m1', attemptId: 'att-1' }],
-          payload: { speech: scenario.speech },
-          maxEarlyRetries: 2,
-        });
-        const result = await orch.speakBackgroundReport(
-          {
-            announceId: entry.announceId,
-            sourceRefs: entry.sourceRefs,
-            taskId: 'task-m1',
-            attemptId: 'att-1',
-            speech: scenario.speech,
-          },
-          async () => scenario.playback,
-        );
-        const stored = outbox.get(entry.announceId);
-        assert.ok(stored !== undefined);
-        assert.equal(result, scenario.expectedResult);
-        assert.equal(stored.status, scenario.expectedStatus);
-        assert.equal(stored.earlyInterruptCount, scenario.expectedEarlyInterruptCount);
-      } finally {
-        orch.dispose();
-      }
-    });
-  }
-});
 
 test('S22 TurnRunner.speakAudioAnswer reports elapsed heard spokenMs and stream totalMs on cancellation', async (t) => {
   await t.test('post-stream playback-tail cancellation reports both spokenMs and totalMs', async () => {

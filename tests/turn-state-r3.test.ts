@@ -549,7 +549,87 @@ test('S21.8 armForeground throws when another foreground is still active', async
   assert.ok(thrown instanceof DshError, 'a rejected arm must synchronously throw DshError');
 });
 
+function apply(state: TurnRouterState, event: TurnEvent): TurnTransition {
+  const result = transition(state, event);
+  assert.equal(result.accepted, true, `${event.type} should be accepted`);
+  return result;
+}
+
+test('S12.1a 连续 detach 保留旧尾屏障，Q1 的迟到文本与 turn_end 不结算 Q2', () => {
+  let state = initialTurnState();
+  state = apply(state, { type: 'arm', ticket: null }).state;
+  state = apply(state, { type: 'turn_start', turn: 1, generation: null }).state;
+  state = apply(state, { type: 'detach', userText: 'Q1', text: '' }).state;
+  state = apply(state, { type: 'finish' }).state;
+  state = apply(state, { type: 'arm', ticket: null }).state;
+  state = apply(state, { type: 'detach', userText: 'Q2', text: '' }).state;
+
+  assert.deepEqual(state.lease, { kind: 'unbound', userText: 'Q2', text: '' });
+  assert.deepEqual(state.tail, { kind: 'awaiting_old_idle', turn: 1 });
+  const oldText = apply(state, { type: 'assistant_text', text: 'A1_final', turn: 1 });
+  assert.deepEqual(oldText.output, { type: 'assistant_routed', to: 'dropped' });
+  state = oldText.state;
+  const oldEnd = apply(state, { type: 'turn_end', turn: 1 });
+  assert.equal(oldEnd.output?.type, undefined);
+  assert.deepEqual(oldEnd.state.lease, { kind: 'unbound', userText: 'Q2', text: '' });
+
+  state = apply(oldEnd.state, { type: 'turn_start', turn: 2, generation: null }).state;
+  const newText = apply(state, { type: 'assistant_text', text: 'A2', turn: 2 });
+  assert.deepEqual(newText.output, { type: 'assistant_routed', to: 'lease' });
+  const newEnd = apply(newText.state, { type: 'turn_end', turn: 2 });
+  assert.deepEqual(newEnd.output, {
+    type: 'lease_settled',
+    lease: { userText: 'Q2', text: 'A2' },
+    newerForeground: false,
+  });
+});
+
+test('S12.1b lease 为 none 时 detach 仍回退绑定 currentTurn', () => {
+  let state = initialTurnState();
+  state = apply(state, { type: 'turn_start', turn: 7, generation: null }).state;
+  state = apply(state, { type: 'arm', ticket: null }).state;
+  state = apply(state, { type: 'detach', userText: 'Q', text: '' }).state;
+  assert.deepEqual(state.lease, { kind: 'bound', turn: 7, userText: 'Q', text: '' });
+});
+
+test('S12.1c 三连 detach 不把 Q3 绑定到仍未结束的旧轮', () => {
+  let state = initialTurnState();
+  state = apply(state, { type: 'arm', ticket: null }).state;
+  state = apply(state, { type: 'turn_start', turn: 1, generation: null }).state;
+  state = apply(state, { type: 'detach', userText: 'Q1', text: '' }).state;
+  state = apply(state, { type: 'finish' }).state;
+
+  state = apply(state, { type: 'arm', ticket: null }).state;
+  state = apply(state, { type: 'detach', userText: 'Q2', text: '' }).state;
+  assert.deepEqual(state.lease, { kind: 'unbound', userText: 'Q2', text: '' });
+  assert.deepEqual(state.tail, { kind: 'awaiting_old_idle', turn: 1 });
+  state = apply(state, { type: 'finish' }).state;
+
+  state = apply(state, { type: 'arm', ticket: null }).state;
+  state = apply(state, { type: 'detach', userText: 'Q3', text: '' }).state;
+  assert.equal(state.lease.kind, 'unbound');
+  if (state.lease.kind === 'unbound') assert.equal(state.lease.userText, 'Q3');
+  assert.deepEqual(state.tail, { kind: 'awaiting_old_idle', turn: 1 });
+
+  const oldText = apply(state, { type: 'assistant_text', text: 'T1 late reply', turn: 1 });
+  assert.deepEqual(oldText.output, { type: 'assistant_routed', to: 'dropped' });
+  const oldEnd = apply(oldText.state, { type: 'turn_end', turn: 1 });
+  assert.equal(oldEnd.output?.type, undefined);
+  assert.equal(oldEnd.state.lease.kind, 'unbound');
+  if (oldEnd.state.lease.kind === 'unbound') assert.equal(oldEnd.state.lease.userText, 'Q3');
+
+  const q3Start = apply(oldEnd.state, { type: 'turn_start', turn: 3, generation: null });
+  const q3Text = apply(q3Start.state, { type: 'assistant_text', text: 'Q3 reply', turn: 3 });
+  const q3End = apply(q3Text.state, { type: 'turn_end', turn: 3 });
+  assert.deepEqual(q3End.output, {
+    type: 'lease_settled',
+    lease: { userText: 'Q3', text: 'Q3 reply' },
+    newerForeground: false,
+  });
+});
+
 /* Coverage matrix
+ * S12.1a-c consecutive detach lease/tail ownership and late-turn ordering -> the three detach tests
  * S21.4 migration rows and invalid preconditions -> the first two tests
  * S21.4 R3-H4 ended-turn binding, awaiting_old_turn_start, turn_end tail outcomes,
  *   status_idle, assistant_text, and transition purity -> the next six tests

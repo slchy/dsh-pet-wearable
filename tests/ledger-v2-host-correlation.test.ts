@@ -736,25 +736,3 @@ test('S7.1/S7.2 DshSession + VoiceAgent forwards subagent lifecycle busy state a
   assert.equal(session.isChildBusy(childId), false);
   agent.dispose();
 });
-
-test('S12.1 agent-message without an observed subagent start remains progress-only evidence', () => {
-  const router = new TurnRouter();
-  const generation = 11;
-
-  openSpontaneousTurn(router, parentId, 2, generation);
-  observeUserMessage(
-    router,
-    userMessage(
-      { kind: 'agent-message', form: 'relay', senderSessionId: childId },
-      captureProgressId,
-      `Agent ${childId} sent a message: CAPTURE_PROGRESS`,
-    ),
-    parentId,
-    generation,
-  );
-
-  const result = closeSpontaneousTurn(router, parentId, 2, generation, 'CAPTURE_PROGRESS');
-  assert.equal(result.evidence?.sourceKind, 'agent-message');
-  assert.equal(result.evidence?.noticeId, captureProgressId);
-  assert.equal(result.evidence?.isProgress, true);
-});

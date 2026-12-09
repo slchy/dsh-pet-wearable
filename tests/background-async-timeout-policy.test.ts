@@ -1,11 +1,11 @@
 /**
- * `BackgroundTaskBus` 异步等待的**策略**：默认不设硬上限、0 明确关闭，
- * 各 attempt 独立收 unknown，迟到回调按执行身份结算。
+ * `BackgroundTaskBus` 异步等待的**策略与生命周期**：
  *
- * 与 `background-async-lifecycle.test.ts` 的分工：
- * - 那边钉的是「显式正值超时」和「正常回调」的生命周期；
- * - 这里钉的是「不给上限就不许自己编一个」的默认值，以及同目标多条
- *   异步任务各自进入 unknown 后，不能按目标或顺序猜测迟到结果归属。
+ * - 默认不设硬上限，0 明确关闭；不给上限就不许自己编一个旧默认值；
+ * - 显式正值只由注入时钟驱动，到期离开等待集合且只结算一次；
+ * - 正常回调会取消等待上限，之后的时钟推进或迟到回调都不能二次结算；
+ * - 各 attempt 独立收 unknown，迟到回调只按严格执行身份结算；
+ * - `maxQueue` 只限制还没被工人取走的队列，不能替代异步等待的清理。
  *
  * 时间只走 `VirtualClock`；总线是生产那一份，不重写实现、不 mock `clock.after`。
  */
@@ -246,11 +246,22 @@ test('显式上限由 VirtualClock 驱动，到期记 unknown，严格匹配的�
     'sub-explicit-timeout',
   );
 
+  assert.equal(task.state(), 'running');
+  assert.equal(bus.activeCount(), 1);
+  assert.equal(pendingAsyncCount(bus), 1);
+  assert.equal(held.calls.length, 1);
+
+  // 只挂一个一次性计时器，且到期正好是显式上限：没有更早的轮询、
+  // 也没有悄悄退回旧默认值。
   assert.equal(clock.pending, 1, '显式正值必须挂一个等待上限');
+  assert.equal(clock.nextDue(clock.now() + ASYNC_TIMEOUT_MS - 1), null, '不能挂更早的计时器');
   assert.equal(clock.nextDue(clock.now() + ASYNC_TIMEOUT_MS), ASYNC_TIMEOUT_MS);
 
   await advance(clock, ASYNC_TIMEOUT_MS - 1);
   assert.equal(task.state(), 'running', '未到上限不得提前结算');
+  assert.equal(bus.activeCount(), 1);
+  assert.equal(pendingAsyncCount(bus), 1);
+  assert.equal(terminalEventsFor(events, task.taskId).length, 0);
   assert.equal(reports.length, 0);
   assert.equal(clock.pending, 1);
 
@@ -259,9 +270,16 @@ test('显式上限由 VirtualClock 驱动，到期记 unknown，严格匹配的�
   assert.equal(pendingAsyncCount(bus), 0, '到期必须离开等待集合');
   assert.equal(clock.pending, 0, '到期后计时器不能继续挂着');
   assert.equal(bus.activeCount(), 0);
+  assert.equal(bus.hasActiveReportable(), false, '超时后不得残留可播报任务');
   assert.deepEqual(terminalEventsFor(events, task.taskId).map((event) => event.type), ['unknown']);
   assert.equal(failureReports(reports).length, 0, 'unknown 不得发失败报告');
   assert.equal(reports.length, 0, '结果未知时不播报');
+  assert.equal(held.calls.length, 1, '超时不得自动重试');
+
+  // 多推几次时钟不能产生第二次结算。
+  await advance(clock, ASYNC_TIMEOUT_MS * 2);
+  assert.equal(task.state(), 'unknown');
+  assert.deepEqual(terminalEventsFor(events, task.taskId).map((event) => event.type), ['unknown']);
 
   const exactCallback = {
     taskId: task.taskId,
@@ -289,7 +307,7 @@ test('显式上限由 VirtualClock 驱动，到期记 unknown，严格匹配的�
   assert.equal(held.calls.length, 1, '迟到回调不得重跑');
 });
 
-test('对照：正常异步回调会取消显式上限，之后推进时钟不再产生第二次结算', async () => {
+test('正常异步回调会取消显式上限，之后推进时钟不再产生第二次结算', async () => {
   const clock = new VirtualClock();
   const held = holdRunner();
   const reports: BackgroundTaskReport[] = [];
@@ -307,6 +325,7 @@ test('对照：正常异步回调会取消显式上限，之后推进时钟不�
     { query: '正常回调的任务', source: 'tool_call', turnNo: 4 },
     'sub-explicit-ok',
   );
+  assert.equal(pendingAsyncCount(bus), 1, '回调前必须仍在等待集合');
   assert.equal(clock.pending, 1, '移交后应先挂上显式上限');
 
   bus.ingestExternalAnnouncement('正常结果', undefined, '正常回调的任务', 'sub-explicit-ok');
@@ -324,6 +343,57 @@ test('对照：正常异步回调会取消显式上限，之后推进时钟不�
   assert.equal(terminalEventsFor(events, task.taskId).length, 1);
   assert.equal(reports.length, 1);
   assert.equal(held.calls.length, 1);
+});
+
+test('maxQueue 只限制排队，不能替代异步等待的上限清理', async () => {
+  const clock = new VirtualClock();
+  const held = holdRunner();
+  const events: BackgroundTaskLifecycleEvent[] = [];
+  const bus = makeBus(clock, {
+    runner: held.runner,
+    onReport: () => {},
+    onLifecycle: (event) => { events.push(event); },
+    asyncTimeoutMs: ASYNC_TIMEOUT_MS,
+    maxQueue: 1,
+  });
+
+  const waitingForCallback = await dispatchAsync(
+    bus,
+    held,
+    { query: '最早移交的慢任务', source: 'tool_call', turnNo: 5 },
+    'sub-queue',
+  );
+  assert.equal(pendingAsyncCount(bus), 1);
+  assert.equal(bus.activeCount(), 1);
+
+  // 占住工人，再塞满 maxQueue=1 的待取队列。
+  const running = bus.dispatch({ query: '占用工人', source: 'early_rule', turnNo: 6 });
+  await flush();
+  const queued = bus.dispatch({ query: '排队一', source: 'early_rule', turnNo: 7 });
+  const overflow = bus.dispatch({ query: '排队二', source: 'early_rule', turnNo: 8 });
+
+  assert.equal(running.state(), 'running');
+  assert.equal(queued.state(), 'queued');
+  assert.equal(overflow.state(), 'cancelled', '普通队列上限照旧丢弃新排队任务');
+  assert.equal(waitingForCallback.state(), 'running');
+  assert.equal(pendingAsyncCount(bus), 1, '队列满不能把异步等待顶掉');
+
+  await advance(clock, ASYNC_TIMEOUT_MS);
+
+  assert.notEqual(waitingForCallback.state(), 'running', '超时必须清掉异步等待，而不是靠 maxQueue');
+  assert.equal(clock.pending, 0, '异步等待的计时器应随清理结束');
+  assert.equal(pendingAsyncCount(bus), 0);
+  assert.equal(terminalEventsFor(events, waitingForCallback.taskId).length, 1);
+  assert.equal(running.state(), 'running', '队列上限/异步超时都不得误伤正在跑的任务');
+  assert.equal(queued.state(), 'queued', '排队中的任务不受异步超时影响');
+  assert.equal(overflow.state(), 'cancelled');
+
+  // 收尾所有持槽 Promise，避免测试进程里留下悬空工作。
+  must(held.pending[1], 'running execute').resolve({ text: '跑完了' });
+  await flush();
+  await flush();
+  must(held.pending[2], 'queued execute').resolve({ text: '也跑完了' });
+  await flush();
 });
 
 /** 两条或三条同目标任务错开移交，推进到全部超过各自的显式上限。 */

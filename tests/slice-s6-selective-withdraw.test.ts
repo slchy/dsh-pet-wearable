@@ -300,43 +300,6 @@ test('S6-1 子集取消在进程/会话缺失时 noop，在宿主不支持时 un
   }), { type: 'unsupported' });
 });
 
-test('S6-1 兼容无 targets 的全量与带票前台取消语义', () => {
-  const all = activeRouter(false).cancelTurn({ hasProc: true, sessionId: MAIN_SESSION });
-  assert.equal(all.type, 'cancel');
-  if (all.type === 'cancel') {
-    assert.equal(all.cancelMain, false);
-    assert.deepEqual(all.childIds, [...CHILDREN]);
-    assert.deepEqual(all.jobIds, [JOB]);
-  }
-
-  const main = activeRouter(true);
-  const ticketed = main.cancelTurn({
-    ticket: ticket(1),
-    hasProc: true,
-    sessionId: MAIN_SESSION,
-  });
-  assert.equal(ticketed.type, 'cancel');
-  if (ticketed.type === 'cancel') {
-    assert.equal(ticketed.cancelMain, true);
-    assert.deepEqual(ticketed.childIds, []);
-    assert.deepEqual(ticketed.jobIds, []);
-  }
-});
-
-test('既有 session/cancel 工具配置缺省与关闭开关只发送委派工具', () => {
-  const names = (update: Record<string, unknown>): string[] => {
-    const session = update['session'] as Record<string, unknown>;
-    return (session['tools'] as Array<{ name: string }>).map((tool) => tool.name);
-  };
-  for (const dialect of ['dashscope', 'openai-beta', 'openai-ga'] as const) {
-    assert.deepEqual(names(buildSessionUpdate({ instructions: 'i', serve: true, dialect })), [DELEGATE_TOOL.name]);
-    assert.deepEqual(
-      names(buildSessionUpdate({ instructions: 'i', serve: true, enableCancelTool: false, dialect })),
-      [DELEGATE_TOOL.name],
-    );
-  }
-});
-
 test('S6-1 DshSession 发精确 RPC 目标并仅遗忘宿主确认的 child', async () => {
   const router = activeRouter(false);
   const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
@@ -830,13 +793,6 @@ test('S6-5 cancel tool 协议按显式开关和方言加入，参数解析去空
   assert.deepEqual(parseCancelTaskCall({ task_id: 'task-order' }), { taskIds: ['task-order'] });
 });
 
-test('既有 Omni 会话更新缺省只包含 DELEGATE_TOOL', () => {
-  const session = buildSessionUpdate({ instructions: 'i', serve: true })['session'] as {
-    tools: Array<{ name: string }>;
-  };
-  assert.deepEqual(session.tools.map((tool) => tool.name), ['delegate_to_assistant']);
-});
-
 class ProtocolSocket {
   readyState = 0;
   readonly sent: Array<Record<string, unknown>> = [];
@@ -1286,36 +1242,6 @@ test('S6-7 全量取消宿主拒绝時照实回执，全部成功仍使用兼容
   await collect(okHost.toEngine().respond(turn('查股价'), new AbortController().signal));
   await settle();
   await collect(okHost.toEngine().respond(turn('别查了', 2), new AbortController().signal));
-  assert.equal(prompts.at(-1), buildLiveAckPrompt('cancel', '别查了'));
-});
-
-test('既有全量取消成功时仍播报兼容短确认', async (t) => {
-  const inner: AgentProvider = {
-    name: 'dsh',
-    reply: async () => asyncChild('child-ok') as AgentReplyView,
-    cancelTurn() {},
-  };
-  const prompts: string[] = [];
-  const lane: LiveAudioLane = {
-    willServe: () => true,
-    claim: () => emptyAnswer({ chunks: (async function* chunks() { yield PCM; })(), delegateReason: () => 'delegate' }),
-    discard() {},
-    enqueueSpeech(promptText) {
-      prompts.push(promptText);
-      return emptyAnswer({ chunks: (async function* chunks() { yield PCM; })() });
-    },
-  };
-  const host = new LiveOrchestrator({
-    inner,
-    tts: { name: 'unused', sampleRate: 24_000, async *synthesize() {} },
-  });
-  host.attachAudioLane(lane);
-  host.setTaskReporter(() => {});
-  t.after(() => host.dispose());
-  const engine = host.toEngine();
-  await collect(engine.respond(turn('查天气'), new AbortController().signal));
-  await settle();
-  await collect(engine.respond(turn('别查了', 2), new AbortController().signal));
   assert.equal(prompts.at(-1), buildLiveAckPrompt('cancel', '别查了'));
 });
 

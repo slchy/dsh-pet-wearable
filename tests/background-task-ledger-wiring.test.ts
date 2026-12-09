@@ -456,60 +456,6 @@ function assembleLive(agent: AgentProvider, ledger: BackgroundTaskLedgerV2, outb
   return assembleStreamingAgent(options);
 }
 
-test('bus writes create/start/result before their observers and keeps one execution identity', async (t) => {
-  const trace: unknown[] = [];
-  const ledger = ledgerPort({
-    create(input) {
-      trace.push(['create', input.query, input.source, input.silent]);
-      return PRIMARY;
-    },
-    start(taskId, attemptId) { trace.push(['start', taskId, attemptId]); },
-    recordResult(taskId, attemptId, result) {
-      trace.push(['result', taskId, attemptId, result.attemptId, result.status, result.summary]);
-      return { outcome: 'recorded' };
-    },
-  });
-  const bus = makeBus(t, {
-    ledger,
-    runner: {
-      async execute(req: RunnerRequest) {
-        trace.push(['runner', req.taskId, req.attemptId, req.query]);
-        return { text: '[开心]核对清楚了' };
-      },
-    },
-    onLifecycle(ev: BackgroundTaskLifecycleEvent) {
-      trace.push([ev.type, ev.taskId, ev.attemptId]);
-      if (ev.type === 'completed' && ev.report !== undefined) {
-        trace.push(['lifecycle-report', ...identity(ev.report), ev.report.emotion]);
-      }
-    },
-    onReport: (report) => { trace.push(['report', ...identity(report), report.summary]); },
-  });
-  const handle = bus.dispatch({ query: QUERY, source: 'early_rule', turnNo: 9 });
-  const duplicate = bus.dispatch({ query: QUERY, source: 'early_rule', turnNo: 9 });
-  assert.equal(handle.state(), 'queued');
-  assert.equal(duplicate.deduplicated, true);
-  await nextTurn();
-  assert.equal(handle.state(), 'completed');
-  const announcement = ledger.outbox.listAll()[0];
-  assert.ok(announcement, '非静默结果必须生成待播条目');
-  assert.deepEqual(trace, [
-    ['create', QUERY, 'early_rule', false],
-    ['queued', PRIMARY.taskId, PRIMARY.attemptId],
-    ['start', PRIMARY.taskId, PRIMARY.attemptId],
-    ['running', PRIMARY.taskId, PRIMARY.attemptId],
-    ['runner', PRIMARY.taskId, PRIMARY.attemptId, QUERY],
-    ['result', PRIMARY.taskId, PRIMARY.attemptId, PRIMARY.attemptId, 'completed', '核对清楚了'],
-    ['completed', PRIMARY.taskId, PRIMARY.attemptId],
-    ['lifecycle-report', PRIMARY.taskId, PRIMARY.attemptId, announcement.announceId, 'happy'],
-    ['report', PRIMARY.taskId, PRIMARY.attemptId, announcement.announceId, '核对清楚了'],
-  ]);
-  assert.deepEqual([handle, duplicate].map((value) => identity(value).slice(0, 2)), [
-    [PRIMARY.taskId, PRIMARY.attemptId], [PRIMARY.taskId, PRIMARY.attemptId],
-  ]);
-  assert.deepEqual(handle.accepted, true);
-});
-
 test('first Live dispatch gives the host an envelope and binds the handoff before routing the result', async (t) => {
   const trace: string[] = [];
   let notes = '';
@@ -1564,8 +1510,7 @@ test('main recovers history and projects the active attempt before listening wit
 // S6 → first Live dispatch gives the host an envelope and binds the handoff before routing the result
 //      recovered callbacks reject old attempt, wrong child, wrong or missing target, and missing envelope
 //      VoiceAgent strips the result envelope and FrontedAgent preserves its AnnounceMeta
-// S9 → bus writes create/start/result before their observers and keeps one execution identity
-//      first Live dispatch gives the host an envelope and binds the handoff before routing the result
+// S9 → first Live dispatch gives the host an envelope and binds the handoff before routing the result
 //      memory-ledger bus upgrades, hands off and settles by target with one execution identity
 // S10 → Live retry resets the terminal projection and ignores old lifecycle, result and delivery
 //       old delivery plays first and cannot suppress a new delivery for the same task

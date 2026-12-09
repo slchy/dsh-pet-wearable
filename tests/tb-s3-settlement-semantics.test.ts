@@ -665,12 +665,10 @@ test('TB-H1.2 shared ledger derives online Phase B settlement from offline Phase
   );
 
   const reports: BackgroundTaskReport[] = [];
-  const logs: string[] = [];
   const bus = new BackgroundTaskBus({
     ledger,
     runner: { async execute() { assert.fail('Phase B must not run a task'); } },
     onReport: (report) => { reports.push(report); },
-    log: (line) => { logs.push(line); },
   });
   t.after(() => bus.dispose());
 
@@ -704,12 +702,18 @@ test('TB-H1.2 shared ledger derives online Phase B settlement from offline Phase
     'job-bridge-silent',
     { targetId: 'job-bridge-silent', status: 'completed', noticeId: 'notice-bridge-silent' },
   );
-  assert.ok(logs.some((line) => line.includes(`静默原生结算 ${silent.taskId}:${silent.attemptId}`)));
+  assert.equal(
+    ledger.outbox.listAll().some((announcement) =>
+      announcement.sourceRefs.some((ref) => ref.taskId === silent.taskId)),
+    false,
+  );
+  assert.equal(reports.some((report) => report.taskId === silent.taskId), false);
   assert.equal(ledger.outbox.listPending().length, 1);
   assert.equal(reports.length, 1);
   assert.equal(getAttempt(ledger.get(silent.taskId), silent.attemptId).state, 'completed');
   assert.equal(isAttemptAwaitingSpeech(ledger, silent), false);
 
+  const seqBeforeMissing = ledger.ledgerSeq;
   bus.ingestExternalAnnouncement(
     '没有匹配任务',
     undefined,
@@ -717,7 +721,17 @@ test('TB-H1.2 shared ledger derives online Phase B settlement from offline Phase
     'job-bridge-missing',
     { targetId: 'job-bridge-missing', status: 'completed', noticeId: 'notice-bridge-missing' },
   );
-  assert.ok(logs.some((line) => line.includes('无信封回调目标 job-bridge-missing')));
+  assert.equal(ledger.ledgerSeq, seqBeforeMissing);
+  assert.equal(
+    ledger.list().some((task) => task.attempts.some((attempt) =>
+      attempt.binding?.asyncTargetId === 'job-bridge-missing')),
+    false,
+  );
+  assert.equal(
+    ledger.outbox.listAll().some((announcement) =>
+      announcement.payload.speech.includes('没有匹配任务')),
+    false,
+  );
   assert.equal(ledger.outbox.listPending().length, 1);
   assert.equal(reports.length, 1);
 
