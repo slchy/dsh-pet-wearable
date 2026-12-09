@@ -13,6 +13,7 @@
  * `answerFromText()` 也拿不到答案）时才同步问 dsh，
  * 再用本层让 omni 把那句说出来 —— 那是断线兜底，不是第二条人格。
  */
+import type { Clock } from '../app/clock.ts';
 import {
   BackgroundTaskBus,
   BackgroundTaskRetrier,
@@ -227,6 +228,10 @@ export interface LiveOrchestratorOptions {
   readonly audit?: (name: string, data: Record<string, unknown>) => void;
   /** 可选统一任务控制面路由器（S1）；未传入或 `null` 时沿用本地同步回退。 */
   readonly taskControlRouter?: TaskControlRouter | null;
+  /** 可选异步后台任务等待上限（毫秒，S5-1）；未传或 `<= 0` 不挂硬超时。 */
+  readonly asyncTimeoutMs?: number;
+  /** 可选注入时钟（S5-1，便于测试驱动总线计时器）。 */
+  readonly clock?: Clock;
 }
 
 interface SpokenItem {
@@ -948,6 +953,9 @@ export class LiveOrchestrator implements AgentProvider {
     this.announcementOutbox = this.ledger.outbox;
     this.bus = new BackgroundTaskBus({
       now: this.now,
+      // S5-1：未显式传入时保持总线自己的缺省 —— 不设硬超时、系统时钟。
+      ...(options.asyncTimeoutMs === undefined ? {} : { asyncTimeoutMs: options.asyncTimeoutMs }),
+      ...(options.clock === undefined ? {} : { clock: options.clock }),
       log: this.log,
       outbox: this.announcementOutbox,
       ledger: this.ledger,
@@ -1131,6 +1139,7 @@ export class LiveOrchestrator implements AgentProvider {
       log: this.log,
       isDisposed: () => this.state.disposed,
       dispatch: (input) => this.dispatchRetry(input),
+      onContinuationAccepted: (input) => this.bus.adoptContinuationHandoff(input),
     });
     // R4.3：只订阅已提交事件。续作重试与宿主原生取消的投影都由账本事件驱动，
     // 不再依赖 retrier 回调或编排器里的本地取消副本。

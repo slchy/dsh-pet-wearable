@@ -6,7 +6,12 @@ import { test, type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 
 import { VoiceAgent as DshVoiceAgent } from '../src/agent.ts';
-import { BackgroundTaskBus, type BackgroundTaskProgressEvent } from '../src/background-task-bus.ts';
+import {
+  BackgroundTaskBus,
+  HANDED_OFF_JOB_PROGRESS_STAGE,
+  HANDED_OFF_PROGRESS_STAGE,
+  type BackgroundTaskProgressEvent,
+} from '../src/background-task-bus.ts';
 import { InMemoryBackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
 import { asCommitSeq, asTurnNo } from '../src/causal.ts';
 import type { EngineEvent } from '../src/engine-contract.ts';
@@ -220,9 +225,10 @@ test('T3 唯一已移交任务只发送进度，持久账与执行相位维持�
   const seq = ledger.ledgerSeq;
 
   assert.equal(bus.reportNativeProgress({ targetId: CHILD, stage: '搜索资料', toolName: 'web_search' }), true);
-  assert.deepEqual(onProgress.mock.calls.map((call) => call.arguments), [[{
-    taskId: handle.taskId, attemptId: handle.attemptId, stage: '搜索资料', toolName: 'web_search',
-  }]]);
+  assert.deepEqual(onProgress.mock.calls.map((call) => call.arguments), [
+    [{ taskId: handle.taskId, attemptId: handle.attemptId, stage: HANDED_OFF_JOB_PROGRESS_STAGE }],
+    [{ taskId: handle.taskId, attemptId: handle.attemptId, stage: '搜索资料', toolName: 'web_search' }],
+  ]);
   assert.equal(ledger.ledgerSeq, seq);
   assert.deepEqual(ledger.get(handle.taskId), before);
   assert.equal(handle.state(), 'running');
@@ -262,6 +268,8 @@ test('T3 未知、歧义、终态及释放后的目标均不写账也不发进�
   const before = ledger.list();
   const seq = ledger.ledgerSeq;
   const outbox = ledger.outbox.listAll();
+  const initialProgressCount = onProgress.mock.callCount();
+  assert.equal(initialProgressCount, 4);
 
   for (const targetId of ['unknown-target', CHILD, 'finished-target']) {
     assert.equal(bus.reportNativeProgress({ targetId, stage: '搜索资料' }), false, targetId);
@@ -271,7 +279,7 @@ test('T3 未知、歧义、终态及释放后的目标均不写账也不发进�
   assert.equal(late.state(), 'running');
   bus.dispose();
   assert.equal(bus.reportNativeProgress({ targetId: 'late-target', stage: '搜索资料' }), false);
-  assert.equal(onProgress.mock.callCount(), 0);
+  assert.equal(onProgress.mock.callCount(), initialProgressCount);
   assert.equal(onReport.mock.callCount(), 1);
   assert.equal(ledger.ledgerSeq, seq);
   assert.deepEqual(ledger.list(), before);
@@ -297,15 +305,19 @@ test('T4 中间播报清洗为阶段词，可按目标或任务 ID 归属，且�
   assert.equal(state(), 'running');
   assert.equal(onReport.mock.callCount(), 0);
   assert.deepEqual(ledger.outbox.listAll(), []);
-  assert.equal(onProgress.mock.callCount(), 3);
-  const first = onProgress.mock.calls[0]?.arguments[0];
+  assert.equal(onProgress.mock.callCount(), 4);
+  assert.deepEqual(onProgress.mock.calls[0]?.arguments[0], {
+    taskId, attemptId, stage: HANDED_OFF_JOB_PROGRESS_STAGE,
+  });
+  const announcementCalls = onProgress.mock.calls.slice(1);
+  const first = announcementCalls[0]?.arguments[0];
   assert.ok(first);
   assert.deepEqual({ taskId: first.taskId, attemptId: first.attemptId }, { taskId, attemptId });
   assert.match(first.stage, /^正在 复核 展览目录中的作品来源和时间并/u);
   assert.doesNotMatch(first.stage, /TASK_RESULT|[\r\n\t]| {2}/u);
   assert.ok([...first.stage].length <= 24, first.stage);
-  assert.deepEqual(onProgress.mock.calls[1]?.arguments[0], { taskId, attemptId, stage: '核对 附录' });
-  assert.deepEqual(onProgress.mock.calls[2]?.arguments[0], { taskId, attemptId, stage: '核对清单' });
+  assert.deepEqual(announcementCalls[1]?.arguments[0], { taskId, attemptId, stage: '核对 附录' });
+  assert.deepEqual(announcementCalls[2]?.arguments[0], { taskId, attemptId, stage: '核对清单' });
 });
 
 const TASK = { taskId: 's2-task', attemptId: 's2-attempt-1' } as const;
@@ -615,7 +627,7 @@ test('T10 宿主阶段和耗时经 Omni 回答，原任务继续完成并报告'
   assert.ok(original);
   assert.equal(original.attempts[0]?.state, 'running');
   assert.equal(original.attempts[0]?.binding?.childId, CHILD);
-  assertRunningSnapshot(snapshots.at(-1) ?? '', original.taskId, query);
+  assertRunningSnapshot(snapshots.at(-1) ?? '', original.taskId, query, HANDED_OFF_PROGRESS_STAGE);
   const seq = ledger.ledgerSeq;
   const askStart = enqueueSpeech.mock.callCount();
   laneCalls.length = 0;
@@ -682,7 +694,7 @@ test('T10 宿主阶段和耗时经 Omni 回答，原任务继续完成并报告'
   const prompts = enqueueSpeech.mock.calls.slice(askStart).map((call) => call.arguments[0]);
   assert.equal(prompts.length, 3);
   assert.match(prompts[0] ?? '', /已耗时约\s*5\s*秒/u);
-  assert.doesNotMatch(prompts[0] ?? '', /当前阶段：/u);
+  assert.match(prompts[0] ?? '', new RegExp(`当前阶段：${HANDED_OFF_PROGRESS_STAGE}`, 'u'));
   assert.ok((prompts[0] ?? '').includes(query));
   assert.match(prompts[0] ?? '', /\brunning\b/u);
   for (const prompt of prompts.slice(1)) {

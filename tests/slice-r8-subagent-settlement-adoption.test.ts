@@ -5,6 +5,7 @@ import { setImmediate as flush } from 'node:timers/promises';
 import {
   BackgroundTaskBus,
   DEFAULT_NATIVE_SPEECH_FALLBACK_MS,
+  HANDED_OFF_PROGRESS_STAGE,
   type BackgroundTaskRunner,
 } from '../src/background-task-bus.ts';
 import { InMemoryBackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
@@ -202,7 +203,7 @@ test('S8.1a progress keeps S7.2 non-settlement and its complete emotional speech
   assert.equal(attemptOf(ledger, ref).state, 'running', '进度消息不得推进 attempt 终态');
   assert.equal(ledger.outbox.listPending().length, 0, '进度消息不得进入 Outbox');
   assert.equal(reports.length, 0, '进度消息不得触发汇报');
-  assert.deepEqual(progressStages, [[...rawProgress].slice(0, 24).join('')]);
+  assert.deepEqual(progressStages, [HANDED_OFF_PROGRESS_STAGE, [...rawProgress].slice(0, 24).join('')]);
 
   assert.equal(bus.settleNativeExecution({
     targetId: CHILD_A,
@@ -734,6 +735,8 @@ test('S8.3 malformed or cross-attempt TASK_RESULT envelopes in progress and deta
   const { ledger, clock, bus, reports, progressStages } = makeBus(t);
   const a = adoptTarget(bus, 'r8-env-guard-a');
   const b = adoptTarget(bus, 'r8-env-guard-b');
+  assert.deepEqual(progressStages, [HANDED_OFF_PROGRESS_STAGE, HANDED_OFF_PROGRESS_STAGE]);
+  progressStages.length = 0;
 
   // 畸形结构化信封进度：既不转发 stage 也不缓存
   bus.ingestExternalAnnouncement(

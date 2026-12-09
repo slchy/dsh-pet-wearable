@@ -9,6 +9,7 @@ import {
   type AnnouncementOutbox,
   type DeliveryAttemptOutcome,
 } from '../announcement-outbox.ts';
+import type { Clock } from '../app/clock.ts';
 import type { AnnounceItem } from '../app/dialog.ts';
 import {
   InMemoryBackgroundTaskLedgerV2,
@@ -280,6 +281,8 @@ export interface AssembleStreamingAgentDeps {
   readonly onAsrRefined?: (text: string, previous: string) => void;
   /** 显式注入统一任务控制面路由器（`null` = 禁用）；不传则按 `env` 自动装配。 */
   readonly taskControlRouter?: TaskControlRouter | null;
+  /** 可选注入时钟（S5-1，透传给 Live 编排器与后台总线）。 */
+  readonly clock?: Clock;
 }
 
 /** `VOICE_PIPELINE=live | cascade` 装配完、可以直接交给 `runVoiceServer` 的那一套。 */
@@ -425,6 +428,9 @@ export function assembleStreamingAgent(input: AssembleStreamingAgentDeps): Assem
     const taskControlRouter: TaskControlRouter | null = input.taskControlRouter !== undefined
       ? input.taskControlRouter
       : autoTaskControlRouter(env, log);
+    // time-knobs 扫这一行。不要拆行，也不要改成 process.env。
+    // S5-1：Pure Live 异步后台任务等待上限；0/非正值禁用硬超时（到期记 unknown）。
+    const asyncTimeoutMs = envNum(env, 'VOICE_ASYNC_TIMEOUT_MS', 180_000);
     const orch = new LiveOrchestrator({
       inner: dshAgent,
       tts,
@@ -434,6 +440,8 @@ export function assembleStreamingAgent(input: AssembleStreamingAgentDeps): Assem
       outbox: liveOutbox,
       ledger: liveLedger,
       taskControlRouter,
+      asyncTimeoutMs,
+      ...(input.clock === undefined ? {} : { clock: input.clock }),
       ...(refineAsr === null ? {} : { refineAsr }),
       ...(input.onAsrRefined === undefined ? {} : { onAsrRefined: input.onAsrRefined }),
       ...(refineHotwords !== '' ? { refineHotwords } : {}),

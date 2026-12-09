@@ -95,6 +95,14 @@ const DEFAULT_MAX_ASYNC_PENDING = 32;
 const NATIVE_PROGRESS_SPEECH_CAPACITY = 64;
 /** 原生终局事件（`subagent.finished` / `job/settled`）落账后等待主会话自发轮正文的默认宽限（毫秒）。 */
 export const DEFAULT_NATIVE_SPEECH_FALLBACK_MS = 2_500;
+/** 子代理进入 `handed_off` 时的默认阶段词（S5-2）。 */
+export const HANDED_OFF_PROGRESS_STAGE = '已派后台查询';
+/** 后台命令 job 进入 `handed_off` 时的默认阶段词（S5-2）。 */
+export const HANDED_OFF_JOB_PROGRESS_STAGE = '已派后台执行';
+/** S5-2：进入 `handed_off` 的默认阶段词按宿主目标类型二选一。 */
+function handoffStageFor(kind: 'job' | 'continuable_subagent'): string {
+  return kind === 'job' ? HANDED_OFF_JOB_PROGRESS_STAGE : HANDED_OFF_PROGRESS_STAGE;
+}
 /** 外部同步调用同时最多保留的移交令牌数；超出时淘汰最早的预登记。 */
 const EXTERNAL_HANDOFF_CAPACITY = 64;
 
@@ -235,6 +243,21 @@ export interface AdoptedRetryHandoffInput {
 export type AdoptedRetryHandoffOutcome =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: string };
+
+/**
+ * 续作重试已 `start` 且已把复制的 handoff descriptor 落盘后，交回总线接管的输入。
+ *
+ * 续作不在本进程 `runner.execute` 队列里：总线只补一条 `handed_off` 投影、
+ * 挂同一条一次性上限并投影初始阶段，绝不再次 create/start/bind。
+ */
+export interface AdoptedContinuationHandoffInput {
+  readonly taskId: string;
+  readonly attemptId: string;
+  readonly query: string;
+  readonly source: BackgroundTaskSource;
+  readonly silent: boolean;
+  readonly handoff: PersistedHandoffBinding;
+}
 
 /** 把多行任务结果信封要求并入给 dsh 的注记（Bus 与 Cascade 共用同一口径）。 */
 export function formatTaskResultEnvelopeNote(
@@ -1140,6 +1163,18 @@ export class BackgroundTaskBus {
     }
   }
 
+  /**
+   * S5-2：非静默任务刚进入 `handed_off` 时立即投影一次默认阶段词。
+   *
+   * 只在任务确实还停在 `handed_off` 时发射；静默任务绝不发。后续宿主
+   * `reportNativeProgress` 与 `agent-message` 中间进度会照常覆盖这一阶段词。
+   */
+  private emitHandoffProgress(task: TaskRecord, kind: 'job' | 'continuable_subagent'): void {
+    if (task.silent) return;
+    if (task.phase.kind !== 'handed_off') return;
+    this.emitNativeProgress(task.identity, handoffStageFor(kind), undefined);
+  }
+
   /** 显式 `meta.taskId` 指向的活跃非终态 attempt；本地投影优先，其次读账本。 */
   private resolveActiveNativeAttempt(taskId: string): AttemptRef | undefined {
     const local = this.tasks.get(taskId);
@@ -1613,6 +1648,13 @@ export class BackgroundTaskBus {
       : undefined;
     if (fanoutKey !== undefined) this.pendingFanoutParents.add(fanoutKey);
     const drained: UnboundHostEvent[] = [];
+    let stillRunning = false;
+    let parentRecord: TaskRecord | undefined;
+    let primaryHadProgress = false;
+    const siblingRefs: {
+      readonly ref: AttemptRef;
+      readonly target: AsyncDispatchTarget;
+    }[] = [];
     try {
       try {
         this.ledger.bindHandoff(input.taskId, input.attemptId, merged);
@@ -1644,7 +1686,7 @@ export class BackgroundTaskBus {
         return { ok: false, reason: errorText(err) };
       }
       // 若 bindHandoff 同步订阅者已把该 attempt 推进到终态/unknown，绝不覆盖安装陈旧 handed_off 投影。
-      let stillRunning = true;
+      stillRunning = true;
       try {
         const persisted = this.ledger.get(input.taskId);
         const active = persisted?.attempts.find((entry) => entry.attemptId === input.attemptId);
@@ -1652,11 +1694,7 @@ export class BackgroundTaskBus {
       } catch {
         stillRunning = true;
       }
-      const siblingRefs: {
-        readonly ref: AttemptRef;
-        readonly target: AsyncDispatchTarget;
-      }[] = [];
-      const parentRecord: TaskRecord = {
+      parentRecord = {
         identity,
         taskId: identity.taskId,
         query: input.query,
@@ -1695,9 +1733,13 @@ export class BackgroundTaskBus {
             targetId: merged.asyncTargetId,
             ...(afterSeq === undefined ? {} : { afterSeq }),
           });
+          primaryHadProgress = primaryTargetEvents.some(
+            (item) => item.type === 'announcement' && item.meta?.isProgress === true,
+          );
           if (primaryTargetEvents.length > 0) this.replayUnboundEvents(primaryTargetEvents);
         }
         for (const siblingTarget of siblingTargets) {
+          if (this.isDisposed()) break;
           const fallbackParentSessionId = merged.parentSessionId;
           const siblingForCreate: AsyncDispatchTarget =
             siblingTarget.parentSessionId === undefined
@@ -1736,6 +1778,13 @@ export class BackgroundTaskBus {
     }
     this.releaseExternalHandoff(handoff.handoffToken, preassigned);
     this.clearUnboundInboxIfIdle();
+    this.emitFanoutHandoffProgress(
+      stillRunning && !primaryHadProgress && parentRecord !== undefined
+        ? { task: parentRecord, kind: merged.kind }
+        : undefined,
+      siblingRefs,
+    );
+    if (this.isDisposed()) return { ok: true };
     this.replayUnboundEvents(
       this.filterDuplicateSingleTargetEnvelopes(
         drained,
@@ -1745,6 +1794,73 @@ export class BackgroundTaskBus {
       ),
     );
     return { ok: true };
+  }
+
+  /**
+   * 接管已落盘的续作重试：账本与 handoff 都已由重试入口写好，这里只补一条
+   * `handed_off` 本地投影、同一条一次性上限与初始阶段词，绝不重复 create/start/bind。
+   */
+  adoptContinuationHandoff(input: AdoptedContinuationHandoffInput): void {
+    if (this.cycle === 'disposed') return;
+    if (this.findTaskByIdentity(input.taskId, input.attemptId) !== undefined) return;
+    let identity: TaskIdentity;
+    try {
+      identity = makeLedgerIdentity(input.taskId, input.attemptId);
+    } catch {
+      return;
+    }
+    const ledger = this.ledger;
+    const isActiveRunning = (): boolean => {
+      try {
+        const persisted = ledger.get(input.taskId);
+        const attempt = persisted?.attempts.find(
+          (entry) => entry.attemptId === input.attemptId,
+        );
+        return persisted?.activeAttemptId === input.attemptId
+          && attempt !== undefined
+          && attempt.state === 'running'
+          && attempt.supersededBy === undefined
+          && attempt.cancelRequested !== true
+          && attempt.binding !== undefined;
+      } catch {
+        return false;
+      }
+    };
+    if (!isActiveRunning()) return;
+    const previous = this.tasks.get(input.taskId);
+    if (previous !== undefined) {
+      this.clearAsyncTimer(previous);
+      this.tasks.delete(input.taskId);
+    }
+    while (this.handedOffCount() >= this.maxAsyncPending) {
+      const oldest = this.firstHandedOff();
+      if (oldest === undefined) break;
+      this.writeLog(
+        `  后台    异步待决已满（${this.maxAsyncPending}），淘汰 ${oldest.taskId}`,
+      );
+      this.expireAsync(oldest);
+    }
+    // 淘汰回调可能同步释放总线或结算 attempt：必须重新确认后才安装投影。
+    if (this.isDisposed()) return;
+    if (!isActiveRunning()) return;
+    const record: TaskRecord = {
+      identity,
+      taskId: identity.taskId,
+      query: input.query,
+      source: input.source,
+      silent: input.silent,
+      epoch: this.sessionEpoch,
+      phase: { kind: 'handed_off', asyncTargetId: input.handoff.asyncTargetId },
+      controller: null,
+      ledgerStarted: true,
+      startedUnboundSeq: this.unboundInbox.currentSeq(),
+    };
+    this.tasks.set(taskKeyOf(record), record);
+    this.writeLog(
+      `  后台    续作移交 ${record.taskId}:${identity.attemptId}（等待 dsh 后台回调）`,
+    );
+    this.armAsyncTimeout(record);
+    this.emitHandoffProgress(record, input.handoff.kind);
   }
 
   /** 是否有在途轮次：本进程存在 `running_local` 任务，或外部同步调用尚未返回。 */
@@ -2020,6 +2136,7 @@ export class BackgroundTaskBus {
       ? this.fanoutKey(task.taskId, attemptId)
       : undefined;
     if (fanoutKey !== undefined) this.pendingFanoutParents.add(fanoutKey);
+    let primaryHadProgress = false;
     const siblingDrains: {
       readonly ref: AttemptRef;
       readonly target: AsyncDispatchTarget;
@@ -2110,11 +2227,15 @@ export class BackgroundTaskBus {
           targetId: asyncTargetId,
           ...(afterSeq === undefined ? {} : { afterSeq }),
         });
+        primaryHadProgress = primaryTargetEvents.some(
+          (item) => item.type === 'announcement' && item.meta?.isProgress === true,
+        );
         if (primaryTargetEvents.length > 0) this.replayUnboundEvents(primaryTargetEvents);
       }
       // S3.2：先把全部兄弟任务绑好，再统一 drain 早到事件；最后才释放外部令牌，
       // 保证 create/start/bind 期间到达的兄弟信封仍会被暂存。
       for (const siblingTarget of targets.slice(1)) {
+        if (this.isDisposed()) break;
         const ref = this.createFanoutSibling(
           task,
           siblingTarget,
@@ -2126,6 +2247,14 @@ export class BackgroundTaskBus {
       }
     } finally {
       if (fanoutKey !== undefined) this.pendingFanoutParents.delete(fanoutKey);
+    }
+    this.emitFanoutHandoffProgress(
+      primaryHadProgress ? undefined : { task, kind },
+      siblingDrains,
+    );
+    if (this.isDisposed()) {
+      this.releaseExternalHandoff(handoff.handoffToken, preassigned);
+      return this.toHandle(task, false);
     }
     const drained: UnboundHostEvent[] = [
       ...this.unboundInbox.drainFor({
@@ -3919,12 +4048,7 @@ export class BackgroundTaskBus {
     fallbackQuery: string = parent.query,
   ): AttemptRef | undefined {
     if (this.cycle === 'disposed') {
-      this.cancelOrphanedTarget(
-        parent.taskId,
-        attemptIdOf(parent),
-        target,
-        'bus_disposed',
-      );
+      // ADR-0006：dispose 绝不取消已启动的宿主目标，仅停止本地跟踪。
       return undefined;
     }
     const req: BackgroundTaskRequest = {
@@ -3976,6 +4100,7 @@ export class BackgroundTaskBus {
       `  后台    扇出兄弟入队 ${sibling.taskId} ${sibling.source} target=${target.targetId}`,
     );
     this.emitLifecycle({ type: 'queued', ...this.taskLifecycle(sibling) });
+    if (this.isDisposed()) return undefined;
     if (!this.advance(sibling, { type: 'start' })) {
       this.cancelOrphanedTarget(
         sibling.taskId,
@@ -3986,6 +4111,7 @@ export class BackgroundTaskBus {
       return undefined;
     }
     this.emitLifecycle({ type: 'running', ...this.taskLifecycle(sibling) });
+    if (this.isDisposed()) return undefined;
     try {
       this.ledger.bindHandoff(sibling.taskId, attemptId, {
         kind: target.kind,
@@ -4031,13 +4157,8 @@ export class BackgroundTaskBus {
       this.expireAsync(oldest);
     }
     if (this.isDisposed()) {
+      // ADR-0006：dispose 只清本地映射，绝不取消已启动的宿主目标。
       this.dropFanoutSibling(ref);
-      this.cancelOrphanedTarget(
-        sibling.taskId,
-        attemptId,
-        target,
-        'bus_disposed_during_sibling_handoff',
-      );
       return undefined;
     }
     if (!this.advance(sibling, { type: 'handoff', asyncTargetId: target.targetId })) {
@@ -4053,6 +4174,32 @@ export class BackgroundTaskBus {
     }
     this.armAsyncTimeout(sibling);
     return ref;
+  }
+
+  /**
+   * S5-2：全部扇出兄弟落账挂表后，按「主目标 → 兄弟」顺序投影初始阶段词。
+   *
+   * 建账循环中途不得同步触发 `onProgress`：订阅者可能在第一条进度里 `dispose()`，
+   * 此时兄弟尚未落账，定向取消会误杀已启动的宿主目标（ADR-0006：dispose 不取消）。
+   */
+  private emitFanoutHandoffProgress(
+    primary: { readonly task: TaskRecord; readonly kind: 'job' | 'continuable_subagent' } | undefined,
+    siblings: readonly {
+      readonly ref: AttemptRef;
+      readonly target: AsyncDispatchTarget;
+    }[],
+  ): void {
+    if (this.isDisposed()) return;
+    if (primary !== undefined) {
+      this.emitHandoffProgress(primary.task, primary.kind);
+    }
+    for (const { ref, target } of siblings) {
+      if (this.isDisposed()) return;
+      const siblingTask = this.findTaskByIdentity(ref.taskId, ref.attemptId);
+      if (siblingTask !== undefined) {
+        this.emitHandoffProgress(siblingTask, target.kind);
+      }
+    }
   }
 
   /**
@@ -4444,14 +4591,35 @@ export class BackgroundTaskBus {
   /**
    * 释放时只清本地追踪：计时器、早到暂存与登记表都要收干净，但绝不写账。
    * 在途 attempt 的持久状态原样留在账本里，等下次启动按 epoch 收 unknown。
+   *
+   * S5-3：放弃追踪前按相位统计未终结任务，只写一条结构化审计日志；空总线
+   * 静默，重复 `dispose()` 由吸收态挡住，不会重复打印。
    */
   private abandonTasksForDispose(): void {
+    let total = 0;
+    const phases: Record<string, number> = {};
+    const taskIds: string[] = [];
     for (const task of this.tasks.values()) {
       this.clearAsyncTimer(task);
       this.dropUnboundForAttempt(task, 'dispose');
       task.controller = null;
+      const kind = task.phase.kind;
+      if (kind === 'queued'
+        || kind === 'running_local'
+        || kind === 'handed_off'
+        || kind === 'cancelling'
+        || kind === 'unknown') {
+        total += 1;
+        phases[kind] = (phases[kind] ?? 0) + 1;
+        taskIds.push(task.taskId);
+      }
     }
     this.tasks.clear();
+    if (total > 0) {
+      this.writeLog(
+        `  后台    释放时移交未终结任务 ${JSON.stringify({ total, phases, taskIds })}`,
+      );
+    }
   }
 
   private deadHandle(req: BackgroundTaskRequest): BackgroundTaskHandle {
@@ -4854,6 +5022,7 @@ export class BackgroundTaskBus {
       ? this.fanoutKey(task.taskId, attemptId)
       : undefined;
     if (fanoutKey !== undefined) this.pendingFanoutParents.add(fanoutKey);
+    let primaryHadProgress = false;
     const siblingDrains: {
       readonly ref: AttemptRef;
       readonly target: AsyncDispatchTarget;
@@ -4918,6 +5087,7 @@ export class BackgroundTaskBus {
       // 多目标时必须先把全部静默兄弟建账并登记，之后统一 drain / 结算，避免泄漏。
       if (task.silent) {
         for (const siblingTarget of targets.slice(1)) {
+          if (this.isDisposed()) break;
           const ref = this.createFanoutSibling(task, siblingTarget, asyncDshSessionId);
           if (ref === undefined) continue;
           siblingDrains.push({ ref, target: siblingTarget });
@@ -4932,7 +5102,13 @@ export class BackgroundTaskBus {
           );
           this.expireAsync(oldest);
         }
-        if (this.isDisposed() || task.phase.kind !== 'running_local') {
+        if (this.isDisposed()) {
+          // ADR-0006：dispose 不取消已启动的兄弟宿主目标。
+          this.dropUnboundForAttempt(task, 'bus_disposed');
+          this.clearUnboundInboxIfIdle();
+          return;
+        }
+        if (task.phase.kind !== 'running_local') {
           this.dropUnboundForAttempt(task, 'left_running_during_handoff');
           for (const siblingTarget of targets.slice(1)) {
             this.cancelOrphanedTarget(
@@ -4971,12 +5147,16 @@ export class BackgroundTaskBus {
             targetId: target,
             afterSeq: task.startedUnboundSeq,
           });
+          primaryHadProgress = primaryTargetEvents.some(
+            (item) => item.type === 'announcement' && item.meta?.isProgress === true,
+          );
           if (primaryTargetEvents.length > 0) this.replayUnboundEvents(primaryTargetEvents);
         }
         // S3.2：先把全部兄弟任务建好、绑好并挂上限，再统一 drain/重放早到事件。
         // 早到的兄弟信封常带父 `(taskId, attemptId)`，必须等 `fanoutSiblings` 全部
         // 登记后才能确定性换路由，绝不按 FIFO 猜目标。
         for (const siblingTarget of targets.slice(1)) {
+          if (this.isDisposed()) break;
           const ref = this.createFanoutSibling(
             task,
             siblingTarget,
@@ -4990,6 +5170,11 @@ export class BackgroundTaskBus {
     } finally {
       if (fanoutKey !== undefined) this.pendingFanoutParents.delete(fanoutKey);
     }
+    this.emitFanoutHandoffProgress(
+      primaryHadProgress ? undefined : { task, kind },
+      siblingDrains,
+    );
+    if (this.isDisposed()) return;
     if (task.silent) {
       // 先统一 drain 全部目标，再逐条结算：父任务收尾会触发在途归零清理，
       // 不能把尚未摘出的兄弟早到事件留在收件箱里被一并清掉。
@@ -5193,6 +5378,8 @@ export class BackgroundTaskBus {
    * 缺省 / 0 / 非法值不挂计时器：任务一直 `running`，等真实回调。
    */
   private armAsyncTimeout(task: TaskRecord): void {
+    // 只有真正停在 `handed_off` 的等待才挂上限；同步重放/取消已把它带走时不再挂。
+    if (task.phase.kind !== 'handed_off') return;
     const timeoutMs = this.asyncTimeoutMs;
     if (timeoutMs === undefined) return;
     let fired = false;
@@ -6031,6 +6218,11 @@ export interface BackgroundTaskRetrierDeps {
   }) => void;
   /** 新执行分支：把原 query 以已 start 的新 attempt 派出去。 */
   readonly dispatch: (input: BackgroundRetryDispatchInput) => Promise<BackgroundRetryOutcome>;
+  /**
+   * 续作分支在 `bindHandoff` 落盘成功后通知本层（Live 用它把新 attempt 接进总线，
+   * 补挂硬超时并投影初始阶段）。回调抛错只记日志，绝不回退已落盘的续作。
+   */
+  readonly onContinuationAccepted?: (input: AdoptedContinuationHandoffInput) => void;
 }
 
 const RETRYABLE_LEDGER_STATES: ReadonlySet<string> = new Set([
@@ -6133,6 +6325,7 @@ export class BackgroundTaskRetrier {
         current.query,
         active,
         fresh.attemptId,
+        current,
       );
     }
     let outcome: BackgroundRetryOutcome;
@@ -6194,6 +6387,7 @@ export class BackgroundTaskRetrier {
     query: string,
     active: PersistedAttemptV2,
     newAttemptId: string,
+    current: PersistedBackgroundTaskV2,
   ): Promise<BackgroundRetryOutcome> {
     const ledger = this.deps.ledger;
     const binding = active.binding;
@@ -6258,6 +6452,21 @@ export class BackgroundTaskRetrier {
           ledger.bindHandoff(taskId, newAttemptId, handoff);
         } catch (error) {
           return this.markUnknown(taskId, newAttemptId, `续作 handoff 落盘失败：${errorText(error)}`);
+        }
+        // 已落盘就是续作事实：接管回调只做投影/计时器补挂，抛错也不能回退。
+        try {
+          this.deps.onContinuationAccepted?.({
+            taskId,
+            attemptId: newAttemptId,
+            query,
+            source: current.source,
+            silent: current.silent,
+            handoff,
+          });
+        } catch (error) {
+          this.deps.log?.(
+            `续作 ${taskId}:${newAttemptId} 接管回调失败：${errorText(error)}`,
+          );
         }
         return { outcome: 'continuing', taskId, attemptId: newAttemptId };
       }

@@ -66,6 +66,7 @@ CLOCK: dict[str, str] = {
     "SEMANTIC_END_TAG_BUDGET_MS": "wall",
     "FAST_LANE_TIMEOUT_MS": "wall",
     "DSH_TURN_TIMEOUT_MS": "wall",
+    "VOICE_ASYNC_TIMEOUT_MS": "wall",
     # 一级里的运维超时（仍是 .env，但不在停嘴→出声路径上）
     "MIAI_IDLE_TIMEOUT_MS": "wall",
     "MIAI_PHOTO_TIMEOUT_MS": "wall",
@@ -221,6 +222,7 @@ SHADED_BY: dict[str, str] = {
     "FIRST_WORD_BUDGET_MS": "无（它是报警线，不约束任何环节）",
     "FAST_LANE_TIMEOUT_MS": "模型段（它就是那一轮的上限）",
     "DSH_TURN_TIMEOUT_MS": "模型段（它就是那一轮的上限；超时后取消在途轮并换代）",
+    "VOICE_ASYNC_TIMEOUT_MS": "无关首声（Pure Live 异步后台任务等待上限；到期记 unknown 而不伪造失败，设为 0 禁用）",
     "DEFAULT_PLAYBACK_TAIL_MS": "无关首声（播完后等扬声器尾音散尽，防回声）",
     # 保活不产生延迟；超过服务端空闲才会让下一次请求打到已关的连接上
     "DEFAULT_KEEPALIVE_MS": "无关首声（不产生延迟，只在超过服务端空闲时导致连接失效）",
@@ -280,6 +282,7 @@ CAP: dict[str, str] = {
         "浏览器 20 ms PCM 帧可按帧触发；服务端 VAD / 非手动端点 STT 归 0"
     ),
     "FAST_LANE_TIMEOUT_MS": "FAST_LANE > 0 时固定；超时转 dsh",
+    "VOICE_ASYNC_TIMEOUT_MS": "到期记 unknown，设为 0 关闭",
     "TURN_JUDGE_SEQUENCE_BUDGET_MS": (
         "声学静音受 TURN_JUDGE_MAX_OPEN_SILENCE_MS 封顶；"
         "语义 more 豁免后受 DEFAULT_GATE_HOLD_MS（2000 ms）封顶"
@@ -309,6 +312,7 @@ NOT_ON_PATH = {
     "PARTIAL_PAUSE_PROMOTE_WINDOW_MS",
     "DEFAULT_PRIORITY_GATE_TTL_MS",
     "DSH_TURN_TIMEOUT_MS",
+    "VOICE_ASYNC_TIMEOUT_MS",
     "SUPERSEDED_TTL_MS",
     "ANNOUNCE_QUIET_MS",
     "PRESENCE_GRACE_MS",

@@ -70,6 +70,7 @@ export class CascadeLedgerBridge {
     this.retrier = new BackgroundTaskRetrier({
       ledger: this.ledger, inner: this.inner, log: this.log,
       isDisposed: () => this.disposed, dispatch: (input) => this.dispatchRetry(input),
+      onContinuationAccepted: (input) => this.bus.adoptContinuationHandoff(input),
     });
   }
 
