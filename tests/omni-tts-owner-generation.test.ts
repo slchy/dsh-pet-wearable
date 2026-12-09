@@ -17,9 +17,7 @@ import { omniTts, type RealtimeLike } from '../src/omni-tts.ts';
 
 interface Sent {
   type: string;
-  item_id?: string;
-  item?: { id?: string; role?: string; content?: Array<{ type?: string; text?: string }> };
-  session?: { instructions?: string; tools?: unknown };
+  item?: { id?: string; role?: string };
 }
 
 type Handler = (...args: never[]) => void;
@@ -103,6 +101,28 @@ async function until(
   assert.fail(message);
 }
 
+/** 走完 A 的首轮握手，直到它占槽并发出 response.create。 */
+async function openFirst(rig: Rig): Promise<FakeSocket> {
+  await until(() => rig.sockets.length === 1, 'A 应先建立连接');
+  const socket = rig.sockets[0];
+  assert.ok(socket);
+  socket.open();
+  await flush(1);
+  socket.message({ type: 'session.updated' });
+  await until(
+    () => socket.typeCount('response.create') === 1,
+    'A 应占槽并发出自己的 response.create',
+  );
+  return socket;
+}
+
+/** 收集一整段合成的音频；promise 在流结束时 resolve。 */
+function speak(rig: Rig, text: string, chunks: Buffer[]): Promise<void> {
+  return (async () => {
+    for await (const chunk of rig.tts.synthesize(text)) chunks.push(chunk);
+  })();
+}
+
 function beginResponse(socket: FakeSocket, seq: number, byte: number): void {
   socket.message({
     type: 'conversation.item.created',
@@ -124,7 +144,7 @@ function finishResponse(socket: FakeSocket, status = 'completed'): void {
 
 /**
  * 测试失败时也要把还挂在 `take()` / 等待者上的协程放走，否则清理阶段的
- * 30 s 超时会把一次 RED 拖成「永久挂起」。
+ * 30 s 超时会把一次失败拖成「永久挂起」。
  */
 async function dispose(rig: Rig, pending: ReadonlyArray<Promise<unknown>>): Promise<void> {
   for (const socket of rig.sockets) {
@@ -152,15 +172,7 @@ test(
     let c: Promise<void> | null = null;
 
     try {
-      await until(() => rig.sockets.length === 1, 'A 应先建立连接');
-      const socketA = rig.sockets[0]!;
-      socketA.open();
-      await flush(1);
-      socketA.message({ type: 'session.updated' });
-      await until(
-        () => socketA.typeCount('response.create') === 1,
-        'A 应占槽并发出自己的 response.create',
-      );
+      const socketA = await openFirst(rig);
 
       beginResponse(socketA, 1, 1);
       const first = await aFirst;
@@ -172,9 +184,7 @@ test(
       rig.tts.close?.();
       await flush(1);
 
-      b = (async () => {
-        for await (const chunk of rig.tts.synthesize('B 段。')) bChunks.push(chunk);
-      })();
+      b = speak(rig, 'B 段。', bChunks);
       pending.push(b);
       await until(() => rig.sockets.length === 2, 'B 应在强制清场后重建连接');
       const socketB = rig.sockets[1]!;
@@ -187,8 +197,7 @@ test(
       );
 
       // 让 A 的旧协程迟到地继续一步：它越过 yield 后会看到连接代次已变，
-      // 走「合成期间连接已更换」的收尾分支。当前实现里旧票和新票都是 1，
-      // 所以这个迟到的 releaseIdle 会误放 B。
+      // 必须走「合成期间连接已更换」的收尾分支，不能碰 B 的槽。
       const aLate = a.next();
       pending.push(aLate);
       const late = await aLate;
@@ -206,9 +215,7 @@ test(
 
       // C 只有在 B 仍占槽时才必须排队。若 A 的迟到释放误放了 B，C 会立刻
       // 在同一条新连接上发第二条 response.create，与 B 并行合成。
-      c = (async () => {
-        for await (const chunk of rig.tts.synthesize('C 段。')) cChunks.push(chunk);
-      })();
+      c = speak(rig, 'C 段。', cChunks);
       pending.push(c);
       await flush(8);
       assert.equal(
@@ -259,25 +266,13 @@ test(
     const aChunks: Buffer[] = [];
     const bChunks: Buffer[] = [];
 
-    const a = (async () => {
-      for await (const chunk of rig.tts.synthesize('A 段。')) aChunks.push(chunk);
-    })();
+    const a = speak(rig, 'A 段。', aChunks);
     const pending: Promise<unknown>[] = [a];
 
     try {
-      await until(() => rig.sockets.length === 1, 'A 应先建立连接');
-      const socket = rig.sockets[0]!;
-      socket.open();
-      await flush(1);
-      socket.message({ type: 'session.updated' });
-      await until(
-        () => socket.typeCount('response.create') === 1,
-        'A 应占槽并发出自己的 response.create',
-      );
+      const socket = await openFirst(rig);
 
-      const b = (async () => {
-        for await (const chunk of rig.tts.synthesize('B 段。')) bChunks.push(chunk);
-      })();
+      const b = speak(rig, 'B 段。', bChunks);
       pending.push(b);
       await flush(6);
       assert.equal(

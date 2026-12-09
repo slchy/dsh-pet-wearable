@@ -73,7 +73,6 @@ interface Rig {
   readonly drops: AnnounceItem[];
   readonly failed: Array<{ readonly item: AnnounceItem; readonly error: Error }>;
   readonly fallbacks: Array<{ readonly item: AnnounceItem; readonly interrupted: boolean }>;
-  readonly logs: string[];
   readonly setWearing: (value: boolean | null) => void;
   readonly listenStarts: () => number;
 }
@@ -96,7 +95,6 @@ function makeRig(options: RigOptions = {}): Rig {
   const drops: AnnounceItem[] = [];
   const failed: Array<{ readonly item: AnnounceItem; readonly error: Error }> = [];
   const fallbacks: Array<{ readonly item: AnnounceItem; readonly interrupted: boolean }> = [];
-  const logs: string[] = [];
 
   const mic: AnnounceMic | undefined = options.mic === true
     ? {
@@ -147,7 +145,7 @@ function makeRig(options: RigOptions = {}): Rig {
       ? {}
       : { onAnnounceError: options.onAnnounceError }),
     onFallbackAnnounceSpoken: (item, interrupted) => { fallbacks.push({ item, interrupted }); },
-    log: (line) => { logs.push(line); },
+    log: () => {},
   });
 
   return {
@@ -161,7 +159,6 @@ function makeRig(options: RigOptions = {}): Rig {
     drops,
     failed,
     fallbacks,
-    logs,
     setWearing: (value) => { wearing = value; },
     listenStarts: () => calls.filter((call) => call.op === 'listen.start').length,
   };
@@ -797,7 +794,8 @@ test(
 
       assert.deepEqual(errors, ['err-1:upstream glitch']);
       assert.equal(rig.scheduler.pendingCount, 1, '错误回调自身抛错不得导致条目丢失');
-      assert.ok(rig.logs.some((line) => line.includes('失败回调异常')));
+      assert.equal(rig.scheduler.phase, 'deferred', '错误回调抛错后仍应进入退避等待');
+      assert.equal(rig.clock.pending, 1, '错误回调抛错不得吞掉退避重试定时器');
 
       await advance(rig.clock, ANNOUNCE_QUIET_MS);
       assert.equal(attempts, 2, '退避期满后应正常重播');
@@ -929,56 +927,85 @@ test(
 );
 
 test(
-  'S0.5b hold 拦截播报时日志明确区分用户暂停而非前台正忙或用户说话',
+  'S0.5b hold 拦截播报：条目不丢、不排空窗重试，解除 hold 后同一条立即续播',
   { timeout: 10_000 },
   async () => {
-    // 1. speakAnnounce 期间置 hold 并返回 defer
+    // 1. `speakAnnounce` 挂起期间置 hold 并返回 defer：条目留在队首。
+    //    前台正忙 / 用户刚说完都会排 800 ms 空窗重试；hold 只等解除，不排定时器。
     const pendingSpeak = deferred<SpeakOutcome>();
+    let speakAttempts = 0;
     const deferRig = makeRig({
-      speakAnnounce: async () => pendingSpeak.promise,
+      speakAnnounce: async () => {
+        speakAttempts += 1;
+        return speakAttempts === 1 ? pendingSpeak.promise : 'spoken';
+      },
     });
     try {
-      deferRig.scheduler.enqueue({ speech: '暂停日志测试 1', taskId: 'hold-log-1' });
+      deferRig.scheduler.enqueue({ speech: '暂停测试 1', taskId: 'hold-1' });
       await advance(deferRig.clock, 0);
+      assert.equal(deferRig.scheduler.phase, 'speaking');
+      assert.equal(speakAttempts, 1);
+
       deferRig.scheduler.setHold(true, 'pause');
       pendingSpeak.resolve('defer');
       await advance(deferRig.clock, 0);
 
-      assert.ok(
-        deferRig.logs.some((line) => line.includes('用户暂停')),
-        `应记录用户暂停，实际日志：${deferRig.logs.join(' | ')}`,
+      assert.equal(deferRig.scheduler.pendingCount, 1, '暂停不能让条目消失');
+      assert.equal(deferRig.scheduler.phase, 'deferred');
+      assert.equal(deferRig.clock.pending, 0, 'hold 拦截不排空窗重试');
+      assert.equal(deferRig.drops.length, 0);
+
+      await advance(deferRig.clock, ANNOUNCE_QUIET_MS * 2);
+      assert.equal(speakAttempts, 1, '解除 hold 前不得自行重试');
+
+      deferRig.scheduler.setHold(false, 'resume');
+      await advance(deferRig.clock, 0);
+
+      assert.equal(speakAttempts, 2, '解除 hold 后应立刻续播同一条');
+      assert.deepEqual(
+        deferRig.speakCalls.map((item) => item.taskId),
+        ['hold-1', 'hold-1'],
+        '两次尝试必须是同一条，不得重复入队',
       );
-      assert.equal(
-        deferRig.logs.some((line) => line.includes('前台车道正忙')),
-        false,
-        'hold 拦截不应误报前台车道正忙',
-      );
+      assert.equal(deferRig.scheduler.phase, 'empty');
     } finally {
       deferRig.scheduler.dispose();
     }
 
-    // 2. opening_mic 期间置 hold
+    // 2. 开麦等待期间置 hold：麦开了也不出声，同样不排空窗重试；
+    //    解除 hold 后重走开麦并成功播报。
     const micReady = deferred<boolean>();
     const micRig = makeRig({
       mic: true,
       awaitMicOpen: async () => micReady.promise,
     });
     try {
-      micRig.scheduler.enqueue({ speech: '暂停日志测试 2', taskId: 'hold-log-2' });
+      micRig.scheduler.enqueue({ speech: '暂停测试 2', taskId: 'hold-2' });
       await advance(micRig.clock, 0);
+      assert.equal(micRig.scheduler.phase, 'opening_mic');
+
       micRig.scheduler.setHold(true, 'pause');
       micReady.resolve(true);
       await advance(micRig.clock, 0);
 
-      assert.ok(
-        micRig.logs.some((line) => line.includes('开麦期间用户暂停')),
-        `应记录开麦期间用户暂停，实际日志：${micRig.logs.join(' | ')}`,
+      assert.equal(micRig.speakCalls.length, 0, 'hold 期间麦开了也不得出声');
+      assert.equal(micRig.scheduler.pendingCount, 1, '条目必须留在队首');
+      assert.equal(micRig.scheduler.phase, 'deferred');
+      assert.equal(micRig.clock.pending, 0, '开麦期间 hold 也不排空窗重试');
+      assert.equal(micRig.drops.length, 0);
+
+      await advance(micRig.clock, ANNOUNCE_QUIET_MS * 2);
+      assert.equal(micRig.speakCalls.length, 0, '解除 hold 前不得出声');
+
+      micRig.scheduler.setHold(false, 'resume');
+      await advance(micRig.clock, 0);
+
+      assert.deepEqual(
+        micRig.speakCalls.map((item) => item.taskId),
+        ['hold-2'],
+        '解除 hold 后应重走开麦并播报同一条',
       );
-      assert.equal(
-        micRig.logs.some((line) => line.includes('开麦期间用户说了一句')),
-        false,
-        'hold 拦截不应误报开麦期间用户说了一句',
-      );
+      assert.equal(micRig.scheduler.phase, 'empty');
     } finally {
       micRig.scheduler.dispose();
     }

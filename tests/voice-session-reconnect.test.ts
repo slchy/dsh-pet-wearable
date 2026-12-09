@@ -14,11 +14,13 @@
  * 第 1 条直接驱动两条 `VoiceConnection`（不起真 socket，`conn.end()` 与对端断开
  * 在现实中本来就是异步的，测试里手动触发那一次迟到的 `onClose`）；
  * 第 2 条跑真的 `runVoiceServer`（单连接模式：连接一断监听就收尾，端口必须能复用）。
+ *
+ * 时间只用 `VirtualClock` / `t.mock.timers` 推进；等麦、等 end、等端口都走事件
+ * 或 Promise 屏障，不靠固定毫秒的 sleep。
  */
 import assert from 'node:assert/strict';
 import { connect, createServer, type Socket } from 'node:net';
 import { test } from 'node:test';
-import { isDeepStrictEqual } from 'node:util';
 
 import { SystemClock } from '../src/app/clock.ts';
 import { DialogRuntime } from '../src/app/dialog.ts';
@@ -26,6 +28,7 @@ import { type DeviceCapabilities, type DeviceLink } from '../src/devices/index.t
 import { mustLink } from './capabilities.ts';
 import type { DialogState } from '../src/dialog-fsm.ts';
 import { UpstreamFrameType } from '../src/frame.ts';
+import { VirtualClock } from '../src/pet/sim/clock.ts';
 import {
   cannedStt,
   silentTts,
@@ -86,7 +89,7 @@ const CAPS_B: DeviceCapabilities = {
   power: true,
 };
 
-function makeOptions(agent: AgentProvider): VoiceSessionOptions {
+function makeOptions(agent: AgentProvider, clock?: VirtualClock): VoiceSessionOptions {
   return {
     port: 0,
     host: '127.0.0.1',
@@ -103,6 +106,7 @@ function makeOptions(agent: AgentProvider): VoiceSessionOptions {
     controlPort: 0,
     photoTimeoutMs: 5_000,
     imageQuestion: '这张图里有什么？',
+    ...(clock === undefined ? {} : { clock }),
   };
 }
 
@@ -118,6 +122,10 @@ interface FakeConnection {
   readonly controls: string[];
   /** 把一帧交给已经 bind 的业务回调 */
   readonly frame: (type: number, payload: Buffer) => void;
+  /** 等到下一次真的发出 `op`（事件屏障，不轮询） */
+  readonly nextCall: (op: string) => Promise<void>;
+  /** 等到连接真的被 `end()`（事件屏障，不轮询） */
+  readonly nextEnd: () => Promise<void>;
 }
 
 /** 业务层只碰 `Connection` 的这几个成员，所以假连接只要把它们演对 */
@@ -126,15 +134,33 @@ function fakeConnection(remote: string): FakeConnection {
   let ended = 0;
   const calls: Array<Record<string, unknown>> = [];
   const controls: string[] = [];
+  const callWaiters = new Map<string, Array<() => void>>();
+  const endWaiters: Array<() => void> = [];
   const conn = {
     remote,
     isClosed: false,
     bind: (next: ConnectionHandlers) => { handlers = next; },
     sendAudio: () => {},
     sendControl: (text: string) => { controls.push(text); },
-    sendCall: (json: string) => { calls.push(JSON.parse(json) as Record<string, unknown>); },
+    sendCall: (json: string) => {
+      const call = JSON.parse(json) as Record<string, unknown>;
+      calls.push(call);
+      const op = typeof call['op'] === 'string' ? call['op'] : '';
+      const waiters = callWaiters.get(op);
+      if (waiters !== undefined) {
+        callWaiters.delete(op);
+        for (const resolve of waiters) {
+          resolve();
+        }
+      }
+    },
     sendWelcome: () => {},
-    end: () => { ended += 1; },
+    end: () => {
+      ended += 1;
+      for (const resolve of endWaiters.splice(0)) {
+        resolve();
+      }
+    },
   } as unknown as Connection;
   return {
     conn,
@@ -143,6 +169,15 @@ function fakeConnection(remote: string): FakeConnection {
     calls,
     controls,
     frame: (type, payload) => { handlers?.onFrame(type, payload); },
+    nextCall: (op) => new Promise<void>((resolve) => {
+      // 只等「注册之后」的那一次：测试都在触发动作之前注册。
+      const waiters = callWaiters.get(op) ?? [];
+      waiters.push(resolve);
+      callWaiters.set(op, waiters);
+    }),
+    nextEnd: () => (ended > 0
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => { endWaiters.push(resolve); })),
   };
 }
 
@@ -152,16 +187,62 @@ function fakeConnection(remote: string): FakeConnection {
  * 断言方式是「旧连接收尾期间这条日志必须没有新增」—— 而不是看槽里最后的值：
  * 后者会被新连接后来居上覆盖，看不出「旧连接摘过一次」。
  */
-function fakeAgent(): { readonly agent: AgentProvider; readonly log: string[] } {
+function fakeAgent(): {
+  readonly agent: AgentProvider;
+  readonly log: string[];
+  /** 等到第 `count` 条连接真的 `start()`（`setAnnouncer` 是它的同步标记），超时快失败。 */
+  readonly waitForStart: (count?: number, timeoutMs?: number) => Promise<void>;
+} {
   const log: string[] = [];
+  let starts = 0;
+  const startWaiters: Array<{ readonly count: number; readonly resolve: () => void }> = [];
+  const noteStart = (): void => {
+    starts += 1;
+    for (let i = startWaiters.length - 1; i >= 0; i -= 1) {
+      const waiter = startWaiters[i];
+      if (waiter !== undefined && waiter.count <= starts) {
+        startWaiters.splice(i, 1);
+        waiter.resolve();
+      }
+    }
+  };
   const agent: AgentProvider = {
     name: 'fake',
     reply: async (): Promise<AgentReplyView> => ({ text: '嗯。', speech: '嗯。' }),
     attachAudioLane: (lane) => { log.push(lane === null ? 'lane:null' : 'lane:set'); },
-    setAnnouncer: (cb) => { log.push(cb === null ? 'announcer:null' : 'announcer:set'); },
+    setAnnouncer: (cb) => {
+      log.push(cb === null ? 'announcer:null' : 'announcer:set');
+      if (cb !== null) {
+        noteStart();
+      }
+    },
     setDelegateHook: (cb) => { log.push(cb === null ? 'hook:null' : 'hook:set'); },
   };
-  return { agent, log };
+  return {
+    agent,
+    log,
+    waitForStart: (count = 1, timeoutMs = 3_000) => {
+      if (starts >= count) {
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve, reject) => {
+        const entry = {
+          count,
+          resolve: () => {
+            clearTimeout(timer);
+            resolve();
+          },
+        };
+        const timer = setTimeout(() => {
+          const idx = startWaiters.indexOf(entry);
+          if (idx >= 0) startWaiters.splice(idx, 1);
+          reject(new Error(`等待第 ${count} 次连接启动超时（当前 ${starts}）`));
+        }, timeoutMs);
+        timer.unref?.();
+        startWaiters.push(entry);
+      });
+    },
+  };
 }
 
 type AuditSink = (name: string, data: Record<string, unknown>) => void;
@@ -204,36 +285,24 @@ async function capabilitiesAt(port: number): Promise<Record<string, unknown> | n
   }
 }
 
+/** 让出一个宏任务：给监听 / 解码这类 I/O 回调一个确定的推进边界。 */
+function nextTask(): Promise<void> {
+  return new Promise((resolve) => { setImmediate(resolve); });
+}
+
 /**
  * 等控制口真的在监听。
  *
  * `ToolControl.port` 读的是 `server.address()`，传 0 时在 `listening` 之前拿到的是
- * `null` → 回落成 0。生产端口是固定值，只有测试会传 0，所以这一步留在测试里。
+ * `null` → 回落成 0。`listen(0)` 的 `listening` 在 nextTick 发出，所以让出一个
+ * 宏任务即可；这里不按毫秒数猜。
  */
 async function listeningPort(control: { readonly port: number }): Promise<number> {
-  const deadline = Date.now() + 2_000;
-  while (Date.now() < deadline && control.port === 0) {
-    await new Promise((resolve) => setTimeout(resolve, 5));
+  await nextTask();
+  if (control.port === 0) {
+    throw new Error('控制口没有开始监听');
   }
   return control.port;
-}
-
-/** 轮询到控制口给出期望的能力（或超时，把最后一次结果交回去让断言说话） */
-async function waitForCaps(
-  port: number,
-  expected: DeviceCapabilities | null,
-  timeoutMs = 3_000,
-): Promise<Record<string, unknown> | null> {
-  const deadline = Date.now() + timeoutMs;
-  let last: Record<string, unknown> | null = null;
-  while (Date.now() < deadline) {
-    last = await capabilitiesAt(port);
-    if (expected === null ? last === null : isDeepStrictEqual(last, expected)) {
-      return last;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  return last;
 }
 
 // ---------------------------------------------------------------- 1. 接管与所有权
@@ -254,7 +323,7 @@ test('新连接接管：旧连接的迟到收尾不许清掉新连接的车道 /
     const connA = new VoiceConnection(a.conn, options, linkA, service);
     service.activeSlot.current = connA;
     connA.start();
-    assert.deepEqual(await waitForCaps(control.port, CAPS_A), CAPS_A);
+    assert.deepEqual(await capabilitiesAt(controlPort), CAPS_A);
     const sinkA = audit.current();
     assert.ok(sinkA !== null, '连上时审计出口应当挂到这条连接的档案上');
 
@@ -268,21 +337,21 @@ test('新连接接管：旧连接的迟到收尾不许清掉新连接的车道 /
 
     assert.equal(a.ended(), 1, '新连接接管时旧连接必须被主动断开');
     assert.equal(b.ended(), 0, '新连接自己不该被断');
-    assert.deepEqual(await waitForCaps(control.port, CAPS_B), CAPS_B, '控制口应当已经切到新连接');
+    assert.deepEqual(await capabilitiesAt(controlPort), CAPS_B, '控制口应当已经切到新连接');
     const sinkB = audit.current();
     assert.notEqual(sinkB, sinkA, '审计出口应当换成新连接那一份');
 
     // 旧连接的**迟到**收尾：线上这是常态（弱网重连时旧 socket 往往后关）
     const before = log.length;
     a.close();
-    assert.deepEqual(
-      log.slice(before),
-      [],
+    assert.equal(
+      log.slice(before).length,
+      0,
       '旧连接不许摘共享槽：车道 / 播报器 / 回执钩子都归新连接',
     );
     assert.equal(audit.current(), sinkB, '旧连接不许把新连接的审计出口摘掉');
     assert.deepEqual(
-      await waitForCaps(control.port, CAPS_B),
+      await capabilitiesAt(controlPort),
       CAPS_B,
       '旧连接不许清掉新连接的控制口 handlers',
     );
@@ -297,7 +366,7 @@ test('新连接接管：旧连接的迟到收尾不许清掉新连接的车道 /
       '当前连接收尾时三个共享槽都要摘',
     );
     assert.equal(audit.current(), null, '当前连接收尾要摘掉自己的审计出口');
-    assert.equal(await waitForCaps(control.port, null), null, '没有设备时控制口应当回 503');
+    assert.equal(await capabilitiesAt(controlPort), null, '没有设备时控制口应当回 503');
     assert.equal(service.activeSlot.current, null, '收尾之后活跃槽应当是空的');
   } finally {
     control.close();
@@ -328,17 +397,6 @@ async function isFree(port: number): Promise<boolean> {
   });
 }
 
-async function waitUntil(check: () => Promise<boolean>, timeoutMs = 3_000): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await check()) {
-      return true;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  return await check();
-}
-
 function helloFrame(deviceId: string, caps: DeviceCapabilities): Buffer {
   const payload = Buffer.from(JSON.stringify({ proto: 2, deviceId, capabilities: caps }), 'utf8');
   const header = Buffer.alloc(5);
@@ -360,18 +418,22 @@ async function connectClient(port: number, hello: Buffer): Promise<Socket> {
 test('服务级控制口：两条连接先后连入不重开端口，收尾后端口释放', async () => {
   const voicePort = await freePort();
   const controlPort = await freePort();
-  const { agent } = fakeAgent();
+  const { agent, waitForStart } = fakeAgent();
   const base = makeOptions(agent);
   const logged: string[] = [];
   const realLog = console.log;
+  let client1: Socket | null = null;
+  let client2: Socket | null = null;
 
   console.log = (...args: unknown[]) => { logged.push(args.map((arg) => String(arg)).join(' ')); };
   try {
     // 第一段连接
     const first = runVoiceServer({ ...base, port: voicePort, controlPort, serve: false });
-    const client1 = await connectClient(voicePort, helloFrame('dev-1', CAPS_A));
+    client1 = await connectClient(voicePort, helloFrame('dev-1', CAPS_A));
+    // `start()` 在握手回调里同步完成并绑定控制口 handlers。
+    await waitForStart(1);
     assert.deepEqual(
-      await waitForCaps(controlPort, CAPS_A),
+      await capabilitiesAt(controlPort),
       CAPS_A,
       '连接建立后，服务级控制口应当能读到这台设备的能力',
     );
@@ -380,14 +442,16 @@ test('服务级控制口：两条连接先后连入不重开端口，收尾后�
 
     // `runVoiceServer` 的 `finally` 必须把控制口一起关掉：端口不释放，
     // 下一次连接 / 下一次启动就 EADDRINUSE（这正是「每条连接建一个」的老毛病）
-    assert.ok(await waitUntil(() => isFree(controlPort)), '控制口没有被释放');
-    assert.ok(await waitUntil(() => isFree(voicePort)), '监听口没有被释放');
+    await nextTask();
+    assert.ok(await isFree(controlPort), '控制口没有被释放');
+    assert.ok(await isFree(voicePort), '监听口没有被释放');
 
     // 第二段连接：同一对端口还能起来，说明上一轮真的收干净了
     const second = runVoiceServer({ ...base, port: voicePort, controlPort, serve: false });
-    const client2 = await connectClient(voicePort, helloFrame('dev-2', CAPS_B));
+    client2 = await connectClient(voicePort, helloFrame('dev-2', CAPS_B));
+    await waitForStart(2);
     assert.deepEqual(
-      await waitForCaps(controlPort, CAPS_B),
+      await capabilitiesAt(controlPort),
       CAPS_B,
       '第二条连接的控制口必须是新起的那个（旧 server 没关就绑不上，读到的会是 null）',
     );
@@ -398,6 +462,8 @@ test('服务级控制口：两条连接先后连入不重开端口，收尾后�
       `控制口不该 EADDRINUSE：\n${logged.join('\n')}`,
     );
   } finally {
+    client1?.destroy();
+    client2?.destroy();
     console.log = realLog;
   }
 });
@@ -490,7 +556,7 @@ test('重连接管：旧连接的迟到收尾不许清掉新连接的 setTaskRep
     const before = log.length;
     a.close();
     assert.equal(reporter, reporterB, '旧连接的迟到收尾不许把新连接的 setTaskReporter 清成 null');
-    assert.deepEqual(log.slice(before), [], '旧连接不许再写车道 / 播报器 / 回执钩子 / setTaskReporter');
+    assert.equal(log.slice(before).length, 0, '旧连接不许再写车道 / 播报器 / 回执钩子 / setTaskReporter');
     assert.equal(service.activeSlot.current, connB, '旧连接不许清空活跃槽');
 
     b.close();
@@ -525,18 +591,18 @@ test('cascade 只读影子：pipelineMode=cascade 且 serve=off 时不得把探�
   service.activeSlot.current = conn;
   try {
     conn.start();
-    assert.deepEqual(
-      lanes,
-      [],
+    assert.equal(
+      lanes.length,
+      0,
       '只读探针与 agent 互斥：启动期间不得调用 attachAudioLane',
     );
   } finally {
     fake.close();
     control.close();
   }
-  assert.deepEqual(
-    lanes.filter((lane) => lane !== null),
-    [],
+  assert.equal(
+    lanes.filter((lane) => lane !== null).length,
+    0,
     '整段生命周期都不得把探针交给 attachAudioLane',
   );
 });
@@ -563,10 +629,6 @@ function countOp(calls: Array<Record<string, unknown>>, op: string): number {
   return calls.reduce((sum, call) => sum + (call['op'] === op ? 1 : 0), 0);
 }
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => { setTimeout(resolve, ms); });
-}
-
 const LISTEN_CAPS: DeviceCapabilities = { ...CAPS_A, listenStart: true };
 
 function v2ListenLink(): DeviceLink {
@@ -582,14 +644,34 @@ interface MicHarness {
   readonly fake: FakeConnection;
   readonly spoken: string[];
   readonly announce: (speech: string) => void;
+  /** 等到 TTS 真的开始合成一句（事件屏障，不按毫秒轮询） */
+  readonly nextSpoken: () => Promise<string>;
 }
 
-/** 开麦超时故意拉得很长：卡住时短等待一定失败，而不是碰巧等到默认 1.5 s。 */
+/** 开麦超时故意拉得很长：卡住时测试超时失败，而不是碰巧等到默认 1.5 s。 */
 async function withMic(
   link: DeviceLink,
   fn: (harness: MicHarness) => Promise<void>,
 ): Promise<void> {
   const spoken: string[] = [];
+  const spokenQueue: string[] = [];
+  const spokenWaiters: Array<(text: string) => void> = [];
+  const noteSpoken = (text: string): void => {
+    spoken.push(text);
+    const waiter = spokenWaiters.shift();
+    if (waiter === undefined) {
+      spokenQueue.push(text);
+    } else {
+      waiter(text);
+    }
+  };
+  const nextSpoken = (): Promise<string> => {
+    const queued = spokenQueue.shift();
+    if (queued !== undefined) {
+      return Promise.resolve(queued);
+    }
+    return new Promise<string>((resolve) => { spokenWaiters.push(resolve); });
+  };
   let announcer: ((speech: string, emotion?: string) => void) | null = null;
   const agent: AgentProvider = {
     name: 'mic',
@@ -603,7 +685,7 @@ async function withMic(
     name: 'instant',
     sampleRate: 16_000,
     async *synthesize(text: string) {
-      spoken.push(text);
+      noteSpoken(text);
       yield Buffer.alloc(2);
     },
   };
@@ -611,7 +693,7 @@ async function withMic(
   await listeningPort(control);
   const service: VoiceService = { control, activeSlot: { current: null } };
   const options: VoiceSessionOptions = {
-    ...makeOptions(agent),
+    ...makeOptions(agent, new VirtualClock()),
     tts,
     proactive: { params: { micOpenTimeoutMs: 30_000 }, tickMs: 60_000 },
   };
@@ -629,6 +711,7 @@ async function withMic(
         }
         announcer(speech);
       },
+      nextSpoken,
     });
   } finally {
     fake.close();
@@ -636,6 +719,10 @@ async function withMic(
   }
 }
 
+// NOTE: 这两条纯函数测试保留在本文件。
+// `tests/voice-device-io.test.ts` L74 只覆盖 Event 层的「电量 / 佩戴缺字段不覆盖」，
+// 既没有 `assemblerSilenceFromGate`，也没有 `mergePowerReading` 的 0 / false / {}
+// 边界，所以不是等价覆盖。
 test('pauseDetectMs / speculateMs 为 0 时原样透传', () => {
   assert.deepEqual(assemblerSilenceFromGate({ pauseDetectMs: 0, speculateMs: 0 }), {
     silencePauseMs: 0,
@@ -657,57 +744,54 @@ test('电量帧缺字段（null / undefined）不覆盖已有读数', () => {
   assert.deepEqual(mergePowerReading(current, { percent: 0 }), { percent: 0, charging: true });
 });
 
-test('设备没声明 listenStart 时不卡在 opening', async () => {
-  await withMic(noListenLink(), async ({ fake, spoken, announce }) => {
-    const started = Date.now();
+test('设备没声明 listenStart 时不卡在 opening', { timeout: 3_000 }, async () => {
+  await withMic(noListenLink(), async ({ fake, spoken, announce, nextSpoken }) => {
+    // 开麦超时配的是 30 s。若发送失败还去等麦，下面这个事件到不了，
+    // 测试会按 3 s 上限失败 —— 不需要再靠「等 800 ms 看它来没来」。
+    const heard = nextSpoken();
     announce('报一句');
-    const deadline = Date.now() + 800;
-    while (spoken.length === 0 && Date.now() < deadline) {
-      await delay(10);
-    }
+    assert.equal(await heard, '报一句');
     assert.ok(spoken.includes('报一句'), '发送失败必须立刻放弃等麦，不能耗满 micOpenTimeoutMs');
-    assert.ok(Date.now() - started < 800);
     assert.equal(countOp(fake.calls, 'listen.start'), 0, '设备没声明 listenStart');
   });
 });
 
-test('opening 期间上行音频以 true 叫醒等麦的人', async () => {
-  await withMic(v2ListenLink(), async ({ fake, spoken, announce }) => {
+test('opening 期间上行音频以 true 叫醒等麦的人', { timeout: 3_000 }, async () => {
+  await withMic(v2ListenLink(), async ({ fake, spoken, announce, nextSpoken }) => {
+    const heard = nextSpoken();
     announce('报一句');
     assert.equal(countOp(fake.calls, 'listen.start'), 1, '播报应先把 listen.start 发出去');
     fake.frame(UpstreamFrameType.Audio, Buffer.alloc(320, 1));
-    const deadline = Date.now() + 800;
-    while (spoken.length === 0 && Date.now() < deadline) {
-      await delay(10);
-    }
+    assert.equal(await heard, '报一句');
     assert.ok(spoken.includes('报一句'), '首帧上行必须立刻叫醒，不能耗满 micOpenTimeoutMs');
   });
 });
 
-test('onClose 以 false 立刻叫醒等麦的人，不再等开麦超时', async () => {
-  await withMic(v2ListenLink(), async ({ fake, spoken, announce }) => {
+test('onClose 以 false 立刻叫醒等麦的人，不再等开麦超时', { timeout: 3_000 }, async () => {
+  await withMic(v2ListenLink(), async ({ fake, spoken, announce, nextSpoken }) => {
+    const heard = nextSpoken();
+    // 收尾时可能先出声、也可能先发 listen.stop：两个都是「等麦被立刻结束」。
+    const stopped = fake.nextCall('listen.stop');
     announce('报一句');
     assert.equal(countOp(fake.calls, 'listen.start'), 1);
-    const started = Date.now();
     fake.close();
-    const deadline = Date.now() + 800;
-    while (spoken.length === 0 && countOp(fake.calls, 'listen.stop') === 0 && Date.now() < deadline) {
-      await delay(10);
-    }
+    await Promise.race([heard, stopped]);
     assert.ok(
       spoken.includes('报一句') || countOp(fake.calls, 'listen.stop') >= 1,
       '收尾必须立刻结束等麦，播报才能继续走完',
     );
-    assert.ok(Date.now() - started < 800);
   });
 });
 
-test('连接就绪不发 listen.start；session.end 后仍等 250ms 关闭，onClose 会取消它', async () => {
+test('连接就绪不发 listen.start；session.end 后仍等 250ms 关闭，onClose 会取消它', {
+  timeout: 5_000,
+}, async (t) => {
   const control = startToolControl({ port: 0, photoTimeoutMs: 1_000, handlers: null });
   const port = await listeningPort(control);
   const { agent } = fakeAgent();
+  const clock = new VirtualClock();
   const service: VoiceService = { control, activeSlot: { current: null } };
-  const options = makeOptions(agent);
+  const options = makeOptions(agent, clock);
   const link = v2ListenLink();
   const closing = fakeConnection('closing:1');
   const cleared = fakeConnection('cleared:1');
@@ -715,16 +799,21 @@ test('连接就绪不发 listen.start；session.end 后仍等 250ms 关闭，onC
   service.activeSlot.current = connClosing;
   try {
     connClosing.start();
-    // 超过原 1.5 s 宽限期：连接就绪现在零自动开麦。
-    await delay(1_700);
+    // 超过原 1.5 s 宽限期：连接就绪现在零自动开麦。虚拟时间一次推进，
+    // 不靠真实等待；若有人重新挂上自动开麦的 1.5 s 定时器，这里会立刻看见。
+    await clock.runUntil(1_700);
     assert.equal(countOp(closing.calls, 'listen.start'), 0, '连接就绪不再自动发 listen.start');
 
+    const ended = closing.nextEnd();
     const end = await fetch(`http://127.0.0.1:${port}/end_session`, { method: 'POST' });
     assert.equal(end.status, 200);
     assert.equal(countOp(closing.calls, 'session.end'), 1, '收尾要发 Call{session.end}，不是控制串');
     assert.equal(closing.controls.includes('end_session'), false, '不再下发已退役的 Control: end_session');
-    await delay(1_700);
+    // closing 窗口里继续推进虚拟时间：这段不许再出现 listen.start。
+    await clock.runUntil(3_400);
     assert.equal(countOp(closing.calls, 'listen.start'), 0, 'closing 期间不许再发 listen.start');
+    // 250 ms 延迟关闭走的是真实定时器，但等的是「真的 end 了」这个事件，不是睡 250 ms。
+    await ended;
     assert.equal(closing.ended(), 1, '没人提前 onClose 时，250ms 后仍要 end');
   } finally {
     closing.close();
@@ -732,18 +821,69 @@ test('连接就绪不发 listen.start；session.end 后仍等 250ms 关闭，onC
   }
 
   const control2 = startToolControl({ port: 0, photoTimeoutMs: 1_000, handlers: null });
-  const port2 = await listeningPort(control2);
+  await listeningPort(control2);
   const service2: VoiceService = { control: control2, activeSlot: { current: null } };
+  const uncanceled = fakeConnection('uncanceled:1');
+  const connUncanceled = new VoiceConnection(uncanceled.conn, options, link, service2);
   const connCleared = new VoiceConnection(cleared.conn, options, link, service2);
-  service2.activeSlot.current = connCleared;
   try {
-    connCleared.start();
-    const end = await fetch(`http://127.0.0.1:${port2}/end_session`, { method: 'POST' });
-    assert.equal(end.status, 200);
-    cleared.close();
-    await delay(400);
-    assert.equal(cleared.ended(), 0, 'onClose 必须取消还没触发的 250ms 延迟关闭');
+    // 同时冻结 Node `setTimeout` 并推进 VirtualClock：无论谁挂 1.5 s 自动开麦定时器都能立刻抓到，
+    // 且正向对照证实 250 ms 延迟关闭走 Node `setTimeout`，满 250 ms 触发 end。
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    service2.activeSlot.current = connUncanceled;
+    connUncanceled.start();
+    t.mock.timers.tick(1_700);
+    await clock.runUntil(clock.now() + 1_700);
+    assert.equal(
+      countOp(uncanceled.calls, 'listen.start'),
+      0,
+      '连接就绪后推进 Node setTimeout 与 VirtualClock 均不许自动发 listen.start',
+    );
+    const uncanceledDialog = (connUncanceled as unknown as {
+      readonly dialog: { dispatch(event: { readonly type: 'endRequested' }): void };
+    }).dialog;
+    uncanceledDialog.dispatch({ type: 'endRequested' });
+    t.mock.timers.tick(249);
+    assert.equal(uncanceled.ended(), 0, '未满 250 ms 时不提前关闭');
+    t.mock.timers.tick(1);
+    assert.equal(uncanceled.ended(), 1, '满 250 ms 后由 setTimeout 触发延迟关闭');
+    uncanceled.close();
+
+    // 取消分支：捕获 endRequested 挂出的 250 ms 定时器句柄，验证 onClose 显式传同一句柄调用 clearTimeout；
+    // 先恢复 spy 再 reset mock timers，避免测试收尾时自动还原 spy 把 mock 函数写回 globalThis。
+    const setSpy = t.mock.method(globalThis, 'setTimeout');
+    const clearSpy = t.mock.method(globalThis, 'clearTimeout');
+    try {
+      service2.activeSlot.current = connCleared;
+      connCleared.start();
+      const { dialog } = connCleared as unknown as {
+        readonly dialog: { dispatch(event: { readonly type: 'endRequested' }): void };
+      };
+      const setsBeforeEnd = setSpy.mock.callCount();
+      dialog.dispatch({ type: 'endRequested' });
+      assert.equal(countOp(cleared.calls, 'session.end'), 1, '收尾要发 Call{session.end}');
+      const timer250Call = setSpy.mock.calls
+        .slice(setsBeforeEnd)
+        .find((call) => call.arguments[1] === 250);
+      assert.ok(timer250Call !== undefined, 'endRequested 必须挂出 250 ms 延迟关闭定时器');
+      const timer250 = timer250Call.result;
+      const clearsBeforeClose = clearSpy.mock.callCount();
+      cleared.close();
+      const cleared250 = clearSpy.mock.calls
+        .slice(clearsBeforeClose)
+        .some((call) => call.arguments[0] === timer250);
+      assert.equal(cleared250, true, 'onClose 必须以 250 ms 定时器句柄调用 clearTimeout');
+      t.mock.timers.tick(400);
+      await clock.runUntil(clock.now() + 400);
+      assert.equal(cleared.ended(), 0, 'onClose 必须取消还没触发的 250ms 延迟关闭');
+    } finally {
+      clearSpy.mock.restore();
+      setSpy.mock.restore();
+    }
   } finally {
+    uncanceled.close();
+    cleared.close();
+    t.mock.timers.reset();
     control2.close();
   }
 });

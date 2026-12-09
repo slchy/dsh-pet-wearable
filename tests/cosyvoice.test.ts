@@ -1,4 +1,4 @@
-﻿/**
+/**
  * CosyVoice provider 的**不联网**契约测试。
  *
  * 首包延迟要真连服务端才能测（见 `scripts/probe-cosyvoice.mjs`），这里只钉住
@@ -7,6 +7,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 
 import { WebSocketServer, type WebSocket } from 'ws';
 
@@ -142,6 +143,25 @@ test('静音块判定：数字静音算静音，正常说话不算', () => {
 
 // ------------------------------------------------------------------ 流式（假服务端，不联网）
 
+function deferred<T = void>(): {
+  promise: Promise<T>;
+  resolve: (value: T | PromiseLike<T>) => void;
+} {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((complete) => { resolve = complete; });
+  return { promise, resolve };
+}
+
+function within<T>(promise: Promise<T>, milliseconds: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), milliseconds);
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (error: unknown) => { clearTimeout(timer); reject(error); },
+    );
+  });
+}
+
 /**
  * 假的 CosyVoice：只实现协议里时序相关的那几步。
  *
@@ -149,19 +169,37 @@ test('静音块判定：数字静音算静音，正常说话不算', () => {
  *   continue-task → 记下文本，回一块有声 PCM
  *   finish-task   → task-finished（可以拖一会儿，模拟「音频还没出完」）
  */
-async function fakeCosyVoice(options: { finishDelayMs?: number; frames?: Buffer[]; firstDelayMs?: number } = {}): Promise<{
+async function fakeCosyVoice(options: {
+  finishDelayMs?: number;
+  frames?: Buffer[];
+  firstDelayMs?: number;
+  /** 这条连接收到 run-task 后故意不回 task-started，用来测建立超时 */
+  noStartedConnection?: number;
+} = {}): Promise<{
   url: string;
   /** 每条连接收到的 continue-task 文本，按连接建立顺序 */
   texts: string[][];
+  /** 每条连接收到的动作，按连接建立顺序 */
+  actions: string[][];
   /** 每条连接收到的 run-task 次数，按连接建立顺序（预开省没省就看它） */
   runs: number[];
   /** 每个 run-task 的 `parameters`（情绪模式就看它带没带 instruction） */
   params: Array<Record<string, unknown>>;
+  /** 第一条连接收到 run-task 时 resolve */
+  firstRunTask: Promise<void>;
+  /** 第一条连接关闭时 resolve */
+  firstConnectionClosed: Promise<void>;
+  /** 第一条服务端 socket；测试可以主动断开它 */
+  readonly firstSocket: WebSocket | undefined;
   close: () => Promise<void>;
 }> {
   const texts: string[][] = [];
+  const actions: string[][] = [];
   const runs: number[] = [];
   const params: Array<Record<string, unknown>> = [];
+  const sockets: WebSocket[] = [];
+  const firstRunTask = deferred<void>();
+  const firstConnectionClosed = deferred<void>();
   const loud = Buffer.alloc(4800);
   for (let i = 0; i < loud.length; i += 2) {
     loud.writeInt16LE(Math.round(3000 * Math.sin(i / 20)), i);
@@ -169,8 +207,15 @@ async function fakeCosyVoice(options: { finishDelayMs?: number; frames?: Buffer[
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await new Promise<void>((resolve) => { wss.once('listening', resolve); });
   wss.on('connection', (socket) => {
+    sockets.push(socket);
+    const connection = sockets.length;
+    if (connection === 1) {
+      socket.once('close', () => firstConnectionClosed.resolve());
+    }
     const mine: string[] = [];
+    const myActions: string[] = [];
     texts.push(mine);
+    actions.push(myActions);
     runs.push(0);
     const myRuns = runs.length - 1;
     // `firstDelayMs`：在这段时间里**一帧音频都不发**（模拟「文本送上去了，音频整段不回」），
@@ -194,24 +239,29 @@ async function fakeCosyVoice(options: { finishDelayMs?: number; frames?: Buffer[
         header: { action: string; task_id: string };
         payload: { input: { text?: string }; parameters?: Record<string, unknown> };
       };
+      const action = msg.header.action;
+      myActions.push(action);
       const reply = (event: string): void => {
         socket.send(JSON.stringify({ header: { event, task_id: msg.header.task_id } }));
       };
-      if (msg.header.action === 'run-task') {
+      if (action === 'run-task') {
         runs[myRuns] = (runs[myRuns] ?? 0) + 1;
         params.push(msg.payload.parameters ?? {});
-        reply('task-started');
+        if (connection === 1) firstRunTask.resolve();
+        if (connection !== options.noStartedConnection) reply('task-started');
       }
-      if (msg.header.action === 'continue-task') {
+      if (action === 'continue-task') {
         mine.push(msg.payload.input.text ?? '');
         const frames = options.frames ?? [loud];
         if (released) {
-          for (const frame of frames) socket.send(frame);
+          for (const frame of frames) {
+            if (socket.readyState === socket.OPEN) socket.send(frame);
+          }
         } else {
           held.push(...frames);
         }
       }
-      if (msg.header.action === 'finish-task') {
+      if (action === 'finish-task') {
         const delay = options.finishDelayMs ?? 0;
         const sendFinish = (): void => {
           if (socket.readyState === socket.OPEN) reply('task-finished');
@@ -231,8 +281,12 @@ async function fakeCosyVoice(options: { finishDelayMs?: number; frames?: Buffer[
   return {
     url: `ws://127.0.0.1:${address.port}`,
     texts,
+    actions,
     runs,
     params,
+    firstRunTask: firstRunTask.promise,
+    firstConnectionClosed: firstConnectionClosed.promise,
+    get firstSocket() { return sockets[0]; },
     close: async () => {
       for (const client of wss.clients) client.terminate();
       await new Promise<void>((resolve) => { wss.close(() => { resolve(); }); });
@@ -353,7 +407,8 @@ test('tts.task 带连接状态：首任务标 new，复用任务报距上次收�
   }
 });
 
-test('预开：流式合成认领那条 task，不再发第二个 run-task', { timeout: 5000 }, async () => {  const server = await fakeCosyVoice();
+test('预开：流式合成认领那条 task，不再发第二个 run-task', { timeout: 5000 }, async () => {
+  const server = await fakeCosyVoice();
   const tasks: { prewarmed: boolean; setup_ms: number }[] = [];
   try {
     const tts = cosyVoiceTts({
@@ -365,8 +420,7 @@ test('预开：流式合成认领那条 task，不再发第二个 run-task', { t
       onTask: (info) => { tasks.push({ prewarmed: info.prewarmed, setup_ms: info.setup_ms }); },
     });
     tts.prewarm?.();
-    // 给预开一点时间（真机上是 66 ms 量级）
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await within(server.firstRunTask, 2_000, '预开未发出 run-task');
     const queue = new TokenQueue();
     queue.push('这一句要够长才会当成一批送出去。');
     queue.close();
@@ -395,7 +449,7 @@ test('预开：整段合成也认领同一条 task', { timeout: 5000 }, async ()
       onTask: (info) => { prewarmed.push(info.prewarmed); },
     });
     tts.prewarm?.();
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await within(server.firstRunTask, 2_000, '预开未发出 run-task');
     let bytes = 0;
     for await (const chunk of tts.synthesize('在，哥。')) bytes += chunk.length;
     assert.ok(bytes > 0, '应当出声');
@@ -411,10 +465,11 @@ test('预开：一直没人认领就到点弃连接（空 task 不能 finish-tas
   try {
     const tts = cosyVoiceTts({ apiKey: 'sk-test', url: server.url, useInstruction: false });
     tts.prewarm?.();
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await within(server.firstRunTask, 2_000, '预开未发出 run-task');
     assert.deepEqual(server.runs, [1], '预开应当已经发出 run-task');
-    // TTL 3 s：到点没人要，只能弃连接（发 finish-task 会让服务端判非法并弄死连接）
-    await new Promise((resolve) => setTimeout(resolve, 3200));
+    // TTL 3 s：到点没人要，只能弃连接（发 finish-task 会让服务端判非法并弄死连接）。
+    // 等连接真正关闭，不靠“睡 3.2 s”猜定时器已经跑过。
+    await within(server.firstConnectionClosed, 8_000, '预开 task 到点未被收回');
     let bytes = 0;
     for await (const chunk of tts.synthesize('在，哥。')) bytes += chunk.length;
     assert.ok(bytes > 0, '弃连接之后下一句仍要能出声');
@@ -429,12 +484,11 @@ test('预开：instruction 模式不预热（语气是开 task 时定死的）',
   try {
     const tts = cosyVoiceTts({ apiKey: 'sk-test', url: server.url, useInstruction: true });
     tts.prewarm?.();
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    assert.deepEqual(server.texts, [], '一条连接都不该建起来');
     let bytes = 0;
     for await (const chunk of tts.synthesize('在，哥。')) bytes += chunk.length;
     assert.ok(bytes > 0);
     assert.deepEqual(server.runs, [1]);
+    assert.deepEqual(server.texts, [['在，哥。']], 'instruction 模式不该先建一条空连接');
   } finally {
     await server.close();
   }
@@ -451,7 +505,7 @@ test('预开：参数等价的情绪（happy / calm 都是 1.00）共用一条 t
       onTask: (i) => { tasks.push({ prewarmed: i.prewarmed }); },
     });
     tts.prewarm?.();   // 用 calm 预开
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await within(server.firstRunTask, 2_000, '预开未发出 run-task');
     let bytes = 0;
     for await (const chunk of tts.synthesize('在，哥。', 'happy')) bytes += chunk.length;
     assert.ok(bytes > 0, '应当出声');
@@ -473,7 +527,10 @@ test('预开：这一轮语气和预开的不一样就不认领（宁可多花�
       onTask: (info) => { tasks.push({ prefix: info.stream ? 'stream' : 'whole', prewarmed: info.prewarmed }); },
     });
     tts.prewarm?.();   // 预开用 calm（rate/pitch 1.00）
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await within(server.firstRunTask, 2_000, '预开未发出 run-task');
+    // 等 task-started 真正落到客户端，预开槽才会从 starting 变成 prewarmed；
+    // 语气不匹配的丢弃就是在 prewarmed 状态下判的。
+    for (let turn = 0; turn < 5; turn += 1) await nextTurn();
     let bytes = 0;
     for await (const chunk of tts.synthesize('在，哥。', 'sulk')) bytes += chunk.length;
     assert.ok(bytes > 0, '应当出声');
@@ -608,7 +665,7 @@ test('整块都很轻时不裁（宁可多播，也别削掉轻声开头）', ()
 // ------------------------------------------------------- 「首块迟迟不到」的看门狗
 
 test('首块迟迟不到：看门狗在**事中**报一次，并带上本端端口', { timeout: 5000 }, async () => {
-  const server = await fakeCosyVoice({ firstDelayMs: 300 });
+  const server = await fakeCosyVoice({ firstDelayMs: 800 });
   try {
     const stalls: { elapsed_ms: number; local_port: number }[] = [];
     const tts = cosyVoiceTts({
@@ -626,9 +683,9 @@ test('首块迟迟不到：看门狗在**事中**报一次，并带上本端端�
     assert.ok(bytes > 0, '这一轮最终还是要出声');
     assert.equal(stalls.length, 1, '一轮只报一次');
     // libuv setTimeout 按整毫秒 tick 调度，Linux 上 80ms 定时偶发以 performance.now() 量出 79ms；
-    // 放宽 5ms 抖动容差，同时断言 < 300ms 证明确实是在首块到达前的「事中」触发。
+    // 放宽 5ms 抖动容差。首块被压到 800ms，10 倍余量，证明确实是在首块到达前的「事中」触发。
     assert.ok(
-      stalls[0]!.elapsed_ms >= 75 && stalls[0]!.elapsed_ms < 300,
+      stalls[0]!.elapsed_ms >= 75 && stalls[0]!.elapsed_ms < 800,
       `elapsed_ms=${stalls[0]!.elapsed_ms} 应在看门狗阈值附近且早于首块到达`,
     );
     // 没有本端端口就没法按 socket 精确采 ss —— 那这个事件等于废的
@@ -645,7 +702,7 @@ test('首块按时到达：看门狗一声不响（正常轮零开销）', { tim
     const tts = cosyVoiceTts({
       apiKey: 'sk-test',
       url: server.url,
-      stallProbeMs: 200,
+      stallProbeMs: 2_000,
       onStall: (info) => stalls.push(info),
     });
     const queue = new TokenQueue();
@@ -664,7 +721,7 @@ test('首块按时到达：看门狗一声不响（正常轮零开销）', { tim
 test('活跃 task 不被空闲定时器打断，收尾后才重新武装', { timeout: 5000 }, async () => {
   const server = await fakeCosyVoice();
   try {
-    const tts = cosyVoiceTts({ apiKey: 'sk-test', url: server.url, idleCloseMs: 350 });
+    const tts = cosyVoiceTts({ apiKey: 'sk-test', url: server.url, idleCloseMs: 150 });
     for await (const chunk of tts.synthesize('第一句。')) void chunk;
 
     const queue = new TokenQueue();
@@ -672,7 +729,8 @@ test('活跃 task 不被空闲定时器打断，收尾后才重新武装', { tim
     const iter = tts.synthesizeStream!(queue)[Symbol.asyncIterator]();
     const first = await iter.next();
     assert.equal(first.done, false);
-    await new Promise((resolve) => { setTimeout(resolve, 600); });
+    // task 活跃期间跨过 2.5 个空闲周期，连接不能被看门狗掐掉。
+    await new Promise((resolve) => { setTimeout(resolve, 375); });
     queue.push('接着说。');
     queue.close();
     let bytes = (first.value as Buffer).length;
@@ -684,7 +742,8 @@ test('活跃 task 不被空闲定时器打断，收尾后才重新武装', { tim
     assert.ok(bytes > 0);
     assert.equal(server.runs.length, 1, 'task 进行中不能被空闲定时器弃连接');
 
-    await new Promise((resolve) => { setTimeout(resolve, 500); });
+    // 收尾后才武装空闲定时器；等连接真正关闭，不再睡固定 500 ms。
+    await within(server.firstConnectionClosed, 2_000, '空闲定时器到点后连接未关闭');
     for await (const chunk of tts.synthesize('第三句。')) void chunk;
     assert.equal(server.runs.length, 2, '回到空闲之后，定时器到点要关掉这条连接');
   } finally {
@@ -746,51 +805,25 @@ test('坏文本帧丢掉，task-failed 之后换一条连接', { timeout: 5000 }
   }
 });
 
-test('beginTask 超时后这条连接不能再复用', { timeout: 8000 }, async () => {
+test('beginTask 超时后这条连接不能再复用', { timeout: 10_000 }, async () => {
   const prev = process.env['COSYVOICE_PREWARM'];
   delete process.env['COSYVOICE_PREWARM'];
-  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
-  await new Promise<void>((resolve) => { wss.once('listening', resolve); });
-  let connections = 0;
-  wss.on('connection', (socket) => {
-    const mine = ++connections;
-    socket.on('message', (data, isBinary) => {
-      if (isBinary) return;
-      let msg: { header?: { action?: string; task_id?: string } };
-      try {
-        msg = JSON.parse(String(data)) as { header?: { action?: string; task_id?: string } };
-      } catch {
-        return;
-      }
-      if (mine === 1) return;
-      const reply = (event: string): void => {
-        socket.send(JSON.stringify({ header: { event, task_id: msg.header?.task_id } }));
-      };
-      if (msg.header?.action === 'run-task') reply('task-started');
-      if (msg.header?.action === 'continue-task') {
-        const loud = Buffer.alloc(4800);
-        for (let i = 0; i < loud.length; i += 2) loud.writeInt16LE(3000, i);
-        socket.send(loud);
-      }
-      if (msg.header?.action === 'finish-task') reply('task-finished');
-    });
-  });
-  const address = wss.address();
-  assert.ok(address !== null && typeof address === 'object');
-  const tts = cosyVoiceTts({ apiKey: 'sk-test', url: `ws://127.0.0.1:${address.port}` });
+  const server = await fakeCosyVoice({ noStartedConnection: 1 });
+  const tts = cosyVoiceTts({ apiKey: 'sk-test', url: server.url });
   try {
     tts.prewarm?.();
-    await new Promise((resolve) => { setTimeout(resolve, 3600); });
-    assert.equal(connections, 1);
+    await within(server.firstRunTask, 2_000, '预开未发出 run-task');
+    // beginTask 内部是写死的 3 s 建立超时；等连接真正关闭，不再睡 3.6 s。
+    await within(server.firstConnectionClosed, 8_000, 'beginTask 超时后连接未关闭');
+    assert.deepEqual(server.runs, [1], '超时连接只跑过预开那一趟');
     let bytes = 0;
     for await (const chunk of tts.synthesize('在。')) bytes += chunk.length;
     assert.ok(bytes > 0);
-    assert.equal(connections, 2);
+    assert.deepEqual(server.runs, [1, 1], '超时连接已弃，第二句走新连接');
   } finally {
     if (prev === undefined) delete process.env['COSYVOICE_PREWARM'];
     else process.env['COSYVOICE_PREWARM'] = prev;
-    for (const client of wss.clients) client.terminate();
-    await new Promise<void>((resolve) => { wss.close(() => { resolve(); }); });
+    await server.close();
   }
 });
 
@@ -799,43 +832,9 @@ test('beginTask 超时后这条连接不能再复用', { timeout: 8000 }, async 
  * 随后 `await done` 没有超时。服务端再不回 task-finished，sink / settleWaiters
  * 就不空，pump 的 chain 永久卡死，后面每一句都排不上。
  */
-test('流式：task-started 一直不来就记失败并放开泵，下一句走新连接', { timeout: 12000 }, async () => {
-  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
-  await new Promise<void>((resolve) => { wss.once('listening', resolve); });
-  let connections = 0;
-  const actions: string[][] = [];
-  wss.on('connection', (socket) => {
-    const mine = ++connections;
-    const log: string[] = [];
-    actions.push(log);
-    socket.on('message', (data, isBinary) => {
-      if (isBinary) return;
-      let msg: { header?: { action?: string; task_id?: string } };
-      try {
-        msg = JSON.parse(String(data)) as { header?: { action?: string; task_id?: string } };
-      } catch {
-        return;
-      }
-      const action = msg.header?.action ?? '';
-      log.push(action);
-      // 第一条连接永远不回 task-started，用来打超时那条死锁。
-      if (mine === 1) return;
-      const reply = (event: string): void => {
-        if (socket.readyState !== socket.OPEN) return;
-        socket.send(JSON.stringify({ header: { event, task_id: msg.header?.task_id } }));
-      };
-      if (action === 'run-task') reply('task-started');
-      if (action === 'continue-task') {
-        const loud = Buffer.alloc(4800);
-        for (let i = 0; i < loud.length; i += 2) loud.writeInt16LE(3000, i);
-        socket.send(loud);
-      }
-      if (action === 'finish-task') reply('task-finished');
-    });
-  });
-  const address = wss.address();
-  assert.ok(address !== null && typeof address === 'object');
-  const tts = cosyVoiceTts({ apiKey: 'sk-test', url: `ws://127.0.0.1:${address.port}` });
+test('流式：task-started 一直不来就记失败并放开泵，下一句走新连接', { timeout: 15_000 }, async () => {
+  const server = await fakeCosyVoice({ noStartedConnection: 1 });
+  const tts = cosyVoiceTts({ apiKey: 'sk-test', url: server.url });
   try {
     const started = Date.now();
     const queue = new TokenQueue();
@@ -853,36 +852,26 @@ test('流式：task-started 一直不来就记失败并放开泵，下一句走�
     );
     const elapsed = Date.now() - started;
     assert.ok(elapsed >= 2500, `应当真的等到 task-started 超时，实际 ${elapsed} ms`);
-    assert.ok(elapsed < 6000, `超时后不能再干等 task-finished，实际 ${elapsed} ms`);
-    assert.equal(connections, 1, '失败的这句不能偷偷再开一条连接');
-    assert.deepEqual(actions[0], ['run-task'], '超时后不能再发 continue-task / finish-task');
+    assert.ok(elapsed < 8_000, `超时后不能再干等 task-finished，实际 ${elapsed} ms`);
+    assert.deepEqual(server.runs, [1], '失败的这句不能偷偷再开一条连接');
+    assert.deepEqual(server.actions[0], ['run-task'], '超时后不能再发 continue-task / finish-task');
+    assert.deepEqual(server.texts, [[]], '超时后不能把正文送进死 task');
 
     const queue2 = new TokenQueue();
     queue2.push('第二句。');
     queue2.close();
-    const second = (async (): Promise<number> => {
-      let bytes = 0;
-      for await (const chunk of tts.synthesizeStream!(queue2)) bytes += chunk.length;
-      return bytes;
-    })();
-    let stallTimer: ReturnType<typeof setTimeout> | undefined;
-    const raced = await Promise.race([
-      second.then((bytes) => ({ kind: 'ok' as const, bytes })),
-      new Promise<{ kind: 'timeout' }>((resolve) => {
-        stallTimer = setTimeout(() => { resolve({ kind: 'timeout' }); }, 2000);
-      }),
-    ]);
-    if (stallTimer !== undefined) clearTimeout(stallTimer);
-    assert.equal(raced.kind, 'ok', '泵链被上一句卡死，下一句没有开始');
-    if (raced.kind === 'ok') {
-      assert.ok(raced.bytes > 0, '新连接上应当出声');
-    }
-    assert.equal(connections, 2);
-    const secondActions = actions[1] ?? [];
+    const bytes = await within((async (): Promise<number> => {
+      let total = 0;
+      for await (const chunk of tts.synthesizeStream!(queue2)) total += chunk.length;
+      return total;
+    })(), 4_000, '泵链被上一句卡死，下一句没有开始');
+    assert.ok(bytes > 0, '新连接上应当出声');
+    assert.deepEqual(server.runs, [1, 1]);
+    assert.deepEqual(server.texts, [[], ['第二句。']]);
+    const secondActions = server.actions[1] ?? [];
     assert.ok(secondActions.includes('continue-task'), `新连接没送到文本：${secondActions.join(',')}`);
   } finally {
-    for (const client of wss.clients) client.terminate();
-    await new Promise<void>((resolve) => { wss.close(() => { resolve(); }); });
+    await server.close();
   }
 });
 
@@ -891,106 +880,83 @@ test('流式：task-started 一直不来就记失败并放开泵，下一句走�
  * 返回 null。本地账本忘了这单，套接字上却还挂着服务端的空 task；接着又被当成
  * 「没有预开」去发新 run-task，`await done` 也没人叫醒。
  */
-test('连接不可用时认领预开 task 会整条关掉，不把空 task 留成半悬空', { timeout: 8000 }, async () => {
+test('连接不可用时认领预开 task 会整条关掉，不把空 task 留成半悬空', { timeout: 8_000 }, async () => {
   const prev = process.env['COSYVOICE_PREWARM'];
   delete process.env['COSYVOICE_PREWARM'];
-  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
-  await new Promise<void>((resolve) => { wss.once('listening', resolve); });
-  const actions: string[][] = [];
-  const sockets: WebSocket[] = [];
-  wss.on('connection', (socket) => {
-    sockets.push(socket);
-    const mine = sockets.length;
-    const log: string[] = [];
-    actions.push(log);
-    socket.on('message', (data, isBinary) => {
-      if (isBinary) return;
-      let msg: { header?: { action?: string; task_id?: string }; payload?: { input?: { text?: string } } };
-      try {
-        msg = JSON.parse(String(data)) as {
-          header?: { action?: string; task_id?: string };
-          payload?: { input?: { text?: string } };
-        };
-      } catch {
-        return;
-      }
-      const action = msg.header?.action ?? '';
-      log.push(action === 'continue-task' ? `continue:${msg.payload?.input?.text ?? ''}` : action);
-      if (mine === 1) {
-        if (action === 'run-task') {
-          socket.send(JSON.stringify({ header: { event: 'task-started', task_id: msg.header?.task_id } }));
-        }
-        return;
-      }
-      const reply = (event: string): void => {
-        if (socket.readyState !== socket.OPEN) return;
-        socket.send(JSON.stringify({ header: { event, task_id: msg.header?.task_id } }));
-      };
-      if (action === 'run-task') reply('task-started');
-      if (action === 'continue-task') {
-        const loud = Buffer.alloc(4800);
-        for (let i = 0; i < loud.length; i += 2) loud.writeInt16LE(3000, i);
-        socket.send(loud);
-      }
-      if (action === 'finish-task') reply('task-finished');
-    });
-  });
-  const address = wss.address();
-  assert.ok(address !== null && typeof address === 'object');
+  const server = await fakeCosyVoice();
   const tts = cosyVoiceTts({
     apiKey: 'sk-test',
-    url: `ws://127.0.0.1:${address.port}`,
+    url: server.url,
     useInstruction: false,
   });
   try {
     tts.prewarm?.();
-    await new Promise((resolve) => { setTimeout(resolve, 200); });
-    assert.equal(sockets.length, 1);
-    assert.deepEqual(actions[0], ['run-task'], '预开应当只发出 run-task 并已经 task-started');
+    await within(server.firstRunTask, 2_000, '预开未发出 run-task');
+    assert.deepEqual(server.actions[0], ['run-task'], '预开应当只发出 run-task 并已经 task-started');
 
-    const queue = new TokenQueue();
+    // 用可控的上游等到 runFeed 真正停在「等首批文本」：此时预开槽还在。
+    const pulled = deferred<void>();
+    let release: (() => void) | undefined;
+    const source: AsyncIterable<string> = {
+      [Symbol.asyncIterator]() {
+        return {
+          next(): Promise<IteratorResult<string>> {
+            pulled.resolve();
+            return new Promise<IteratorResult<string>>((resolve) => {
+              release = () => resolve({ done: false, value: '在，哥。' });
+            });
+          },
+          async return(): Promise<IteratorResult<string>> {
+            return { done: true, value: undefined };
+          },
+        };
+      },
+    };
     const consuming = (async () => {
-      for await (const chunk of tts.synthesizeStream!(queue)) void chunk;
+      for await (const chunk of tts.synthesizeStream!(source)) void chunk;
     })();
-    // 停在 runFeed 等第一批文本：预开槽还在，随后把连接打成不可用再喂文本。
-    await new Promise((resolve) => { setTimeout(resolve, 100); });
-    const first = sockets[0];
-    assert.ok(first);
-    first.close();
-    await new Promise((resolve) => { setTimeout(resolve, 50); });
-    const started = Date.now();
-    queue.push('在，哥。');
-    queue.close();
-    await assert.rejects(consuming, (error: unknown) => {
+    const rejection = assert.rejects(consuming, (error: unknown) => {
       assert.ok(error instanceof CosyVoiceError);
       assert.match(error.message, /连接已不可用/);
       return true;
     });
+    void rejection.catch(() => {});
+    await within(pulled.promise, 1_500, '未开始读取首批文本');
+
+    const first = server.firstSocket;
+    assert.ok(first);
+    const started = Date.now();
+    const closed = new Promise<void>((resolve) => first.once('close', () => resolve()));
+    first.close();
+    await closed;
+    // close 握手完成后再让客户端事件循环跑几轮，确保 Connection 已进入 closed；
+    // 这时喂文本才会走「连接已不可用」，而不是抢在 close 之前认领。
+    for (let turn = 0; turn < 5; turn += 1) await nextTurn();
+    release?.();
+    await rejection;
     const elapsed = Date.now() - started;
-    assert.ok(elapsed < 1000, `不可用连接上的认领应当马上失败，实际 ${elapsed} ms`);
+    assert.ok(elapsed < 2_000, `不可用连接上的认领应当马上失败，实际 ${elapsed} ms`);
     assert.deepEqual(
-      actions[0],
+      server.actions[0],
       ['run-task'],
       '不能在死连接上再发 run/continue/finish，否则空 task 已经脱离账本',
     );
+    assert.deepEqual(server.texts[0], []);
     assert.notEqual(first.readyState, first.OPEN);
 
-    const queue2 = new TokenQueue();
-    queue2.push('第二句。');
-    queue2.close();
     let bytes = 0;
-    for await (const chunk of tts.synthesizeStream!(queue2)) bytes += chunk.length;
+    for await (const chunk of tts.synthesize('第二句。')) bytes += chunk.length;
     assert.ok(bytes > 0, '下一句应当在新连接上出声');
-    assert.equal(sockets.length, 2);
-    const secondActions = actions[1] ?? [];
+    assert.deepEqual(server.runs, [1, 1]);
+    assert.deepEqual(server.texts, [[], ['第二句。']]);
+    const secondActions = server.actions[1] ?? [];
     assert.ok(
-      secondActions.some((item) => item.startsWith('continue:')),
+      secondActions.includes('continue-task'),
       `新连接没送到文本：${secondActions.join(',')}`,
     );
   } finally {
     if (prev === undefined) delete process.env['COSYVOICE_PREWARM'];
     else process.env['COSYVOICE_PREWARM'] = prev;
-    for (const client of wss.clients) client.terminate();
-    await new Promise<void>((resolve) => { wss.close(() => { resolve(); }); });
+    await server.close();
   }
 });

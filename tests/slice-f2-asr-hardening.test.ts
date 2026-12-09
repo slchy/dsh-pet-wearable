@@ -124,7 +124,8 @@ function frame(marker: number, size = 640): Buffer {
   return Buffer.alloc(size, marker);
 }
 
-test('S5.1 默认解码等待覆盖 300 ms 在途定稿并合并后续句子', async () => {
+test('S5.1 默认解码等待覆盖 300 ms 在途定稿并合并后续句子', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   let resolveDecode!: () => void;
   let resolveDecodeStarted!: () => void;
   const decodeStarted = new Promise<void>((resolve) => { resolveDecodeStarted = resolve; });
@@ -151,22 +152,33 @@ test('S5.1 默认解码等待覆盖 300 ms 在途定稿并合并后续句子', a
     onUtterance: (text) => { utterances.push(text); },
   });
 
-  assembler.addSentence('第一段文本前半句');
-  await decodeStarted;
-  assert.equal(awaitDecodeCalls, 1);
-  await wait(300);
-  assert.deepEqual(utterances, []);
+  try {
+    assembler.addSentence('第一段文本前半句');
+    t.mock.timers.tick(1);
+    now = 1;
+    await decodeStarted;
+    assert.equal(awaitDecodeCalls, 1);
 
-  now = 300;
-  resolveDecode();
-  assembler.addSentence('第二段文本后半句');
-  await wait(20);
+    t.mock.timers.tick(300);
+    now = 301;
+    assert.equal(utterances.length, 0, '默认 400 ms 解码等待内不得提前定稿');
 
-  assert.deepEqual(utterances, ['第一段文本前半句第二段文本后半句']);
-  assembler.dispose();
+    resolveDecode();
+    assembler.addSentence('第二段文本后半句');
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
+    t.mock.timers.tick(1);
+    now = 302;
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
+
+    assert.deepEqual(utterances, ['第一段文本前半句第二段文本后半句']);
+  } finally {
+    assembler.dispose();
+    t.mock.timers.reset();
+  }
 });
 
-test('S5 默认 450 ms 超时后按当前文本放行', async () => {
+test('S5 默认 400 ms 解码等待超时后按当前文本放行', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const utterances: string[] = [];
   const assembler = new UtteranceAssembler({
     quietMs: 0,
@@ -180,13 +192,23 @@ test('S5 默认 450 ms 超时后按当前文本放行', async () => {
     onUtterance: (text) => { utterances.push(text); },
   });
 
-  assembler.addSentence('超时也要送达');
-  await wait(450);
-  assert.deepEqual(utterances, ['超时也要送达']);
-  assembler.dispose();
+  try {
+    assembler.addSentence('超时也要送达');
+    t.mock.timers.tick(1);
+    t.mock.timers.tick(398);
+    assert.equal(utterances.length, 0, '默认解码等待未满 400 ms 不得放行');
+
+    t.mock.timers.tick(2);
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
+    assert.deepEqual(utterances, ['超时也要送达']);
+  } finally {
+    assembler.dispose();
+    t.mock.timers.reset();
+  }
 });
 
-test('S5.2 显式 decodeWaitMs=60 超时仍按当前文本放行', async () => {
+test('S5.2 显式 decodeWaitMs=60 超时仍按当前文本放行', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const utterances: string[] = [];
   const assembler = new UtteranceAssembler({
     quietMs: 0,
@@ -201,10 +223,19 @@ test('S5.2 显式 decodeWaitMs=60 超时仍按当前文本放行', async () => {
     onUtterance: (text) => { utterances.push(text); },
   });
 
-  assembler.addSentence('不应吞掉');
-  await wait(100);
-  assert.deepEqual(utterances, ['不应吞掉']);
-  assembler.dispose();
+  try {
+    assembler.addSentence('不应吞掉');
+    t.mock.timers.tick(1);
+    t.mock.timers.tick(58);
+    assert.equal(utterances.length, 0, '显式 60 ms 解码等待未满不得放行');
+
+    t.mock.timers.tick(2);
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
+    assert.deepEqual(utterances, ['不应吞掉']);
+  } finally {
+    assembler.dispose();
+    t.mock.timers.reset();
+  }
 });
 
 test('S6.1 8 秒暂存上限保留 3 秒解码窗口内的全部音频', async () => {
