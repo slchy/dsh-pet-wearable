@@ -105,6 +105,12 @@ import {
   looksMemorable,
   needsBackendVerification,
 } from '../turn-router.ts';
+import type {
+  TaskControlCandidate,
+  TaskControlDecision,
+  TaskControlRouter,
+  TaskControlSnapshot,
+} from '../task-control-router.ts';
 import {
   isReferentialCancelRequest,
   resolveSelectiveCancelTargets,
@@ -219,6 +225,8 @@ export interface LiveOrchestratorOptions {
   readonly outbox?: AnnouncementOutbox;
   /** 可选结构化事件审计出口（落 `events.jsonl`）。 */
   readonly audit?: (name: string, data: Record<string, unknown>) => void;
+  /** 可选统一任务控制面路由器（S1）；未传入或 `null` 时沿用本地同步回退。 */
+  readonly taskControlRouter?: TaskControlRouter | null;
 }
 
 interface SpokenItem {
@@ -528,6 +536,11 @@ export interface LiveTurnFacts {
   readonly promotePriorityActive?: boolean;
   /** 后台是否存在活跃待汇报任务；仅在此为真时进度查询窄白名单生效。 */
   readonly hasActiveReportable?: boolean;
+  /**
+   * 控制面路由器已确认的进度询问。注入路由器时由它统一仲裁，交给这里时
+   * 不再走本地 `isProgressInquiry`；未注入时保持缺省，交给旧判定。
+   */
+  readonly progressInquiry?: boolean;
   /** 识图可以丢给后台（车道还能开口，或至少还能播汇报） */
   readonly photoHandOff: boolean;
   /** 封段健康，或 `canAnswerText()` 为真。钟点覆盖只认这个，不认「方法在不在」 */
@@ -641,6 +654,11 @@ export function shouldConfirmAsrDivergence(
 }
 
 export function decideLiveTurn(facts: LiveTurnFacts): LiveTurnDecision {
+  // 注入控制面路由器后，`progressInquiry` 由路由器统一裁决；只有未注入时
+  // （字段缺省）才回落到旧的「有活跃任务 + 本地进度问句」窄白名单。
+  const progressInquiry = facts.progressInquiry !== undefined
+    ? facts.progressInquiry
+    : (facts.hasActiveReportable === true && isProgressInquiry(facts.text));
   if (facts.cancelActive) return 'cancel_bg';
   // 有 >= 2 条活跃可汇报任务、且这句是带指代的选择性取消：只停指定子集，
   // 必须先于暂停/续播与直答判定。0/1 任务与纯全量取消不会置这个事实。
@@ -652,13 +670,19 @@ export function decideLiveTurn(facts: LiveTurnFacts): LiveTurnDecision {
   // 优先变更必须排在图片 / 钟点 / 守卫之前：用户是在调整已有任务的播报顺序，
   // 不是新派一件要查证的事。取消 / 选择性取消 / 暂停 / 续播优先级更高。
   if (facts.promotePriorityActive === true) return 'promote_priority';
+  // 路由器显式确认的进度查询优先于图片/钟点分支，防止被误覆写。
+  if (facts.progressInquiry === true) {
+    return facts.willServe || facts.canTryText || facts.laneCanAnswer
+      ? 'progress_inquiry'
+      : 'fallback_dsh';
+  }
   if (facts.hasImage) return facts.photoHandOff ? 'photo_delegate' : 'fallback_dsh';
   if (isClockTimeRequest(facts.text)) {
     return facts.laneCanAnswer ? 'clock_override' : 'fallback_dsh';
   }
   // 活跃进度询问排在动作/补参/实体/ASR 守卫之前：它问的是**已经在跑**的
   // 那件事，必须读真实进度直答，不能因为句子里带动作词再派一遍后台。
-  if (facts.hasActiveReportable === true && isProgressInquiry(facts.text)) {
+  if (progressInquiry) {
     return facts.willServe || facts.canTryText || facts.laneCanAnswer
       ? 'progress_inquiry'
       : 'fallback_dsh';
@@ -677,6 +701,47 @@ export function decideLiveTurn(facts: LiveTurnFacts): LiveTurnDecision {
     return facts.hasAsrDivergence === true ? 'confirm_asr' : 'live_direct';
   }
   return 'fallback_dsh';
+}
+
+/**
+ * 校验模型抽出的 `remainingRequest` 是否源于用户原话，防止提示词注入凭空捏造后台请求。
+ * 容忍口语微调/ASR 修正，但要求归一后的字符与用户原话有实质重叠（至少 2 个不同字符，或极短串完整出现）。
+ */
+function isGroundedRemainingRequest(utterance: string, remaining: string): boolean {
+  const norm = (text: string): string => text.replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
+  const u = norm(utterance);
+  const r = norm(remaining);
+  if (u === '' || r === '') return false;
+  if (r.length < 2) return u.includes(r);
+  const uChars = new Set([...u]);
+  let shared = 0;
+  for (const ch of new Set([...r])) {
+    if (uChars.has(ch)) shared += 1;
+    if (shared >= 2) return true;
+  }
+  return false;
+}
+
+/** 纯控制句之外还带的新请求；空白、非字符串或脱离用户原话的捏造请求一律视为纯控制句。 */
+function remainingControlRequest(decision: TaskControlDecision, utterance?: string): string {
+  switch (decision.kind) {
+    case 'cancel_all':
+    case 'cancel_subset':
+    case 'promote_priority':
+    case 'pause':
+    case 'resume': {
+      const trimmed = typeof decision.remainingRequest === 'string'
+        ? decision.remainingRequest.trim()
+        : '';
+      if (trimmed === '') return '';
+      if (utterance !== undefined && !isGroundedRemainingRequest(utterance, trimmed)) {
+        return '';
+      }
+      return trimmed;
+    }
+    default:
+      return '';
+  }
 }
 
 /** 显式原因，以及内核包过一层的 `内核中止(barge_in)` 这种字符串。 */
@@ -771,6 +836,20 @@ export class LiveOrchestrator implements AgentProvider {
   private readonly onAsrRefined: ((refinedText: string, previousText: string) => void) | undefined;
   /** 已确认热词。派发时刻与已核实实体一起冻结成 `asrContext`。 */
   private readonly refineHotwords: string;
+  /** S1 统一任务控制面路由器；未注入时保持本地同步回退。 */
+  private readonly taskControlRouter: TaskControlRouter | null;
+  /**
+   * `prefetch()` 留下的在途控制面投机。`respond()` 若命中同一
+   * `(text, snapshot.version)` 直接复用，不重复发请求。
+   */
+  private pendingControlSpeculation: {
+    readonly text: string;
+    readonly version: string;
+    readonly controller: AbortController;
+    readonly promise: Promise<TaskControlDecision>;
+  } | null = null;
+  /** 每次恢复播种都必须让控制面版本前进，避免沿用播种前的投机结论。 */
+  private taskControlSeedRevision = 0;
   private readonly bus: BackgroundTaskBus;
   /** ADR-0006 账本（Schema v2）。永不为 `null`，未注入时用进程内实现。 */
   private readonly ledger: BackgroundTaskLedgerV2;
@@ -860,6 +939,7 @@ export class LiveOrchestrator implements AgentProvider {
     this.refineAsr = options.refineAsr ?? null;
     this.onAsrRefined = options.onAsrRefined;
     this.refineHotwords = (options.refineHotwords ?? '').trim();
+    this.taskControlRouter = options.taskControlRouter ?? null;
     this.ledger = options.ledger ?? new InMemoryBackgroundTaskLedgerV2({ now: this.now });
     // 严禁 Outbox 脑裂：外部注入的投递域必须就是账本里的那一份。
     if (options.outbox !== undefined && options.outbox !== this.ledger.outbox) {
@@ -1095,6 +1175,7 @@ export class LiveOrchestrator implements AgentProvider {
    */
   seedRecoveredTasks(): number {
     if (this.state.disposed) return 0;
+    this.taskControlSeedRevision += 1;
     const ledger = this.ledger;
     let announcements: readonly PersistedAnnouncement[] = [];
     try {
@@ -1196,6 +1277,74 @@ export class LiveOrchestrator implements AgentProvider {
     // 它不是用户前台轮：必须在取消词判定与后台总线之前**原样**交给 inner，
     // 否则宠物提示词会被吞成「好，不查了」，或者被当成用户取消去停后台任务。
     if (turn?.ticket !== undefined && turn.ticket.no < 0) {
+      return this.inner.reply(userText, image, note, turn);
+    }
+    const router = this.taskControlRouter;
+    if (router !== null) {
+      if (this.state.disposed) return { text: '', speech: '', path: 'omni' };
+      const trimmed = userText.trim();
+      const before = this.buildTaskControlSnapshotWithTokens();
+      if (trimmed !== '' && this.hasTaskControlContext(before.snapshot)) {
+        let rawDecision: TaskControlDecision;
+        try {
+          rawDecision = await router.resolve({
+            utterance: trimmed,
+            snapshot: before.snapshot,
+            signal: this.disposeController.signal,
+          });
+        } catch {
+          rawDecision = { kind: 'none' };
+        }
+        if (this.state.disposed) return { text: '', speech: '', path: 'omni' };
+        const after = this.buildTaskControlSnapshotWithTokens();
+        const validated = this.validateControlDecision(rawDecision, after.snapshot, {
+          preTokens: before.attemptTokens,
+          freshTokens: after.attemptTokens,
+        });
+        if (validated.kind !== 'none') {
+          const remaining = remainingControlRequest(validated, trimmed);
+          if (remaining !== '') {
+            this.applyControlSideEffects(validated, after.snapshot, after.pendingAttemptIds);
+            if (this.state.disposed) return { text: '', speech: '', path: 'omni' };
+            return this.inner.reply(remaining, image, note, turn);
+          }
+          if (validated.kind === 'cancel_all') {
+            const report = this.cancelReportable();
+            const replyText = report.hasRejected
+              ? this.formatTextCancelReply(report.outcomes)
+              : CANCEL_LINE;
+            return { text: replyText, speech: replyText, path: 'omni' };
+          }
+          if (validated.kind === 'cancel_subset') {
+            const outcomes = this.cancelControlSubset(
+              validated.taskIds,
+              after.snapshot,
+              after.pendingAttemptIds,
+            );
+            const replyText = outcomes.every((item) => item.status === 'cancelled')
+              ? CANCEL_LINE
+              : this.formatTextCancelReply(outcomes);
+            return { text: replyText, speech: replyText, path: 'omni' };
+          }
+          if (validated.kind === 'status_inquiry') {
+            const summary = this.formatTextProgressReply();
+            return { text: summary, speech: summary, path: 'omni' };
+          }
+          if (validated.kind === 'ambiguous') {
+            const prompt = this.formatTextAmbiguousReply(validated.action, validated.candidates);
+            return { text: prompt, speech: prompt, path: 'omni' };
+          }
+          if (
+            validated.kind === 'promote_priority'
+            || validated.kind === 'pause'
+            || validated.kind === 'resume'
+          ) {
+            this.applyControlSideEffects(validated, after.snapshot, after.pendingAttemptIds);
+            return { text: '', speech: '', path: 'omni' };
+          }
+        }
+      }
+      if (this.state.disposed) return { text: '', speech: '', path: 'omni' };
       return this.inner.reply(userText, image, note, turn);
     }
     if (isCancelRequest(userText) && (
@@ -1340,6 +1489,67 @@ export class LiveOrchestrator implements AgentProvider {
     return this.cancelReportable().handled;
   }
 
+  /**
+   * 宿主在 ASR 定稿时触发的控制面投机入口（S1-5）。
+   * 固定返回 `false`，绝不触发外部 TTS 预热；只在有控制上下文时异步预判
+   * 一次任务控制意图，并按 `(text, snapshot.version)` 缓存。
+   */
+  prefetch(text: string): boolean {
+    const router = this.taskControlRouter;
+    if (this.state.disposed || router === null) return false;
+    const trimmed = text.trim();
+    if (trimmed === '') {
+      this.abortControlSpeculation();
+      return false;
+    }
+    const snapshot = this.buildTaskControlSnapshot();
+    if (!this.hasTaskControlContext(snapshot)) {
+      this.abortControlSpeculation();
+      return false;
+    }
+    const pending = this.pendingControlSpeculation;
+    if (
+      pending !== null
+      && !pending.controller.signal.aborted
+      && pending.text === trimmed
+      && pending.version === snapshot.version
+    ) {
+      return false;
+    }
+    this.abortControlSpeculation();
+    const controller = new AbortController();
+    let promise: Promise<TaskControlDecision>;
+    try {
+      // 必须同步触发 `resolve`：调用方（含单测）要立刻观测到调用与 signal。
+      promise = Promise.resolve(router.resolve({
+        utterance: trimmed,
+        snapshot,
+        signal: controller.signal,
+      })).catch((): TaskControlDecision => ({ kind: 'none' }));
+    } catch {
+      promise = Promise.resolve({ kind: 'none' });
+    }
+    this.pendingControlSpeculation = {
+      text: trimmed,
+      version: snapshot.version,
+      controller,
+      promise,
+    };
+    return false;
+  }
+
+  /** 中止并清掉在途控制面投机；`promise` 自带 catch，绝不产生未捕获拒绝。 */
+  private abortControlSpeculation(): void {
+    const pending = this.pendingControlSpeculation;
+    if (pending === null) return;
+    this.pendingControlSpeculation = null;
+    try {
+      pending.controller.abort('speculation_superseded');
+    } catch {
+      // 已中止或宿主 AbortController 实现异常都不影响主路径。
+    }
+  }
+
   /** 按 `taskId` 选择性取消单条后台任务，并清理该条独占的未播/部分播报公告。 */
   cancelBackgroundTask(taskId: string, reason = 'user_cancel'): CancelTaskResult {
     if (this.state.disposed) {
@@ -1351,58 +1561,135 @@ export class LiveOrchestrator implements AgentProvider {
       // 已取消或此前已取消但 Outbox 清理曾失败时，均允许重试清理该条独占公告。
       if (result.status !== 'cancelled' && result.status !== 'already_cancelled') return result;
       if (canonicalTaskId === '') return result;
-      // 只作废「sourceRefs 全部属于该 canonicalTaskId」的未播/部分播报公告：共享公告
-      // （N:1 合批）与兄弟任务的公告一律不动，否则会把别人的播报一起吞掉。
-      let announcements: readonly PersistedAnnouncement[] = [];
-      try {
-        announcements = this.announcementOutbox.listAll();
-      } catch (error) {
-        this.writeLog(`  播报    列举 Outbox 失败（${describeError(error)}）`);
-      }
-      for (const announcement of announcements) {
-        if (announcement.status !== 'pending' && announcement.status !== 'partially_delivered') {
-          continue;
-        }
-        if (
-          announcement.sourceRefs.length === 0
-          || !announcement.sourceRefs.every((ref) => ref.taskId === canonicalTaskId)
-        ) {
-          continue;
-        }
-        try {
-          const updated = this.announcementOutbox.recordAttempt(announcement.announceId, {
-            kind: 'dismissed',
-            reason,
-          });
-          const query = queryOfAnnouncement(updated);
-          this.projectAnnouncementSettlement(
-            {
-              announceId: updated.announceId,
-              sourceRefs: updated.sourceRefs,
-              ...(query === undefined ? {} : { query }),
-            },
-            updated,
-            'dropped',
-          );
-        } catch (error) {
-          this.writeLog(
-            `  播报    取消专属公告失败 ${announcement.announceId}（${describeError(error)}）`,
-          );
-        }
-      }
-      if (this.lastCancelledInFlight !== null) {
-        const inFlight = this.lastCancelledInFlight;
-        const refs = inFlight.item.sourceRefs ?? [];
-        // 共享合批公告（sourceRefs 含兄弟任务）绝不能因单条取消而被抹掉暂停恢复快照。
-        const exclusive = refs.length > 0
-          ? refs.every((ref) => ref.taskId === canonicalTaskId)
-          : inFlight.item.taskId === canonicalTaskId;
-        if (exclusive) this.lastCancelledInFlight = null;
-      }
-      this.syncPartialNotes();
-      // 目标与独占公告均已收口：边界退出时放行优先门控。
-      this.releaseBackgroundTaskPriority(canonicalTaskId);
+      this.dismissExclusivePendingAnnouncements(canonicalTaskId, reason);
       return result;
+    });
+  }
+
+  /**
+   * 作废只属于 `canonicalTaskId` 的未播/部分播报公告：共享合批（N:1）与兄弟任务
+   * 的公告一律不动，避免把别人的播报一起吞掉。提供 `expectedAttemptId` 时进一步限定
+   * 同一尝试，绝不误删跨重试产生的新尝试公告。返回实际作废条数。
+   */
+  private dismissExclusivePendingAnnouncements(
+    canonicalTaskId: string,
+    reason: string,
+    expectedAttemptId?: string,
+  ): number {
+    const taskId = canonicalTaskId.trim();
+    if (taskId === '') return 0;
+    const expectedAttempt = expectedAttemptId?.trim() ?? '';
+    let announcements: readonly PersistedAnnouncement[] = [];
+    try {
+      announcements = this.announcementOutbox.listAll();
+    } catch (error) {
+      this.writeLog(`  播报    列举 Outbox 失败（${describeError(error)}）`);
+    }
+    let dismissed = 0;
+    for (const announcement of announcements) {
+      if (announcement.status !== 'pending' && announcement.status !== 'partially_delivered') {
+        continue;
+      }
+      if (
+        announcement.sourceRefs.length === 0
+        || !announcement.sourceRefs.every((ref) =>
+          ref.taskId === taskId && (expectedAttempt === '' || ref.attemptId === expectedAttempt))
+      ) {
+        continue;
+      }
+      try {
+        const updated = this.announcementOutbox.recordAttempt(announcement.announceId, {
+          kind: 'dismissed',
+          reason,
+        });
+        if (updated.status === 'dismissed') dismissed += 1;
+        const query = queryOfAnnouncement(updated);
+        this.projectAnnouncementSettlement(
+          {
+            announceId: updated.announceId,
+            sourceRefs: updated.sourceRefs,
+            ...(query === undefined ? {} : { query }),
+          },
+          updated,
+          'dropped',
+        );
+      } catch (error) {
+        this.writeLog(
+          `  播报    取消专属公告失败 ${announcement.announceId}（${describeError(error)}）`,
+        );
+      }
+    }
+    if (this.lastCancelledInFlight !== null) {
+      const inFlight = this.lastCancelledInFlight;
+      const refs = inFlight.item.sourceRefs ?? [];
+      // 共享合批公告（sourceRefs 含兄弟任务）绝不能因单条取消而被抹掉暂停恢复快照。
+      const exclusive = refs.length > 0
+        ? refs.every((ref) => ref.taskId === taskId)
+        : inFlight.item.taskId === taskId;
+      if (exclusive) this.lastCancelledInFlight = null;
+    }
+    this.syncPartialNotes();
+    // 目标与独占公告均已收口：边界退出时放行优先门控。
+    this.releaseBackgroundTaskPriority(taskId);
+    return dismissed;
+  }
+
+  /**
+   * S1-6：按控制面候选取消一条任务。`pending_announce` 不取消已完成的执行账，
+   * 只作废它独占的待播公告（按已校验的 `attemptId` 隔离，绝不误删新重试公告）；
+   * 活跃任务走正常定向取消，并保证回执带 query。
+   */
+  private cancelControlCandidate(
+    candidate: TaskControlCandidate,
+    reason = 'user_cancel',
+    expectedAttemptId?: string,
+  ): LiveCancelOutcomeView {
+    if (candidate.state === 'pending_announce') {
+      return this.withDeferredPriorityRelease((): LiveCancelOutcomeView => {
+        const dismissed = this.dismissExclusivePendingAnnouncements(
+          candidate.taskId,
+          reason,
+          expectedAttemptId,
+        );
+        return {
+          taskId: candidate.taskId,
+          query: candidate.query,
+          status: dismissed > 0 ? 'cancelled' : 'not_found',
+        };
+      });
+    }
+    const result = this.cancelBackgroundTask(candidate.taskId, reason);
+    let status: LiveCancelOutcomeView['status'] = result.status;
+    // 任务刚转终态、但结论仍在等待播报：补作废独占公告，并按用户实际目的记作已取消。
+    if (result.status === 'already_completed' || result.status === 'already_failed') {
+      const dismissed = this.withDeferredPriorityRelease(() =>
+        this.dismissExclusivePendingAnnouncements(candidate.taskId, reason, expectedAttemptId));
+      if (dismissed > 0) status = 'cancelled';
+    }
+    return {
+      taskId: candidate.taskId,
+      query: result.query?.trim() || candidate.query,
+      status,
+      ...(result.reason === undefined ? {} : { reason: result.reason }),
+    };
+  }
+
+  /** 多选取消统一在单个 `withDeferredPriorityRelease` 边界内执行，防中途抢先触发播报。 */
+  private cancelControlSubset(
+    taskIds: readonly string[],
+    snapshot: TaskControlSnapshot,
+    pendingAttemptIds?: ReadonlyMap<string, string>,
+  ): LiveCancelOutcomeView[] {
+    return this.withDeferredPriorityRelease(() => {
+      const candidates = new Map<string, TaskControlCandidate>(
+        snapshot.candidates.map((candidate) => [candidate.taskId, candidate] as const),
+      );
+      return taskIds.map((taskId): LiveCancelOutcomeView => {
+        const candidate = candidates.get(taskId);
+        return candidate === undefined
+          ? { taskId, query: '', status: 'not_found' }
+          : this.cancelControlCandidate(candidate, 'user_cancel', pendingAttemptIds?.get(taskId));
+      });
     });
   }
 
@@ -2373,6 +2660,7 @@ export class LiveOrchestrator implements AgentProvider {
 
   dispose(): void {
     if (this.state.disposed) return;
+    this.abortControlSpeculation();
     this.apply({ type: 'session.disposed' });
     this.disposeController.abort('disposed');
     this.foregroundActive = false;
@@ -3714,6 +4002,30 @@ export class LiveOrchestrator implements AgentProvider {
         continue;
       }
       if (ev.type === 'cancel_task') {
+        // S1-4：注入统一任务控制面后，取消权完全归控制面路由器，忽略 Omni 侧的 cancel_task 事件。
+        if (this.taskControlRouter !== null) {
+          this.writeLog('  直播    已启用统一任务控制面，忽略 Omni cancel_task 事件');
+          const remaining = this.activeCancelCandidates()
+            .map(({ taskId, query }) => ({ taskId, query }));
+          if (ev.callId !== undefined && ev.callId !== null && ev.callId !== '') {
+            try {
+              this.audioLane?.sendFunctionCallOutput?.(
+                ev.callId,
+                JSON.stringify({
+                  outcomes: ev.taskIds.map((taskId) => ({
+                    taskId,
+                    status: 'rejected',
+                    reason: 'control_plane_owned',
+                  })),
+                  remainingActive: remaining,
+                }),
+              );
+            } catch (error) {
+              this.writeLog(`  直播    回填 cancel_task 拒收结果失败（${describeError(error)}）`);
+            }
+          }
+          continue;
+        }
         // S6-5：Omni 调了 `cancel_background_task`。校验多任务与可汇报边界后逐项真取消，
         // 把逐项结果与剩余活跃任务回给同一个 callId 闭环；这一轮绝不冒充 delegate 再派查询。
         const beforeCandidates = this.activeCancelCandidates();
@@ -3840,6 +4152,332 @@ export class LiveOrchestrator implements AgentProvider {
       return persisted?.silent === true || persisted?.source === 'memory_silent';
     } catch {
       return false;
+    }
+  }
+
+  /** 当前任务活跃尝试标识，用于在 `await` 之后拦截「重试换 attempt」的过期决策。 */
+  private activeAttemptTokenFor(taskId: string): string {
+    try {
+      const persisted = this.ledger.get(taskId);
+      if (persisted?.activeAttemptId) return persisted.activeAttemptId;
+    } catch {
+      // 忽略账本读异常，回退投影态。
+    }
+    return this.state.tasks[taskId]?.attemptId ?? '';
+  }
+
+  /** 文本入口（`reply()`）的进度查询简短实话回复。 */
+  private formatTextProgressReply(): string {
+    const tasks = this.activeProgressTasks();
+    if (tasks.length === 0) return '现在没有正在进行的后台任务。';
+    const items = tasks.map((task) => {
+      const stage = task.progressStage?.trim();
+      return stage ? `「${task.query}」（${stage}）` : `「${task.query}」（处理中）`;
+    });
+    return `还在查：${items.join('、')}。`;
+  }
+
+  /** 文本入口（`reply()`）的歧义反问。 */
+  private formatTextAmbiguousReply(
+    action: 'cancel' | 'promote',
+    candidates: readonly TaskControlCandidate[],
+  ): string {
+    const verb = action === 'cancel' ? '取消' : '优先播报';
+    const list = candidates.map((candidate) => `${candidate.index}. ${candidate.query}`).join('；');
+    return list === ''
+      ? `你想${verb}哪一条任务？`
+      : `你想${verb}哪一条？候选任务：${list}`;
+  }
+
+  /** 文本入口（`reply()`）的真实取消回执（有未取消项时如实列出，不假称已停）。 */
+  private formatTextCancelReply(outcomes: readonly LiveCancelOutcomeView[]): string {
+    if (outcomes.length === 0) return '这次没有找到可以取消的任务。';
+    const parts = outcomes.map((outcome) => {
+      const label = outcome.query?.trim() || outcome.taskId;
+      return outcome.status === 'cancelled'
+        ? `「${label}」已取消`
+        : `「${label}」未能取消（${outcome.status}）`;
+    });
+    return parts.join('；');
+  }
+
+  /**
+   * S1 控制面快照：活跃可汇报任务 + 尚未播出的独占待播/部分播报公告，按派发/入队序编号。
+   *
+   * - 共享合批公告（`sourceRefs` 含多个不同任务）不作为单条 `pending_announce` 暴露，
+   *   避免给出无法单条作废的幽灵候选或遮挡同批其他任务；
+   * - `attemptTokens` 记录每个候选对应的当前 attemptId（待播候选同时绑定账本最新尝试与公告源尝试），
+   *   供 `await` 后校验防跨重试 TOCTOU；`pendingAttemptIds` 限定待播作废只触碰该尝试。
+   */
+  private buildTaskControlSnapshotWithTokens(): {
+    readonly snapshot: TaskControlSnapshot;
+    readonly attemptTokens: ReadonlyMap<string, string>;
+    readonly pendingAttemptIds: ReadonlyMap<string, string>;
+  } {
+    interface OrderedControlCandidate {
+      readonly taskId: string;
+      readonly query: string;
+      readonly state: TaskControlCandidate['state'];
+      readonly attemptToken: string;
+      readonly pendingAttemptId?: string;
+      readonly createdAtMs: number;
+      readonly order: number;
+    }
+    const entries: OrderedControlCandidate[] = [];
+    const seen = new Set<string>();
+    let order = 0;
+    for (const candidate of this.activeCancelCandidates()) {
+      if (this.isSilentTask(candidate.taskId)) continue;
+      entries.push({
+        taskId: candidate.taskId,
+        query: candidate.query,
+        state: candidate.state,
+        attemptToken: this.activeAttemptTokenFor(candidate.taskId),
+        createdAtMs: this.ledgerCreatedAt(candidate.taskId)
+          ?? this.state.tasks[candidate.taskId]?.startedAt
+          ?? Number.MAX_SAFE_INTEGER,
+        order: order++,
+      });
+      seen.add(candidate.taskId);
+    }
+    let announcements: readonly PersistedAnnouncement[] = [];
+    try {
+      announcements = this.announcementOutbox.listAll();
+    } catch (error) {
+      this.writeLog(`  播报    列举待播控制候选失败（${describeError(error)}）`);
+    }
+    for (const announcement of announcements) {
+      if (announcement.status !== 'pending' && announcement.status !== 'partially_delivered') {
+        continue;
+      }
+      const taskId = announcement.sourceRefs[0]?.taskId?.trim() ?? '';
+      if (taskId === '' || seen.has(taskId) || this.isSilentTask(taskId)) continue;
+      // 共享 N:1 合批公告不可被单条 cancel_subset 作废，不能用首任务代理整批。
+      if (
+        announcement.sourceRefs.length === 0
+        || !announcement.sourceRefs.every((ref) => ref.taskId.trim() === taskId)
+      ) {
+        continue;
+      }
+      seen.add(taskId);
+      const refAttempt = announcement.sourceRefs[0]?.attemptId?.trim() ?? '';
+      const ledgerAttempt = this.activeAttemptTokenFor(taskId);
+      const attemptToken = ledgerAttempt !== '' && refAttempt !== ''
+        ? `${ledgerAttempt}:${refAttempt}`
+        : (refAttempt !== '' ? refAttempt : ledgerAttempt);
+      entries.push({
+        taskId,
+        query: this.promotionQueryFor(announcement, taskId),
+        state: 'pending_announce',
+        attemptToken,
+        ...(refAttempt === '' ? {} : { pendingAttemptId: refAttempt }),
+        createdAtMs: this.ledgerCreatedAt(taskId)
+          ?? this.state.tasks[taskId]?.startedAt
+          ?? announcement.createdAtMs
+          ?? Number.MAX_SAFE_INTEGER,
+        order: order++,
+      });
+    }
+    entries.sort((left, right) =>
+      (left.createdAtMs - right.createdAtMs) || (left.order - right.order));
+    const attemptTokens = new Map<string, string>();
+    const pendingAttemptIds = new Map<string, string>();
+    const candidates: TaskControlCandidate[] = entries.map((entry, index) => {
+      attemptTokens.set(entry.taskId, entry.attemptToken);
+      if (entry.pendingAttemptId !== undefined) {
+        pendingAttemptIds.set(entry.taskId, entry.pendingAttemptId);
+      }
+      return {
+        index: index + 1,
+        taskId: entry.taskId,
+        query: entry.query,
+        state: entry.state,
+      };
+    });
+    const hasPausedOrResumableAnnouncement =
+      this.hasResumablePartial('explicit') || this.hasPendingAnnouncements();
+    const isAnnouncementPlaying = this.backgroundSpeechActive
+      || this.activeBackgroundAnnounceId !== null
+      || this.lastCancelledInFlight !== null;
+    let hasInnerActive = false;
+    try {
+      hasInnerActive = this.inner.hasActiveBackgroundWork?.() === true;
+    } catch {
+      hasInnerActive = false;
+    }
+    const candidateSignature = candidates
+      .map((candidate) => {
+        const token = attemptTokens.get(candidate.taskId) ?? '';
+        return `${candidate.index}:${candidate.taskId}:${token}:${candidate.state}:${candidate.query}`;
+      })
+      .join('|');
+    const version = [
+      `epoch=${this.state.epoch}`,
+      `paused=${hasPausedOrResumableAnnouncement ? 1 : 0}`,
+      `playing=${isAnnouncementPlaying ? 1 : 0}`,
+      `inner=${hasInnerActive ? 1 : 0}`,
+      `seed=${this.taskControlSeedRevision}`,
+      `candidates=${candidateSignature}`,
+    ].join(';');
+    return {
+      snapshot: {
+        version,
+        candidates,
+        hasPausedOrResumableAnnouncement,
+        isAnnouncementPlaying,
+      },
+      attemptTokens,
+      pendingAttemptIds,
+    };
+  }
+
+  private buildTaskControlSnapshot(): TaskControlSnapshot {
+    return this.buildTaskControlSnapshotWithTokens().snapshot;
+  }
+
+  /** 有任意控制上下文才允许调用路由器；否则 0 次调用、0 ms 开销。 */
+  private hasTaskControlContext(snapshot: TaskControlSnapshot): boolean {
+    let hasInnerActive = false;
+    try {
+      hasInnerActive = this.inner.hasActiveBackgroundWork?.() === true;
+    } catch {
+      hasInnerActive = false;
+    }
+    return snapshot.candidates.length > 0
+      || snapshot.hasPausedOrResumableAnnouncement
+      || snapshot.isAnnouncementPlaying
+      || hasInnerActive;
+  }
+
+  /**
+   * S1-6 本地二次安全护栏：路由器返回值必须再对当前最新快照校验一次，不可绕过。
+   * 静默任务、快照外任务、await 期间被重试替换的 attempt、越界状态一律降级为零副作用的反问/ none。
+   */
+  private validateControlDecision(
+    rawDecision: TaskControlDecision,
+    snapshot: TaskControlSnapshot,
+    freshness?: {
+      readonly preTokens: ReadonlyMap<string, string>;
+      readonly freshTokens: ReadonlyMap<string, string>;
+    },
+  ): TaskControlDecision {
+    if (
+      !rawDecision
+      || typeof rawDecision !== 'object'
+      || typeof rawDecision.kind !== 'string'
+    ) {
+      return { kind: 'none' };
+    }
+    const candidateMap = new Map<string, TaskControlCandidate>(
+      snapshot.candidates.map((candidate) => [candidate.taskId, candidate] as const),
+    );
+    const attemptUnchanged = (taskId: string): boolean => {
+      if (freshness === undefined) return true;
+      const beforeToken = freshness.preTokens.get(taskId);
+      const afterToken = freshness.freshTokens.get(taskId);
+      return beforeToken !== undefined && beforeToken === afterToken;
+    };
+    switch (rawDecision.kind) {
+      case 'cancel_subset': {
+        const taskIds = rawDecision.taskIds;
+        if (
+          !Array.isArray(taskIds)
+          || taskIds.length === 0
+          || taskIds.some((taskId) =>
+            typeof taskId !== 'string'
+            || !candidateMap.has(taskId)
+            || this.isSilentTask(taskId)
+            || !attemptUnchanged(taskId))
+        ) {
+          return snapshot.candidates.length === 0
+            ? { kind: 'none' }
+            : { kind: 'ambiguous', action: 'cancel', candidates: snapshot.candidates };
+        }
+        const deduped: string[] = [];
+        const added = new Set<string>();
+        for (const taskId of taskIds) {
+          if (added.has(taskId)) continue;
+          added.add(taskId);
+          deduped.push(taskId);
+        }
+        return { ...rawDecision, taskIds: deduped };
+      }
+      case 'promote_priority': {
+        const taskId = rawDecision.taskId;
+        if (
+          typeof taskId !== 'string'
+          || !candidateMap.has(taskId)
+          || this.isSilentTask(taskId)
+          || !attemptUnchanged(taskId)
+        ) {
+          return snapshot.candidates.length === 0
+            ? { kind: 'none' }
+            : { kind: 'ambiguous', action: 'promote', candidates: snapshot.candidates };
+        }
+        return rawDecision;
+      }
+      case 'resume':
+        return snapshot.hasPausedOrResumableAnnouncement ? rawDecision : { kind: 'none' };
+      case 'status_inquiry':
+        return this.activeProgressTasks().length > 0 ? rawDecision : { kind: 'none' };
+      case 'cancel_all': {
+        let hasInnerActive = false;
+        try {
+          hasInnerActive = this.inner.hasActiveBackgroundWork?.() === true;
+        } catch {
+          hasInnerActive = false;
+        }
+        return snapshot.candidates.length > 0
+          || this.bus.hasActiveReportable()
+          || this.hasPendingAnnouncements()
+          || this.hasPartialAnnouncements()
+          || hasInnerActive
+          ? rawDecision
+          : { kind: 'none' };
+      }
+      case 'ambiguous':
+        if (snapshot.candidates.length === 0) return { kind: 'none' };
+        return {
+          kind: 'ambiguous',
+          action: rawDecision.action,
+          candidates: snapshot.candidates,
+        };
+      case 'none':
+      case 'pause':
+        return rawDecision;
+      default:
+        // 运行期若出现契约外 intent，按 fail-closed 处理，绝不进入控制副作用。
+        return { kind: 'none' };
+    }
+  }
+
+  /**
+   * S1-7：混合句先执行确定性控制副作用，随后同一轮继续派发 `remainingRequest`。
+   * 只处理已通过 {@link validateControlDecision} 的决策。
+   */
+  private applyControlSideEffects(
+    decision: TaskControlDecision,
+    snapshot: TaskControlSnapshot,
+    pendingAttemptIds?: ReadonlyMap<string, string>,
+  ): void {
+    switch (decision.kind) {
+      case 'cancel_all':
+        this.cancelReportable();
+        return;
+      case 'cancel_subset':
+        this.cancelControlSubset(decision.taskIds, snapshot, pendingAttemptIds);
+        return;
+      case 'promote_priority':
+        this.promoteBackgroundTask(decision.taskId);
+        return;
+      case 'pause':
+        this.pauseBackgroundSpeech();
+        return;
+      case 'resume':
+        this.resumePartialAnnouncement('user_resume');
+        return;
+      default:
+        return;
     }
   }
 
@@ -4042,6 +4680,97 @@ export class LiveOrchestrator implements AgentProvider {
     this.flushPendingReports();
     if (this.state.disposed || turnSignal.aborted) return;
 
+    // S1：有控制上下文时先让统一路由器仲裁；无上下文或未注入时 0 次调用，
+    // 完全落回既有本地同步判定（S1-9）。
+    const router = this.taskControlRouter;
+    const preControl = router === null
+      ? null
+      : this.buildTaskControlSnapshotWithTokens();
+    let controlSnapshot: TaskControlSnapshot | null = preControl?.snapshot ?? null;
+    let controlPendingAttemptIds: ReadonlyMap<string, string> | undefined =
+      preControl?.pendingAttemptIds;
+    let controlDecision: TaskControlDecision | null = null;
+    if (router !== null && preControl !== null && controlSnapshot !== null) {
+      const hasControlContext = this.hasTaskControlContext(controlSnapshot);
+      if (!hasControlContext || turn.text.trim() === '') {
+        this.abortControlSpeculation();
+      } else {
+        const trimmed = turn.text.trim();
+        const pending = this.pendingControlSpeculation;
+        let controller: AbortController;
+        let promise: Promise<TaskControlDecision>;
+        if (
+          pending !== null
+          && !pending.controller.signal.aborted
+          && pending.text === trimmed
+          && pending.version === controlSnapshot.version
+        ) {
+          // 复用 `prefetch()` 的在途投机；本函数接手后不再留在缓存里。
+          this.pendingControlSpeculation = null;
+          controller = pending.controller;
+          promise = pending.promise;
+        } else {
+          this.abortControlSpeculation();
+          controller = new AbortController();
+          const asrPartial = turn.asrCandidates?.[0]?.preCommitPartial?.trim() ?? '';
+          try {
+            promise = Promise.resolve(router.resolve({
+              utterance: trimmed,
+              snapshot: controlSnapshot,
+              ...(asrPartial === '' ? {} : { asrPartial }),
+              signal: controller.signal,
+            })).catch((): TaskControlDecision => ({ kind: 'none' }));
+          } catch {
+            promise = Promise.resolve({ kind: 'none' });
+          }
+        }
+        const abortOnTurn = (): void => {
+          try {
+            controller.abort('turn_aborted');
+          } catch {
+            // 已中止即可，不影响本轮退出。
+          }
+        };
+        if (turnSignal.aborted) {
+          abortOnTurn();
+        } else {
+          turnSignal.addEventListener('abort', abortOnTurn, { once: true });
+        }
+        let rawDecision: TaskControlDecision;
+        try {
+          rawDecision = await promise;
+        } catch {
+          rawDecision = { kind: 'none' };
+        } finally {
+          turnSignal.removeEventListener('abort', abortOnTurn);
+        }
+        if (this.state.disposed || turnSignal.aborted) return;
+        // await 期间任务可能重试（换 attemptId）或状态变化：一律按最新快照与 attempt 令牌复核。
+        const postControl = this.buildTaskControlSnapshotWithTokens();
+        controlSnapshot = postControl.snapshot;
+        controlPendingAttemptIds = postControl.pendingAttemptIds;
+        const validated = this.validateControlDecision(rawDecision, controlSnapshot, {
+          preTokens: preControl.attemptTokens,
+          freshTokens: postControl.attemptTokens,
+        });
+        if (validated.kind !== 'none') {
+          const remainingRequest = remainingControlRequest(validated, trimmed);
+          if (remainingRequest !== '') {
+            // S1-7：先执行确定性控制副作用，再剥离整句 PCM 与旧 ASR 候选，用剩余请求继续派发。
+            this.applyControlSideEffects(validated, controlSnapshot, controlPendingAttemptIds);
+            const {
+              asrCandidates: _staleAsrCandidates,
+              utterancePcm: _staleUtterancePcm,
+              ...turnBase
+            } = turn;
+            turn = { ...turnBase, text: remainingRequest };
+          } else {
+            controlDecision = validated;
+          }
+        }
+      }
+    }
+
     const lane = this.audioLane;
     const subject = extractQuestionSubject(turn.text);
     const entityAlreadyVerified = subject !== null && hasVerifiedContextFor(this.state, subject);
@@ -4053,32 +4782,76 @@ export class LiveOrchestrator implements AgentProvider {
     const pendingBackendQuestion = hasPendingBackendQuestion(this.state)
       && isSubstantivePendingFollowUp(turn.text);
     const hasActiveReportable = this.bus.hasActiveReportable();
-    // S6-6：只有「>= 2 条活跃可汇报任务 + 带指代的选择性取消」才走新路径。
-    // 指代取消句可能也含「取消」字样，必须让位给 selective，绝不能误停全部兄弟。
-    const activeCandidates = this.activeCancelCandidates();
-    const referentialCancel = activeCandidates.length >= 2
-      && isReferentialCancelRequest(turn.text);
-    const cancelActive = !referentialCancel && isCancelRequest(turn.text)
-      && (this.bus.hasActiveReportable()
-        || this.inner.hasActiveBackgroundWork?.() === true
-        || this.hasPendingAnnouncements()
-        || this.hasPartialAnnouncements());
-    const selectiveCancelActive = !cancelActive && referentialCancel;
-    const pauseRequest = isPauseRequest(turn.text);
-    const resumePartial = isResumeRequest(turn.text)
-      && (this.hasResumablePartial('explicit') || this.hasPendingAnnouncements());
-    // 优先变更只在没有更强意图（取消 / 选择性取消 / 暂停 / 续播）时解析；
-    // 候选既包括在跑任务，也包括已完成但仍在 Outbox `pending` 的待播结论。
-    const promotable = this.promotableCandidates();
-    const priorityMatch = !cancelActive
-      && !selectiveCancelActive
-      && !pauseRequest
-      && !resumePartial
-      && promotable.length > 0
-      ? resolvePriorityPromoteTarget(turn.text, promotable)
-      : { kind: 'none' } as const;
-    const promotePriorityActive = priorityMatch.kind === 'matched'
-      || priorityMatch.kind === 'ambiguous';
+    let cancelActive = false;
+    let selectiveCancelActive = false;
+    let pauseRequest = false;
+    let resumePartial = false;
+    let promotePriorityActive = false;
+    let progressInquiry: boolean | undefined;
+    let activeCandidates: ActiveTaskCandidate[] = [];
+    let promotable: ActiveTaskCandidate[] = [];
+    let priorityMatch: ReturnType<typeof resolvePriorityPromoteTarget> = { kind: 'none' };
+    if (router === null) {
+      // S6-6：只有「>= 2 条活跃可汇报任务 + 带指代的选择性取消」才走新路径。
+      // 指代取消句可能也含「取消」字样，必须让位给 selective，绝不能误停全部兄弟。
+      activeCandidates = this.activeCancelCandidates();
+      const referentialCancel = activeCandidates.length >= 2
+        && isReferentialCancelRequest(turn.text);
+      cancelActive = !referentialCancel && isCancelRequest(turn.text)
+        && (this.bus.hasActiveReportable()
+          || this.inner.hasActiveBackgroundWork?.() === true
+          || this.hasPendingAnnouncements()
+          || this.hasPartialAnnouncements());
+      selectiveCancelActive = !cancelActive && referentialCancel;
+      pauseRequest = isPauseRequest(turn.text);
+      resumePartial = isResumeRequest(turn.text)
+        && (this.hasResumablePartial('explicit') || this.hasPendingAnnouncements());
+      // 优先变更只在没有更强意图（取消 / 选择性取消 / 暂停 / 续播）时解析；
+      // 候选既包括在跑任务，也包括已完成但仍在 Outbox `pending` 的待播结论。
+      promotable = this.promotableCandidates();
+      priorityMatch = !cancelActive
+        && !selectiveCancelActive
+        && !pauseRequest
+        && !resumePartial
+        && promotable.length > 0
+        ? resolvePriorityPromoteTarget(turn.text, promotable)
+        : { kind: 'none' };
+      promotePriorityActive = priorityMatch.kind === 'matched'
+        || priorityMatch.kind === 'ambiguous';
+      // 未注入路由器：缺省让 `decideLiveTurn` 继续用旧的进度问句窄白名单。
+      progressInquiry = undefined;
+    } else {
+      // 注入路由器后，6 类控制标志只由已校验的决策驱动；`none` 永不被旧正则劫持。
+      progressInquiry = controlDecision?.kind === 'status_inquiry';
+      if (controlDecision !== null) {
+        switch (controlDecision.kind) {
+          case 'cancel_all':
+            cancelActive = true;
+            break;
+          case 'cancel_subset':
+            selectiveCancelActive = true;
+            break;
+          case 'ambiguous':
+            if (controlDecision.action === 'cancel') {
+              selectiveCancelActive = true;
+            } else {
+              promotePriorityActive = true;
+            }
+            break;
+          case 'promote_priority':
+            promotePriorityActive = true;
+            break;
+          case 'pause':
+            pauseRequest = true;
+            break;
+          case 'resume':
+            resumePartial = true;
+            break;
+          default:
+            break;
+        }
+      }
+    }
     // 同 `commitSeq` 的显著分歧只看第一条：候选列表本来按句绑定，跨号不配对。
     const divergence = turn.asrCandidates?.[0];
     // 单候选覆盖单句才值得确认；多句、多候选或覆盖率过低改走守卫轮，
@@ -4093,6 +4866,7 @@ export class LiveOrchestrator implements AgentProvider {
       resumePartial,
       promotePriorityActive,
       hasActiveReportable,
+      ...(progressInquiry === undefined ? {} : { progressInquiry }),
       photoHandOff: this.photoCanHandOff(),
       laneCanAnswer: this.laneCanAnswer(),
       willServe: lane?.willServe() === true,
@@ -4162,25 +4936,55 @@ export class LiveOrchestrator implements AgentProvider {
       case 'cancel_selective': {
         this.audioLane?.discard?.();
         this.writeLog('  直播    用户选择性取消后台任务');
-        const match = resolveSelectiveCancelTargets(turn.text, activeCandidates);
-        if (match.kind === 'none') {
-          // 解析器保底：不取消任何任务，按普通轮次放行（绝不假称已取消）。
-          yield* this.playOmni(turn, turnSignal, false);
-          return;
-        }
         let prompt: string;
-        if (match.kind === 'ambiguous') {
-          // 零取消：只反问具体要取消哪一条，并把候选任务逐条摆给 Omni。
-          prompt = buildLiveCancelReceiptPrompt({
-            outcomes: [],
-            ambiguousCandidates: match.candidates.map(({ taskId, query }) => ({ taskId, query })),
-          });
-        } else {
-          const outcomes = match.taskIds.map((taskId) =>
-            this.cancelBackgroundTask(taskId, 'user_cancel'));
+        if (controlDecision !== null && controlDecision.kind === 'cancel_subset') {
+          // S1：整批在单个优先门控延迟边界内执行，防止第一项释放门控抢先触发第二项播报。
+          const outcomes = this.cancelControlSubset(
+            controlDecision.taskIds,
+            controlSnapshot ?? {
+              version: '',
+              candidates: [],
+              hasPausedOrResumableAnnouncement: false,
+              isAnnouncementPlaying: false,
+            },
+            controlPendingAttemptIds,
+          );
           const remainingActive = this.activeCancelCandidates()
             .map(({ taskId, query }) => ({ taskId, query }));
           prompt = buildLiveCancelReceiptPrompt({ outcomes, remainingActive });
+        } else if (
+          controlDecision !== null
+          && controlDecision.kind === 'ambiguous'
+          && controlDecision.action === 'cancel'
+        ) {
+          // 零取消：只反问具体要取消哪一条，并把当前候选逐条摆给 Omni。
+          prompt = buildLiveCancelReceiptPrompt({
+            outcomes: [],
+            ambiguousCandidates: controlDecision.candidates.map(({ taskId, query }) => ({
+              taskId,
+              query,
+            })),
+          });
+        } else {
+          const match = resolveSelectiveCancelTargets(turn.text, activeCandidates);
+          if (match.kind === 'none') {
+            // 解析器保底：不取消任何任务，按普通轮次放行（绝不假称已取消）。
+            yield* this.playOmni(turn, turnSignal, false);
+            return;
+          }
+          if (match.kind === 'ambiguous') {
+            // 零取消：只反问具体要取消哪一条，并把候选任务逐条摆给 Omni。
+            prompt = buildLiveCancelReceiptPrompt({
+              outcomes: [],
+              ambiguousCandidates: match.candidates.map(({ taskId, query }) => ({ taskId, query })),
+            });
+          } else {
+            const outcomes = match.taskIds.map((taskId) =>
+              this.cancelBackgroundTask(taskId, 'user_cancel'));
+            const remainingActive = this.activeCancelCandidates()
+              .map(({ taskId, query }) => ({ taskId, query }));
+            prompt = buildLiveCancelReceiptPrompt({ outcomes, remainingActive });
+          }
         }
         yield { type: 'meta', path: 'omni' };
         const res = yield* this.speakViaOmni(prompt, turnSignal, 'ack', turn.text);
@@ -4193,42 +4997,63 @@ export class LiveOrchestrator implements AgentProvider {
       case 'promote_priority': {
         this.audioLane?.discard?.();
         this.writeLog('  直播    用户调整后台播报优先级');
-        if (priorityMatch.kind === 'matched') {
-          const accepted = this.promoteBackgroundTask(priorityMatch.taskId);
-          const target = promotable.find((candidate) => candidate.taskId === priorityMatch.taskId);
-          const prompt = buildLivePriorityPrompt({
+        let prompt: string | null = null;
+        if (controlDecision !== null && controlDecision.kind === 'promote_priority') {
+          // S1：只提升路由器点名且已通过护栏的任务，不再走本地词面解析。
+          const taskId = controlDecision.taskId;
+          const target = controlSnapshot?.candidates
+            .find((candidate) => candidate.taskId === taskId);
+          const accepted = this.promoteBackgroundTask(taskId);
+          prompt = buildLivePriorityPrompt({
             target: {
-              taskId: priorityMatch.taskId,
+              taskId,
               query: target?.query ?? '',
             },
             ...(accepted ? {} : { rejected: true }),
           });
-          yield { type: 'meta', path: 'omni' };
-          const res = yield* this.speakViaOmni(prompt, turnSignal, 'ack', turn.text);
-          if (turnSignal.aborted) return;
-          const said = res.spokenText.trim();
-          this.remember(turn, said, 'live');
-          yield { type: 'done', fullText: said, speech: said };
-          return;
-        }
-        if (priorityMatch.kind === 'ambiguous') {
+        } else if (
+          controlDecision !== null
+          && controlDecision.kind === 'ambiguous'
+          && controlDecision.action === 'promote'
+        ) {
+          // 零切换：不碰真实调度器，只列当前候选反问要优先哪一条。
+          prompt = buildLivePriorityPrompt({
+            ambiguousCandidates: controlDecision.candidates.map(({ taskId, query }) => ({
+              taskId,
+              query,
+            })),
+          });
+        } else if (priorityMatch.kind === 'matched') {
+          const taskId = priorityMatch.taskId;
+          const accepted = this.promoteBackgroundTask(taskId);
+          const target = promotable.find((candidate) => candidate.taskId === taskId);
+          prompt = buildLivePriorityPrompt({
+            target: {
+              taskId,
+              query: target?.query ?? '',
+            },
+            ...(accepted ? {} : { rejected: true }),
+          });
+        } else if (priorityMatch.kind === 'ambiguous') {
           // 歧义时零切换：不碰真实调度器，只列候选反问要优先哪一条。
-          const prompt = buildLivePriorityPrompt({
+          prompt = buildLivePriorityPrompt({
             ambiguousCandidates: priorityMatch.candidates.map(({ taskId, query }) => ({
               taskId,
               query,
             })),
           });
-          yield { type: 'meta', path: 'omni' };
-          const res = yield* this.speakViaOmni(prompt, turnSignal, 'ack', turn.text);
-          if (turnSignal.aborted) return;
-          const said = res.spokenText.trim();
-          this.remember(turn, said, 'live');
-          yield { type: 'done', fullText: said, speech: said };
+        }
+        if (prompt === null) {
+          // 路由只在匹配时置位；走到这里按普通轮次放行。
+          yield* this.playOmni(turn, turnSignal, false);
           return;
         }
-        // 路由只在 matched / ambiguous 时置位；走到这里按普通轮次放行。
-        yield* this.playOmni(turn, turnSignal, false);
+        yield { type: 'meta', path: 'omni' };
+        const res = yield* this.speakViaOmni(prompt, turnSignal, 'ack', turn.text);
+        if (turnSignal.aborted) return;
+        const said = res.spokenText.trim();
+        this.remember(turn, said, 'live');
+        yield { type: 'done', fullText: said, speech: said };
         return;
       }
       case 'photo_delegate': {
@@ -4337,6 +5162,9 @@ export class LiveOrchestrator implements AgentProvider {
         yield* this.playOmni(turn, turnSignal, decision === 'live_with_bg_guard');
         return;
       case 'pause_hold':
+        // 路由器确认的纯控制暂停要真正把在途播报落成 partially_delivered；
+        // 未注入路由器时保持既有「只丢推测音频」的旧行为（S1-9）。
+        if (controlDecision?.kind === 'pause') this.pauseBackgroundSpeech();
         this.audioLane?.discard?.();
         this.writeLog('  直播    用户暂停（不取消后台）');
         yield { type: 'done', fullText: '' };

@@ -27,6 +27,11 @@ import { CascadeLedgerBridge, wrapCascadeWithLedger } from '../pipelines/cascade
 import type { AgentProvider, TtsProvider } from '../providers.ts';
 import { realtimeLiveDefaults, resolveRealtimeDialect } from '../realtime-dialect.ts';
 import { resolveLiveApiKey } from '../voice-config.ts';
+import {
+  createTaskControlRouter,
+  DEFAULT_TASK_CONTROL_MODEL,
+  type TaskControlRouter,
+} from '../task-control-router.ts';
 import type { VoiceSessionOptions } from '../voice-session.ts';
 import { formatCurrentDateContext, loadRefineHotwords } from './asr-context.ts';
 import { resolveAsrRefiner, type AsrRefiner } from './asr-refine.ts';
@@ -140,6 +145,31 @@ function cancelModeOf(env: Record<string, string | undefined>): 'rpc' | 'interru
 }
 
 /**
+ * Pure Live 的控制面路由器：显式注入优先，否则按 `env` 自动装配。
+ *
+ * 没 key 或 `TASK_CONTROL_ROUTER=0` 时返回 `null` —— 编排层会继续走既有的
+ * 本地同步判据，离线单测与无 DashScope 的部署都不触网。
+ */
+function autoTaskControlRouter(
+  env: Record<string, string | undefined>,
+  log: (line: string) => void,
+): TaskControlRouter | null {
+  if (env['TASK_CONTROL_ROUTER'] === '0') return null;
+  const apiKey = env['TASK_CONTROL_API_KEY']?.trim()
+    || env['DASHSCOPE_API_KEY']?.trim()
+    || '';
+  if (apiKey === '') return null;
+  const model = env['TASK_CONTROL_MODEL']?.trim() || DEFAULT_TASK_CONTROL_MODEL;
+  const baseUrl = env['TASK_CONTROL_BASE_URL']?.trim();
+  return createTaskControlRouter({
+    apiKey,
+    model,
+    ...(baseUrl === undefined || baseUrl === '' ? {} : { baseUrl }),
+    log,
+  });
+}
+
+/**
  * 级联要逐条记忆，直播编排要一整段注记。调用方统一传
  * `relevant().join('\n')`，这里再拆开。空串是「没有」，不能变成 `['']`。
  */
@@ -248,6 +278,8 @@ export interface AssembleStreamingAgentDeps {
   readonly refineHotwords?: string;
   /** 精转替换流式初转时回调（Web 端用来更新浮层字幕）。 */
   readonly onAsrRefined?: (text: string, previous: string) => void;
+  /** 显式注入统一任务控制面路由器（`null` = 禁用）；不传则按 `env` 自动装配。 */
+  readonly taskControlRouter?: TaskControlRouter | null;
 }
 
 /** `VOICE_PIPELINE=live | cascade` 装配完、可以直接交给 `runVoiceServer` 的那一套。 */
@@ -388,6 +420,11 @@ export function assembleStreamingAgent(input: AssembleStreamingAgentDeps): Assem
       throw new Error('Live pipeline outbox must match ledger.outbox');
     }
     const liveOutbox: AnnouncementOutbox = liveLedger.outbox;
+    // S1：显式注入优先（`null` = 关闭）；未注入时按 env 自动装配，无 key 即保持
+    // 既有的本地同步回退。路由器本身不发请求，真正调用只发生在控制上下文里。
+    const taskControlRouter: TaskControlRouter | null = input.taskControlRouter !== undefined
+      ? input.taskControlRouter
+      : autoTaskControlRouter(env, log);
     const orch = new LiveOrchestrator({
       inner: dshAgent,
       tts,
@@ -396,6 +433,7 @@ export function assembleStreamingAgent(input: AssembleStreamingAgentDeps): Assem
       log,
       outbox: liveOutbox,
       ledger: liveLedger,
+      taskControlRouter,
       ...(refineAsr === null ? {} : { refineAsr }),
       ...(input.onAsrRefined === undefined ? {} : { onAsrRefined: input.onAsrRefined }),
       ...(refineHotwords !== '' ? { refineHotwords } : {}),

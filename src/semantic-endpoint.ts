@@ -44,7 +44,7 @@ export interface SemanticEndpoint {
 }
 
 const DEFAULT_BASE_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1';
-const DEFAULT_MODEL = 'qwen-flash';
+const DEFAULT_MODEL = 'qwen3.8-flash';
 const DEFAULT_TIMEOUT_MS = 400;
 
 /**
@@ -126,6 +126,8 @@ export function semanticEndpoint(options: SemanticEndpointOptions): SemanticEndp
               model,
               max_tokens: 4,
               temperature: 0,
+              // 判停只要标签，思考 token 会把 max_tokens 吃光并拖慢开轮。
+              enable_thinking: false,
               messages: [
                 { role: 'system', content: SYSTEM_PROMPT },
                 { role: 'user', content: trimmed },
