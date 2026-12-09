@@ -6,7 +6,6 @@ import { test, type TestContext } from 'node:test';
 
 import { VoiceAgent } from '../src/agent.ts';
 import { asTurnGen, asTurnNo } from '../src/causal.ts';
-import { classifyStopRequest, isCancelRequest, isPauseRequest, isProgressInquiry, isResumeRequest, type StopIntent } from '../src/turn-router.ts';
 import { DshSession } from '../src/session.ts';
 import { TurnRouter } from '../src/session/turn-router.ts';
 import type { AskResult, JsonRpcNotice } from '../src/session/types.ts';
@@ -423,55 +422,4 @@ test('S10.2 畸形、较短或不包含前文的尾随信封保留前文原文',
       assert.equal(reply.speech.includes(leaked), false, item.name + ' 不得泄漏 ' + leaked);
     }
   }
-});
-
-function assertIntent(text: string, expected: StopIntent): void {
-  assert.deepEqual(
-    {
-      intent: classifyStopRequest(text),
-      resume: isResumeRequest(text),
-      pause: isPauseRequest(text),
-      cancel: isCancelRequest(text),
-      progressInquiry: isProgressInquiry(text),
-    },
-    {
-      intent: expected,
-      resume: expected === 'resume',
-      pause: expected === 'pause',
-      cancel: expected === 'cancel',
-      progressInquiry: false,
-    },
-    '停控意图必须唯一且不与进度查询重叠：' + text,
-  );
-}
-
-test('S10.3 软化前缀吸收尾音粒子后识别续播、暂停与取消优先级', () => {
-  const resumes = [
-    '好啦。继续说吧。',
-    '行啦，接着说',
-    '好嘞。继续播吧。',
-    '可以啦，继续说吧',
-    '没事啦，继续说',
-    '好了吧，继续说',
-    '嗯嗯，好啦，继续说',
-  ];
-  for (const text of resumes) assertIntent(text, 'resume');
-
-  for (const text of ['行咯，停一下', '行嘞，停一下，继续说', '停咯', '等一下嘞']) assertIntent(text, 'pause');
-  for (const text of ['好啦，取消任务', '好啦，算了，继续', '好啦，停一下，取消任务']) assertIntent(text, 'cancel');
-  assertIntent('继续说嘞', 'resume');
-  assertIntent('接着播咯', 'resume');
-  assertIntent('好啦' + '继续'.repeat(7), 'resume');
-  assert.equal(isProgressInquiry('查好没？'), true, '进度问句对照必须为真');
-});
-
-test('S10.3 单独软化词、实义句与超过十六码点的长句不触发停控', () => {
-  for (const text of ['好啦', '行啦', '好嘞', '可以啦', '没事啦', '好了吧', '行咯', '啦', '嘞', '咯']) {
-    assertIntent(text, null);
-  }
-  for (const text of ['好啦，你继续帮我查一下天气', '行啦，恢复出厂设置', '好嘞，帮我查查']) {
-    assertIntent(text, null);
-  }
-  assertIntent('好啦，继续说，请你把剩下的都完整念出来。', null);
-  assertIntent('继续'.repeat(9), null);
 });

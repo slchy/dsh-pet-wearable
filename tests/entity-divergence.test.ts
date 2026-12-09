@@ -19,22 +19,17 @@ function hit(asr: string, reply: string): SubjectHallucination {
   return found;
 }
 
-test('奇耻之身被答成《技术哲学》', () => {
-  const found = hit('奇耻之身是什么？', WRONG_BOOK);
-  assert.equal(found.subject, '奇耻之身');
-  assert.equal(found.replySubject, '《技术哲学》');
-});
-
-test('七主之身被答成《技术哲学》', () => {
-  const found = hit('七主之身是什么？', WRONG_BOOK);
-  assert.equal(found.subject, '七主之身');
-  assert.equal(found.replySubject, '《技术哲学》');
-});
-
-test('其主之声被答成《技术哲学》', () => {
-  const found = hit('其主之声是什么？', WRONG_BOOK);
-  assert.equal(found.subject, '其主之声');
-  assert.equal(found.replySubject, '《技术哲学》');
+test('ASR 错字变体统一按专名差异报出', () => {
+  const cases: ReadonlyArray<readonly [string, string]> = [
+    ['奇耻之身是什么？', '奇耻之身'],
+    ['七主之身是什么？', '七主之身'],
+    ['其主之声是什么？', '其主之声'],
+  ];
+  for (const [asr, subject] of cases) {
+    const found = hit(asr, WRONG_BOOK);
+    assert.equal(found.subject, subject, asr);
+    assert.equal(found.replySubject, '《技术哲学》', asr);
+  }
 });
 
 test('没有书名号的定义句，核心字零重叠也算听岔', () => {

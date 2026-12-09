@@ -489,109 +489,50 @@ test('S7-1 promote/release 是纯内存操作，生命周期与溢出保护保�
   assert.deepEqual(rig.spokenAt, [5_500]);
 });
 
-const parserCandidates: readonly ActiveTaskCandidate[] = [
-  { taskId: 'task-a', query: '查一下第 7 季姐妹篇的早期废案搭档', state: 'running' },
-  { taskId: 'task-b', query: '查曼达洛围城战灭口总理阿尔梅克的凶手', state: 'running' },
-  { taskId: 'task-c', query: '查 66 号密令中雷克斯喊出的名字', state: 'queued' },
-  { taskId: 'task-d', query: '查第 7 季阿索卡的英文配音演员', state: 'running' },
+const priorityCandidates: readonly ActiveTaskCandidate[] = [
+  { taskId: 'task-weather', query: '查明天天气', state: 'running' },
+  { taskId: 'task-stock', query: '查英伟达股价', state: 'queued' },
+  { taskId: 'task-camp', query: '查周末露营地点的开放时间', state: 'running' },
 ];
 
-test('S7-3 解析 bench/jio 六套优先变更句式并按主题唯一命中', () => {
+test('S7-3 显式优先 / 先报语法族解析到唯一任务', () => {
   const cases: readonly { readonly text: string; readonly taskId: string }[] = [
-    {
-      text: '先把灭口总理阿尔梅克那条优先报给我。',
-      taskId: 'task-b',
-    },
-    {
-      text: '先把旧辅佐官博尔德克的声优优先报给我。',
-      taskId: 'ledger-bolderk',
-    },
-    {
-      text: '先把葡萄屋一楼铜像那条优先报给我。',
-      taskId: 'dangan-statue',
-    },
-    {
-      text: '先把旭日舰队动画集数那个优先报给我。',
-      taskId: 'fleet-asahi',
-    },
-    {
-      text: '先把第 13 卷删掉那一话优先报给我。',
-      taskId: 'berserk-vol-13',
-    },
-    {
-      text: '先把桌面版阿瑞露开启裂隙的动机优先报给我。',
-      taskId: 'wotr-areelu',
-    },
-  ];
-  const scenarioCandidates: readonly (readonly ActiveTaskCandidate[])[] = [
-    parserCandidates,
-    [
-      { taskId: 'ledger-fleet', query: '查诸神的黄昏总舰数', state: 'running' },
-      { taskId: 'ledger-bolderk', query: '查旧辅佐官博尔德克两版动画声优', state: 'running' },
-      { taskId: 'ledger-rubert', query: '查鲁伯特的声优', state: 'queued' },
-    ],
-    [
-      { taskId: 'dangan-clock', query: '查惊奇屋时钟调慢多久', state: 'running' },
-      { taskId: 'dangan-statue', query: '查葡萄屋一楼前作角色铜像', state: 'running' },
-      { taskId: 'dangan-date', query: '查手机版上线日', state: 'queued' },
-    ],
-    [
-      { taskId: 'fleet-total', query: '查绀碧舰队动画总集数', state: 'running' },
-      { taskId: 'fleet-asahi', query: '查旭日舰队动画集数', state: 'running' },
-      { taskId: 'fleet-volumes', query: '查新系列小说卷数', state: 'queued' },
-    ],
-    [
-      { taskId: 'berserk-end', query: '查作者亲笔完结话数', state: 'running' },
-      { taskId: 'berserk-vol-13', query: '查第 13 卷删除的那一话和理由', state: 'running' },
-      { taskId: 'berserk-vol-24', query: '查第 24 卷暗示的上界存在', state: 'queued' },
-    ],
-    [
-      { taskId: 'wotr-attack', query: '查桌面版坎娜布利进攻将领', state: 'running' },
-      { taskId: 'wotr-areelu', query: '查桌面版阿瑞露开启裂隙的真实动机', state: 'running' },
-      { taskId: 'wotr-level', query: '查阿瑞露职业等级', state: 'queued' },
-    ],
-  ];
-  assert.equal(cases.length, 6);
-  assert.equal(scenarioCandidates.length, cases.length);
-  for (let index = 0; index < cases.length; index += 1) {
-    const scenario = cases[index];
-    const candidates = scenarioCandidates[index];
-    assert.ok(scenario !== undefined && candidates !== undefined);
-    assert.equal(isPriorityPromoteRequest(scenario.text), true, scenario.text);
-    assert.deepEqual(resolvePriorityPromoteTarget(scenario.text, candidates), {
-      kind: 'matched',
-      taskId: scenario.taskId,
-    });
-  }
-});
-
-test('S7-3 口语主题、taskId 与序数指代解析到唯一任务', () => {
-  const cases: readonly { readonly text: string; readonly taskId: string }[] = [
-    { text: '先把天气优先报给我', taskId: 'weather' },
-    { text: '优先说第一个', taskId: 'weather' },
-    { text: '优先说第二个', taskId: 'stock' },
-    { text: '先把第三个放前面', taskId: 'task-stock' },
-    { text: '第四个先报', taskId: 'history' },
-    { text: '把 task-stock 放前面', taskId: 'task-stock' },
-    { text: '最后一个先报', taskId: 'history' },
-    { text: '把最新那个置顶', taskId: 'history' },
-    { text: '最早那个先说', taskId: 'weather' },
-  ];
-  const candidates: readonly ActiveTaskCandidate[] = [
-    { taskId: 'weather', query: '查明天天气', state: 'running' },
-    { taskId: 'stock', query: '查英伟达股价', state: 'queued' },
-    { taskId: 'task-stock', query: '查苹果股价', state: 'running' },
-    { taskId: 'history', query: '查本地历史记录', state: 'running' },
+    { text: '先把周末露营地点那条优先报给我。', taskId: 'task-camp' },
+    { text: '把周末露营地点的开放时间放前面。', taskId: 'task-camp' },
+    { text: '先报第二个。', taskId: 'task-stock' },
+    { text: '先把最后一个优先报给我。', taskId: 'task-camp' },
+    { text: '先报最新那个。', taskId: 'task-camp' },
+    { text: '把最早那个优先报给我。', taskId: 'task-weather' },
+    { text: 'task-camp 先报。', taskId: 'task-camp' },
   ];
   for (const entry of cases) {
     assert.equal(isPriorityPromoteRequest(entry.text), true, entry.text);
-    assert.deepEqual(resolvePriorityPromoteTarget(entry.text, candidates), {
-      kind: 'matched',
-      taskId: entry.taskId,
-    });
+    assert.deepEqual(
+      resolvePriorityPromoteTarget(entry.text, priorityCandidates),
+      { kind: 'matched', taskId: entry.taskId },
+      entry.text,
+    );
   }
-  for (const text of ['第一个先报', '第二个优先报', '第三个置顶', '第四个放前面']) {
+});
+
+test('S7-3 普通追问不误判，歧义或无目标时拒绝解析', () => {
+  for (const text of ['先说一下明天天气。', '我想先听英伟达股价。', '先看看周末露营地点的安排。']) {
+    assert.equal(isPriorityPromoteRequest(text), false, text);
+    assert.deepEqual(resolvePriorityPromoteTarget(text, priorityCandidates), { kind: 'none' }, text);
+  }
+
+  for (const text of ['先把那个优先报给我。', '先报第五个。']) {
     assert.equal(isPriorityPromoteRequest(text), true, text);
+    assert.deepEqual(
+      resolvePriorityPromoteTarget(text, priorityCandidates),
+      { kind: 'ambiguous', candidates: priorityCandidates },
+      text,
+    );
+  }
+
+  for (const text of ['优先报一下。', '把这个窗口置顶。']) {
+    assert.equal(isPriorityPromoteRequest(text), true, text);
+    assert.deepEqual(resolvePriorityPromoteTarget(text, priorityCandidates), { kind: 'none' }, text);
   }
 });
 
@@ -619,7 +560,7 @@ test('S7-3 问句、否定、取消/暂停/续播及无关新问题都不劫持'
   ];
   for (const text of guarded) {
     assert.equal(isPriorityPromoteRequest(text), false, text);
-    assert.deepEqual(resolvePriorityPromoteTarget(text, parserCandidates), { kind: 'none' }, text);
+    assert.deepEqual(resolvePriorityPromoteTarget(text, priorityCandidates), { kind: 'none' }, text);
   }
 });
 

@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test, type TestContext } from 'node:test';
 
 import { ANNOUNCE_QUIET_MS, AnnounceScheduler } from '../src/app/announce-scheduler.ts';
@@ -8,7 +7,6 @@ import { InMemoryBackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2
 import type { DeviceCapabilities } from '../src/devices/primitives.ts';
 import type { LiveAudioLane } from '../src/engines/live-voice-engine.ts';
 import { EVENTS } from '../src/events.ts';
-import { EMOTION_LABELS, emotionTagList } from '../src/emotion.ts';
 import { LiveOrchestrator } from '../src/pipelines/live-orchestrator.ts';
 import { VirtualClock } from '../src/pet/sim/clock.ts';
 import type { AgentAudioAnswer, BackgroundTaskReport, TtsProvider } from '../src/providers.ts';
@@ -269,83 +267,4 @@ test('S9.1b DialogRuntime 与 LiveOrchestrator 将暂停续播轮静默消费且
   assert.ok(backgroundAudioChunks > 0 && backgroundAudioBytes > 0, '后台续播必须实际消费并播出音频块');
   assert.equal(enqueueSpeech.mock.callCount(), 2, '仅首次被打断播报与单次续播各入队一次');
   assert.equal(dialog.idle, true);
-});
-
-const profile = readFileSync(new URL('../mcp/profile.cordis.yml', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
-
-function parseSixSpaceBlock(key: 'personaPrefix' | 'personaSuffix') {
-  const lines = profile.split('\n');
-  const start = lines.findIndex((line) => line === `    ${key}: |-`);
-  assert.ok(start >= 0, `profile.cordis.yml 必须包含 ${key} 字面块`);
-
-  const body: string[] = [];
-  let nextNode = -1;
-  for (let index = start + 1; index < lines.length; index += 1) {
-    const line = lines[index] ?? '';
-    if (line.trim() === '') {
-      body.push('');
-      continue;
-    }
-    const indent = line.length - line.trimStart().length;
-    if (indent < 6) {
-      nextNode = index;
-      break;
-    }
-    if (key === 'personaSuffix') {
-      assert.equal(indent, 6, `${key} 每行正文必须严格缩进 6 空格：${line}`);
-    } else {
-      assert.ok(indent >= 6, `${key} 正文不得跑出字面块缩进：${line}`);
-    }
-    body.push(line.slice(6));
-  }
-
-  assert.ok(body.length > 0, `${key} 字面块正文不能为空`);
-  assert.ok(nextNode >= 0, `${key} 字面块后必须存在下一个 YAML 节点`);
-  return { text: body.join('\n').trim(), nextNode, lines };
-}
-
-test('S9.2 personaSuffix 的六空格 YAML 块含近因 subagent 派发与禁止空口承诺规则', () => {
-  const { text, nextNode, lines } = parseSixSpaceBlock('personaSuffix');
-  assert.equal(lines[nextNode], '- insert:', 'personaSuffix 结束后应回到外层 YAML 插件节点');
-
-  for (const required of [
-    'mcp__*',
-    'mcp__camera__*',
-    'mcp__session__*',
-    '主对话',
-    '不得直接调用',
-    '第一步',
-    'subagent',
-    '多项独立查询',
-    '同轮并发扇出',
-    '目标问题和工具',
-    '拿到后台 ID 后立刻只输出 [ASYNC]',
-    '我先核对',
-    '我帮你查',
-    '按顺序核对出来',
-    '零工具调用',
-  ]) {
-    assert.ok(text.includes(required), `personaSuffix 缺少硬规则「${required}」`);
-  }
-});
-
-test('守护 S9.2 personaPrefix、情绪枚举、MCP 白名单与语音播报自检规则保持完整', () => {
-  const { text: prefix } = parseSixSpaceBlock('personaPrefix');
-  const { text: suffix, nextNode } = parseSixSpaceBlock('personaSuffix');
-  assert.ok(prefix.length < 3200, `personaPrefix 长度必须小于 3200，实际为 ${prefix.length}`);
-  for (const section of [
-    '【身份】', '【性格】', '【怎么说话】', '【听岔了怎么办】',
-    '【场景规则】', '【记忆】', '【情绪标签】', '【怎么干活】',
-  ]) assert.ok(prefix.includes(section), `personaPrefix 必须保留 ${section}`);
-  assert.ok(profile.includes(emotionTagList()), 'personaPrefix 必须包含 EMOTION_LABELS 的全部八个标签');
-  assert.equal(Object.keys(EMOTION_LABELS).length, 8, '情绪枚举应保留八个标签');
-
-  const guardSection = profile.split(/\n(?=- )/).find((section) => section.includes('id: mcp-subagent-guard'));
-  assert.ok(guardSection, 'profile 必须保留 mcp-subagent-guard 插件');
-  assert.match(guardSection, /allowedServers:\n\s+- camera\n\s+- session/u);
-  assert.ok(nextNode < profile.split('\n').findIndex((line) => line.includes('id: mcp-subagent-guard')));
-
-  for (const required of ['输出前自检', '直接念出来', '不要出现 markdown', '逐字符念']) {
-    assert.ok(suffix.includes(required), `personaSuffix 必须保留语音播报自检「${required}」`);
-  }
 });

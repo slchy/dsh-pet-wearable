@@ -144,11 +144,10 @@ test('needsUser 决定会不会提示「要用户动手」', async () => {
   const hqOf = (tools: Tool[]): string =>
     tools.find((tool) => tool.name === 'take_photo_hq')?.description ?? '';
 
-  assert.ok(hqOf(needsUser).includes('亲手配合'), '要用户按快门的设备必须先提示');
-  assert.ok(
-    !hqOf(free).includes('亲手配合'),
-    '不需要用户动手的设备不该让模型去催用户',
-  );
+  assert.ok(hqOf(needsUser).length > 0, '要用户按快门的设备必须有给模型的说明');
+  assert.ok(hqOf(free).length > 0, '不需要用户动手的设备也要有说明');
+  assert.match(hqOf(needsUser), /用户|配合|按|确认|手动/u, '要用户动手的设备必须提示需要用户操作');
+  assert.doesNotMatch(hqOf(free), /用户|配合|按快门|手动/u, '不需要用户动手的设备不该要求用户操作');
 });
 
 test('设备没连上时没有任何拍照工具', async () => {

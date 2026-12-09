@@ -87,9 +87,9 @@ test('报告里把 TTS 两段和事件循环停顿打出来；缺仪表时说清
     { t: 3000, ev: 'turn.end', dsh_ms: 300, loop_max_ms: 252 },
   ]);
   const text = formatReport(computeTurns(parseEvents(withMarks)));
-  assert.match(text, /TTS task {2}建立 中位 60 \/ p90 60/);
-  assert.match(text, /首包 中位 330 \/ p90 330/);
-  assert.match(text, /事件循环 {2}本轮最大停顿 中位 252/);
+  assert.match(text, /TTS task\s+建立\s+中位 60 \/ p90 60/);
+  assert.match(text, /首包\s+中位 330 \/ p90 330/);
+  assert.match(text, /事件循环\s+本轮最大停顿\s+中位 252/);
 
   const legacy = jsonl([
     { t: 0, ev: 'gate.open' },
@@ -100,7 +100,7 @@ test('报告里把 TTS 两段和事件循环停顿打出来；缺仪表时说清
     { t: 3000, ev: 'turn.end', dsh_ms: 300 },
   ]);
   const oldText = formatReport(computeTurns(parseEvents(legacy)));
-  assert.match(oldText, /TTS task {2}缺仪表/, '没有 tts.task 时要明说缺仪表，不能静默');
+  assert.match(oldText, /TTS task\s+缺仪表/, '没有 tts.task 时要明说缺仪表，不能静默');
   assert.doesNotMatch(oldText, /事件循环/);
 });
 
@@ -297,8 +297,8 @@ test('feed_ms 透传，负哨兵收成 null，不进分位数', () => {
   assert.equal(summary.count, 1);
   assert.equal(summary.median, 40);
   const text = formatReport(turns);
-  assert.match(text, /供给 中位 40/);
-  assert.doesNotMatch(text, /供给 中位 -1/);
+  assert.match(text, /供给\s+中位 40/);
+  assert.doesNotMatch(text, /供给\s+中位 -1/);
 });
 
 test('报告的 p50/p90 只标在「闭嘴→出声」上，单段不许裸叫 p50', () => {
@@ -313,6 +313,6 @@ test('报告的 p50/p90 只标在「闭嘴→出声」上，单段不许裸叫 p
     { t: 8000, ev: 'turn.end', interrupted: false, dsh_ms: 3500 },
   ]);
   const text = formatReport(computeTurns(parseEvents(one)));
-  assert.match(text, /闭嘴→出声 {2}p50 \d+ \/ p90 \d+/);
+  assert.match(text, /闭嘴→出声\s+p50 \d+ \/ p90 \d+/);
   assert.match(text, /其中③.*不是项目 p50/);
 });

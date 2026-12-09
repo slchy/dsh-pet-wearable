@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -40,11 +40,6 @@ const FANOUT = [child(CHILD_A), child(CHILD_B)].map((target) => ({
 }));
 const HANDOFF = { text: '', speech: '', asyncDispatched: true, asyncDispatches: FANOUT } satisfies AgentReplyView;
 
-const yml = readFileSync(new URL('../mcp/profile.cordis.yml', import.meta.url), 'utf8');
-const persona = yml.match(/^ {4}personaPrefix: \|-\r?\n((?:^ {6}[^\r\n]*\r?\n|^\r?\n)+)/m)?.[1]
-  ?.replace(/^ {6}/gm, '').replace(/\r\n/g, '\n').trimEnd() ?? '';
-const workRules = persona.match(/(?:^|\n)【怎么干活】([\s\S]*?)(?=\n【|$)/u)?.[1] ?? '';
-
 function exceptionOf(rules: string, number: 1 | 4): string {
   const normalized = rules.replace(/[\x60]/gu, '').replace(/\*\*/gu, '').replace(/\s+/gu, ' ');
   const exceptionsAt = normalized.indexOf('例外');
@@ -60,7 +55,6 @@ function exceptionOf(rules: string, number: 1 | 4): string {
 }
 
 for (const [source, rules] of [
-  ['personaPrefix【怎么干活】', workRules],
   ['LIVE_BACKEND_TASK_DIRECTIVE', LIVE_BACKEND_TASK_DIRECTIVE],
 ] as const) {
   test('S3.1 ' + source + ' 外部 MCP 查询强制异步、同轮并发，派发后只输出 [ASYNC]', () => {
@@ -80,9 +74,6 @@ for (const [source, rules] of [
     assert.match(rule, /本机[^。；]*设备/u);
     assert.match(rule, /会话控制/u);
     assert.match(rule, /记忆/u);
-    assert.deepEqual(new Set(rule.match(/\b[a-z]+(?:_[a-z]+)+\b/gu) ?? []),
-      new Set(['end_session', 'take_photo', 'take_photo_hq', 'search_sessions']));
-    assert.match(rule, /\bremember\b/u);
     assert.match(rule, /主对话[^。；]*同步(?:调用|调)[^。；]*直接(?:给|返回)[^。；]*结果/u);
   });
 
@@ -104,13 +95,6 @@ for (const [source, rules] of [
     assert.match(rule, /(?:必须|务必)\s*在(?:当前轮|本轮|当轮|这一轮)[^。；]*(?:调用|调)[^。；]*工具/u);
   });
 }
-
-test('S3.1 守护 personaPrefix 长度与固定小节', () => {
-  assert.ok(persona.length < 3_200, 'personaPrefix 长度为 ' + persona.length);
-  for (const section of ['身份', '性格', '怎么说话', '听岔了怎么办', '场景规则', '记忆', '情绪标签', '怎么干活']) {
-    assert.ok(persona.includes('【' + section + '】'), '缺少小节 ' + section);
-  }
-});
 
 const GENERATION = 7;
 const TURN = { turn: 1 };

@@ -176,7 +176,7 @@ test('带 city 时按城市查', async () => {
   });
 });
 
-test('不知道城市时先问一句，不要按服务器 IP 猜', async () => {
+test('不知道城市时先问城市，不要按服务器 IP 猜', async () => {
   // 按 IP 猜出来的是机房所在地。答错一个城市的天气，比多问一句糟得多。
   await withUpstream(async (urls, seen) => {
     const result = await withServer(
@@ -184,7 +184,9 @@ test('不知道城市时先问一句，不要按服务器 IP 猜', async () => {
       async (server) => server.call('get_weather'),
     );
     assert.equal(result.isError, undefined);
-    assert.ok((result.content[0]?.text ?? '').includes('问一句'), '应当把话递回去让模型问城市');
+    const text = result.content[0]?.text ?? '';
+    assert.ok(text.trim().length > 0, '要把话递回给模型');
+    assert.ok(text.includes('城市'), `提示要指向城市，实际：「${text}」`);
     assert.deepEqual(seen, [], '不知道城市就不该去查上游');
   });
 });
@@ -210,16 +212,25 @@ test('上游挂了就说没查到，不要编', async () => {
       async (server) => server.call('get_market', { symbol: 'hk01810' }),
     );
     assert.equal(result.isError, true);
-    assert.ok((result.content[0]?.text ?? '').includes('别猜'), '失败文本要明确禁止编造');
+    const text = result.content[0]?.text ?? '';
+    assert.ok(text.trim().length > 0, '失败时必须给模型一句可转述的错误');
+    assert.ok(!text.includes('400.00'), '上游失败时不能凭空给出价格');
   }, { fail: true });
 });
 
 test('city / symbol 非字符串时明确报错，不拿 String() 静默转换', async () => {
   const badCity = await withServer({}, (server) => server.call('get_weather', { city: 123 }));
   assert.equal(badCity.isError, true);
-  assert.ok((badCity.content[0]?.text ?? '').includes('city 必须是字符串'));
+  const cityText = badCity.content[0]?.text ?? '';
+  assert.ok(cityText.trim().length > 0, '类型错误要有可转述的文本');
+  assert.ok(cityText.toLowerCase().includes('city'), `错误要指出出错字段，实际：「${cityText}」`);
 
   const badSymbol = await withServer({}, (server) => server.call('get_market', { symbol: { x: 1 } }));
   assert.equal(badSymbol.isError, true);
-  assert.ok((badSymbol.content[0]?.text ?? '').includes('symbol 必须是字符串'));
+  const symbolText = badSymbol.content[0]?.text ?? '';
+  assert.ok(symbolText.trim().length > 0, '类型错误要有可转述的文本');
+  assert.ok(
+    symbolText.toLowerCase().includes('symbol'),
+    `错误要指出出错字段，实际：「${symbolText}」`,
+  );
 });

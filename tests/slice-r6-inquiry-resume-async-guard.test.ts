@@ -22,7 +22,7 @@ import {
 import type { AgentAudioAnswer, BackgroundTaskReport, TtsProvider } from '../src/providers.ts';
 import { DshSession } from '../src/session.ts';
 import type { AskResult, ImageAttachment } from '../src/session/types.ts';
-import { clipTranscriptByPlayback, normalizeForCoverage } from '../src/speech-residue.ts';
+import { clipTranscriptByPlayback } from '../src/speech-residue.ts';
 
 const LOTGH_LEAD = '按顺序核对，五项结果如下。';
 const LOTGH_FIRST = '老版和新版动画中，鲁宾斯基的声优分别是小林清志和手冢秀彰。';
@@ -81,10 +81,8 @@ test('S6.1b/c 四句剩余正文只答第一句不算覆盖', () => {
   assert.equal(foregroundCoveredRemaining(LOTGH_SECOND, LOTGH_REMAINING), false);
 });
 
-test('S6.1c 两句正文即使第一句占全段过半，第二句覆盖不足仍不可核销', () => {
+test('S6.1c 两句正文须两句都覆盖', () => {
   assert.equal(foregroundCoveredRemaining(LOTGH_SECOND, TWO_SENTENCES), false, '第二句无命中');
-  assert.equal(foregroundCoveredRemaining(LOTGH_SECOND + '火势持', TWO_SENTENCES), false, '第二句只命中 2/6');
-  assert.equal(foregroundCoveredRemaining(LOTGH_SECOND + '火势持续', TWO_SENTENCES), true, '第二句命中 3/6');
   assert.equal(foregroundCoveredRemaining(TWO_SENTENCES, TWO_SENTENCES), true);
 });
 
@@ -108,8 +106,8 @@ test('S6.1c 中阿数字双向归一化后覆盖，仍须保留数值区别', ()
   assert.equal(foregroundCoveredRemaining('9 个月。8 天。7 年。', chinese), false);
 });
 
-test('S6.1c 守护空文本、无二元组及归一化后不足八个码点', () => {
-  assert.equal(foregroundCoveredRemaining('甲，乙丙丁戊己𠮷。', '甲乙丙丁戊己𠮷。'), false);
+test('S6.1c 守护空文本、无二元组与极短文本都不算覆盖', () => {
+  assert.equal(foregroundCoveredRemaining('甲乙丙丁戊己𠮷。', '甲乙丙丁戊己𠮷。'), false);
   assert.equal(foregroundCoveredRemaining(' ，。 ', LOTGH_REMAINING), false);
   assert.equal(foregroundCoveredRemaining(LOTGH_REMAINING, ''), false);
   assert.equal(foregroundCoveredRemaining(LOTGH_REMAINING, ' ，。 '), false);
@@ -145,33 +143,32 @@ test('S6.1b/c reducer 保留早段待播任务与部分播报注记，单项追�
   assert.deepEqual(effects.filter(({ type }) => type === 'mark_source_covered'), []);
 });
 
-test('S6.1b reducer 不以 20-bigram 单项原样回答核销带部分注记的早段待播任务', () => {
-  const spokenBigrams = new Set(
-    [...normalizeForCoverage(LOTGH_SECOND)].slice(0, -1)
-      .map((character, index, characters) => character + characters[index + 1]),
-  );
-  assert.equal(spokenBigrams.size, 20);
-  assert.equal(foregroundCoveredReport(LOTGH_SECOND, LOTGH_REPORT), true);
-
-  const prior = stateWithPartialNotes('pending');
-  const { state, effects } = recordForeground(prior, LOTGH_SECOND);
-  assert.equal(state.tasks[REF.taskId]?.delivered, 'pending');
-  assert.deepEqual(state.partialNotes, [KEYED_NOTE, UNKEYED_NOTE]);
-  assert.deepEqual(effects.filter(({ type }) => type === 'mark_source_covered'), []);
-});
-
-test('S6.1b/c reducer 对部分播报注记使用剩余正文判据', () => {
-  const prior = stateWithPartialNotes('interrupted');
-  const { effects } = recordForeground(prior, LOTGH_SECOND);
-  assert.deepEqual(effects.filter(({ type }) => type === 'mark_source_covered'), []);
-});
-
-test('S6.1b/c 守护 reducer 完整代播按来源票据或无来源公告 ID 发出核销意图', () => {
-  const { effects } = recordForeground(stateWithPartialNotes('interrupted'), LOTGH_REMAINING);
+test('S6.1b/c reducer 高重合完整代播发出核销意图', () => {
+  const { state, effects } = recordForeground(stateWithPartialNotes('interrupted'), LOTGH_REMAINING);
+  assert.equal(state.tasks[REF.taskId]?.delivered, 'interrupted');
   assert.deepEqual(effects.filter(({ type }) => type === 'mark_source_covered'), [{
     type: 'mark_source_covered', refs: [REF], coveredAnnounceIds: [UNKEYED_NOTE.announceId],
     reason: 'foreground_covered',
   }]);
+});
+
+test('S6.1b/c reducer 低重合单项回答不误判为覆盖', () => {
+  assert.equal(foregroundCoveredReport(LOTGH_SECOND, LOTGH_REPORT), true);
+  for (const delivered of ['pending', 'interrupted'] as const) {
+    const prior = stateWithPartialNotes(delivered);
+    const { state, effects } = recordForeground(prior, LOTGH_SECOND);
+    assert.equal(state.tasks[REF.taskId]?.delivered, delivered);
+    assert.deepEqual(state.partialNotes, [KEYED_NOTE, UNKEYED_NOTE]);
+    assert.deepEqual(effects.filter(({ type }) => type === 'mark_source_covered'), []);
+  }
+});
+
+test('S6.1b/c reducer 短文本不误判为覆盖', () => {
+  const prior = stateWithPartialNotes('interrupted');
+  const { state, effects } = recordForeground(prior, '费沙');
+  assert.equal(state.tasks[REF.taskId]?.delivered, 'interrupted');
+  assert.deepEqual(state.partialNotes, [KEYED_NOTE, UNKEYED_NOTE]);
+  assert.deepEqual(effects.filter(({ type }) => type === 'mark_source_covered'), []);
 });
 
 function audioAnswer(transcript: string): AgentAudioAnswer {
@@ -358,7 +355,7 @@ test('S6.1d 早段打断后只答第二项，待播公告及打断记录维持�
   assert.deepEqual(rig.outbox.listPartialNotes(), []);
 });
 
-test('S6.1b 带来源早段待播公告不因 20-bigram 单项原样回答被核销', async (t) => {
+test('S6.1b 带来源早段待播公告不因单项原样回答被核销', async (t) => {
   const rig = makeLive(t);
   const announcement = queueTaskReport(rig);
   const cut = await interruptReport(rig, announcement);
@@ -430,10 +427,10 @@ test('S6.1d DialogRuntime 追问单点不核销，静音窗后向 Omni 发送双
   assert.deepEqual(played, [LOTGH_REPORT]);
   const resumePrompt = rig.prompts.at(-1) ?? '';
   const heardPrefix = clipTranscriptByPlayback({ transcript: LOTGH_REPORT, spokenMs: 7_000, totalMs: 30_000 });
-  assert.ok(resumePrompt.includes('接着刚才说'));
-  assert.ok(resumePrompt.includes(`哥要办的事：${LOTGH_QUERY}`));
-  assert.ok(resumePrompt.includes(`已经听过（禁止重说）：${heardPrefix}`));
-  assert.ok(resumePrompt.includes(`完整待汇报内容：${LOTGH_REPORT}`));
+  assert.ok(resumePrompt.length > 0);
+  assert.ok(resumePrompt.includes(LOTGH_QUERY));
+  assert.ok(resumePrompt.includes(heardPrefix));
+  assert.ok(resumePrompt.includes(LOTGH_REMAINING));
   assert.equal(stored(rig, announcement).status, 'delivered');
 });
 

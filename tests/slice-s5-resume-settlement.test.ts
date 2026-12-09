@@ -432,6 +432,13 @@ function taskLine(rig: LiveRig, ref: AttemptRef): string {
   return line;
 }
 
+/** 编排器持有的唯一数据面；投递态是比快照中文措辞更稳的判据。 */
+function deliveredState(rig: LiveRig, taskId: string): LiveTaskDelivery | undefined {
+  const state = Reflect.get(rig.orch, 'state') as LiveSessionState | undefined;
+  assert.ok(state, '编排器必须持有 LiveSessionState');
+  return state.tasks[taskId]?.delivered;
+}
+
 function seedPartial(rig: LiveRig, announcement: PersistedAnnouncement, remainingText = TAIL, atMs = rig.clock.now()) {
   return rig.outbox.recordAttempt(announcement.announceId, {
     kind: 'interrupted', progress: 'substantial', remainingText,
@@ -571,8 +578,11 @@ test('T4 显式暂停后用户续播，原公告复位并只重新入队一次',
   });
   assert.equal(partial.remainingText, REPORT);
   assert.equal(rig.outbox.listPartialNotes()[0]?.announceId, announcement.announceId);
-  assert.ok(partialLine(rig.snapshots.at(-1) ?? '', announcement.announceId)?.endsWith(REPORT));
-  assert.match(taskLine(rig, ref), /播报被打断/u);
+  assert.ok(partialLine(rig.snapshots.at(-1) ?? '', announcement.announceId)?.includes(REPORT));
+  const pausedLine = taskLine(rig, ref);
+  assert.ok(pausedLine.includes(ref.taskId), pausedLine);
+  assert.ok(pausedLine.includes(QUERY), pausedLine);
+  assert.equal(deliveredState(rig, ref.taskId), 'interrupted');
   const resumableBefore = [rig.orch.hasResumablePartial(), rig.orch.hasResumablePartial('auto')];
 
   const events = await rig.respond('继续说');
@@ -585,7 +595,7 @@ test('T4 显式暂停后用户续播，原公告复位并只重新入队一次',
     status: 'pending', remainingText: REPORT, retries: 0,
     attempts: [...partial.attempts.map(({ outcome }) => outcome), { kind: 'resumed', reason: 'user_resume' }],
   });
-  assert.match(taskLine(rig, ref), /尚未播报给哥/u);
+  assert.equal(deliveredState(rig, ref.taskId), 'pending');
   assert.deepEqual(rig.outbox.listPartialNotes(), []);
   assert.equal(partialLine(rig.snapshots.at(-1) ?? '', announcement.announceId), undefined);
   assert.deepEqual(rig.reports.map(({ announceId, sourceRefs, summary }) => ({ announceId, sourceRefs, summary })), [{
@@ -658,7 +668,7 @@ for (const [label, spokenMs, persistedResume] of [
     assert.equal(attempt.explicitPause, true);
     assert.equal(attempt.progress, spokenMs === 0 ? 'none' : 'early');
     assert.equal(attempt.spokenText, heardPrefix(spokenMs));
-    assert.match(taskLine(rig, ref), /播报被打断/u);
+    assert.equal(deliveredState(rig, ref.taskId), 'interrupted');
 
     if (persistedResume) {
       // 恢复已续播的持久状态时，导语仍须根据历史实播证据决定。
@@ -671,7 +681,7 @@ for (const [label, spokenMs, persistedResume] of [
       }]);
     }
     assert.deepEqual(stored(rig, announcement).attempts.at(-1)?.outcome, { kind: 'resumed', reason: 'user_resume' });
-    assert.match(taskLine(rig, ref), /尚未播报给哥/u);
+    assert.equal(deliveredState(rig, ref.taskId), 'pending');
     rig.io.background = remaining;
     assert.equal(await rig.orch.speakBackgroundReport(itemFor(announcement), async (answer) => ({
       spokenBytes: 240_000, interrupted: false, transcript: answer.transcript(),
@@ -696,7 +706,7 @@ for (const [label, spokenMs, persistedResume] of [
     assert.deepEqual(saved.attempts.at(-1)?.outcome, { kind: 'spoken', spokenText: remaining });
     assert.deepEqual(rig.outbox.listPartialNotes(), []);
     assert.equal(partialLine(rig.snapshots.at(-1) ?? '', announcement.announceId), undefined);
-    assert.match(taskLine(rig, ref), /已口头告知哥/u);
+    assert.equal(deliveredState(rig, ref.taskId), 'spoken');
     assert.equal(prompt.includes('接着刚才说'), spokenMs > 0);
   });
 }
@@ -754,7 +764,7 @@ test('T6 旁白追问正常答完后自动重新入队，静音窗到点仅续�
   assert.ok(interrupted?.kind === 'interrupted');
   assert.equal(interrupted.spokenText, heardPrefix(2_500, REPORT, 4_800));
   assert.equal(cut.attempts.at(-1)?.outcome.kind, 'interrupted');
-  assert.match(taskLine(rig, ref), /播报被打断/u);
+  assert.equal(deliveredState(rig, ref.taskId), 'interrupted');
   assert.deepEqual(settled, []);
   assert.deepEqual(rig.reports, []);
 
@@ -775,7 +785,7 @@ test('T6 旁白追问正常答完后自动重新入队，静音窗到点仅续�
     outcome: { kind: 'resumed', reason: 'inquiry_resume' },
     reports: [{ announceId: announcement.announceId, sourceRefs: [ref], summary: REPORT }],
   });
-  assert.match(taskLine(rig, ref), /尚未播报给哥/u);
+  assert.equal(deliveredState(rig, ref.taskId), 'pending');
   await rig.clock.runUntil(start + 2 * ANNOUNCE_QUIET_MS);
   assert.deepEqual(started.slice(1), [{ id: announcement.announceId, speech: REPORT, at: start + ANNOUNCE_QUIET_MS }]);
   const prompt = rig.enqueueSpeech.mock.calls.at(-1)?.arguments[0] ?? '';
@@ -790,7 +800,7 @@ test('T6 旁白追问正常答完后自动重新入队，静音窗到点仅续�
   assert.equal(stored(rig, announcement).status, 'delivered');
   assert.equal(stored(rig, announcement).remainingText, undefined);
   assert.deepEqual(rig.outbox.listPartialNotes(), []);
-  assert.match(taskLine(rig, ref), /已口头告知哥/u);
+  assert.equal(deliveredState(rig, ref.taskId), 'spoken');
 });
 
 test('守护 T6 自动续播跳过被新公告降级的旧部分投递', (t) => {
@@ -1006,7 +1016,7 @@ for (const withRefs of [true, false]) {
     assert.equal(partial.remainingText, REPORT);
     assert.equal(partial.sourceRefs.length, withRefs ? 1 : 0);
     assert.ok(partialLine(rig.snapshots.at(-1) ?? '', announcement.announceId));
-    if (task !== undefined) assert.match(taskLine(rig, task.ref), /播报被打断/u);
+    if (task !== undefined) assert.equal(deliveredState(rig, task.ref.taskId), 'interrupted');
 
     rig.io.foreground = FIRST;
     await rig.respond('刚才听到了哪一句？');
@@ -1024,7 +1034,7 @@ for (const withRefs of [true, false]) {
     assert.deepEqual(saved.coveredRefs, partial.sourceRefs);
     assert.deepEqual(rig.outbox.listPartialNotes(), []);
     assert.equal(partialLine(rig.snapshots.at(-1) ?? '', announcement.announceId), undefined);
-    if (task !== undefined) assert.match(taskLine(rig, task.ref), /已口头告知哥/u);
+    if (task !== undefined) assert.equal(deliveredState(rig, task.ref.taskId), 'spoken');
     assert.equal(rig.orch.resumeAfterInquiry(), null);
     assert.equal(rig.orch.resumePartialAnnouncement('user_resume'), null);
     assert.equal(rig.orch.shouldSkipBackgroundReport(itemFor(announcement)), true);
@@ -1135,7 +1145,7 @@ test('T9 暂停句的 partial 抢先普通打断后，sentence 补升格为显�
   assert.ok(prompt.includes(`已经听过（禁止重说）：${heardPrefix(2_300)}`));
   assert.ok(prompt.includes(`完整待汇报内容：${REPORT}`));
   assert.equal(stored(rig, announcement).status, 'delivered');
-  assert.match(taskLine(rig, ref), /已口头告知哥/u);
+  assert.equal(deliveredState(rig, ref.taskId), 'spoken');
 });
 
 test('T9 显式暂停尚未 settle 时紧接「继续说」，落盘后自动接手续播不滞留', async (t) => {

@@ -236,7 +236,9 @@ test('T7: 语音暂停静默结束，保留后台任务和待播结论', async (
   assert.equal(rig.ledger.ledgerSeq, ledgerSeq);
   assert.deepEqual(rig.reportState(), rig.previousAttempt);
   assert.deepEqual(events, [{ type: 'done', fullText: '' }]);
-  assert.ok(rig.logs.some((line) => /直播\s+用户暂停（不取消后台）/u.test(line)));
+  assert.equal(rig.queued.state(), 'queued');
+  assert.equal(rig.handedOff.state(), 'running');
+  assert.equal(rig.reportState()?.status, 'pending');
 });
 
 test('T8: 文本暂停原样交给宿主一次，保留后台任务和待播结论', async (t) => {

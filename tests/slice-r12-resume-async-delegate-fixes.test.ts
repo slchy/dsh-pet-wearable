@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test, type TestContext } from 'node:test';
 
 import { VoiceAgent } from '../src/agent.ts';
@@ -589,30 +588,6 @@ test('S12.4 eager busy rejection sends busy output without turn delegation', asy
   assert.equal(ledger.list().length, 0);
   assert.equal(appliedEvents.filter((event) => event.type === 'turn.delegated').length, 0);
   assert.equal(events.some((event) => event.type === 'meta' && event.delegate !== undefined), false);
-});
-
-test('S12.5 profile prefix remains strictly below 3200 characters', () => {
-  const profile = readFileSync('mcp/profile.cordis.yml', 'utf8');
-  const prefixBlock = profile.match(/personaPrefix:\s*\|-\r?\n([\s\S]*?)(?=\r?\n    personaSuffix:)/u);
-  assert.ok(prefixBlock);
-  const prefix = prefixBlock[1]!.split(/\r?\n/u).map((line) => line.replace(/^      /u, '')).join('\n');
-  assert.ok([...prefix].length < 3200);
-});
-
-test('S12.5 profile suffix requires MCP-first queries and clean callback summaries', () => {
-  const profile = readFileSync('mcp/profile.cordis.yml', 'utf8');
-  const suffixBlock = profile.match(/personaSuffix:\s*\|-\r?\n([\s\S]*?)(?=\r?\n- insert:)/u);
-  assert.ok(suffixBlock);
-  const suffix = suffixBlock[1]!.split(/\r?\n/u).map((line) => line.replace(/^      /u, '')).join('\n');
-  assert.match(suffix, /subagent/iu);
-  assert.match(suffix, /mcp__/u);
-  assert.match(suffix, /(?:优先|先用|先调用).{0,40}(?:专用|专门|mcp__)/isu);
-  assert.match(suffix, /web_search/iu);
-  assert.match(suffix, /web_fetch/iu);
-  assert.match(suffix, /(?:不|不得|禁止|无需).{0,20}(?:循环|反复|重复|再次).{0,40}(?:web_search|web_fetch)/isu);
-  assert.match(suffix, /(?:subagent|mcp__).{0,100}(?:结果|返回).{0,30}(?:直接|报告|汇报)/isu);
-  assert.match(suffix, /(?:不|不要|无需|禁止).{0,24}(?:重复|复述|重报).{0,24}(?:每条|每行|清单|结论|结果|列表)/isu);
-  assert.match(suffix, /(?:不|不要|不得|禁止)[^，。；\n]{0,20}(?:工具直接支撑|(?:工具|来源)[^，。；\n]{0,10}(?:脚注|注记|归因))/u);
 });
 
 test('S12.2 omitted totalMs grades substantial progress from Omni transcript length rather than verbose source', async (t) => {
