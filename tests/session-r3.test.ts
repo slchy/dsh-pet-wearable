@@ -1,229 +1,30 @@
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { writeFileSync } from 'node:fs';
 import { test, type TestContext } from 'node:test';
 
 import type { AskResult, DshSession } from '../src/session.ts';
-import type { DshChild } from '../src/session/sdk-process.ts';
+import type {
+  ContinuationAskResult,
+  SubagentContinuationHost,
+} from '../src/subagent-continuation.ts';
+import {
+  FakeSdk,
+  createFakeSdkHarness,
+  type FakeSdkHarness,
+  type FakeSdkRpc,
+} from './helpers/fake-sdk.ts';
 
 const PARENT = 'r3-parent-session';
 const CHILD = 'r3-child';
 
-interface Rpc {
-  readonly id: number;
-  readonly method: string;
-  readonly params: {
-    readonly sessionId?: string;
-    readonly contentBlocks?: readonly { readonly text?: string }[];
-  };
-}
+type ContinuationResumeResult =
+  Awaited<ReturnType<SubagentContinuationHost['resumeForContinuation']>>;
 
-interface HostEvent {
-  readonly type: string;
-  readonly data: Record<string, unknown>;
-}
-
-interface PromptPlan {
-  readonly turn: number;
-  readonly text?: string;
-  readonly emit?: (sdk: FakeSdk, sessionId: string) => void;
-  readonly afterEnd?: readonly HostEvent[];
-  readonly hold?: boolean;
-}
-
-interface ContinuationToolReceipt {
-  readonly callId?: string;
-  readonly name: string;
-  readonly targetId?: string;
-  readonly resultObserved: boolean;
-  readonly isError?: boolean;
-  readonly accepted?: boolean;
-}
-
-interface ContinuationAskResult {
-  readonly text: string;
-  readonly sessionId: string | null;
-  readonly resumed: boolean;
-  readonly toolReceipts: readonly ContinuationToolReceipt[];
-}
-
-interface ContinuationResumeResult {
-  readonly sessionId: string | null;
-  readonly resumed: boolean;
-  readonly leaseId?: string;
-}
-
-interface ContinuationHostShape {
-  resumeForContinuation(expectedParentSessionId: string): Promise<ContinuationResumeResult>;
-  askContinuation(prompt: string, leaseId?: string): Promise<ContinuationAskResult>;
-}
-
-/** 通过真实 JSON-RPC stdio 入口驱动 DshSession。 */
-class FakeSdk extends EventEmitter implements DshChild {
-  readonly stdout = new EventEmitter();
-  readonly stderr = null;
-  readonly stdin = Object.assign(new EventEmitter(), {
-    writable: true,
-    write: (line: string) => this.handle(JSON.parse(line) as Rpc),
-    end: () => this.exit(),
+function makeHarness(t: TestContext): FakeSdkHarness {
+  return createFakeSdkHarness(t, {
+    prefix: 'session-r3-',
+    parentSessionId: PARENT,
   });
-
-  private sequence = 0;
-  private held: { readonly sessionId: string; readonly plan: PromptPlan } | null = null;
-  readonly records: Rpc[];
-  readonly plans: ReadonlyMap<string, PromptPlan>;
-  readonly resumeFailures: ReadonlySet<string>;
-
-  constructor(
-    records: Rpc[],
-    plans: ReadonlyMap<string, PromptPlan>,
-    resumeFailures: ReadonlySet<string>,
-  ) {
-    super();
-    this.records = records;
-    this.plans = plans;
-    this.resumeFailures = resumeFailures;
-  }
-
-  exit(): void {
-    if (!this.stdin.writable) return;
-    this.stdin.writable = false;
-    this.emit('close', 0);
-  }
-
-  kill(): boolean {
-    this.exit();
-    return true;
-  }
-
-  event(sessionId: string, type: string, data: Record<string, unknown>): void {
-    this.send({
-      method: 'session.event',
-      params: { sessionId, event: { seq: ++this.sequence, type, data } },
-    });
-  }
-
-  start(sessionId: string, turn: number): void {
-    this.status(sessionId, 'running');
-    this.event(sessionId, 'turn/start', { turn });
-  }
-
-  releaseHeld(): void {
-    const held = this.held;
-    this.held = null;
-    if (held !== null) this.finish(held.sessionId, held.plan);
-  }
-
-  private finish(sessionId: string, plan: PromptPlan): void {
-    this.event(sessionId, 'assistant/message', {
-      turn: plan.turn,
-      message: { content: [{ type: 'text', text: plan.text ?? '[ASYNC]' }] },
-    });
-    this.event(sessionId, 'turn/end', {
-      turn: plan.turn,
-      reason: { kind: 'completed' },
-    });
-    for (const event of plan.afterEnd ?? []) this.event(sessionId, event.type, event.data);
-    this.status(sessionId, 'idle');
-  }
-
-  status(sessionId: string, status: string): void {
-    this.send({ method: 'session.status', params: { sessionId, status } });
-  }
-
-  private send(frame: object): void {
-    this.stdout.emit('data', Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', ...frame })}\n`));
-  }
-
-  private handle(rpc: Rpc): void {
-    this.records.push(rpc);
-    const { id, method, params } = rpc;
-    const { sessionId } = params;
-    switch (method) {
-      case 'initialize':
-      case 'session/fork':
-        this.send({ id, result: {} });
-        return;
-      case 'session/cancel':
-        this.send({ id, result: { accepted: false } });
-        return;
-      case 'session/resume':
-        if (sessionId !== undefined && this.resumeFailures.has(sessionId)) {
-          this.send({ id, error: { code: -32001, message: 'fixture resume failure' } });
-        } else {
-          this.send({ id, result: { sessionId } });
-        }
-        return;
-      case 'session/prompt': {
-        const text = params.contentBlocks?.[0]?.text;
-        const plan = text === undefined ? undefined : this.plans.get(text);
-        if (sessionId === undefined || plan === undefined) {
-          this.send({ id, error: { code: -32000, message: 'unplanned fixture prompt' } });
-          return;
-        }
-        this.send({ id, result: {} });
-        this.start(sessionId, plan.turn);
-        plan.emit?.(this, sessionId);
-        if (plan.hold === true) this.held = { sessionId, plan };
-        else this.finish(sessionId, plan);
-        return;
-      }
-      case 'shutdown':
-        this.exit();
-        return;
-      default:
-        this.send({ id, error: { code: -32000, message: `unplanned fixture RPC ${method}` } });
-    }
-  }
-}
-
-async function makeHarness(t: TestContext) {
-  const [{ DshSession }, { SdkProcess }, { LiveSideband }] = await Promise.all([
-    import('../src/session.ts'),
-    import('../src/session/sdk-process.ts'),
-    import('../src/session/live-sideband.ts'),
-  ]);
-  assert.equal(typeof DshSession, 'function', 'DshSession runtime export');
-  assert.equal(typeof SdkProcess, 'function', 'SdkProcess runtime export');
-  assert.equal(typeof LiveSideband, 'function', 'LiveSideband runtime export');
-
-  const directory = mkdtempSync(join(tmpdir(), 'session-r3-'));
-  const sessionFile = join(directory, 'session.json');
-  const records: Rpc[] = [];
-  const plans = new Map<string, PromptPlan>();
-  const resumeFailures = new Set<string>();
-  const processes: FakeSdk[] = [];
-  let session: DshSession | undefined;
-
-  t.after(() => {
-    try {
-      for (const sdk of processes) sdk.exit();
-      if (session !== undefined) {
-        session.onAnnounce = null;
-        session.stop();
-      }
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
-
-  t.mock.method(LiveSideband.prototype, 'ensure', async () => {});
-  t.mock.method(SdkProcess.prototype, 'spawnProgram', () => {
-    const sdk = new FakeSdk(records, plans, resumeFailures);
-    processes.push(sdk);
-    return sdk;
-  });
-
-  writeFileSync(sessionFile, JSON.stringify({ id: PARENT }));
-  session = new DshSession({
-    program: 'fake-sdk',
-    mode: 'sdk',
-    workDir: directory,
-    sessionFile,
-  });
-  return { session, plans, records, processes, resumeFailures, sessionFile };
 }
 
 async function settled<T>(action: () => Promise<T>, description: string): Promise<T> {
@@ -236,14 +37,8 @@ function ask(session: DshSession, text: string): Promise<AskResult> {
   return settled(() => session.ask(text), `ask should complete for ${text}`);
 }
 
-function latestSdk(harness: Awaited<ReturnType<typeof makeHarness>>): FakeSdk {
-  const sdk = harness.processes.at(-1);
-  assert.ok(sdk, 'fake SDK must be running');
-  return sdk;
-}
-
-function hostFor(session: DshSession): ContinuationHostShape {
-  const raw = session as unknown as Partial<ContinuationHostShape>;
+function hostFor(session: DshSession): SubagentContinuationHost {
+  const raw = session as unknown as Partial<SubagentContinuationHost>;
   const resumeForContinuation = raw.resumeForContinuation;
   const askContinuation = raw.askContinuation;
   assert.equal(typeof resumeForContinuation, 'function', 'resumeForContinuation runtime method');
@@ -257,7 +52,7 @@ function hostFor(session: DshSession): ContinuationHostShape {
   };
 }
 
-function promptTexts(records: readonly Rpc[]): string[] {
+function promptTexts(records: readonly FakeSdkRpc[]): string[] {
   return records.flatMap((record) => {
     if (record.method !== 'session/prompt') return [];
     const text = record.params.contentBlocks?.[0]?.text;
@@ -551,7 +346,7 @@ test('S22 SDK generation change 清除租约且旧 lease 不再发送', { timeou
   const resumed = await settled(() => host.resumeForContinuation(PARENT), 'resume should complete');
   const leaseId = typeof resumed.leaseId === 'string' ? resumed.leaseId : 'missing-lease';
 
-  latestSdk(h).exit();
+  h.latestSdk().exit();
   const result = await settled(
     () => host.askContinuation('after generation change', leaseId),
     'generation-expired lease should be rejected without throwing',
@@ -609,7 +404,7 @@ test('S22 continuation adapter 把 resume 返回的 leaseId 传给 askContinuati
   const { SubagentContinuationAdapter } = await import('../src/subagent-continuation.ts');
   assert.equal(typeof SubagentContinuationAdapter, 'function', 'SubagentContinuationAdapter runtime export');
   const calls: Array<{ readonly prompt: string; readonly leaseId: string | undefined }> = [];
-  const host: ContinuationHostShape = {
+  const host: SubagentContinuationHost = {
     async resumeForContinuation() {
       return { sessionId: PARENT, resumed: true, leaseId: 'adapter-lease' };
     },
@@ -691,7 +486,7 @@ test('S26.2 一个带 callId 与一个无 callId 的 send_message 不得配对�
 test('S26.2 continuation adapter 使用本轮全部 send_message 数量判断无 callId 回执歧义', async () => {
   const { SubagentContinuationAdapter } = await import('../src/subagent-continuation.ts');
   assert.equal(typeof SubagentContinuationAdapter, 'function', 'SubagentContinuationAdapter runtime export');
-  const host: ContinuationHostShape = {
+  const host: SubagentContinuationHost = {
     async resumeForContinuation() {
       return { sessionId: PARENT, resumed: true, leaseId: 'adapter-lease' };
     },
@@ -794,7 +589,7 @@ test('S27.1 W1 owner 反例唯一候选与同 owner reset 后旧候选都不绑�
 
   const first = await ask(h.session, 'seed owner');
   assert.equal(first.sessionId, PARENT);
-  const sdk = latestSdk(h);
+  const sdk = h.latestSdk();
   h.session.onAnnounce = (text, evidence) => {
     observed.push({ text, targetId: evidence?.targetId });
   };
@@ -808,7 +603,7 @@ test('S27.1 W1 owner 反例唯一候选与同 owner reset 后旧候选都不绑�
   h.session.reset();
   writeFileSync(h.sessionFile, JSON.stringify({ id: PARENT }));
   await ask(h.session, 'reopen same owner');
-  const reopenedSdk = latestSdk(h);
+  const reopenedSdk = h.latestSdk();
   spontaneousNotice(reopenedSdk, PARENT, 11, 'after reset notice', 'before-reset');
 
   // 即使只有唯一候选，无 jobId 通知也不回退消费，后续点名通知仍能正常绑定。
@@ -851,7 +646,7 @@ test('S27.2 W2 排队期间换主会话后 continuation 仍不得发送', { time
   const ordinary = h.session.ask('ordinary after replacement');
   const continuation = host.askContinuation('queued continuation', lease);
 
-  latestSdk(h).releaseHeld();
+  h.latestSdk().releaseHeld();
   const [blockingResult, ordinaryResult, continuationResult] = await Promise.all([
     blocking,
     ordinary,

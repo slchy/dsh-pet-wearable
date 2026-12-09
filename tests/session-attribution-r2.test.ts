@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 
 import type { AnnounceEvidence, AskResult, DshSession } from '../src/session.ts';
-import type { DshChild } from '../src/session/sdk-process.ts';
 import type {
   ContinuationAskResult, ContinuationInput, SessionToolReceipt, SubagentContinuationHost,
 } from '../src/subagent-continuation.ts';
+import {
+  FakeSdk,
+  createFakeSdkHarness,
+  type FakeSdkHarness,
+} from './helpers/fake-sdk.ts';
 
 const INPUT: ContinuationInput = {
   taskId: 'task-17',
@@ -22,156 +22,14 @@ const INPUT: ContinuationInput = {
 };
 const { childId: CHILD, parentSessionId: PARENT } = INPUT;
 
-interface Rpc {
-  readonly id: number;
-  readonly method: string;
-  readonly params: {
-    readonly sessionId?: string;
-    readonly contentBlocks?: readonly { readonly text?: string }[];
-  };
-}
-
-interface PromptPlan {
-  readonly turn: number;
-  readonly text?: string;
-  readonly emit?: (sdk: FakeSdk, sessionId: string) => void;
-}
-
-/** 在可控的写入顺序里交付 JSON-RPC 帧，DshSession 仍走实际传输和轮次路由。 */
-class FakeSdk extends EventEmitter implements DshChild {
-  readonly stdout = new EventEmitter();
-  readonly stderr = null;
-  readonly stdin = Object.assign(new EventEmitter(), {
-    writable: true,
-    write: (line: string) => this.handle(JSON.parse(line) as Rpc),
-    end: () => this.exit(),
+function makeHarness(t: TestContext): FakeSdkHarness {
+  return createFakeSdkHarness(t, {
+    prefix: 'session-attribution-r2-',
+    parentSessionId: PARENT,
   });
-  private seq = 0;
-
-  constructor(
-    privateRecords: Rpc[],
-    promptPlans: ReadonlyMap<string, PromptPlan>,
-  ) {
-    super();
-    this.records = privateRecords;
-    this.plans = promptPlans;
-  }
-
-  private readonly records: Rpc[];
-  private readonly plans: ReadonlyMap<string, PromptPlan>;
-
-  exit(): void {
-    if (!this.stdin.writable) return;
-    this.stdin.writable = false;
-    this.emit('close', 0);
-  }
-
-  kill(): boolean {
-    this.exit();
-    return true;
-  }
-
-  event(sessionId: string, type: string, data: Record<string, unknown>): void {
-    this.send({
-      method: 'session.event',
-      params: { sessionId, event: { seq: ++this.seq, type, data } },
-    });
-  }
-
-  start(sessionId: string, turn: number): void {
-    this.send({ method: 'session.status', params: { sessionId, status: 'running' } });
-    this.event(sessionId, 'turn/start', { turn });
-  }
-
-  finish(sessionId: string, turn: number, text: string): void {
-    this.event(sessionId, 'assistant/message', {
-      turn, message: { content: [{ type: 'text', text }] },
-    });
-    this.event(sessionId, 'turn/end', { turn, reason: { kind: 'completed' } });
-    this.send({ method: 'session.status', params: { sessionId, status: 'idle' } });
-  }
-
-  private send(frame: object): void {
-    this.stdout.emit('data', Buffer.from(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n'));
-  }
-
-  private handle(rpc: Rpc): void {
-    this.records.push(rpc);
-    const { id, method, params } = rpc;
-    const { sessionId } = params;
-    switch (method) {
-      case 'initialize':
-      case 'session/fork':
-        this.send({ id, result: {} });
-        break;
-      case 'session/cancel':
-        this.send({ id, result: { accepted: false } });
-        break;
-      case 'session/resume':
-        this.send({ id, result: { sessionId } });
-        break;
-      case 'session/prompt': {
-        const text = params.contentBlocks?.[0]?.text;
-        const plan = text === undefined ? undefined : this.plans.get(text);
-        if (sessionId === undefined || plan === undefined) {
-          this.send({ id, error: { code: -32000, message: 'unplanned fixture prompt' } });
-          break;
-        }
-        this.send({ id, result: {} });
-        this.start(sessionId, plan.turn);
-        plan.emit?.(this, sessionId);
-        this.finish(sessionId, plan.turn, plan.text ?? '[ASYNC]');
-        break;
-      }
-      case 'shutdown':
-        this.exit();
-        break;
-      default:
-        this.send({ id, error: { code: -32000, message: 'unplanned fixture RPC' } });
-    }
-  }
 }
 
-async function makeHarness(t: TestContext) {
-  const [{ DshSession }, { SdkProcess }, { LiveSideband }] = await Promise.all([
-    import('../src/session.ts'),
-    import('../src/session/sdk-process.ts'),
-    import('../src/session/live-sideband.ts'),
-  ]);
-  assert.equal(typeof DshSession, 'function', 'DshSession runtime export');
-  assert.equal(typeof SdkProcess, 'function', 'SdkProcess runtime export');
-  assert.equal(typeof LiveSideband, 'function', 'LiveSideband runtime export');
-
-  const dir = mkdtempSync(join(tmpdir(), 'session-attribution-r2-'));
-  const sessionFile = join(dir, 'session.json');
-  const records: Rpc[] = [];
-  const plans = new Map<string, PromptPlan>();
-  const processes: FakeSdk[] = [];
-  let session: DshSession | undefined;
-  t.after(() => {
-    try {
-      for (const sdk of processes) sdk.exit();
-      if (session !== undefined) {
-        session.onAnnounce = null;
-        session.stop();
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  t.mock.method(LiveSideband.prototype, 'ensure', async () => {});
-  t.mock.method(SdkProcess.prototype, 'spawnProgram', () => {
-    const sdk = new FakeSdk(records, plans);
-    processes.push(sdk);
-    return sdk;
-  });
-  writeFileSync(sessionFile, JSON.stringify({ id: PARENT }));
-  session = new DshSession({ program: 'fake-sdk', mode: 'sdk', workDir: dir, sessionFile });
-  return { session, records, plans, processes };
-}
-
-function latestSdk(h: Awaited<ReturnType<typeof makeHarness>>): FakeSdk {
+function latestSdk(h: FakeSdkHarness): FakeSdk {
   const sdk = h.processes.at(-1);
   assert.ok(sdk, 'SDK must have started');
   return sdk;
@@ -320,17 +178,17 @@ test('S14.2 上一轮及旧 SDK 的 user/message.source 不能归属后续自发
 
   current.start(PARENT, 3);
   current.event(PARENT, 'user/message', { turn: 3, source: { kind: 'tool-jobs', jobId: 'job-3' } });
-  current.finish(PARENT, 3, '本轮作业汇报');
+  current.finishTurn(PARENT, 3, '本轮作业汇报');
 
   current.start(PARENT, 4);
   current.event(PARENT, 'user/message', { turn: 3, source: { kind: 'tool-jobs', jobId: 'job-3' } });
-  current.finish(PARENT, 4, '后续汇报');
+  current.finishTurn(PARENT, 4, '后续汇报');
 
   current.start(PARENT, 5);
   retired.event(PARENT, 'user/message', {
     turn: 5, source: { kind: 'agent-message', senderSessionId: 'retired-child' },
   });
-  current.finish(PARENT, 5, '换代后的汇报');
+  current.finishTurn(PARENT, 5, '换代后的汇报');
 
   assert.deepEqual(callbacks, [
     ['本轮作业汇报', 'job-3'],

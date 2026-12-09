@@ -233,40 +233,92 @@ test('turn.early_guarded 删掉未核实的助手项并标明未执行完', () =
   assert.deepEqual(repeated.effects, []);
 });
 
-test('task.completed 的核实说法写回同一轮并立刻进入前台对话', () => {
-  const delegated = step(initialLiveSessionState(), {
+const AIR_TASK_ID = 'bg-air';
+const AIR_QUERY = '把空调调到26度';
+const AIR_RAW_ASR = '空调二十六';
+const AIR_REPORT: BackgroundTaskReport = {
+  taskId: AIR_TASK_ID,
+  source: 'tool_call',
+  query: AIR_QUERY,
+  summary: '空调已经调到26度',
+  verbatim: '订单 AB1234',
+  emotion: 'calm',
+};
+
+/** 同一轮先委派、后补记的基线；各用例从它派生，互不吞掉后续状态转移。 */
+function airDelegatedState(): LiveSessionState {
+  return step(initialLiveSessionState(), {
     type: 'turn.delegated',
     turnNo: 4,
-    rawAsr: '空调二十六',
-    query: '把空调调到26度',
-    taskId: 'bg-air',
+    rawAsr: AIR_RAW_ASR,
+    query: AIR_QUERY,
+    taskId: AIR_TASK_ID,
     toolCallId: 'call_air',
-  });
-  const recorded = step(delegated.state, {
+  }).state;
+}
+
+function airRecordedState(): LiveSessionState {
+  return step(airDelegatedState(), {
     type: 'turn.recorded',
     turnNo: 4,
-    rawAsr: '空调二十六',
+    rawAsr: AIR_RAW_ASR,
+    lane: 'live',
+    assistantSpoken: '好，我看看。',
+    endedAtMs: 2200,
+  }).state;
+}
+
+function airCompletedState(): LiveSessionState {
+  return step(airRecordedState(), {
+    type: 'task.completed',
+    report: AIR_REPORT,
+    turnNo: 4,
+    canonicalUser: '  把空调调到26度  ',
+  }).state;
+}
+
+function airRerecordedState(): LiveSessionState {
+  return step(airCompletedState(), {
+    type: 'turn.recorded',
+    turnNo: 4,
+    rawAsr: AIR_RAW_ASR,
+    lane: 'live',
+    assistantSpoken: '好，调好了再告诉你。',
+    endedAtMs: 2300,
+  }).state;
+}
+
+function airSpokenState(): LiveSessionState {
+  return step(airRerecordedState(), {
+    type: 'announce.settled',
+    taskId: AIR_TASK_ID,
+    outcome: 'spoken',
+  }).state;
+}
+
+test('turn.recorded 补记委派轮次时保留任务坐标与快照', () => {
+  const delegated = airDelegatedState();
+  const recorded = step(delegated, {
+    type: 'turn.recorded',
+    turnNo: 4,
+    rawAsr: AIR_RAW_ASR,
     lane: 'live',
     assistantSpoken: '好，我看看。',
     endedAtMs: 2200,
   });
   assert.equal(recorded.state.turns.length, 1);
-  assert.equal(recorded.state.turns[0]?.taskId, 'bg-air');
+  assert.equal(recorded.state.turns[0]?.taskId, AIR_TASK_ID);
   assert.equal(recorded.state.turns[0]?.toolCallId, 'call_air');
   assert.deepEqual(recorded.effects, []);
-  assert.equal(recorded.state.lastSnapshot, delegated.state.lastSnapshot);
+  assert.equal(recorded.state.lastSnapshot, delegated.lastSnapshot);
+  assert.match(recorded.state.lastSnapshot, /任务 bg-air/);
+  assert.match(recorded.state.lastSnapshot, /查询：把空调调到26度/);
+});
 
-  const report: BackgroundTaskReport = {
-    taskId: 'bg-air',
-    source: 'tool_call',
-    query: '把空调调到26度',
-    summary: '空调已经调到26度',
-    verbatim: '订单 AB1234',
-    emotion: 'calm',
-  };
-  const done = step(recorded.state, {
+test('task.completed 写回核实说法并进入 pending 投递态', () => {
+  const done = step(airRecordedState(), {
     type: 'task.completed',
-    report,
+    report: AIR_REPORT,
     turnNo: 4,
     canonicalUser: '  把空调调到26度  ',
   });
@@ -291,10 +343,11 @@ test('task.completed 的核实说法写回同一轮并立刻进入前台对话',
   const sync = done.effects[1];
   assert.ok(sync !== undefined && sync.type === 'sync_omni_snapshot');
   assert.equal(sync.snapshot, expected);
+  assert.equal(done.state.lastSnapshot, expected);
   assert.match(sync.snapshot, /AB1234/, '逐字稿里的字面量必须进单槽，Omni 才念得准');
   const delivered = done.effects[2];
   assert.ok(delivered !== undefined && delivered.type === 'deliver_report');
-  assert.equal(delivered.report, report);
+  assert.equal(delivered.report, AIR_REPORT);
   assert.equal(delivered.previousUserText, '空调二十六');
   assert.equal(delivered.canonicalUser, '把空调调到26度');
   assert.equal(delivered.turnNo, 4);
@@ -302,7 +355,7 @@ test('task.completed 的核实说法写回同一轮并立刻进入前台对话',
   assert.equal(done.state.turns.length, 1);
   assert.equal(done.state.turns[0]?.canonicalUser, '把空调调到26度');
   assert.equal(done.state.turns[0]?.rawAsr, '空调二十六');
-  const task = taskOf(done.state, 'bg-air');
+  const task = taskOf(done.state, AIR_TASK_ID);
   assert.equal(task.state, 'completed');
   assert.equal(task.executed, true);
   assert.equal(task.canonicalUser, '把空调调到26度');
@@ -316,76 +369,96 @@ test('task.completed 的核实说法写回同一轮并立刻进入前台对话',
     `${DIALOG_TITLE}\n用户：把空调调到26度\n米馍：好，我看看。`,
   );
   assert.doesNotMatch(projectDshRecentDialog(done.state), /空调二十六/);
+});
 
-  const rerecorded = step(done.state, {
+test('task.completed 后同轮补记不清掉已核实说法', () => {
+  const rerecorded = step(airCompletedState(), {
     type: 'turn.recorded',
     turnNo: 4,
-    rawAsr: '空调二十六',
+    rawAsr: AIR_RAW_ASR,
     lane: 'live',
     assistantSpoken: '好，调好了再告诉你。',
     endedAtMs: 2300,
   });
   assert.equal(rerecorded.state.turns.length, 1);
   assert.equal(rerecorded.state.turns[0]?.canonicalUser, '把空调调到26度');
-  assert.equal(rerecorded.state.turns[0]?.taskId, 'bg-air');
+  assert.equal(rerecorded.state.turns[0]?.taskId, AIR_TASK_ID);
   assert.equal(rerecorded.state.turns[0]?.toolCallId, 'call_air');
   assert.equal(rerecorded.state.turns[0]?.assistantSpoken, '好，调好了再告诉你。');
   assert.deepEqual(rerecorded.effects, []);
   assert.match(projectDshRecentDialog(rerecorded.state), /用户：把空调调到26度/);
   assert.match(projectDshRecentDialog(rerecorded.state), /米馍：好，调好了再告诉你。/);
+});
 
-  const spoken = step(rerecorded.state, {
-    type: 'announce.settled',
-    taskId: 'bg-air',
-    outcome: 'spoken',
-  });
-  assert.equal(taskOf(spoken.state, 'bg-air').delivered, 'spoken');
-  assert.match(spoken.state.lastSnapshot, /已口头告知哥/);
-  assert.doesNotMatch(spoken.state.lastSnapshot, /尚未播报给哥/);
-  assert.deepEqual(listUnspokenReports(spoken.state), []);
+test('announce.settled 按 spoken/interrupted/dropped 收口投递态', () => {
+  const settle = (outcome: 'spoken' | 'interrupted' | 'dropped'): LiveSessionState => step(
+    airRerecordedState(),
+    { type: 'announce.settled', taskId: AIR_TASK_ID, outcome },
+  ).state;
 
-  const regress = step(spoken.state, {
+  const spoken = settle('spoken');
+  assert.equal(taskOf(spoken, AIR_TASK_ID).delivered, 'spoken');
+  assert.match(spoken.lastSnapshot, /已口头告知哥/);
+  assert.doesNotMatch(spoken.lastSnapshot, /尚未播报给哥/);
+  assert.deepEqual(listUnspokenReports(spoken), []);
+
+  const interrupted = settle('interrupted');
+  assert.equal(taskOf(interrupted, AIR_TASK_ID).delivered, 'interrupted');
+  assert.match(interrupted.lastSnapshot, /播报被打断/);
+  assert.doesNotMatch(interrupted.lastSnapshot, /尚未播报给哥/);
+  assert.deepEqual(listUnspokenReports(interrupted), []);
+
+  const dropped = settle('dropped');
+  assert.equal(taskOf(dropped, AIR_TASK_ID).delivered, 'dropped');
+  assert.match(dropped.lastSnapshot, /未再播报/);
+  assert.doesNotMatch(dropped.lastSnapshot, /尚未播报给哥/);
+  assert.deepEqual(listUnspokenReports(dropped), []);
+});
+
+test('终态之后 lifecycle 与 failed 不再改写', () => {
+  const spoken = airSpokenState();
+  const regress = step(spoken, {
     type: 'task.lifecycle',
-    taskId: 'bg-air',
+    taskId: AIR_TASK_ID,
     status: 'queued',
     query: '把空调再调一次',
   });
-  assert.equal(regress.state, spoken.state);
-  assert.equal(taskOf(regress.state, 'bg-air').state, 'completed');
+  assert.equal(regress.state, spoken);
+  assert.equal(taskOf(regress.state, AIR_TASK_ID).state, 'completed');
 
-  const lateFail = step(regress.state, {
+  const lateFail = step(spoken, {
     type: 'task.failed',
-    report: { ...report, summary: '不该覆盖' },
+    report: { ...AIR_REPORT, summary: '不该覆盖' },
   });
-  assert.equal(lateFail.state, spoken.state);
+  assert.equal(lateFail.state, spoken);
+  assert.equal(taskOf(lateFail.state, AIR_TASK_ID).state, 'completed');
+  assert.equal(taskOf(lateFail.state, AIR_TASK_ID).summary, AIR_REPORT.summary);
+});
 
-  const lateDelegate = step(lateFail.state, {
+test('终态任务的迟到委派只补工具回执', () => {
+  const spoken = airSpokenState();
+  const lateEvent: LiveSessionEvent = {
     type: 'turn.delegated',
     turnNo: 4,
-    rawAsr: '空调二十六',
+    rawAsr: AIR_RAW_ASR,
     query: '把空调再调一次',
-    taskId: 'bg-air',
+    taskId: AIR_TASK_ID,
     toolCallId: 'call_late',
-  });
-  assert.equal(lateDelegate.state.tasks, spoken.state.tasks);
-  assert.equal(lateDelegate.state.turns, spoken.state.turns);
-  assert.equal(lateDelegate.state.lastSnapshot, spoken.state.lastSnapshot);
+  };
+  const lateDelegate = step(spoken, lateEvent);
+  assert.equal(lateDelegate.state.tasks, spoken.tasks);
+  assert.equal(lateDelegate.state.turns, spoken.turns);
+  assert.equal(lateDelegate.state.lastSnapshot, spoken.lastSnapshot);
   assert.equal(lateDelegate.state.sentToolCallIds.includes('call_late'), true);
-  assert.equal(taskOf(lateDelegate.state, 'bg-air').state, 'completed');
-  assert.equal(taskOf(lateDelegate.state, 'bg-air').toolCallId, 'call_air');
+  assert.equal(taskOf(lateDelegate.state, AIR_TASK_ID).state, 'completed');
+  assert.equal(taskOf(lateDelegate.state, AIR_TASK_ID).toolCallId, 'call_air');
   assert.deepEqual(lateDelegate.effects.map((effect) => effect.type), ['send_tool_output']);
   const lateTool = lateDelegate.effects[0];
   assert.ok(lateTool !== undefined && lateTool.type === 'send_tool_output');
   assert.equal(lateTool.callId, 'call_late');
   assert.match(lateTool.output, /accepted_running/);
-  const duplicateLate = step(lateDelegate.state, {
-    type: 'turn.delegated',
-    turnNo: 4,
-    rawAsr: '空调二十六',
-    query: '把空调再调一次',
-    taskId: 'bg-air',
-    toolCallId: 'call_late',
-  });
+
+  const duplicateLate = step(lateDelegate.state, lateEvent);
   assert.equal(duplicateLate.state, lateDelegate.state);
   assert.deepEqual(duplicateLate.effects, []);
 });

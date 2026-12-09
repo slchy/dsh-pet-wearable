@@ -103,12 +103,27 @@ function doneOf(events: readonly EngineEvent[]): Extract<EngineEvent, { type: 'd
   return last;
 }
 
-/** 委派注记里的低权重提示。改写查询只能出现在这行之后。 */
-const DELEGATE_HINT_MARK =
-  '【前台对用户意图的猜测（仅供参考，可能听岔或跑偏；若与用户原话或最近前台对话冲突，例如用户在纠正或质疑编造，一律以用户原话和上文为准）】';
-
-function assertDelegateHint(note: string | undefined, rewritten: string): void {
-  assert.ok(note !== undefined && note.includes(`${DELEGATE_HINT_MARK}\n${rewritten}`));
+/**
+ * 委派注记里的改写参考：只认结构（单独成行、前面有低权重说明）与公开行为，
+ * 不锁死内部提示全文。改写查询也不能冒充用户原话或泄漏内部工具名。
+ */
+function assertDelegateHint(note: string | undefined, rewritten: string): number {
+  assert.ok(note !== undefined && note.trim() !== '', '委派注记不能为空');
+  const lines = note.split('\n');
+  const wanted = rewritten.trim();
+  const at = lines.findIndex((line) => line.trim() === wanted);
+  assert.ok(at > 0, '改写查询应单独成行，并带一行低权重提示');
+  const hint = lines[at - 1]?.trim() ?? '';
+  assert.ok(hint !== '', '改写查询前应有非空提示');
+  assert.match(hint, /参考|猜测/u, '改写只能作为参考，不能当作事实指令');
+  assert.doesNotMatch(
+    hint,
+    /delegate|function_call|tool_call|omni|updateDynamicContext/iu,
+    '提示不得泄漏内部工具名',
+  );
+  return lines
+    .slice(0, at - 1)
+    .reduce((offset, line) => offset + line.length + 1, 0);
 }
 
 function fakeDsh(initial?: Partial<AgentReplyView>): {
@@ -369,6 +384,18 @@ function lastSnapshot(lane: { readonly snapshots: readonly string[] }): string {
   return lane.snapshots[lane.snapshots.length - 1] ?? '';
 }
 
+function ledgerTask(ledger: InMemoryBackgroundTaskLedgerV2, query: string) {
+  return must(
+    ledger.list().find((task) => task.query === query),
+    `账本任务：${query}`,
+  );
+}
+
+function announcementForTask(host: LiveOrchestrator, taskId: string) {
+  return host.outbox.listAll().find((item) =>
+    item.sourceRefs.some((ref) => ref.taskId === taskId));
+}
+
 test('普通 live 轮只播 omni 音频，不叫 dsh，也不合成', async () => {
   const dsh = fakeDsh();
   const voice = scriptedTts();
@@ -443,10 +470,9 @@ test('omni tool_call 垫话后异步派单，轮次不等 dsh，完成后再交�
   assert.equal(call.text, '你好');
   assert.equal(call.turn, undefined);
   const note = call.note ?? '';
-  assertDelegateHint(note, '明天的天气');
+  const hintAt = assertDelegateHint(note, '明天的天气');
   const directiveAt = note.indexOf(LIVE_BACKEND_TASK_DIRECTIVE);
   const memoryAt = note.indexOf('记得和「你好」有关的事');
-  const hintAt = note.indexOf(DELEGATE_HINT_MARK);
   const userNoteAt = note.indexOf('设备在线');
   assert.ok(directiveAt >= 0 && memoryAt > directiveAt && hintAt > memoryAt && userNoteAt > hintAt);
 
@@ -515,10 +541,10 @@ test('空闲总线上 omni 的 rewrittenQuery 只作注记参考，dsh 主查询
   const call = must(dsh.calls[0], '唯一一次');
   assert.equal(call.text, '查一下天气');
   const note = call.note ?? '';
-  assertDelegateHint(note, '把天气查清楚');
+  const hintAt = assertDelegateHint(note, '把天气查清楚');
   assert.ok(note.includes(LIVE_BACKEND_TASK_DIRECTIVE));
   assert.ok(note.includes('原注'));
-  assert.ok(note.indexOf('原注') > note.indexOf(DELEGATE_HINT_MARK));
+  assert.ok(note.indexOf('原注') > hintAt);
   await settle();
   assert.equal(dsh.calls.length, 1);
 
@@ -572,11 +598,10 @@ test('用户质疑编造时，跑偏的 rewrittenQuery 只作注记参考，上�
   assert.equal(call.text, '你又在编');
   assert.equal(call.text.includes('潜行者'), false);
   const note = call.note ?? '';
-  assertDelegateHint(note, '查询《潜行者》剧情');
+  const hintAt = assertDelegateHint(note, '查询《潜行者》剧情');
   const directiveAt = note.indexOf(LIVE_BACKEND_TASK_DIRECTIVE);
   const memoryAt = note.indexOf('长期记忆：在聊塔可夫斯基');
   const dialogAt = note.indexOf('【最近前台对话（仅供理解代词与指代，不要重复回答）】');
-  const hintAt = note.indexOf(DELEGATE_HINT_MARK);
   const userNoteAt = note.indexOf('用户在纠正');
   assert.ok(
     directiveAt >= 0
@@ -1547,7 +1572,14 @@ test('委派 dsh 前用整句 PCM 精转，注记留流式初转参考', async (
   assert.equal(refined[0]?.streamingText, streaming);
   const call = must(dsh.calls[0], '委派 dsh');
   assert.equal(call.text, refinedText);
-  assert.match(call.note ?? '', /【流式初转参考】你去查一下 d s h 插件的液态。/);
+  const note = call.note ?? '';
+  assert.ok(note.includes(streaming), '精转后仍保留流式初转供对照');
+  const streamingLine = note
+    .split('\n')
+    .find((line) => line.includes(streaming))
+    ?.trim() ?? '';
+  assert.notEqual(streamingLine, streaming, '流式初转必须带说明，不能冒充主查询');
+  assert.match(streamingLine, /参考|初转/u, '流式初转只作对照参考');
   assert.deepEqual(subtitles, [{ text: refinedText, previous: streaming }]);
 
   dsh.release();
@@ -1596,12 +1628,12 @@ test('精转返回 null 时继续用流式初转委派 dsh', async () => {
 
   const call = must(dsh.calls[0], '委派 dsh');
   assert.equal(call.text, streaming);
-  assert.equal((call.note ?? '').includes('【流式初转参考】'), false);
+  assert.equal((call.note ?? '').includes(streaming), false, '未发生精转时不附流式初转参考');
   dsh.release();
   await settle();
 });
 
-test('dsh 抛 AbortError 时只记取消，不发失败播报，单槽快照为 cancelled', async () => {
+test('dsh 抛 AbortError 时只记取消，不发失败播报，账本尝试为 cancelled', async () => {
   const abortAgent: AgentProvider = {
     name: 'dsh',
     sessionId: 'sess-live',
@@ -1614,8 +1646,9 @@ test('dsh 抛 AbortError 时只记取消，不发失败播报，单槽快照为 
   const lane = ssotLane({
     answer: () => audioAnswer([PCM], '我查查。', { reason: 'delegate', text: null }),
   });
+  const ledger = new InMemoryBackgroundTaskLedgerV2();
   const reports: BackgroundTaskReport[] = [];
-  const host = orch(abortAgent, scriptedTts().tts, lane);
+  const host = orch(abortAgent, scriptedTts().tts, lane, { ledger });
   host.setTaskReporter((report) => {
     reports.push(report);
   });
@@ -1627,8 +1660,9 @@ test('dsh 抛 AbortError 时只记取消，不发失败播报，单槽快照为 
   await settle();
 
   assert.equal(reports.length, 0, '宿主侧取消不是失败，不能播「刚才那个任务没跑成」');
-  assert.match(lastSnapshot(lane), /状态=cancelled/);
-  assert.doesNotMatch(lastSnapshot(lane), /状态=failed/);
+  const task = ledgerTask(ledger, '帮我查一下北之战');
+  assert.equal(task.attempts[0]?.state, 'cancelled');
+  assert.ok(lastSnapshot(lane).includes(task.taskId), '取消后的任务仍在动态上下文');
 });
 
 test('动作轮在 delegate 到达前不派单，到达后主查询仍是用户原话', async () => {
@@ -1713,6 +1747,7 @@ test('tool_call 带 callId 时先回执再补句，并刷新单槽，不回注',
   const dsh = fakeDsh({ text: '空调已打开', speech: '空调已打开' });
   dsh.hold();
   const voice = scriptedTts();
+  const ledger = new InMemoryBackgroundTaskLedgerV2();
   let phase = 0;
   const lane = ssotLane({
     answer: () => {
@@ -1730,7 +1765,7 @@ test('tool_call 带 callId 时先回执再补句，并刷新单槽，不回注',
     queuedResult: () => audioAnswer([PCM], '好，我查查。'),
   });
   const reports: BackgroundTaskReport[] = [];
-  const host = orch(dsh.agent, voice.tts, lane);
+  const host = orch(dsh.agent, voice.tts, lane, { ledger });
   host.setTaskReporter((report) => {
     reports.push(report);
   });
@@ -1739,6 +1774,7 @@ test('tool_call 带 callId 时先回执再补句，并刷新单槽，不回注',
     turnOf('帮我打开空调'),
     new AbortController().signal,
   ));
+  await settle();
 
   const speakAt = lane.trace.indexOf('speak');
   const toolAt = lane.trace.indexOf('tool');
@@ -1752,7 +1788,11 @@ test('tool_call 带 callId 时先回执再补句，并刷新单槽，不回注',
   assert.equal(body.status, 'accepted_running');
   assert.equal(body.executed, false);
   assert.equal(typeof body.taskId, 'string');
-  assert.match(lane.snapshots[0] ?? '', /未执行完/);
+  const taskId = must(body.taskId, '工具回执任务 ID');
+  assert.equal(ledger.get(taskId)?.attempts[0]?.state, 'running');
+  const firstSnapshot = lane.snapshots[0] ?? '';
+  assert.ok(firstSnapshot.includes(taskId), '动态上下文应包含当前任务 ID');
+  assert.ok(firstSnapshot.includes('帮我打开空调'), '动态上下文应包含任务查询');
   assert.equal(lane.speaks[0]?.kind, 'ack');
   assert.equal(doneOf(events).speech, '好，我查查。');
   assert.deepEqual(voice.texts, []);
@@ -1763,6 +1803,8 @@ test('tool_call 带 callId 时先回执再补句，并刷新单槽，不回注',
   dsh.release();
   await settle();
   assert.equal(reports.length, 1);
+  assert.equal(ledger.get(taskId)?.attempts[0]?.state, 'completed');
+  assert.ok(lastSnapshot(lane).includes('空调已打开'), '完成摘要进入动态上下文');
   await collect(host.toEngine().respond(turnOf('在吗', { no: 2 }), new AbortController().signal));
   assert.equal(lane.injects.length, 0, '单槽车道不得 injectAnswer');
   assert.deepEqual(voice.texts, []);
@@ -1775,6 +1817,7 @@ test('守卫轮 Omni 未调工具时立刻删掉未核实助手项，核实后�
   });
   dsh.hold();
   const voice = scriptedTts();
+  const ledger = new InMemoryBackgroundTaskLedgerV2();
   const leaked = Buffer.from([6, 6, 6, 6]);
   const lane = ssotLane({
     answer: () => answerWithIds([leaked], '空调已经打开了26度', {
@@ -1783,7 +1826,7 @@ test('守卫轮 Omni 未调工具时立刻删掉未核实助手项，核实后�
     }),
   });
   const reports: BackgroundTaskReport[] = [];
-  const host = orch(dsh.agent, voice.tts, lane);
+  const host = orch(dsh.agent, voice.tts, lane, { ledger });
   host.setTaskReporter((report) => {
     reports.push(report);
   });
@@ -1792,6 +1835,7 @@ test('守卫轮 Omni 未调工具时立刻删掉未核实助手项，核实后�
     turnOf('帮我打开空调', { no: 3 }),
     new AbortController().signal,
   ));
+  await settle();
 
   assert.equal(events.some((ev) => ev.type === 'audio' && ev.pcm.equals(leaked)), false);
   assert.equal(lane.discards, 1);
@@ -1800,9 +1844,15 @@ test('守卫轮 Omni 未调工具时立刻删掉未核实助手项，核实后�
     meta.path === 'omni' && meta.delegate === 'task' && meta.nonBlocking === true));
   assert.equal(lane.speaks[0]?.kind, 'ack');
   assert.deepEqual(lane.deletedItems, [['hallu-1', 'hallu-2']]);
-  assert.match(lastSnapshot(lane), /未执行完/);
-  assert.match(lastSnapshot(lane), /此前口头回复未经执行核实/);
-  assert.doesNotMatch(lastSnapshot(lane), /空调已经打开了26度/);
+  const task = ledgerTask(ledger, '帮我打开空调');
+  assert.equal(task.attempts[0]?.state, 'running');
+  const runningSnapshot = lastSnapshot(lane);
+  assert.ok(runningSnapshot.includes(task.taskId), '动态上下文应刷新当前任务');
+  assert.equal(
+    runningSnapshot.includes('空调已经打开了26度'),
+    false,
+    '未核实回复不得进入动态上下文',
+  );
   assert.equal(reports.length, 0);
   assert.equal(dsh.calls.length, 1);
   assert.equal(must(dsh.calls[0], '早派').text, '帮我打开空调');
@@ -1815,8 +1865,11 @@ test('守卫轮 Omni 未调工具时立刻删掉未核实助手项，核实后�
   const report = must(reports[0], '核实');
   assert.equal(report.source, 'early_rule');
   assert.equal(report.summary, '客厅空调实际未开，已经打开');
-  assert.match(lastSnapshot(lane), /客厅空调实际未开，已经打开/);
-  assert.match(lastSnapshot(lane), /已核实/);
+  assert.equal(ledger.get(task.taskId)?.attempts[0]?.state, 'completed');
+  const doneSnapshot = lastSnapshot(lane);
+  assert.ok(doneSnapshot.includes(report.summary), '完成摘要进入动态上下文');
+  assert.equal(doneSnapshot.includes('空调已经打开了26度'), false);
+  assert.equal(host.shouldSkipBackgroundReport({ taskId: task.taskId }), false, '待播汇报仍在 Outbox');
   assert.equal(lane.injects.length, 0);
   assert.deepEqual(voice.texts, []);
 });
@@ -1858,7 +1911,6 @@ test('守卫轮首块音频前已 delegate 时直出应声，不拦截', async (
 test('守卫轮漏调工具时原音频 0 字节外泄，改为 discard、早规则和短应声', async () => {
   const dsh = fakeDsh({ text: '查到了', speech: '查到了' });
   const voice = scriptedTts();
-  const logs: string[] = [];
   const leaked = Buffer.from([9, 8, 7, 6]);
   const phrases = ['英伟达今天股价多少？', '记一下我明天下午三点要开会'];
   const madeUp = ['6.24 美元', '好的，记下了'];
@@ -1871,11 +1923,7 @@ test('守卫轮漏调工具时原音频 0 字节外泄，改为 discard、早规
     },
   });
   const reports: BackgroundTaskReport[] = [];
-  const host = orch(dsh.agent, voice.tts, lane, {
-    log: (line) => {
-      logs.push(line);
-    },
-  });
+  const host = orch(dsh.agent, voice.tts, lane);
   host.setTaskReporter((report) => {
     reports.push(report);
   });
@@ -1898,12 +1946,16 @@ test('守卫轮漏调工具时原音频 0 字节外泄，改为 discard、早规
   assert.equal(lane.discards, phrases.length);
   assert.equal(lane.claims, phrases.length);
   assert.equal(voice.texts.length, 0);
-  assert.ok(logs.some((line) => line.includes('守卫轮前台未调工具，拦截未核实音频并转交后台')));
   await settle();
   assert.deepEqual(dsh.calls.map((call) => call.text), phrases);
   await settle();
   assert.equal(reports.length, phrases.length);
   assert.ok(reports.every((report) => report.source === 'early_rule'));
+  assert.deepEqual(
+    reports.map((report) => report.query).sort(),
+    [...phrases].sort(),
+    '每条被拦截的直答都要以用户原话转交后台',
+  );
 });
 
 test('闲聊和条件句不进守卫轮，不拦截，不派 dsh', async () => {
@@ -2010,8 +2062,12 @@ test('WorkBuddy 原意纠偏写进汇报、单槽快照和下一轮前文', asyn
   assert.equal(Object.hasOwn(report, 'canonicalUser'), true);
   assert.equal(Object.hasOwn(report, 'previousUserText'), true);
   assert.equal(report.summary.includes('原意'), false);
-  assert.match(lastSnapshot(lane), /客厅空调已开启/);
-  assert.match(lastSnapshot(lane), /已核实说法：第4轮「帮我开空掉」→「帮我打开空调」/);
+  const correctedSnapshot = lastSnapshot(lane);
+  assert.ok(correctedSnapshot.includes(report.taskId), '动态上下文应刷新纠偏任务');
+  assert.ok(correctedSnapshot.includes('客厅空调已开启'), '已核实结论进入动态上下文');
+  assert.ok(correctedSnapshot.includes('帮我开空掉'), '动态上下文保留原话供对照');
+  assert.ok(correctedSnapshot.includes('帮我打开空调'), '动态上下文使用纠正后的说法');
+  assert.equal(announcementForTask(host, report.taskId)?.status, 'pending');
 
   dsh.hold();
   dsh.setResult({ text: '今天二十度', speech: '今天二十度' });
@@ -2020,9 +2076,9 @@ test('WorkBuddy 原意纠偏写进汇报、单槽快照和下一轮前文', asyn
     new AbortController().signal,
   ));
   const note = must(dsh.calls[1], '下一轮').note ?? '';
-  assert.match(note, /用户：帮我打开空调/);
-  assert.equal(note.includes('用户：帮我开空掉'), false);
-  assert.match(lastSnapshot(lane), /帮我打开空调/);
+  assert.ok(note.includes('帮我打开空调'), '下一轮前文采用纠正后的原话');
+  assert.equal(note.includes('帮我开空掉'), false, '下一轮前文不得回退到听岔版本');
+  assert.ok(lastSnapshot(lane).includes('帮我打开空调'));
   assert.equal(lane.injects.length, 0);
   assert.deepEqual(voice.texts, []);
   dsh.release();
@@ -2040,13 +2096,8 @@ test('专名问句提前收进守卫轮：前台未调工具时在首块前拦�
   const lane = fakeLane({
     answer: () => audioAnswer([leaked], '我当然知道《半部论语》，意思是把论语学透一半。'),
   });
-  const logs: string[] = [];
   const reports: BackgroundTaskReport[] = [];
-  const host = orch(dsh.agent, voice.tts, lane, {
-    log: (line) => {
-      logs.push(line);
-    },
-  });
+  const host = orch(dsh.agent, voice.tts, lane);
   host.setTaskReporter((report) => {
     reports.push(report);
   });
@@ -2063,20 +2114,25 @@ test('专名问句提前收进守卫轮：前台未调工具时在首块前拦�
   assert.equal(lane.discards, 1);
   assert.equal(lane.speaks.length, 1);
   assert.equal(lane.speaks[0]?.kind, 'ack');
-  assert.ok(logs.some((line) => line.includes('守卫轮前台未调工具，拦截未核实音频并转交后台')));
   await settle();
 
   assert.equal(dsh.calls.length, 1);
   const call = must(dsh.calls[0], '专名守卫');
   assert.equal(call.text, '你知道班公秘吗？');
   const note = call.note ?? '';
-  assert.ok(note.includes('[原意: 纠正后的用户原话]'));
+  assert.ok(note.includes(LIVE_BACKEND_TASK_DIRECTIVE));
+  assert.match(note, /原意|本意/u, '注记应要求后台按用户真实意图纠正');
+  assert.match(note, /原话|原句/u, '注记应要求后台回到用户原话');
+  assert.doesNotMatch(note, /function_call|tool_call|updateDynamicContext/iu, '注记不得泄漏内部工具名');
 
   dsh.release();
   await settle();
   assert.equal(reports.length, 1);
-  assert.equal(must(reports[0], '汇报').source, 'early_rule');
-  assert.equal(must(reports[0], '汇报').query, '你知道班公秘吗？');
+  const report = must(reports[0], '汇报');
+  assert.equal(report.source, 'early_rule');
+  assert.equal(report.query, '你知道班公秘吗？');
+  assert.equal(report.canonicalUser, '你知道 Bangumi 吗？');
+  assert.equal(report.previousUserText, '你知道班公秘吗？');
   assert.deepEqual(voice.texts, []);
 });
 
@@ -2101,7 +2157,7 @@ test('直答轮放完后不再事后补派后台，保证前台直答与后台�
   assert.deepEqual(voice.texts, []);
 });
 
-test('播报完成后单槽改为已口头告知，全程不堆积旁注也不调外部 TTS', async () => {
+test('播报完成后 Outbox 收成 delivered，全程不堆旁注也不调外部 TTS', async () => {
   const dsh = fakeDsh({ text: '明天晴', speech: '明天晴' });
   dsh.hold();
   const voice = scriptedTts();
@@ -2131,20 +2187,26 @@ test('播报完成后单槽改为已口头告知，全程不堆积旁注也不�
   dsh.release();
   await settle();
   const report = must(reports[0], '天气汇报');
-  assert.match(lastSnapshot(lane), /尚未播报给哥/);
+  assert.equal(host.shouldSkipBackgroundReport({ taskId: report.taskId }), false);
+  assert.equal(announcementForTask(host, report.taskId)?.status, 'pending');
+  const refreshedSnapshot = lastSnapshot(lane);
+  assert.ok(refreshedSnapshot.includes(report.taskId), '动态上下文应刷新对应任务 ID');
+  assert.ok(refreshedSnapshot.includes(report.summary), '未播结论通过动态上下文刷新');
   assert.equal(lane.injects.length, 0);
 
   await collect(host.toEngine().respond(turnOf('在吗', { no: 2 }), new AbortController().signal));
   assert.equal(lane.injects.length, 0, '未播结论只留在单槽里，不得堆成旁注');
-  assert.match(lastSnapshot(lane), /尚未播报给哥/);
+  assert.equal(host.shouldSkipBackgroundReport({ taskId: report.taskId }), false);
+  assert.ok(lastSnapshot(lane).includes(report.summary));
 
   const spoken = await host.speakBackgroundReport(
     { speech: report.summary, taskId: report.taskId, query: report.query },
     async () => ({ spokenBytes: 80, interrupted: false, transcript: report.summary }),
   );
   assert.equal(spoken, 'spoken');
-  assert.match(lastSnapshot(lane), /已口头告知哥/);
-  assert.doesNotMatch(lastSnapshot(lane), /尚未播报给哥/);
+  assert.equal(host.shouldSkipBackgroundReport({ taskId: report.taskId }), true);
+  assert.equal(announcementForTask(host, report.taskId)?.status, 'delivered');
+  assert.ok(lastSnapshot(lane).includes(report.summary), '播报后结论仍在动态上下文供追问');
   host.noteFallbackAnnounceSpoken(
     { speech: report.summary, taskId: report.taskId, query: report.query },
     false,
@@ -2189,10 +2251,14 @@ test('前台 Omni 已读单槽讲完结论后，shouldSkipBackgroundReport 为�
   await settle();
 
   const report = must(reports[0], '后台结论');
-  assert.match(lastSnapshot(lane), /尚未播报给哥/);
+  const pendingAnnouncement = announcementForTask(host, report.taskId);
+  assert.equal(pendingAnnouncement?.status, 'pending');
   assert.equal(host.shouldSkipBackgroundReport({ taskId: report.taskId }), false);
   assert.equal(host.shouldSkipBackgroundReport({ taskId: 'missing' }), false);
   assert.equal(host.shouldSkipBackgroundReport({}), false);
+  const coveredSnapshot = lastSnapshot(lane);
+  assert.ok(coveredSnapshot.includes(report.taskId), '动态上下文应刷新对应任务 ID');
+  assert.ok(coveredSnapshot.includes(COVERED_REPORT), '完整结论进入动态上下文');
 
   // 用户问「搜好没？」，Omni 直接读单槽把完整结论讲出来。
   const events = await collect(host.toEngine().respond(
@@ -2200,9 +2266,9 @@ test('前台 Omni 已读单槽讲完结论后，shouldSkipBackgroundReport 为�
     new AbortController().signal,
   ));
   assert.equal(doneOf(events).speech, COVERED_REPORT);
-  assert.match(lastSnapshot(lane), /已口头告知哥/);
-  assert.doesNotMatch(lastSnapshot(lane), /尚未播报给哥/);
   assert.equal(host.shouldSkipBackgroundReport({ taskId: report.taskId }), true);
+  assert.equal(announcementForTask(host, report.taskId)?.status, 'delivered');
+  assert.ok(lastSnapshot(lane).includes(COVERED_REPORT), '已代播结论仍留在动态上下文');
 
   const speaksBefore = lane.speaks.length;
   let played = 0;
@@ -2254,8 +2320,10 @@ test('前台只答敷衍话时，后台任务仍会正常播报', async () => {
     turnOf('搜好没？', { no: 2 }),
     new AbortController().signal,
   ));
-  assert.match(lastSnapshot(lane), /尚未播报给哥/);
   assert.equal(host.shouldSkipBackgroundReport({ taskId: report.taskId }), false);
+  const perfunctorySnapshot = lastSnapshot(lane);
+  assert.ok(perfunctorySnapshot.includes(report.taskId), '动态上下文应刷新对应任务 ID');
+  assert.ok(perfunctorySnapshot.includes(report.summary), '敷衍前台没有覆盖完整结论');
 
   const outcome = await host.speakBackgroundReport(
     { speech: report.summary, taskId: report.taskId, query: report.query },
@@ -2263,7 +2331,8 @@ test('前台只答敷衍话时，后台任务仍会正常播报', async () => {
   );
   assert.equal(outcome, 'spoken');
   assert.equal(lane.speaks.length, 1, '没被前台讲过，空窗要正常播报');
-  assert.match(lastSnapshot(lane), /已口头告知哥/);
+  assert.equal(host.shouldSkipBackgroundReport({ taskId: report.taskId }), true);
+  assert.equal(announcementForTask(host, report.taskId)?.status, 'delivered');
 });
 
 const NV_REPORT = '英伟达最近的三件事。第一，第三季度财报显示数据中心收入同比增长百分之九十四，毛利率维持在七成以上。'
@@ -2354,9 +2423,13 @@ test('已核实的追问直接 live_direct，Omni 读全量单槽作答，不再
   await settle();
   const report = must(reports[0], '长报告');
   assert.equal(report.summary.length, 160, '播报摘要仍然是 160 字');
-  assert.match(report.verbatim ?? '', /11月12日黄仁勋辞去CEO职务/);
-  assert.match(lastSnapshot(lane), /管理层剧变/);
-  assert.match(lastSnapshot(lane), /11月23日复职/);
+  const verbatim = must(report.verbatim, '完整核实稿');
+  assert.match(verbatim, /11月12日黄仁勋辞去CEO职务/);
+  const verifiedSnapshot = lastSnapshot(lane);
+  assert.ok(verifiedSnapshot.includes(report.taskId), '动态上下文应包含任务 ID');
+  assert.ok(verifiedSnapshot.includes('查一下英伟达最近的新闻'), '动态上下文应包含任务查询');
+  assert.ok(verifiedSnapshot.includes(verbatim), '动态上下文应包含完整核实稿');
+  assert.equal(host.shouldSkipBackgroundReport({ taskId: report.taskId }), false);
 
   const before = dsh.calls.length;
   const events = await collect(host.toEngine().respond(
@@ -2375,6 +2448,7 @@ test('已有核实上下文时，显式要求细查仍走守卫轮', async () =>
   const dsh = fakeDsh({ text: NV_REPORT, speech: NV_REPORT });
   dsh.hold();
   const voice = scriptedTts();
+  const ledger = new InMemoryBackgroundTaskLedgerV2();
   let phase = 0;
   const lane = ssotLane({
     answer: () => {
@@ -2388,7 +2462,7 @@ test('已有核实上下文时，显式要求细查仍走守卫轮', async () =>
       return audioAnswer([PCM], '他11月12日辞去CEO，11月23日就复职了。');
     },
   });
-  const host = orch(dsh.agent, voice.tts, lane);
+  const host = orch(dsh.agent, voice.tts, lane, { ledger });
 
   await collect(host.toEngine().respond(
     turnOf('查一下英伟达最近的新闻', { no: 1 }),
@@ -2396,7 +2470,11 @@ test('已有核实上下文时，显式要求细查仍走守卫轮', async () =>
   ));
   dsh.release();
   await settle();
-  assert.match(lastSnapshot(lane), /11月12日黄仁勋辞去CEO职务/);
+  const verified = ledgerTask(ledger, '查一下英伟达最近的新闻');
+  assert.equal(verified.attempts[0]?.state, 'completed');
+  const verifiedSnapshot = lastSnapshot(lane);
+  assert.ok(verifiedSnapshot.includes(verified.taskId), '动态上下文应包含已核实任务 ID');
+  assert.ok(verifiedSnapshot.includes(NV_REPORT), '动态上下文应包含完整核实稿');
 
   const before = dsh.calls.length;
   dsh.hold();
@@ -2421,6 +2499,7 @@ test('asyncDispatched 异步移交：任务保持 running，第二条并发派�
     text: '', speech: '', asyncDispatched: true, asyncTargetId: 'child-1',
   });
   const voice = scriptedTts();
+  const ledger = new InMemoryBackgroundTaskLedgerV2();
   let phase = 0;
   const lane = ssotLane({
     answer: () => {
@@ -2432,7 +2511,7 @@ test('asyncDispatched 异步移交：任务保持 running，第二条并发派�
     },
   });
   const reports: BackgroundTaskReport[] = [];
-  const host = orch(dsh.agent, voice.tts, lane);
+  const host = orch(dsh.agent, voice.tts, lane, { ledger });
   host.setTaskReporter((report) => {
     reports.push(report);
   });
@@ -2445,9 +2524,13 @@ test('asyncDispatched 异步移交：任务保持 running，第二条并发派�
   await settle();
   assert.equal(dsh.calls.length, 1);
   assert.equal(reports.length, 0, '异步移交不能立刻当完成汇报');
-  const firstTaskId = /任务 (task-[^\s|]+)/u.exec(lastSnapshot(lane))?.[1];
-  assert.ok(firstTaskId !== undefined, '快照应显示账本分配的首个任务 ID');
-  assert.match(lastSnapshot(lane), /状态=running（未执行完）/);
+  const firstTask = ledgerTask(ledger, '查一下北之战');
+  const firstTaskId = firstTask.taskId;
+  assert.equal(firstTask.attempts[0]?.state, 'running');
+  assert.equal(firstTask.attempts[0]?.binding?.asyncTargetId, 'child-1');
+  const firstSnapshot = lastSnapshot(lane);
+  assert.ok(firstSnapshot.includes(firstTaskId), '动态上下文应包含首个任务 ID');
+  assert.ok(firstSnapshot.includes('查一下北之战'), '动态上下文应包含首个任务查询');
 
   // 第二条并发派单，不等第一条的回调；宿主给出另一个显式目标。
   dsh.setResult({ text: '', speech: '', asyncDispatched: true, asyncTargetId: 'child-2' });
@@ -2457,14 +2540,16 @@ test('asyncDispatched 异步移交：任务保持 running，第二条并发派�
   ));
   await settle();
   assert.equal(dsh.calls.length, 2, '第一条还在等回调，第二条应已派出去');
-  const taskIds = [...lastSnapshot(lane).matchAll(/任务 (task-[^\s|]+)/gu)].map((match) => {
-    const taskId = match[1];
-    assert.ok(taskId !== undefined);
-    return taskId;
-  });
-  assert.equal(taskIds.length, 2);
-  const secondTaskId = taskIds.find((taskId) => taskId !== firstTaskId);
-  assert.ok(secondTaskId !== undefined, '第二条并发任务应有独立账本 ID');
+  const secondTask = ledgerTask(ledger, '查一下英伟达新闻');
+  const secondTaskId = secondTask.taskId;
+  assert.notEqual(secondTaskId, firstTaskId, '第二条并发任务应有独立账本 ID');
+  assert.equal(secondTask.attempts[0]?.state, 'running');
+  assert.equal(ledger.list().length, 2);
+  const bothSnapshot = lastSnapshot(lane);
+  assert.ok(bothSnapshot.includes(firstTaskId), '首条任务仍在动态上下文');
+  assert.ok(bothSnapshot.includes(secondTaskId), '第二条任务进入动态上下文');
+  assert.ok(bothSnapshot.includes('查一下北之战'));
+  assert.ok(bothSnapshot.includes('查一下英伟达新闻'));
   assert.equal(reports.length, 0);
 
   // dsh 自己的回调轮把第一条结论送回来：显式 targetId 才唯一结算 bg-1。
@@ -2479,14 +2564,14 @@ test('asyncDispatched 异步移交：任务保持 running，第二条并发派�
   assert.equal(report.taskId, firstTaskId, '结算要落回原任务，不能新建 dsh_background');
   assert.equal(report.query, '查一下北之战');
   assert.equal(report.verbatim, answer);
-  assert.match(lastSnapshot(lane), new RegExp(`任务 ${firstTaskId} \\|`));
-  assert.match(lastSnapshot(lane), /状态=completed/);
-  assert.match(lastSnapshot(lane), new RegExp(answer));
-  assert.doesNotMatch(lastSnapshot(lane), /任务 bg-1[^\n]*状态=running/);
-  assert.match(
-    lastSnapshot(lane),
-    new RegExp(`任务 ${secondTaskId} \\| 轮次 2 \\| 查询：查一下英伟达新闻 \\| 状态=running（未执行完）`),
-  );
+  assert.equal(ledger.get(firstTaskId)?.attempts[0]?.state, 'completed');
+  assert.equal(ledger.get(secondTaskId)?.attempts[0]?.state, 'running');
+  assert.equal(ledger.list().length, 2, '回调不得新建任务');
+  const settledSnapshot = lastSnapshot(lane);
+  assert.ok(settledSnapshot.includes(firstTaskId));
+  assert.ok(settledSnapshot.includes(answer), '首条结论进入动态上下文');
+  assert.ok(settledSnapshot.includes(secondTaskId));
+  assert.ok(settledSnapshot.includes('查一下英伟达新闻'));
 });
 
 test('异步移交待回调时「取消任务」按账本状态机取消任务，不播失败汇报', async () => {
@@ -2514,10 +2599,10 @@ test('异步移交待回调时「取消任务」按账本状态机取消任务�
   await settle();
   assert.equal(dsh.calls.length, 1);
   assert.equal(dsh.cancelCount(), 0);
-  const taskId = /任务 (task-[^\s|]+)/u.exec(lastSnapshot(lane))?.[1];
-  assert.ok(taskId !== undefined);
+  const task = ledgerTask(ledger, '查一下北之战');
+  const taskId = task.taskId;
   assert.equal(ledger.get(taskId)?.attempts[0]?.state, 'running');
-  assert.match(lastSnapshot(lane), /状态=running（未执行完）/);
+  assert.ok(lastSnapshot(lane).includes(taskId), '动态上下文应包含运行中任务');
 
   const events = await collect(engine.respond(
     turnOf('取消任务', { no: 2 }),
@@ -2526,9 +2611,9 @@ test('异步移交待回调时「取消任务」按账本状态机取消任务�
 
   assert.equal(dsh.cancelCount(), 1, '取消必须真的传给 dsh');
   assert.equal(reports.length, 0, '取消不播失败汇报');
-  assert.match(lastSnapshot(lane), new RegExp(`任务 ${taskId} \\|`));
-  assert.match(lastSnapshot(lane), /状态=cancelled/);
   assert.equal(ledger.get(taskId)?.attempts[0]?.state, 'cancelled', '确认取消后账本尝试退出 running');
+  assert.ok(lastSnapshot(lane).includes(taskId), '取消后的任务仍在动态上下文');
+  assert.equal(host.outbox.listPending().length, 0, '取消不产生待播公告');
   assert.equal(host.cancelBackgroundTasks(), false);
   assert.equal(lane.speaks.at(-1)?.kind, 'ack');
   assert.equal(doneOf(events).speech, '好，我查查。');
@@ -2569,21 +2654,28 @@ test('同一 asyncTargetId 的多条委派拒绝 target-only 猜测，逐条带�
   }
   assert.equal(dsh.calls.length, 3, '三条委派都应交给 dsh');
   assert.equal(reports.length, 0, '异步移交期间不得提前播报');
-  assert.equal((lastSnapshot(lane).match(/状态=running/g) ?? []).length, 3);
-  const taskIds = [...lastSnapshot(lane).matchAll(/任务 (task-[^\s|]+)/gu)].map((match) => {
-    const taskId = match[1];
-    assert.ok(taskId !== undefined);
-    return taskId;
-  });
-  assert.equal(taskIds.length, 3);
+  const ledgerTasks = ledger.list();
+  assert.equal(ledgerTasks.length, 3);
+  assert.ok(ledgerTasks.every((task) => task.attempts[0]?.state === 'running'));
+  assert.deepEqual(
+    ledgerTasks.map((task) => task.query).sort(),
+    [...queries].sort(),
+  );
+  const taskIds = ledgerTasks.map((task) => task.taskId);
   assert.equal(new Set(taskIds).size, 3);
+  const runningSnapshot = lastSnapshot(lane);
+  for (const task of ledgerTasks) {
+    assert.ok(runningSnapshot.includes(task.taskId), '动态上下文应包含每个运行中任务');
+    assert.ok(runningSnapshot.includes(task.query), '动态上下文应包含每个任务查询');
+  }
 
   const push = dsh.announcer();
   assert.ok(push !== null, '构造时要把 announcer 接到 dsh 上');
   push('三卷都读完了', 'happy', { targetId: 'sub-1' });
   await settle();
   assert.equal(reports.length, 0, '同一个目标对应多条 running attempt 时不能猜归属');
-  assert.equal((lastSnapshot(lane).match(/状态=running/g) ?? []).length, 3);
+  assert.ok(ledgerTasks.every((task) =>
+    ledger.get(task.taskId)?.attempts[0]?.state === 'running'));
   assert.equal(ledger.outbox.listPending().length, 0, '含糊回调不得写入公告 Outbox');
 
   for (const taskId of taskIds) {
@@ -2602,8 +2694,11 @@ test('同一 asyncTargetId 的多条委派拒绝 target-only 猜测，逐条带�
   assert.deepEqual(reports.map((report) => report.query).sort(), ['查卷一', '查卷二', '查卷三'].sort());
   assert.ok(reports.every((report) => report.summary === '三卷都读完了' && report.emotion === 'happy'));
 
-  const snapshot = lastSnapshot(lane);
-  assert.doesNotMatch(snapshot, /状态=running/, '逐条结算后不得残留 running');
-  assert.equal((snapshot.match(/状态=completed/g) ?? []).length, 3);
+  const settledSnapshot = lastSnapshot(lane);
+  for (const task of ledgerTasks) {
+    assert.equal(ledger.get(task.taskId)?.attempts[0]?.state, 'completed');
+    assert.ok(settledSnapshot.includes(task.taskId), '结算后的任务仍在动态上下文');
+  }
+  assert.ok(settledSnapshot.includes('三卷都读完了'), '三条结论都进入动态上下文');
   assert.equal(dsh.calls.length, 3, '结算不得再派新任务');
 });
