@@ -106,6 +106,24 @@ export interface AsyncDispatchTarget {
   readonly childId?: string;
   readonly parentSessionId?: string;
   readonly kind: 'job' | 'continuable_subagent';
+  /** 宿主事件携带的独立子任务标签（`subagent/catalog.label` / `job/registered.label`）。 */
+  readonly label?: string;
+}
+
+/**
+ * 宿主派发标签的唯一边界规范化（S3-1）。
+ *
+ * 只接受非空字符串：任意空白（含 `\t` / `\r` / `\n` / 全角空格）折叠成单个
+ * ASCII 空格并 `trim()`；按 Unicode 码点截断到 60，绝不劈开代理对 / emoji；
+ * 无效值统一返回 `undefined`，调用方据此**省略** `label` 键。
+ */
+export function normalizeDispatchLabel(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const text = value.replace(/[\s\u0085]+/gu, ' ').trim();
+  if (text === '') return undefined;
+  const points = [...text];
+  const clipped = (points.length > 60 ? points.slice(0, 60).join('') : text).trim();
+  return clipped === '' ? undefined : clipped;
 }
 
 export interface AskResult {

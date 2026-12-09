@@ -181,6 +181,12 @@ export type LiveSessionEvent =
     readonly attemptId?: string;
     readonly stage: string;
   }
+  | {
+    readonly type: 'task.query_refined';
+    readonly taskId: string;
+    readonly attemptId?: string;
+    readonly query: string;
+  }
   | { readonly type: 'task.cancelled_all' }
   | {
     readonly type: 'task.completed';
@@ -299,6 +305,8 @@ const MIN_TAIL_CLIP_CHARS = 60;
 const DEFAULT_DIALOG_TURNS = 4;
 /** 降级部分播报注记的剩余正文最多投影多少个码点（含省略号）。 */
 const DEGRADED_PARTIAL_NOTE_MAX_CHARS = 48;
+/** 精化后的查询上限：与宿主标签 `AsyncDispatchTarget.label` 的 60 码点口径一致。 */
+const MAX_REFINED_QUERY_CHARS = 60;
 
 /** 去重口径：只留中文、字母、数字，空白与标点都不参与 2-gram。 */
 const COMPACT_DROP = /[^\p{L}\p{N}]+/gu;
@@ -530,6 +538,8 @@ function applyEvent(state: LiveSessionState, event: LiveSessionEvent): Reduced |
       return applyLifecycle(state, event);
     case 'task.progress_updated':
       return applyProgressUpdated(state, event);
+    case 'task.query_refined':
+      return applyQueryRefined(state, event);
     case 'task.cancelled_all':
       return applyCancelAll(state);
     case 'task.completed':
@@ -960,6 +970,43 @@ function applyProgressUpdated(
       ...state,
       seq,
       tasks: putTask(state.tasks, { ...existing, progressStage: stage, updatedSeq: seq }),
+    },
+    effects: [],
+  };
+}
+
+/**
+ * 主任务查询被宿主标签精化（S3-5）。
+ *
+ * 只改写当前代际、非终态、非静默且身份仍匹配的投影：旧代次 / 旧 attempt 的
+ * 迟到精化不得覆盖新投影。文本按 `oneLine` 折叠全部空白（含 `\t\r\n` 与全角
+ * 空格）后再裁到 {@link MAX_REFINED_QUERY_CHARS} 个码点；空白或与现值相同就
+ * 不产生新状态，也不发多余的 `sync_omni_snapshot`。
+ *
+ * 这里绝不碰 `task.lifecycle(status: 'upgraded')`：那条既有约束仍只对 `queued`
+ * 生效（见 {@link applyUpgraded}）。
+ */
+function applyQueryRefined(
+  state: LiveSessionState,
+  event: Extract<LiveSessionEvent, { type: 'task.query_refined' }>,
+): Reduced | null {
+  if (!hasValidEventIdentity(event)) return null;
+  if (typeof event.query !== 'string') return null;
+  const existing = state.tasks[event.taskId];
+  if (existing === undefined || existing.epoch !== state.epoch) return null;
+  if (isTerminal(existing.state) || isSilentTask(existing)) return null;
+  if (!projectionMatches(existing, event)) return null;
+  const query = clipCodePoints(
+    event.query.replace(/[\s\u0085]+/gu, ' ').trim(),
+    MAX_REFINED_QUERY_CHARS,
+  ).trim();
+  if (query === '' || query === existing.query) return null;
+  const seq = state.seq + 1;
+  return {
+    state: {
+      ...state,
+      seq,
+      tasks: putTask(state.tasks, { ...existing, query, updatedSeq: seq }),
     },
     effects: [],
   };

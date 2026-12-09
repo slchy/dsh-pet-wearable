@@ -1169,6 +1169,7 @@ export class DshSession {
       ...(dispatch.kind === 'continuable_subagent' && sessionId !== null
         ? { parentSessionId: sessionId }
         : {}),
+      ...(dispatch.label === undefined ? {} : { label: dispatch.label }),
       kind: dispatch.kind,
     }));
     // 只有唯一目标才继续填旧单目标字段：多目标扇出时旧调用方不能拿到一条

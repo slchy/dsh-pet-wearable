@@ -45,6 +45,7 @@ import {
 } from '../task-envelope.ts';
 import {
   DshError,
+  normalizeDispatchLabel,
   type AnnounceEvidence,
   type AsyncDispatchTarget,
   type CancelDecision,
@@ -656,6 +657,12 @@ export class TurnRouter {
    */
   private catalogChildren = new Set<string>();
   private registeredJobs = new Set<string>();
+  /**
+   * 本轮宿主标签映射（S3-2）：`childId → label` / `jobId → label`。
+   * 只在本轮窗口内记录，`beginAsk` / `clearTurnState` 清空，避免跨轮/跨代泄漏。
+   */
+  private subagentLabels = new Map<string, string>();
+  private jobLabels = new Map<string, string>();
   /** 当前主会话仍存活的可续作子代理（id → 单调激活序号，用于过滤迟到取消确认）。 */
   private activeSubagents = new Map<string, number>();
   /** 当前主会话仍存活的后台作业（id → 单调激活序号，用于过滤迟到取消确认）。 */
@@ -1310,6 +1317,8 @@ export class TurnRouter {
       const jobId = stringField(data, 'jobId');
       if (jobId !== undefined) {
         this.registeredJobs.add(jobId);
+        const label = normalizeDispatchLabel(data?.['label']);
+        if (label !== undefined) this.jobLabels.set(jobId, label);
         this.markJobActive(jobId);
         // 通知之后又登记了新 job：尾步 `[ASYNC]` 仍代表新的异步移交。
         this.foregroundNoticeSplicedAfterText = false;
@@ -1319,6 +1328,8 @@ export class TurnRouter {
     const childId = stringField(data, 'childId');
     if (childId !== undefined) {
       this.catalogChildren.add(childId);
+      const label = normalizeDispatchLabel(data?.['label']);
+      if (label !== undefined) this.subagentLabels.set(childId, label);
       this.markSubagentActive(childId);
       this.foregroundNoticeSplicedAfterText = false;
     }
@@ -1607,6 +1618,7 @@ export class TurnRouter {
         targetId,
         childId: targetId,
         kind: 'continuable_subagent' as const,
+        ...this.labelField(this.subagentLabels, targetId),
       }));
     }
     if (this.catalogChildren.size > 0) {
@@ -1615,15 +1627,26 @@ export class TurnRouter {
         targetId,
         childId: targetId,
         kind: 'continuable_subagent' as const,
+        ...this.labelField(this.subagentLabels, targetId),
       }));
     }
     if (this.registeredJobs.size > 0) {
       return [...this.registeredJobs].map((targetId) => ({
         targetId,
         kind: 'job' as const,
+        ...this.labelField(this.jobLabels, targetId),
       }));
     }
     return [];
+  }
+
+  /** 有合法标签才展开 `label` 属性；空值绝不生成 `label: undefined`。 */
+  private labelField(
+    labels: ReadonlyMap<string, string>,
+    targetId: string,
+  ): { readonly label?: string } {
+    const label = labels.get(targetId);
+    return label === undefined ? {} : { label };
   }
 
   /**
@@ -1649,6 +1672,8 @@ export class TurnRouter {
     this.receiptResults = [];
     this.catalogChildren.clear();
     this.registeredJobs.clear();
+    this.subagentLabels.clear();
+    this.jobLabels.clear();
     this.foregroundNoticeSplicedAfterText = false;
     this.foregroundStructuredReport = false;
     this.clearForegroundVoiceReportCalls();
@@ -1742,6 +1767,8 @@ export class TurnRouter {
     this.receiptResults = [];
     this.catalogChildren.clear();
     this.registeredJobs.clear();
+    this.subagentLabels.clear();
+    this.jobLabels.clear();
     this.activeSubagents.clear();
     this.activeJobs.clear();
     this.foregroundNoticeSplicedAfterText = false;

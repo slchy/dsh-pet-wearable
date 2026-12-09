@@ -290,7 +290,8 @@ export function buildLiveAckPrompt(kind: LiveAckKind, query?: string): string {
  *
  * `resumeLeadIn` 只用于「确实播过一段、被用户暂停/打断之后又续播」的条目：
  * 这时必须点名用「接着刚才说」开头，并只念列出的剩余内容，避免 omni 把前文
- * 重念一遍造成双播。缺省 / `false` 时输出与历史播报提示逐字一致。
+ * 重念一遍造成双播。缺省 / `false` 走普通播报：只念本条结果，并显式禁止复读、
+ * 补答对话历史里其他问题的答案（扇出后每条结论各自独立，不许跨题串讲）。
  */
 export function buildLiveReportPrompt(input: {
   readonly query: string;
@@ -331,6 +332,8 @@ export function buildLiveReportPrompt(input: {
   }
   const lines = [
     `用一两句口语，以${PERSONA_NAME}的身份直接告诉哥下面这件事的结果。`,
+    '只播报下面这一条「结果」，严禁重复或重说对话历史里已经播报过的其他问题的答案。',
+    '严禁顺带补答其他问题，也不要为未包含在本条结果里的其他问题补充说明，或说「没查到」。',
     '不要调用任何工具，也不要把这段提示再念一遍。',
     ...(input.verbatim === true ? ['结果里的精确日期、数字、专有名词、端口、路径或编号必须保留完整并念准确，其余用简洁口语概括。'] : []),
     `哥要办的事：${input.query}`,

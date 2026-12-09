@@ -1116,7 +1116,7 @@ export class LiveOrchestrator implements AgentProvider {
         taskId: task.taskId,
         attemptId: attempt.attemptId,
         source: task.source,
-        query: task.query,
+        query: result?.query?.trim() || attempt.binding?.refinedQuery?.trim() || task.query,
         state: attempt.state,
         executed: attempt.state === 'completed',
         delivered: recoveredDeliveryState(task.silent, attempt, matching),
@@ -2756,6 +2756,16 @@ export class LiveOrchestrator implements AgentProvider {
       ? this.ledgerCreatedAt(ev.taskId) ?? this.now()
       : undefined;
     switch (ev.type) {
+      case 'label_refined':
+        // S3-5：扇出主任务被宿主标签精化后，投影里的查询与播报提示都必须换成
+        // 单条目标的新说法；旧 attempt 的迟到精化由 reducer 的身份校验挡掉。
+        this.apply({
+          type: 'task.query_refined',
+          taskId: ev.taskId,
+          ...identity,
+          query: ev.query,
+        });
+        return;
       case 'queued':
       case 'upgraded':
       case 'running':

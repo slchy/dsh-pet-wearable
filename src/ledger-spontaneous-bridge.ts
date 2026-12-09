@@ -43,6 +43,11 @@ export interface SpontaneousSpeechInput {
   readonly speech: string;
   readonly emotion?: string;
   readonly meta?: AnnounceMeta;
+  /**
+   * 已被宿主标签精化后的主任务查询（S3-6）。缺省时才回退账本里的原始
+   * `task.query`，避免把多问合并串写进结果或播报。
+   */
+  readonly query?: string;
 }
 
 export interface AwaitingSpeechCandidate {
@@ -127,7 +132,9 @@ function toAwaitingSpeechCandidate(
     ...(binding.childId === undefined ? {} : { childId: binding.childId }),
     status: attempt.state,
     silent: task.silent,
-    query: task.query,
+    // S3-6：Phase A 若已写入精化后的查询或 handoff binding 持久化了精化查询，
+    // 必须沿用该精化查询，绝不退回任务创建时的多问合并串。
+    query: trimmed(attempt.result?.query) || trimmed(attempt.binding?.refinedQuery) || task.query,
   };
 }
 
@@ -187,6 +194,16 @@ export function findAwaitingSpeechCandidates(
 export interface SettleNativeCandidateOptions {
   readonly filterCandidate?: (candidate: NativeSettledCandidate) => boolean;
   readonly requireUniqueInLedger?: boolean;
+  /**
+   * 主任务已被 `label_refined` 更新后的查询（S3-6）。非空时覆盖账本里创建
+   * 任务时的原始查询；缺省保持原行为。
+   */
+  readonly queryOverride?: string;
+  /**
+   * 按唯一命中的候选现算查询覆盖值；优先级低于显式 `queryOverride`。
+   * 总线用它取本地投影里已被 `label_refined` 更新的 `task.query`。
+   */
+  readonly queryForCandidate?: (candidate: NativeSettledCandidate) => string | undefined;
 }
 
 export type SettleNativeCandidateOutcome =
@@ -195,6 +212,7 @@ export type SettleNativeCandidateOutcome =
       readonly task: PersistedBackgroundTaskV2;
       readonly attemptId: string;
       readonly summary: string;
+      readonly query: string;
       readonly bindingChildId?: string;
     }
   | {
@@ -255,6 +273,17 @@ export function settleNativeCandidateToLedger(
   const summary = detail !== ''
     ? detail
     : event.status === 'failed' ? '后台任务失败' : '后台任务已完成';
+  const explicitQuery = typeof options?.queryOverride === 'string'
+    ? options.queryOverride.trim()
+    : '';
+  const candidateQuery = explicitQuery === ''
+    ? (options?.queryForCandidate?.(candidate) ?? '').trim()
+    : '';
+  const queryOverride = explicitQuery !== '' ? explicitQuery : candidateQuery;
+  const bindingRefined = trimmed(attempt.binding?.refinedQuery);
+  const resultQuery = queryOverride !== ''
+    ? queryOverride
+    : (bindingRefined !== '' ? bindingRefined : candidate.task.query);
   let outcome: RecordResultV2Outcome;
   try {
     outcome = ledger.recordResult(
@@ -264,7 +293,7 @@ export function settleNativeCandidateToLedger(
         attemptId: candidate.attemptId,
         status: event.status,
         summary,
-        ...(candidate.task.query ? { query: candidate.task.query } : {}),
+        ...(resultQuery === '' ? {} : { query: resultQuery }),
       },
       { enqueue: false },
     );
@@ -288,6 +317,7 @@ export function settleNativeCandidateToLedger(
     task: candidate.task,
     attemptId: candidate.attemptId,
     summary,
+    query: resultQuery,
     ...(attempt.binding?.childId === undefined
       ? {}
       : { bindingChildId: attempt.binding.childId }),
@@ -660,6 +690,32 @@ export function enqueueWithConflictScope(
  * 待播尝试完全由账本推导，离线（无播报口）与重连（有播报口）走同一套归属判据，
  * 绝不按文本重合或 FIFO 猜。
  */
+function resolveOfflineAttemptQuery(
+  task: PersistedBackgroundTaskV2,
+  attempt: PersistedAttemptV2 | undefined,
+  incomingQuery: string,
+): string {
+  const bindingRefined = trimmed(attempt?.binding?.refinedQuery);
+  if (bindingRefined !== '') return bindingRefined;
+  const phaseAQuery = trimmed(attempt?.result?.query);
+  if (phaseAQuery !== '' && phaseAQuery !== task.query) return phaseAQuery;
+  const incoming = trimmed(incomingQuery);
+  if (incoming !== '') return incoming;
+  return phaseAQuery || task.query;
+}
+
+function combineOfflineBatchQueries(queries: readonly string[]): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of queries) {
+    const text = raw.trim();
+    if (text === '' || seen.has(text)) continue;
+    seen.add(text);
+    out.push(text);
+  }
+  return out.join('；');
+}
+
 export class LedgerSpontaneousSettlement {
   private readonly log: (line: string) => void;
 
@@ -674,10 +730,16 @@ export class LedgerSpontaneousSettlement {
    * 且 child/target 在账本里唯一的执行上生效；0 条、歧义或 `deferred`（取消待决）
    * 都只审计。
    */
-  recordNativeSettled(ledger: BackgroundTaskLedgerV2, event: HostSettledEvent): boolean {
+  recordNativeSettled(
+    ledger: BackgroundTaskLedgerV2,
+    event: HostSettledEvent,
+    options?: Pick<SettleNativeCandidateOptions, 'queryOverride'>,
+  ): boolean {
     const targetId = typeof event.targetId === 'string' ? event.targetId.trim() : '';
+    const queryOverride = options?.queryOverride;
     const outcome = settleNativeCandidateToLedger(ledger, event, {
       requireUniqueInLedger: true,
+      ...(queryOverride === undefined ? {} : { queryOverride }),
     });
     if (outcome.kind === 'no_match') {
       this.log(
@@ -722,6 +784,9 @@ export class LedgerSpontaneousSettlement {
     const speech = input.speech;
     const emotion = input.emotion ?? '';
     const meta = input.meta;
+    // S3-6：调用方已拿到 label_refined 后的主任务查询时优先用它；缺省保持账本原值。
+    const queryOverride = typeof input.query === 'string' ? input.query.trim() : '';
+    const queryFor = (fallback: string): string => queryOverride !== '' ? queryOverride : fallback;
     const summary = extractTerminalEvidences(meta);
     const metaNoticeId = trimmed(meta?.noticeId);
     const taskId = trimmed(meta?.taskId);
@@ -740,6 +805,7 @@ export class LedgerSpontaneousSettlement {
         childId,
         speech,
         emotion,
+        queryOverride,
         metaNoticeId,
         meta,
         summary,
@@ -800,7 +866,11 @@ export class LedgerSpontaneousSettlement {
             ledger,
             task.taskId,
             task.activeAttemptId,
-            resultFor(task.activeAttemptId, task.query, status),
+            resultFor(
+              task.activeAttemptId,
+              resolveOfflineAttemptQuery(task, attempt, queryOverride),
+              status,
+            ),
             noticeId === '' ? undefined : { idempotencyKey: noticeId },
           );
           this.log(outcome.outcome === 'deferred'
@@ -828,6 +898,7 @@ export class LedgerSpontaneousSettlement {
         this.noticeIdFor(summary, metaNoticeId, target, true),
         speech,
         emotion,
+        queryOverride,
       );
       return;
     }
@@ -884,13 +955,19 @@ export class LedgerSpontaneousSettlement {
         });
       }
       const sourceRefs: AttemptRef[] = [];
+      const batchQueries: string[] = [];
       const recordedNoticeIds: string[] = [];
       let allRecordedHaveNoticeId = true;
       for (const match of matches) {
+        const matchAttempt = match.task.attempts.find(
+          (entry) => entry.attemptId === match.attemptId,
+        );
+        const matchQuery = resolveOfflineAttemptQuery(match.task, matchAttempt, '');
         if (match.state === 'settled') {
           // Phase B：执行终态已由原生 settled 落账，直接按账本推导结果入队。
           if (!match.task.silent) {
             sourceRefs.push({ taskId: match.task.taskId, attemptId: match.attemptId });
+            if (matchQuery !== '') batchQueries.push(matchQuery);
             const matchedNotice = summary.noticeIdByTarget.get(match.target);
             if (matchedNotice === undefined || matchedNotice === '') {
               allRecordedHaveNoticeId = false;
@@ -906,7 +983,7 @@ export class LedgerSpontaneousSettlement {
             match.attemptId,
             resultFor(
               match.attemptId,
-              match.task.query,
+              matchQuery !== '' ? matchQuery : queryFor(match.task.query),
               resolveEvidenceStatus(meta, match.target),
             ),
             { enqueue: false },
@@ -919,6 +996,8 @@ export class LedgerSpontaneousSettlement {
           }
           if (!match.task.silent) {
             sourceRefs.push({ taskId: match.task.taskId, attemptId: match.attemptId });
+            const resolved = matchQuery !== '' ? matchQuery : queryFor(match.task.query);
+            if (resolved !== '') batchQueries.push(resolved);
             const matchedNotice = summary.noticeIdByTarget.get(match.target);
             if (matchedNotice === undefined || matchedNotice === '') {
               allRecordedHaveNoticeId = false;
@@ -938,12 +1017,14 @@ export class LedgerSpontaneousSettlement {
         return;
       }
       const batchKey = buildBatchIdempotencyKey(recordedNoticeIds, allRecordedHaveNoticeId);
+      const combinedQuery = combineOfflineBatchQueries(batchQueries);
       try {
         enqueueWithConflictScope(ledger.outbox, {
           sourceRefs,
           payload: {
             speech,
             ...(emotion === '' ? {} : { emotion }),
+            ...(combinedQuery === '' ? {} : { query: combinedQuery }),
           },
           ...(batchKey === undefined ? {} : { idempotencyKey: batchKey }),
         });
@@ -969,6 +1050,7 @@ export class LedgerSpontaneousSettlement {
       readonly childId: string;
       readonly speech: string;
       readonly emotion: string;
+      readonly queryOverride: string;
       readonly metaNoticeId: string;
       readonly meta: AnnounceMeta | undefined;
       readonly summary: TerminalEvidenceSummary;
@@ -982,6 +1064,7 @@ export class LedgerSpontaneousSettlement {
       childId,
       speech,
       emotion,
+      queryOverride,
       meta,
     } = input;
     try {
@@ -1018,11 +1101,13 @@ export class LedgerSpontaneousSettlement {
           this.log(`  自发    离线信封原生预结算静默任务 ${taskId}:${attemptId} 不播报`);
           return;
         }
+        const effectiveQuery = resolveOfflineAttemptQuery(task, attempt, queryOverride);
         enqueueWithConflictScope(ledger.outbox, {
           sourceRefs: [{ taskId, attemptId }],
           payload: {
             speech,
             ...(emotion === '' ? {} : { emotion }),
+            ...(effectiveQuery === '' ? {} : { query: effectiveQuery }),
           },
           ...(noticeId === '' ? {} : { idempotencyKey: noticeId }),
         });
@@ -1035,13 +1120,14 @@ export class LedgerSpontaneousSettlement {
         return;
       }
       const status = resolveEvidenceStatus(meta, bindingTarget);
+      const resultQuery = resolveOfflineAttemptQuery(task, attempt, queryOverride);
       const outcome = recordResultWithConflictScope(ledger, taskId, attemptId, {
         attemptId,
         status,
         summary: speech,
         speech,
         ...(emotion === '' ? {} : { emotion }),
-        ...(task.query.trim() === '' ? {} : { query: task.query }),
+        ...(resultQuery.trim() === '' ? {} : { query: resultQuery }),
       }, noticeId === '' ? undefined : { idempotencyKey: noticeId });
       this.log(outcome.outcome === 'deferred'
         ? `  自发    离线信封结果暂存 ${taskId}:${attemptId}（取消待决）`
@@ -1061,6 +1147,7 @@ export class LedgerSpontaneousSettlement {
     noticeId: string,
     speech: string,
     emotion: string,
+    queryOverride = '',
   ): void {
     if (!isAttemptAwaitingSpeech(
       ledger,
@@ -1074,12 +1161,15 @@ export class LedgerSpontaneousSettlement {
       this.log(`  自发    原生预结算静默任务 ${task.taskId}:${task.activeAttemptId} 不播报`);
       return;
     }
+    const activeAttempt = task.attempts.find((entry) => entry.attemptId === task.activeAttemptId);
+    const effectiveQuery = resolveOfflineAttemptQuery(task, activeAttempt, queryOverride);
     try {
       enqueueWithConflictScope(ledger.outbox, {
         sourceRefs: [{ taskId: task.taskId, attemptId: task.activeAttemptId }],
         payload: {
           speech,
           ...(emotion === '' ? {} : { emotion }),
+          ...(effectiveQuery === '' ? {} : { query: effectiveQuery }),
         },
         ...(noticeId === '' ? {} : { idempotencyKey: noticeId }),
       });

@@ -10,7 +10,7 @@ import {
   type AdoptedAsyncHandoff, type BackgroundRetryDispatchInput,
 } from '../background-task-bus.ts';
 import type { BackgroundTaskLedgerV2, RecordResultV2Outcome } from '../background-task-ledger-v2.ts';
-import type { AsyncDispatchTarget } from '../session/types.ts';
+import { normalizeDispatchLabel, type AsyncDispatchTarget } from '../session/types.ts';
 import { attemptRefKey, type AttemptRef } from '../task-identity.ts';
 import type {
   AgentAnnouncer, AgentImage, AgentProvider, AgentReplyView, AnnounceMeta,
@@ -240,8 +240,9 @@ function asyncEvidence(reply: AgentReplyView, sessionId: string | null | undefin
       if (seen.has(targetId)) continue;
       const childId = typeof rec['childId'] === 'string' ? rec['childId'].trim() : '';
       const parent = (typeof rec['parentSessionId'] === 'string' ? rec['parentSessionId'].trim() : '') || parentHint || dshSessionId;
+      const label = normalizeDispatchLabel(rec['label']);
       seen.add(targetId);
-      dispatches.push({ targetId, kind, ...(kind === 'continuable_subagent' ? { childId: childId || targetId } : {}), ...(parent ? { parentSessionId: parent } : {}) });
+      dispatches.push({ targetId, kind, ...(kind === 'continuable_subagent' ? { childId: childId || targetId } : {}), ...(parent ? { parentSessionId: parent } : {}), ...(label === undefined ? {} : { label }) });
     }
     const first = dispatches[0];
     if (first !== undefined) {

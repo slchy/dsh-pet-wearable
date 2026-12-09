@@ -85,6 +85,8 @@ export interface PersistedHandoffBinding {
   readonly delegated: boolean;
   readonly childId?: string;
   readonly childLabel?: string;
+  /** S3-4/S3-6：扇出主任务经宿主标签精化后的独立查询，仅在本次扇出精化时持久化。 */
+  readonly refinedQuery?: string;
   readonly childCreatedAt?: number;
   readonly parentSessionId?: string;
   readonly dshSessionId?: string;
@@ -555,6 +557,7 @@ function copyHandoffBinding(value: unknown): PersistedHandoffBinding {
   const delegated = requireBoolean(value['delegated'], 'binding.delegated');
   const childId = optionalNonEmptyString(value['childId'], 'binding.childId');
   const childLabel = optionalDisplayString(value['childLabel'], 'binding.childLabel');
+  const refinedQuery = optionalDisplayString(value['refinedQuery'], 'binding.refinedQuery');
   const childCreatedAt = optionalFiniteNumber(value['childCreatedAt'], 'binding.childCreatedAt');
   const parentSessionId = optionalNonEmptyString(value['parentSessionId'], 'binding.parentSessionId');
   const dshSessionId = optionalNonEmptyString(value['dshSessionId'], 'binding.dshSessionId');
@@ -568,6 +571,7 @@ function copyHandoffBinding(value: unknown): PersistedHandoffBinding {
     delegated,
     ...(childId === undefined ? {} : { childId }),
     ...(childLabel === undefined ? {} : { childLabel }),
+    ...(refinedQuery === undefined ? {} : { refinedQuery }),
     ...(childCreatedAt === undefined ? {} : { childCreatedAt }),
     ...(parentSessionId === undefined ? {} : { parentSessionId }),
     ...(dshSessionId === undefined ? {} : { dshSessionId }),
@@ -614,6 +618,7 @@ function mergeBindings(
   }
   const childId = previous.childId ?? next.childId;
   const childLabel = previous.childLabel ?? next.childLabel;
+  const refinedQuery = next.refinedQuery ?? previous.refinedQuery;
   const childCreatedAt = previous.childCreatedAt ?? next.childCreatedAt;
   const parentSessionId = previous.parentSessionId ?? next.parentSessionId;
   const dshSessionId = previous.dshSessionId ?? next.dshSessionId;
@@ -624,6 +629,7 @@ function mergeBindings(
     delegated: previous.delegated || next.delegated,
     ...(childId === undefined ? {} : { childId }),
     ...(childLabel === undefined ? {} : { childLabel }),
+    ...(refinedQuery === undefined ? {} : { refinedQuery }),
     ...(childCreatedAt === undefined ? {} : { childCreatedAt }),
     ...(parentSessionId === undefined ? {} : { parentSessionId }),
     ...(dshSessionId === undefined ? {} : { dshSessionId }),
@@ -637,6 +643,7 @@ function sameHandoffBinding(a: PersistedHandoffBinding, b: PersistedHandoffBindi
     && a.delegated === b.delegated
     && a.childId === b.childId
     && a.childLabel === b.childLabel
+    && a.refinedQuery === b.refinedQuery
     && a.childCreatedAt === b.childCreatedAt
     && a.parentSessionId === b.parentSessionId
     && a.dshSessionId === b.dshSessionId
