@@ -10,6 +10,7 @@ import {
   type EnqueueAnnouncementInput,
   type PersistedAnnouncement,
 } from './announcement-outbox.ts';
+import { classifyBackendError } from './backend-error.ts';
 import type {
   BackgroundTaskLedgerV2,
   PersistedAttemptV2,
@@ -322,6 +323,51 @@ export function settleNativeCandidateToLedger(
       ? {}
       : { bindingChildId: attempt.binding.childId }),
   };
+}
+
+/**
+ * 原生失败结算后的幂等中文失败播报入队（S2-4）。
+ * 仅对本进程代次、活跃未取代、非静默、已落 `failed` 且尚无 Outbox 公告的尝试生效。
+ *
+ * 归属判定完全复用 {@link toAwaitingSpeechCandidate}（Phase A 已落终态、正等正文），
+ * Outbox 的 `sourceRefs` 即消费标记：已有公告或 `speechEnqueued` 时幂等返回 `null`，
+ * 绝不重复入队。真实失败细节只进 `rawDetail`/日志，播报正文恒为分类后的中文。
+ */
+export function enqueueNativeFailureFallback(
+  ledger: BackgroundTaskLedgerV2,
+  ref: AttemptRef,
+  detail?: unknown,
+): PersistedAnnouncement | null {
+  try {
+    const task = ledger.get(ref.taskId);
+    if (task === undefined) return null;
+    const attempt = task.attempts.find((entry) => entry.attemptId === ref.attemptId);
+    if (attempt === undefined) return null;
+    const coveredRefs = outboxHasSourceRef(ledger.outbox, ref)
+      ? new Set<string>([attemptRefKey(ref)])
+      : new Set<string>();
+    const candidate = toAwaitingSpeechCandidate(
+      task,
+      attempt,
+      ledger.processEpoch,
+      coveredRefs,
+      false,
+    );
+    if (candidate === null || candidate.status !== 'failed') return null;
+    const classified = classifyBackendError(
+      detail ?? attempt.result?.summary,
+    );
+    return ledger.outbox.enqueue({
+      sourceRefs: [{ taskId: candidate.taskId, attemptId: candidate.attemptId }],
+      payload: {
+        speech: classified.userSpeech,
+        ...(candidate.query === '' ? {} : { query: candidate.query }),
+      },
+    });
+  } catch {
+    // 并发冲突、账本只读或任何底层异常：失败回退永远不能反过来打断主流程。
+    return null;
+  }
 }
 
 function describeError(error: unknown): string {

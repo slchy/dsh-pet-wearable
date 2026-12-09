@@ -16,6 +16,10 @@ import type {
   PersistedAnnouncement,
 } from './announcement-outbox.ts';
 import { SystemClock, type Cancel, type Clock } from './app/clock.ts';
+import {
+  BACKEND_FAILURE_SPEECH,
+  classifyBackendError,
+} from './backend-error.ts';
 import type {
   BackgroundTaskLedgerV2,
   LedgerV2Event,
@@ -93,7 +97,6 @@ const NATIVE_PROGRESS_SPEECH_CAPACITY = 64;
 export const DEFAULT_NATIVE_SPEECH_FALLBACK_MS = 2_500;
 /** 外部同步调用同时最多保留的移交令牌数；超出时淘汰最早的预登记。 */
 const EXTERNAL_HANDOFF_CAPACITY = 64;
-const FAILURE_SUMMARY = '刚才那个任务没跑成，稍后可以再让我试一次。';
 
 const VERBATIM_TAG = /[\[【]\s*VERBATIM\s*[\]】]/;
 const LONG_DIGITS = /\d{5,}/;
@@ -569,7 +572,11 @@ function lifecycleIdentityFields(identity: TaskIdentity): {
 
 function errorText(err: unknown): string {
   if (err instanceof Error) return err.message;
-  return String(err);
+  try {
+    return String(err);
+  } catch {
+    return '[unprintable error]';
+  }
 }
 
 /** 上游因宿主侧取消抛出的错（`InProcessDshAgent` 的 `TURN_ABORTED` 走这里）。 */
@@ -1250,6 +1257,7 @@ export class BackgroundTaskBus {
         attemptId,
         persisted.silent,
         event.detail,
+        event.status,
       );
       return true;
     }
@@ -1282,6 +1290,7 @@ export class BackgroundTaskBus {
       attemptId,
       persisted.silent,
       event.detail,
+      event.status,
     );
     return true;
   }
@@ -3397,23 +3406,29 @@ export class BackgroundTaskBus {
   }
 
   /**
-   * S8.1b：原生终局落账后挂一条有界回退计时器，等主会话自发轮正文。
+   * S8.1b / S2-3：原生终局落账后挂一条有界回退计时器，等主会话自发轮正文。
    *
-   * 正文优先级：缓存中的完整进度 > 原生 `detail`（先按信封 fail-closed 清理）。
-   * 静默任务、回退关闭、正文为空或畸形时一律不挂计时器，绝不合成占位词。
+   * `completed`：正文优先级为缓存中的完整进度 > 原生 `detail`（先按信封 fail-closed
+   * 清理）；正文为空或畸形时一律不挂计时器，绝不合成占位词。
+   *
+   * `failed`：忽略缓存进度，正文一律由 {@link classifyBackendError} 生成安全中文
+   * 播报；即使 `detail` 缺失、为空或畸形也必能挂上回退，由定时器兜底开口。
+   *
+   * 静默任务与回退关闭时一律不挂计时器、不入队。
    */
   private scheduleNativeSpeechFallback(
     taskId: string,
     attemptId: string,
     silent: boolean,
     detail: string | undefined,
+    status: HostSettledStatus,
   ): void {
     const fallbackMs = this.nativeSpeechFallbackMs;
     if (silent || fallbackMs === undefined || this.cycle === 'disposed') {
       this.clearNativeFallback(taskId, attemptId);
       return;
     }
-    const fallbackSpoken = this.resolveNativeFallbackSpeech(taskId, attemptId, detail);
+    const fallbackSpoken = this.resolveNativeFallbackSpeech(taskId, attemptId, detail, status);
     if (fallbackSpoken === undefined) {
       this.clearNativeFallback(taskId, attemptId);
       return;
@@ -3450,14 +3465,51 @@ export class BackgroundTaskBus {
     }
   }
 
-  /** 解析原生终局回退正文；畸形信封 fail-closed，返回 `undefined`。 */
+  /**
+   * 解析原生终局回退正文。
+   *
+   * `completed` 保持 S8.1b 契约：畸形信封 fail-closed，返回 `undefined`。
+   * `failed` 不读缓存进度，先按结构化/已知后端错误分类生成中文口播；若归为 `unknown`
+   * 且 `detail` 是干净合法的中文人话说明（不含 `request_id`/堆栈等机器噪声），保留
+   * 原生清理后的中文说明（兼容 S8.1b）；其余（缺失/空串/畸形信封/纯英文或带 `request_id`）
+   * 一律退回 `BACKEND_FAILURE_SPEECH.unknown`。
+   */
   private resolveNativeFallbackSpeech(
     taskId: string,
     attemptId: string,
     detail: string | undefined,
+    status: HostSettledStatus,
   ): Spoken | undefined {
+    if (status === 'failed') {
+      const classified = classifyBackendError(detail);
+      if (classified.category !== 'unknown') {
+        return speakable(classified.userSpeech, undefined, undefined);
+      }
+      const cleanDetail = this.parseCleanNativeDetail(taskId, attemptId, detail);
+      // 仅对显式带人设情绪标签且无机器诊断噪声的中文口播说明透传（兼容 S8.1b）；
+      // 一切未标注的原始失败详情（含中英混杂错误如「调用失败 Unauthorized」）统一走分类口播。
+      if (
+        cleanDetail !== undefined
+        && cleanDetail.emotion !== undefined
+        && /[\u3400-\u9fff]/u.test(cleanDetail.clean)
+        && !/\b(?:request_id|trace_id|stack|exception|error\s*code|unauthorized|forbidden|bad\s*request|not\s*found|http\s*\d{3}|(?:status|code|errno)\s*[:=]\s*\S+)\b|https?:\/\/|\{[^}]*"[^"]+"\s*:/i
+          .test(cleanDetail.clean)
+      ) {
+        return cleanDetail;
+      }
+      return speakable(classified.userSpeech, undefined, undefined);
+    }
     const cached = this.nativeProgressSpeech.get(`${taskId}:${attemptId}`);
     if (cached !== undefined && cached.clean.trim() !== '') return cached;
+    return this.parseCleanNativeDetail(taskId, attemptId, detail);
+  }
+
+  /** 解析单条原生 `detail`（剥离合法信封与情绪标签；空串或畸形信封 fail-closed 返回 `undefined`）。 */
+  private parseCleanNativeDetail(
+    taskId: string,
+    attemptId: string,
+    detail: string | undefined,
+  ): Spoken | undefined {
     if (typeof detail !== 'string' || detail.trim() === '') return undefined;
     let body: string;
     const withoutBom = detail.replace(/^\uFEFF/u, '');
@@ -5172,7 +5224,7 @@ export class BackgroundTaskBus {
   /**
    * 等待上限到期：账本尝试收 `unknown`，本地投影也发 `unknown` 生命周期。
    *
-   * 绝不发 `failed` 生命周期或 `FAILURE_SUMMARY` —— 持久状态是 unknown，用户
+   * 绝不发 `failed` 生命周期或失败播报 —— 持久状态是 unknown，用户
    * 不能听到「失败」这种未确认的事实。严格匹配的迟到回调仍可从 `unknown`
    * 结算终态并播报一次。
    */
@@ -5210,12 +5262,16 @@ export class BackgroundTaskBus {
     task: TaskRecord,
     status: 'completed' | 'failed',
     spoken?: Spoken,
-    error?: string,
+    failureSpeech?: string,
   ): LedgerWriteOutcome {
     const ledger = this.ledger;
     const attemptId = attemptIdOf(task);
+    // S2-2：失败正文永远是分类后的中文口播，原始英文诊断只进日志与生命周期事件。
+    const safeFailureSpeech = failureSpeech === undefined || failureSpeech.trim() === ''
+      ? BACKEND_FAILURE_SPEECH.unknown
+      : failureSpeech;
     const summary = status === 'failed'
-      ? FAILURE_SUMMARY
+      ? safeFailureSpeech
       : spoken === undefined
         ? ''
         : spoken.verbatim
@@ -5223,7 +5279,7 @@ export class BackgroundTaskBus {
           : spoken.clean;
     const hasSpeech = status === 'completed'
       ? spoken !== undefined && spoken.clean.trim() !== ''
-      : error !== undefined && error.trim() !== '';
+      : true;
     const value: PersistedExecutionResult = {
       attemptId,
       status,
@@ -5237,7 +5293,7 @@ export class BackgroundTaskBus {
       ...(spoken === undefined ? {} : { emotion: spoken.emotion }),
       ...(spoken?.canonicalUser === undefined ? {} : { canonicalUser: spoken.canonicalUser }),
       ...(task.query === '' ? {} : { query: task.query }),
-      ...(status === 'failed' && hasSpeech && error !== undefined ? { speech: error } : {}),
+      ...(status === 'failed' ? { speech: safeFailureSpeech } : {}),
     };
     try {
       // 静默任务或非静默完成但没有任何可朗读正文时不能入队（静默任务不播报，
@@ -5449,9 +5505,17 @@ export class BackgroundTaskBus {
   private finishErr(task: TaskRecord, err: unknown): void {
     if (this.cycle === 'disposed') return;
     if (task.phase.kind !== 'running_local' && task.phase.kind !== 'handed_off') return;
-    const error = errorText(err);
+    const classified = classifyBackendError(err);
+    const rawError = classified.rawDetail || errorText(err);
+    const userSpeech = classified.userSpeech;
+    const statusPart = classified.status === undefined ? '' : ` status=${classified.status}`;
+    const codePart = classified.remoteCode === undefined
+      ? ''
+      : ` code=${String(classified.remoteCode)}`;
+    const diagnostic = `[${classified.category}${statusPart}${codePart}]`;
     this.dropUnboundForAttempt(task, 'runner_failed');
-    const outcome = this.recordLedgerResult(task, 'failed', undefined, error);
+    // S2-2：账本 summary / Outbox speech 一律用中文口播；原始错误只留在日志与生命周期。
+    const outcome = this.recordLedgerResult(task, 'failed', undefined, userSpeech);
     if (outcome.outcome === 'deferred') {
       this.writeLog(`  后台    失败暂存 ${task.taskId}（取消待决，不播报）`);
       return;
@@ -5472,16 +5536,18 @@ export class BackgroundTaskBus {
     if (!this.advance(task, { type: 'fail' })) return;
     this.clearUnboundInboxIfIdle();
     this.dropTurn(task);
-    const report = task.silent ? undefined : this.failureReport(task, announcement);
+    const report = task.silent
+      ? undefined
+      : this.failureReport(task, announcement, userSpeech);
     if (task.silent) {
-      this.writeLog(`  后台    静默失败 ${task.taskId}：${error}（不播报）`);
+      this.writeLog(`  后台    静默失败 ${task.taskId} ${diagnostic}：${rawError}（不播报）`);
     } else {
-      this.writeLog(`  后台    失败 ${task.taskId}：${error}`);
+      this.writeLog(`  后台    失败 ${task.taskId} ${diagnostic}：${rawError}`);
     }
     this.emitLifecycle(
       report === undefined
-        ? { type: 'failed', ...this.taskLifecycle(task), error }
-        : { type: 'failed', ...this.taskLifecycle(task), error, report },
+        ? { type: 'failed', ...this.taskLifecycle(task), error: rawError }
+        : { type: 'failed', ...this.taskLifecycle(task), error: rawError, report },
     );
     if (report !== undefined) this.deliver(report);
   }
@@ -5524,13 +5590,14 @@ export class BackgroundTaskBus {
 
   private failureReport(
     task: TaskRecord,
-    announcement?: ReportAnnouncement,
+    announcement: ReportAnnouncement | undefined,
+    userSpeech: string,
   ): BackgroundTaskReport {
     return this.withMeta({
       taskId: task.taskId,
       source: task.source,
       query: task.query,
-      summary: FAILURE_SUMMARY,
+      summary: userSpeech,
     }, task.turnNo, undefined, {
       attemptId: attemptIdOf(task),
       ...(announcement?.announceId === undefined
