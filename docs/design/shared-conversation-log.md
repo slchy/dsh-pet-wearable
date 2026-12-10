@@ -15,7 +15,8 @@
 
 | 方向 | 机制 | 代价 |
 |---|---|---|
-| L1 → L2 | `pending` 随下一次真正需要 dsh 的轮次当 `note` 补进去；生产默认 `FAST_LANE_KEEP_TURNS=0`，不按计数强制委派（类里缺省 4 只给直接构造/测试） | 注记不是用户原话；配了 `KEEP_TURNS>0` 才会为「刷上下文」多委派一次 |
+| L1 → L2 | `pending` 随下一次真正需要 dsh 的轮次当 `note` 送出，先抄进 `sentPending` 再从 `pending` 拿走。只有 `rememberDsh`（dsh 答完且这一轮被采用）才清空 `sentPending`；这一轮被掐掉（`cancelInner`：快车道胜出）或下一次 `startInner` 发现上一批没被采用时，整批放回 `pending`。`fronted-agent.ts` 与 `cascade-agent.ts` 同形。生产默认 `FAST_LANE_KEEP_TURNS=0`，不按计数强制委派（类里缺省 4 只给直接构造/测试） | 注记不是用户原话；未确认就清掉，那几轮会从快车道窗口和 dsh 会话里一起消失。配了 `KEEP_TURNS>0` 才会为「刷上下文」多委派一次 |
+| `pending` 上限 | `pendingCap = max(8, keepTurns > 0 ? keepTurns * 4 : 16)`（`keepTurns=0` 时是 16 轮）。轮数超过上限就丢最旧的一对，并落 `agent.trim`：`dropped_turns` 是累计丢掉的轮数，`cap_turns` 是这个上限 | 静默丢上下文，dsh 以后看不到那几轮 |
 | L2 → L1 | dsh 的回复经 `rememberDsh()` 进同一个 prompt 窗口；窗口按整对保留最近 8 条 messages（≤800 字） | 更早的 dsh 发言 L1 看不到 |
 | L1 → L1 | 快车道自己的回答也进同一个窗口，裁剪同样按整对 | 裁剪掉的历史只能靠委派让 dsh 知道 |
 

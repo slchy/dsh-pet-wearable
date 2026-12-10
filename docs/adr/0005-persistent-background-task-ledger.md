@@ -177,6 +177,8 @@ interface PersistedAttempt {
   readonly delivery?: PersistedDelivery;
 }
 
+> 注（2026-12-11 对齐 HEAD）：上表是 schema=1 的历史形状，顶层没有 `refinedQuery`。现行 schema=2 写在 `PersistedHandoffBinding.refinedQuery`（`src/background-task-ledger-v2.ts`）：扇出主任务按宿主 label 改写主查询后随 `attempt.handoff` 进 WAL；`copyHandoffBinding` 读回，`mergeBindings` 新值优先、否则保留旧值，`compact()` 的 `ledger.snapshot` 经 `copyAttemptV2` 保留。重启后 `resolveOfflineAttemptQuery` 在它非空时直接用它；`toAwaitingSpeechCandidate` 先用 `result.query`，为空再用它，再空才用 `task.query`。详见 [ADR-0006](0006-ledger-v2-outbox-correlation-compaction.md) §2.6。
+
 interface PersistedResult {
   readonly attemptId: string;
   readonly status: 'completed' | 'failed';

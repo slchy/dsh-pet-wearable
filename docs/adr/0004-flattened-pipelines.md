@@ -90,6 +90,8 @@ response、也没有还没 commit 的用户音频。过了就 `speakFromText()`�
 取消」）才 `cancelAll`。取消之后 runner 才回来的结果直接丢掉，不再变成汇报。
 暂停语（`isPauseRequest`）也不属于取消：它只置播报调度器的内存 hold，后台任务照跑，
 待播队列原样保留。
+
+> 注（2026-12-11 对齐 HEAD）：停控语法现归 `classifyStopRequest`（`src/turn-router.ts`）。`isCancelRequest` / `isPauseRequest` / `isResumeRequest` 分别是其结果为 `cancel` / `pause` / `resume`。整句先按标点与空白切开，拼回后的码点须在 1..16；带 `?` / `？` 则整句拒绝。允许合计不超过 6 个码点的短口语前导（单句 1..4，且 `isConversationalPreamble` 为真）。每个实义分句必须被指令项完全消费；一句里多种意图按取消 > 暂停 > 续播取最强。
 播到 0 字节就被掐掉的 announce：`deleteOnDone` 只删助手项，留下那条 user 事实旁注。
 
 ## 3 不选的做法

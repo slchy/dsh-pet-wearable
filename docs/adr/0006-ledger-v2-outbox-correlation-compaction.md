@@ -135,8 +135,31 @@ Slice 5–6 在不改变上述执行 / 投递分离、单一账本与宿主显�
 **Slice 6（原生 settled 即时落账与状态收口）：**
 
 - **F5 原生 settled 即时落执行终态（策略 A1）。** 主会话有效 `job/settled`（排除 `teardown` / `kill` / `killed`）与 `subagent.finished`（按 `parentSessionId` 归属，`aborted` / `cancelled` / `canceled` 忽略）到达时，立即以 `recordResult(..., { enqueue: false })` 落执行终态并保留真实 `failed`；只有恰好一条本进程代次、未重试且 `binding` 目标 / 类型全匹配的执行才结算。随后自发轮正文到达时消费「已预结算、等待播报正文」登记，按真实 `sourceRefs` 与 `noticeId` 入队 Outbox（Phase B）。登记有界；重复通知或已消费的旧终态一律只审计，绝不二次入队。
+
+> 注（2026-12-11 对齐 HEAD）：上句「忽略」只说明这些状态不进策略 A1 的 `recordResult`。`observeSubagentLifecycle` 对 `aborted` / `cancelled` / `canceled` 仍返回 `null`；它们改走原生取消通道，见 §2.6。`teardown` 仍不闭环账本。
+
 - **F6 零候选回退。** 彻底删除无 `jobId` 时「`settledJobs` 恰好一条就认领」的 `tool-jobs` 唯一候选回退：正文提取不到 `background job <jobId>` 且没有显式 `source.jobId` 的通知不绑定任何任务；伪造 / 其他会话的 id 继续拒绝。
 - **统一执行状态。** `PersistentAttemptStateV2`、`BackgroundTaskState`、`LiveTaskState` 三套重复并集收敛为 `src/task-identity.ts` 的单一 `TaskExecutionState`（`queued | running | completed | failed | cancelled | unknown`）与 `isTerminalTaskState()`；三处仅保留既有导出名作别名，不再各自维护状态表。
+
+### 2.6 现行契约补记（2026-12-11 对齐 HEAD）
+
+下列行为以当前 `src/` 为准，补在 §2.1–§2.5 之上。
+
+**未绑定宿主事件收件箱（`0a08963`）。** `bindHandoff` 落盘前到达、且调用方仍有在途轮次或扇出创建窗口时，`settled` / `cancelled` / `announcement` 进入 `UnboundHostEventInbox`（`src/unbound-host-event-inbox.ts`）。容量 `UNBOUND_HOST_EVENT_INBOX_CAPACITY = 64`；同键首份保留，后来的只审计；满员淘汰最早一条。绑定成功后 `drainFor` 按到达顺序取出，`replayUnboundEvents` 先重放 `settled` / `cancelled`（相对顺序不变），再重放公告。绑定失败 `dropFor`；在途轮次归零且不在扇出窗口时整箱清空。
+
+**批提交通知（`0a08963`）。** `ledger.subscribe()` 只在 `appendBatch` 落盘成功、内存视图与 `nextSeq` 都提交之后通知整批事件（`src/background-task-ledger-v2.ts`）。可重入写入排队，外层按 FIFO 排空；单个订阅者抛错不回滚、不阻断其他订阅者；返回的取消函数幂等。`BackgroundTaskBus` 与 `LiveOrchestrator` 的投影挂在这条通知上。
+
+**原生取消通道（`72cbc47`，迟到取消 `b6ab41f`）。** `HostCancelledEvent`（`src/session/types.ts`）经 `DshSession.onNativeCancelled` → `setNativeCancelledHandler` → `BackgroundTaskBus.cancelNativeExecution`。来源是 `subagent.finished` 的 `aborted` / `cancelled` / `canceled`、`job/settled` 的 `kill` / `killed`，以及 `subagent-settled` 停止通知。恰好一条可取消候选、且 child/target 在账本中唯一时先 `requestCancel` 再 `confirmCancelled`。多条候选或 child/target 不唯一时只审计。确认写入失败则 `markUnknown('cancel_confirm_failed')`。还对不上可取消的已移交尝试、且仍有在途轮次或扇出窗口时先入收件箱；账本里该目标已经取消过则只审计，不再暂存。
+
+**播报幂等冲突（`d1b8c7a`）。** 显式 `idempotencyKey` 且 `sourceRefs` 集合相同则返回已有公告；同 key、集合不同则抛 `AnnouncementIdempotencyConflictError`（`enqueue` 与账本 `enqueueAnnouncement`）。`recordResult` 在该 key 已属于一条不覆盖本次 attempt 的公告时抛同一个错。`ledger-spontaneous-bridge.ts` 的 `scopedIdempotencyKey` 按来源作用域重试，不把两条不同结果静默合并。
+
+**`binding.refinedQuery`（`0188a72`）。** 扇出主任务把宿主 label 写入 `PersistedHandoffBinding.refinedQuery`，随 `attempt.handoff` 进 WAL。`copyHandoffBinding` 读回；`mergeBindings` 新值优先、否则保留旧值；`compact()` 的 `ledger.snapshot` 经 `copyTaskV2` → `copyAttemptV2` 同一解析保留。重启后 `resolveOfflineAttemptQuery` 在它非空时直接用它，不再看传入查询或创建时的 `task.query`；`toAwaitingSpeechCandidate` 先用 `result.query`，为空再用它，再空才用 `task.query`。
+
+**结果写入失败（`c0e8bea`）。** `recordLedgerResult` 抛错后，`finishOk` / `finishErr` / 静默移交补 `markUnknown(..., 'result_record_failed')`。本地相位只由已提交的 `attempt.unknown` 收到 `unknown`；补写也失败则投影保持不动。`rejectCancel` 写失败的原因串是 `cancel_reject_failed`，收敛方式相同。
+
+**部分注记、播报队列与已移交条数。** `MAX_PARTIAL_NOTES = 2`（`439e677`，`src/announcement-outbox.ts`）：`listPartialNotes()` 取最近更新、且 `remainingText` 非空的 `partially_delivered`，再按时间升序返回。降级注记正文按 `DEGRADED_PARTIAL_NOTE_MAX_CHARS = 48` 裁剪（`src/pipelines/live-session-store.ts`；超出时留 47 个码点再加省略号）。调度队列 `DEFAULT_MAX_ANNOUNCE_QUEUE = 64`（`9032dc7`，`src/app/announce-scheduler.ts`）：超出时优先淘汰最旧的非当前优先目标，全是该目标时仍淘汰队首；经 `onAnnounceOutcome` 把 Outbox 记成 `dismissed`，reason 为 `queue_overflow`。重连只恢复 `listPending()`，这条不再补播。未传 `maxAsyncPending` 时已移交任务上限 `DEFAULT_MAX_ASYNC_PENDING = 32`（`5347f47`，`src/background-task-bus.ts`）；再移交就 `expireAsync` 最旧一条并 `markUnknown`，原因串为 `等待 dsh 后台回调超时（${asyncTimeoutMs ?? 0} ms）`。`CascadeLedgerBridge` 传入 `Number.MAX_SAFE_INTEGER`，不按 32 条淘汰。
+
+**Omni 工具回执（`5347f47`）。** 队列拒绝委派时回 `{"status":"rejected_busy","reason":"background_queue_full"}`。按轮次去重拿到已 `completed` / `failed`、但 Live 投影里已经没有该任务（`MAX_TERMINAL_TASKS = 64`）时回 `{"status":"already_finished","taskId":...}`。两种都不发 `turn.delegated`。
 
 ## 3. 兼容性、约束与不变量
 

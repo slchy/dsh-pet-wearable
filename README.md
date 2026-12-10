@@ -139,6 +139,10 @@ VOICE_PIPELINE=cascade node src/main.ts --listen 8766 --stt qwen-realtime --tts 
 | `LIVE_API_KEY` / `OMNI_API_KEY` / `DASHSCOPE_API_KEY` / `OPENAI_API_KEY` | - | `live` 按 `LIVE_API_KEY` > `OMNI_API_KEY` > 方言回落（OpenAI 方言用 `OPENAI_API_KEY`，其余 `DASHSCOPE_API_KEY`）取音频 key；`cascade` 下配合 `OMNI_SHADOW=1` + `OMNI_ANSWER=off` 可挂只读测速探针 |
 | `FAST_LANE_API_KEY` / `FAST_LANE_MODEL` | - / `qwen-flash` | 仅 `cascade` 生效；`live` 不加载 `FastLlmClient` |
 | `FAST_LANE_SPECULATE` / `FAST_LANE_DELEGATE` | `1` / `0` | 仅 `cascade`：快慢双发投机开关 / `[[DELEGATE]]` 委派开关 |
+| `FAST_LANE_CANCEL` | `rpc` | 快车道胜出后：缺省 `cancelTurn`（注释写当前 SDK 没放行，那一轮会跑完）；`sigint` 硬中断并重启；`off` 不取消。`live` 不装文本快车道 |
+| `FAST_LANE_WINDOW_CHARS` / `COSYVOICE_FIRST_BATCH_CHARS` | `800` / `1` | 快车道历史窗字符预算（至少 200）；CosyVoice 首批至少几个字才送合成（至少 1） |
+| `VOICE_REFINE_ASR` | 有 key 则开 | `0` / `false` / `off` 关闭。仅 `live`：委派 dsh 前整句精转。`VOICE_REFINE_ASR_*` 见 OPERATIONS |
+| `LIVE_DIALECT` / `OMNI_DIALECT` | 未设则按 URL，否则 `dashscope` | `--stt openai-realtime` 的 `OPENAI_ASR_DIALECT` 未设时为 `openai-ga`。OpenAI 两档上行 24 kHz，DashScope 上行 16 kHz。`--tts openai` 缺省 `gpt-4o-mini-tts` / `alloy` / 24 kHz |
 | `TASK_CONTROL_ROUTER` | （未设则按 key 装配） | 设 `0` 关闭统一任务控制面，编排层走本地同步判据。未设且能拿到 key 时装配 `TaskControlRouter` |
 | `TASK_CONTROL_API_KEY` | 回落 `DASHSCOPE_API_KEY` | 控制面的 DashScope 兼容 key。两者都空则不建路由器 |
 | `TASK_CONTROL_MODEL` | `qwen3.8-flash` | 控制面模型。缺省见 `DEFAULT_TASK_CONTROL_MODEL` |

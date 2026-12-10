@@ -462,6 +462,7 @@ inline 回退时同一位置写 `主线程 inline`。
 | `bench/eot/judge_extend_probe.py` | 数每一次 `extend` 到底救到没有（窗口内用户有没有重新出声） |
 | `bench/eot/paired_replay.py` / `degrade_probe.py` | 判停模型的**唯一有效评估口径**（真机配对重放）+ 把 bench 音频走真机链路的消融（分离「音频链路」与「问题定义」） |
 | `scripts/install-profile-patch.mjs` | 把人设 patch **和** `mcp/mcp-subagent-guard.mjs` 装进本机 dsh sdk profile（`npm run install-profile`）。先落守卫模块，再原子换 `cordis.patch.yml` |
+| `scripts/check-ledger-wal.ts` | **只读**体检 Schema v2 WAL：`node scripts/check-ledger-wal.ts [--strict] <wal 路径>`。默认只报告、退出码 0；`--strict` 且 `ok === false` 时退出码 1；缺路径、未知选项或两个路径时退出码 2。报告来自 `src/ledger-health.ts` 的 `checkLedgerWalHealth`（含冷回放是否等价） |
 
 ### 9.1 主会话工具面：守卫、目录、`voice_report`
 
@@ -667,6 +668,8 @@ Node 24 上自然转绿。这是 runner 的问题，不是代码问题，只在�
 | **`announce.outcome`** | `task_id`、`announce_id`、`outcome`、`spoken_bytes`、`interrupted`、`cancelled_by_lane` | **一条后台播报最后怎么收的**（`live` 车道的审计出口）：`outcome` = `spoken` / `skipped_terminal` / `defer_busy` / `defer_cancelled` / `defer_interrupted` / `defer_outbox_pending` / `fallback_zero_bytes` / `interrupted_settled`。`skipped_terminal` + `spoken_bytes=0` = Outbox 已给出终局、不再重复播报；`fallback_zero_bytes` = 播放端 0 字节且未被打断，保持 pending 等重试 |
 | **`agent.ask`** | `kind`（`prefetch`/`spec`/`live`）、`model`、`hedge`、`text`、**`msgs`** | **快车道问了什么**：`msgs` 是**全量** messages（system + 历史窗 + 当前句），不截断 |
 | **`agent.done`** | 快车道：`kind`、`ok`、`ms`、`first_token_ms`、**`raw`**、`opened`、`delegated`（失败时 `ok:false` + `err`）；dsh：`kind:'dsh'`、`ok`、`ms`、`tool_calls`、`tool_names`、`verbal_promise_no_tool`；omni：`path:'omni'`、`len`、`text`、`truncated` | **模型答了什么**：快车道的 `raw` 是原文（含情绪标签、可能被 `[[DELEGATE]]` 早退），`opened` = 有没有已经推给 TTS（推过就撤不回）；dsh 的 `tool_calls` / `tool_names` 是这一轮真正回执的工具，`verbal_promise_no_tool` = 零工具却出现「待查 / 已办」表述；omni 是直出轮事后补记（`len` 是字数，`truncated` 是用户少听了一段） |
+| **`agent.trim`** | `dropped_turns`、`cap_turns` | **静默丢掉的待同步闲聊**。`pending` 的轮数超过 `pendingCap` 时丢最旧的一对；`dropped_turns` 是累计丢掉的轮数（变了才再落一条），`cap_turns` 是当时的上限。用来回答「dsh 还知不知道刚才聊了什么」（`src/fronted-agent.ts` 与 `src/pipelines/cascade-agent.ts`） |
+| **`agent.conn`** | `kind`（`prefetch` / `spec` / `live`）、`err` | **HTTP 连接复用失败**。只在错误文本命中 `ECONNRESET` / `EPIPE` / `UND_ERR_SOCKET` / `socket hang up` / `other side closed` 时落；`err` 截到 100 字。它是判断 `MIAI_HTTP_KEEPALIVE_MS` 是否超过服务端空闲超时的依据（`src/fast-llm-client.ts`） |
 | **`agent.drop`** / **`agent.claim`** | `why` / `ok` + `ran_for_ms` | 预跑为什么作废、有没有被认领 —— **预跑不一定变成一轮**，只有这两条能看见被丢掉的那几趟 |
 | **`agent.spec`** | `spec`、`final`、`coverage`、**`missing`**、`ran_for_ms` | 投机被定稿确认时，**缺了哪几个字**。认领已收紧成「去标点后完全一致」（2026-11-19），所以这一条现在应该几乎总是 `missing: ""`；一旦出现非空，就说明闸门又松了 |
 | **`asr.commit`** | `seq`（ASR 自己的封段号）、`silence_ms`（实际静音）、`front_silence_ms`（能量门算的真静音）、`want_ms`（配置的 `VOICE_STT_COMMIT_MS`）、**`lane_seq`** | **停嘴→封段**的真实间隔。`asr.commit` 在 `VOICE_STT_COMMIT_MS`（默认 150 ms）才封段，omni 车道先按 `VOICE_COMMIT_MS`（默认 20 ms）`seal` —— 两个号**不再相等**，想配对看 `lane_seq`（`omni.shadow.seq` 与它同源），别假设 `seq` 一样。静音计时已从组装器拆到 [`src/silence-triggers.ts`](../src/silence-triggers.ts)，由 `AudioFrame`（`UtteranceAssembler.addFrame`）驱动；`silence_ms − front_silence_ms` 就是「静音开始 → 真有音频帧到达」的 tick 延迟 —— 上行包多大、设备静音时推不推帧，全在这一条上显形 |
@@ -704,12 +707,14 @@ qwen 现场回的是 200–660，`dsh` 是 885–1342 —— **三段有重叠**
 
 **已经有的 console / 启动日志出口（不进档案）**：
 
+人类可读文本日志的级别是 `MIAI_LOG_LEVEL`（`debug` / `info` / `warn` / `error` / `silent`，缺省 `info`，非法值回退 `info`）。`MIAI_LOG_TS=1`（只有精确的 `1`）在行首加单调毫秒前缀。结构化事件仍走 `events.jsonl`，不受这两个开关影响（`src/logger.ts`）。
+
 - `dsh` 轮的工具实况：`  dsh     … s  续会话  情绪=…  tokens=…/…  cache=…  ctx=…  tools=2[remember,search_sessions]`
   —— `tools=n[...]` 是这一轮真正回执的工具数与名字；
 - 同一轮零工具却有「我查一下 / 已经记下」这类表述，紧跟一行
   `  dsh     ⚠ 空工具口头承诺（toolCalls=0，回复含待查/已办表述）`；
 - 持久账本启停：正常启动 `账本      <路径>（epoch=…，seq=…，任务 N 条，待播 M 条，启动恢复 K 条）`；
-  显式关闭 `账本      已关闭（MIAI_TASK_LEDGER_FILE=""，仅进程内播报队列）`。
+  显式空串 `账本      内存模式（MIAI_TASK_LEDGER_FILE=""，不写盘、不拿锁，epoch=…）`。
 
 前三条要补的话，各自是一个 `onEvent` 调用；**先问值不值**（新增字段 = 档案变长 + 一套要维护的读法）。
 

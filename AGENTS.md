@@ -112,7 +112,7 @@ ssh -i $k user@host "echo $b64 | base64 -d | bash -s"
 |---|---|---|---|
 | 情绪标签 | 模型回复开头 `[开心]` | `providers.ts` 的 `setAnnouncer` 只声明了 `speech` | 后台汇报永远平静语气 |
 | 电量 / 佩戴 | 设备上行 `{"kind":"power","percent":77}` | 只喂给宠物环，`agent` 那条路上没有 | 问「眼镜还剩多少电」，答「读不到，没有接口」 |
-| 情绪标签（离线） | 同上 | `announceStore` 只存 `text` | 离线攒的播报补播时又变回平静 |
+| 情绪标签（离线） | 同上 | 待播在账本 `outbox` 的 `payload.emotion`（与 `speech` 同在）。重连时 `VoiceConnection.start()` 从 `listPending()` 入队要带上它 | 漏传 `emotion` 时，离线攒的播报补播又变回平静 |
 | 「放手」的答复 | `DshSession.onDetachedAnswer` | 当时 `DshAgent` 没实现 `detachTurn()`，而 `FrontedAgent` 写的是 `inner.detachTurn?.(ticket)`。现在 `agent.ts` 的 `detachTurn` 转到 `session.detachTurn` | 插话后委派轮跑完既没播报也没回注，日志里连一行都不出（补上之前一次没生效） |
 | `voiced`（门控后的人声态） | 能量门 | `qwen-realtime-asr` 的 provider 包装写成 `feed:(pcm)=>asr.feed(pcm)` | 尾静音过滤上线一次没生效，幻觉定音照样入库 |
 
@@ -305,5 +305,5 @@ CLI（`src/main.ts`）、Web 插件（`packages/dsh-voice-web/src/driver.ts`）�
 这几处要一起改，拆开就会漏声或漏拦：
 
 - [`src/omni/shadow.ts`](src/omni/shadow.ts) 在 `response.output_item.added` 看到 `function_call` 立刻标 `delegate`（真服务上工具比首块音频早约 150 ms）。没人认领的回复停在 `readyResp`。同句再封段只删助手项，用户音频留下，下一句才连用户项一起删。
-- 专名、动手、长期记忆的领域边界写在 [`src/omni/protocol.ts`](src/omni/protocol.ts) 的 `DELEGATE_TOOL`，不写进 `instructions`。没调工具、也没被实时事实守卫接走时，[`detectSubjectHallucination`](src/pipelines/entity-divergence.ts) 只在听写与答复专名零重叠时派后台复核；注记要求第一行写 `[原意: 纠正后的用户原话]`。
+- 专名、动手、长期记忆的领域边界写在 [`src/omni/protocol.ts`](src/omni/protocol.ts) 的 `DELEGATE_TOOL`，不写进 `instructions`。问具体专名且快照里还没有已核实说法时，[`hasEntityQuery`](src/pipelines/entity-divergence.ts) 在首块音频前把这轮收进 `live_with_bg_guard`（`decideLiveTurn` 的 `entityGuard`）。[`detectSubjectHallucination`](src/pipelines/entity-divergence.ts) 仍导出，生产路径不调用。
 - [`src/turn-router.ts`](src/turn-router.ts) 的 `isConditionalWeatherAside` 把「如果……的话就……」这类条件假设排除出天气守卫。假设后面又显式问天气，仍然要查。

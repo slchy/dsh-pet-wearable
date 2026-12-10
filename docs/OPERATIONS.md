@@ -43,8 +43,11 @@ node src/main.ts --listen 8766 --stt qwen-realtime --tts cosyvoice --agent dsh -
 
 `MEMORY.md` 放在 `--work-dir` 目录下，由 dsh 的 `agent-instructions` **每轮注入**
 系统提示词（不用调工具，省一轮往返）；改它会让下一轮前缀缓存失效一次。
+能写这份文件的只有 `mcp/mcp-memory.mjs` 的 `remember`：追加一行；空白折叠后的正文已经出现在文件里就不再写；超过 `MEMORY_MAX_BYTES`（缺省 `4096`）就从最旧的条目丢。
+快车道的 `MemoryFile`（`src/memory-file.ts`）只读，按相关度挑几条注入。像长期事实的短句由 `looksMemorable`（`src/turn-router.ts`）把**用户原话**交给 dsh，L1 不改写、也不落盘。
 `mcp/mcp-memory.mjs` 写入的是 `MEMORY_FILE`（缺省 `~/voice-workspace/MEMORY.md`）；
 `--work-dir` 改过时要把 `MEMORY_FILE` 一起指过去，否则 remember 写一份、注入读另一份。
+探针必须把 `MEMORY_FILE` 指到独立文件，否则 mock 记忆会写进生产这份。
 
 ## Profile patch 安装与 DSH 目录
 
@@ -63,6 +66,11 @@ npm run install-profile
 服务器上由 `scripts/remote-deploy.sh` 在解压完 release、切 `current` 之前尽力安装一次。
 **这一步失败只打警告，不影响主部署**（人设丢失比切版本失败轻），所以部署绿了不等于
 profile 装上了。
+
+这份 patch 里持久生效的输出与压缩参数（改完同样要重新 `npm run install-profile`）：
+`llm-deepseek.maxTokens` 为 `8192`（文件注释：dsh 自身缺省 256000；`maxTokens` 与 `reasoningEffort` 一样，`--patch` 层改不动）；
+`compaction-basic.thresholdRatio` 为 `0.125`，`retainTokens` 为 `30000`。
+`src/agent.ts` 另硬编码 `COMPACTION_THRESHOLD = 125000`，只用于日志里的「接近压缩阈值」，必须和 profile 的比例一起改，否则提示会指错地方。
 
 ### 服务用户与 SSH 用户不一致时
 
@@ -272,13 +280,16 @@ npm run pair -- new --device pixel-9 --host 203.0.113.10 --port 8766 --tls
 | `MIAI_STT` / `MIAI_TTS` | `--stt` / `--tts` 的缺省；`--tts` 为空时仍兜底成 `mimo`（不是静音） |
 | `MIAI_AGENT` | `--agent` 的缺省；不设时是 `none`（不启 agent）。服务端 unit 要显式 `--agent dsh` |
 | `MIAI_SERVE` | `1` 等价 `--serve`：允许多条连接并存，但同一时间只有一个活跃连接 |
+| `MIAI_LOG_LEVEL` | 人类可读文本日志的最低级别：`debug` / `info` / `warn` / `error` / `silent`。缺省 `info`；空串或非法值也回退 `info`（`src/logger.ts` 的 `parseLogLevel`）。不改变 `events.jsonl` |
+| `MIAI_LOG_TS` | 只有精确等于 `1` 时，每行前面加进程内单调毫秒前缀（形如 `+000123ms `）。其它值不加 |
 | `QWEN_ASR_TURN_DETECTION` | `manual`（默认）或 `vad`。`vad` 时 `src/voice-config.ts` 把客户端 `commitMs` / `sttCommitMs` 收成 0，并且不传 `openQuietMs`，于是 `VOICE_COMMIT_MS` / `VOICE_STT_COMMIT_MS` / `VOICE_OPEN_QUIET_MS` 不再生效，避免和服务器 VAD 各切一次。服务端静音窗是 `QWEN_ASR_VAD_SILENCE_MS`（默认 `200`，下限 200） |
 | `LIVE_API_KEY` / `OMNI_API_KEY` / `DASHSCOPE_API_KEY` | 音频直出车道的 key。`resolveLiveApiKey`（`src/voice-config.ts`）的优先级是 `LIVE_API_KEY` > `OMNI_API_KEY` > 方言回落（OpenAI 方言/URL 用 `OPENAI_API_KEY`，其余用 `DASHSCOPE_API_KEY`），只含空白当没配。CLI（`src/main.ts`）、Web 插件、评测沙盒（`bench/eval/server.ts` 经 `assemblePipelinePlan`）同一份 |
 | `DSH_BIN` | dsh 可执行文件，缺省 `dsh`；`src/session.ts` 读它。用绝对路径可以绕开 systemd 的 PATH |
 | `DSH_PATCH` | `--patch` 层的路径（通常是 `mcp/camera.yml`）。**不要写死 `releases/<id>`**：生产指向 `<部署路径>/current/mcp/camera.yml`，切版本后自然跟着 `current` 走 |
-| `MEMORY_FILE` | `mcp/mcp-memory.mjs` 的写入目标，缺省 `~/voice-workspace/MEMORY.md`；`--work-dir` 不是缺省值时必须同步设置，否则和 `agent-instructions` 读的 `MEMORY.md` 不是同一份 |
+| `MEMORY_FILE` | `mcp/mcp-memory.mjs` 的写入目标，缺省 `~/voice-workspace/MEMORY.md`；`--work-dir` 不是缺省值时必须同步设置，否则和 `agent-instructions` 读的 `MEMORY.md` 不是同一份。探针必须指到独立文件 |
+| `MEMORY_MAX_BYTES` | `remember` 的字节上限，缺省 `4096`。超限从最旧条目丢（`trim` 留下文件开头三行，再从条目头删）；空白折叠后的正文已在文件里则不追加 |
 | `VOICE_AGENT_SESSION` | 会话指针文件路径，缺省 `~/.voice-agent/session.json`。空串/纯空白按未设处理。同机第二实例（bench、探针）必须指到别处，见「会话指针与恢复」 |
-| `MIAI_TASK_LEDGER_FILE` | 后台任务与播报 Outbox 统一账本（Schema v2），缺省 `~/.voice-agent/background-tasks.jsonl`；显式设为空串 `""` 关闭持久化并退回内存 `InMemoryAnnouncementOutbox`（见 [ADR-0006](adr/0006-ledger-v2-outbox-correlation-compaction.md)；旧 `MIAI_ANNOUNCE_FILE` / `MIAI_ANNOUNCE_MAX` / `announce.jsonl` 已退役） |
+| `MIAI_TASK_LEDGER_FILE` | 后台任务与播报 Outbox 统一账本（Schema v2），缺省 `~/.voice-agent/background-tasks.jsonl`；显式设为空串 `""` 时不写盘、不拿锁，构造 `InMemoryBackgroundTaskLedgerV2`（Outbox 是账本自己的那一份，语义与持久账本一致；见 `src/main.ts`。旧 `MIAI_ANNOUNCE_FILE` / `MIAI_ANNOUNCE_MAX` / `announce.jsonl` 已退役） |
 | `VOICE_VAD` | 缺省 `auto`。`energy` / `0` / `off` / `false` 退回能量门，不加载 ONNX。其它值（含 `auto`）尝试 Silero v5。见下节 |
 | `VOICE_VAD_MODEL` | 非空则原样当模型路径（相对路径也可以，存在性由加载时再查）。空则按下面的顺序找 `models/silero_vad.onnx`；显式给了但文件缺失时**不会**自动下载 |
 | `--host` | 缺省 `127.0.0.1`；上公网由部署方显式给 `0.0.0.0`（**且必须配齐 `MIAI_TLS_*` 与 `MIAI_TOKENS`**） |
@@ -288,6 +299,15 @@ npm run pair -- new --device pixel-9 --host 203.0.113.10 --port 8766 --tls
 | `TASK_CONTROL_BASE_URL` | 控制面 OpenAI 兼容根地址。`trim` 后为空则用代码缺省 `https://dashscope.aliyuncs.com/compatible-mode/v1`（请求路径再接 `/chat/completions`） |
 | `VOICE_ASYNC_TIMEOUT_MS` | Pure Live 异步后台等待上限，缺省 `180000`（`pipeline-assembly.ts` 的 `envNum`）。`0` 与其它非正值在 `BackgroundTaskBus` 里不挂计时器。到期把该 attempt 记成 `unknown`，**不**发失败播报 |
 | `DSH_TURN_TIMEOUT_MS` | `DshSession` 等一轮结束的上限，缺省 `120000`（`src/voice-config.ts` 的 `resolveDshTurnTimeoutMs`）。空串或 `"0"` 被 `envNumberFrom` 当成未设置，退回缺省；解析结果不是正数则启动抛 `RangeError`。超时抛 `DshError`，`kind: 'timeout'`（码 `DSH_TIMEOUT`） |
+| `VOICE_REFINE_ASR` | 只在 `live` 装配里解析。未设成 `0` / `false` / `off`、且能选出后端和 key 时，委派 dsh 前对整句 PCM 再精转一次；失败、空串或与流式文本相同则仍用流式结果，不阻断委派。单测进程（`NODE_TEST_CONTEXT` 非空）还要显式 `=1` 或注入 fetch 才发请求 |
+| `VOICE_REFINE_ASR_PROVIDER` / `VOICE_REFINE_ASR_URL` / `VOICE_REFINE_ASR_API_KEY` / `VOICE_REFINE_ASR_MODEL` / `VOICE_REFINE_ASR_TIMEOUT_MS` | 显式 `PROVIDER=openai` 或 `dashscope` 优先。否则：URL 非空且不含 `dashscope`，或有 OpenAI key 且（没有 `DASHSCOPE_API_KEY` 或 `MIAI_STT` 以 `openai` 开头）时走 OpenAI；再否则有 DashScope key 走 DashScope；都没有则精转关闭。专用 key 优先于 `OPENAI_ASR_API_KEY` / `OPENAI_API_KEY` / `DASHSCOPE_API_KEY`。模型缺省 `qwen3-asr-flash` 或 `gpt-4o-transcribe`。超时缺省 `3500` ms，只有正有限数才覆盖。OpenAI 的 URL 再回落 `OPENAI_ASR_BASE_URL` / `OPENAI_BASE_URL` |
+| `VOICE_REFINE_ASR_CORPUS` | 精确 `0` 关闭精转热词（`src/runtime/asr-context.ts`）。热词文件读不到就当没有，不抛 |
+| `OPENAI_TTS_API_KEY` / `OPENAI_TTS_BASE_URL` / `OPENAI_TTS_MODEL` / `OPENAI_TTS_VOICE` / `OPENAI_TTS_SAMPLE_RATE` / `OPENAI_TTS_SPEED` / `OPENAI_TTS_INSTRUCTIONS` | `--tts openai`（别名 `openai-tts`）。key 回落 `OPENAI_API_KEY`，没有就启动失败。URL 回落 `OPENAI_BASE_URL`，再缺省 `https://api.openai.com/v1`。模型缺省 `gpt-4o-mini-tts`，音色缺省 `alloy`，采样率缺省 `24000`（设了必须是正有限数）。`SPEED` 未设则请求不带语速，设了必须是正有限数。`INSTRUCTIONS` 空白则不发风格字段 |
+| `OPENAI_ASR_DIALECT` | 只用于 `--stt openai-realtime`。未设置时固定 `openai-ga`（不按 URL 嗅探）。别名：`dashscope` / `qwen`，`openai-beta` / `openai-v1` / `beta`，`openai-ga` / `openai` / `ga`；其它显式值直接抛错。上行采样率：DashScope 16 kHz，OpenAI 两档 24 kHz |
+| `LIVE_DIALECT` / `OMNI_DIALECT` | 直播与影子的 Realtime 方言，`LIVE_DIALECT` 优先。两者都未设置时按 URL 嗅探（含 `openai.com` → `openai-ga`，含 `dashscope` → `dashscope`），否则 `dashscope`。别名与非法值同 `OPENAI_ASR_DIALECT`。DashScope 上行 16 kHz、下行 24 kHz；OpenAI 两档上行和下行都是 24 kHz |
+| `FAST_LANE_CANCEL` | 快车道胜出后怎么处置在途 dsh（cascade 装了文本快车道时，以及旧的 `FrontedAgent`；`live` 不装文本快车道）。除精确的 `sigint` / `off` 外都是 `rpc`：调用 `cancelTurn`。`src/fronted-agent.ts` 注释写当前 SDK 运行时没放行 `session/cancel`，实际效果是让那一轮跑完。`sigint` 映射 `interrupt`（`interruptTurn`：SIGINT，进程退出，下一轮重启；同文件与 `src/providers.ts` 注释记实测多花约 2 s）。`off` 不取消 |
+| `FAST_LANE_WINDOW_CHARS` | 快车道历史窗的字符预算，缺省 `800`（空串或非法值退回 `800`）。`FrontedAgent` / `CascadeAgent` 再 `Math.max(200, …)` 钳到至少 200 |
+| `COSYVOICE_FIRST_BATCH_CHARS` | CosyVoice 流式合成**第一批**至少几个字才送出，缺省 `1`，再 `Math.max(1, Number(…))` 钳到至少 1。后续批次仍是代码里的 `STREAM_BATCH_CHARS`（10） |
 
 `DSH_BIN` / `DSH_PATCH` 属于 dsh 的启动环境。某些 dsh 版本会拒绝 `.env` 里出现
 `only the launching environment may set` 的键，这类值放 systemd unit 或显式 `export`，
@@ -531,7 +551,7 @@ DASHSCOPE_API_KEY=<key> node scripts/probe-omni-inject-speak.mjs
 
 ## 后台任务账本与待补播（Schema v2）
 
-后台任务执行态与离线待补播已合并进同一份 Schema v2 单文件账本（`FileBackgroundTaskLedgerV2` + `AnnouncementOutbox`，详见 [ADR-0006](adr/0006-ledger-v2-outbox-correlation-compaction.md)），默认路径 `~/.voice-agent/background-tasks.jsonl`（`MIAI_TASK_LEDGER_FILE` 可改；**显式设为空串 `""` = 关闭持久化**，退回内存 `InMemoryAnnouncementOutbox`）。路径按**进程的 `homedir()`** 算，不读 `DEPLOY_DSH_HOME`；服务用户与 SSH 用户不同时，要确认写的是服务用户的目录。旧 `announce.jsonl`、`MIAI_ANNOUNCE_FILE` 与 `MIAI_ANNOUNCE_MAX` 已退役。
+后台任务执行态与离线待补播已合并进同一份 Schema v2 单文件账本（`FileBackgroundTaskLedgerV2` + 账本内的 `AnnouncementOutbox`，详见 [ADR-0006](adr/0006-ledger-v2-outbox-correlation-compaction.md)），默认路径 `~/.voice-agent/background-tasks.jsonl`（`MIAI_TASK_LEDGER_FILE` 可改；**显式设为空串 `""` 时不写盘、不拿锁**，构造 `InMemoryBackgroundTaskLedgerV2`，Outbox 仍是这份账本自己的那一份）。路径按**进程的 `homedir()`** 算，不读 `DEPLOY_DSH_HOME`；服务用户与 SSH 用户不同时，要确认写的是服务用户的目录。旧 `announce.jsonl`、`MIAI_ANNOUNCE_FILE` 与 `MIAI_ANNOUNCE_MAX` 已退役。Web 插件的空串分支与独立进程相同（`packages/dsh-voice-web/src/boot-voice-stack.ts`）。
 
 现行语义是 **单文件追加 WAL + 统一 Outbox 唯一真相源**：
 
@@ -543,9 +563,13 @@ DASHSCOPE_API_KEY=<key> node scripts/probe-omni-inject-speak.mjs
 排障先看权限与锁文件：文件或目录对服务用户不可写、或同机另一进程仍持有 `.lock` 时，会在启动期打账本打开失败日志；清理残留锁前先确认没有第二个进程正在使用同一账本文件。
 
 正常启动会打一行摘要：`账本      <路径>（epoch=…，seq=…，任务 N 条，待播 M 条，启动恢复 K 条）`。
-显式关闭持久化（`MIAI_TASK_LEDGER_FILE=""`）时是
-`账本      已关闭（MIAI_TASK_LEDGER_FILE=""，仅进程内播报队列）`；打不开是
+显式空串（`MIAI_TASK_LEDGER_FILE=""`）时是
+`账本      内存模式（MIAI_TASK_LEDGER_FILE=""，不写盘、不拿锁，epoch=…）`；打不开是
 `任务账本打开失败: …` 并以退出码 2 结束（锁冲突不退化成第二个写者）。
+
+只读体检（不改 WAL）：`node scripts/check-ledger-wal.ts [--strict] <wal 路径>`。
+默认只打印 `src/ledger-health.ts` 的 `checkLedgerWalHealth` 报告，退出码恒为 0；
+`--strict` 且报告 `ok === false` 时退出码 1；缺路径、未知选项或给了两个路径时退出码 2。
 
 ## 会话指针与恢复
 
@@ -620,7 +644,7 @@ HOME/DSH_HOME），`DEPLOY_DSH_HOME` 不参与。
 VOICE_AGENT_SESSION=<另一份指针路径> ...
 ```
 
-并把 `MIAI_TASK_LEDGER_FILE` 也指到别处（或设为空串关闭持久化），否则双实例会因单写者锁冲突或后台账本互相串。
+并把 `MIAI_TASK_LEDGER_FILE` 也指到别处（或设为空串改用内存账本），否则双实例会因单写者锁冲突或后台账本互相串。
 
 ## 播放进度：估算 + 设备回执
 

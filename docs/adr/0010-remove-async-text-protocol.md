@@ -2,7 +2,7 @@
 
 - 状态：已落地（切片 A）。v3.3：新增 §2.7（本轮已消耗静默收编、合法宿主目标单一判据、自发轮纯控制头合并）与 K6。v3：§2.6 的 `hasSubstantiveText()` 改为先剥控制头再清洗。v2 吸收 Neon 2026-12-10 对 Q1–Q3 的裁定：不加 `allowEmptyAnswer`；尾步覆盖取通用「清洗后可播」判据；K1 只记已知问题。
 - 关系：取代 [ADR-0008](0008-cordis-async-dispatch-ssot.md) §2.3 中"正文 `[ASYNC]` 仍是结束本轮的指令"的部分（含该节表格前三行）与 §2.4 全节；取代 [ADR-0005](0005-persistent-background-task-ledger.md) 中续作接受需要 `[ASYNC]` 的条款（§6.2 第 4 条、§10 第 9 条）。ADR-0008 的 §2.1、§2.2 与 `readAsyncDispatches` 的目标顺序不变。不改 [ADR-0006](0006-ledger-v2-outbox-correlation-compaction.md) 的账本与 Outbox。
-- 实现：`src/control-tags.ts`、`src/emotion.ts`、`src/agent.ts`、`src/session.ts`、`src/session/types.ts`、`src/session/turn-router.ts`、`src/subagent-continuation.ts`、`src/background-task-bus.ts`、`src/persona.ts`、`src/pipelines/live-orchestrator.ts`、`src/pipelines/cascade-ledger-bridge.ts`、`packages/dsh-voice-web/src/in-process-agent.ts`、`mcp/profile.cordis.yml`、`mcp/mcp-subagent-guard.mjs`
+- 实现：`src/control-tags.ts`、`src/emotion.ts`、`src/agent.ts`、`src/session.ts`、`src/session/types.ts`、`src/session/turn-router.ts`、`src/subagent-continuation.ts`、`src/background-task-bus.ts`、`src/persona.ts`、`src/providers.ts`、`src/pipelines/live-orchestrator.ts`、`src/pipelines/cascade-ledger-bridge.ts`、`packages/dsh-voice-web/src/in-process-agent.ts`、`mcp/profile.cordis.yml`、`mcp/mcp-subagent-guard.mjs`。`src/providers.ts` 的 `AgentReplyView`：`asyncDispatched` 的注释写明由本轮宿主结构化目标推导；新增 `asyncConsumedInTurn?: true`（A-S2.8），仅当每个合法目标的终局事件都在本轮窗口内到达且清洗后正文非空时置位，否则省略该键。
 
 ## 1 背景
 

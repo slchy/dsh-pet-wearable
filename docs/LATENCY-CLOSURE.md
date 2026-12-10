@@ -376,6 +376,8 @@ agent  340 ms
 已修（`830768d`）：变长时若旧文本覆盖新文本 ≥ `SPEC_MIN_COVERAGE`（认领用的就是这把尺），
 **沿用**那一趟，且不消耗每句 2 次的配额。
 
+> 注（2026-12-11 对齐 HEAD）：`SPEC_MIN_COVERAGE` 已不在 `src/`。认领现为 `acceptsSpeculation`：去标点后与定稿完全一致，短于 `SPEC_MIN_CHARS`（缺省 6）也不认（`src/prefetch-slot.ts`）。变长且本句投机已满 2 次时沿用旧前缀，否则重发更长的版本（`src/fronted-agent.ts` 的 `speculatePartial`）。
+
 **② 记账早了一步，把没发出去的算成发过了。** `071340` 轮 2/3/11 的
 `+100 ms` 真实覆盖是 0% —— 那时 `lastPartialText` 里是**上一段语音**残留的「嗯」，
 `maybeSpeculate` 把它交出去、被 `specMinChars` 挡掉，却已经记上 `specFiredAt`，

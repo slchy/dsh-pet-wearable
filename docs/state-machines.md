@@ -27,7 +27,7 @@
 | 委派回执 | `TurnRunner.receipt`（+ `receiptPlaying` / `firstAudioSeen`） | 出声前锁存票据，`receiptStarted(ticket)` / `receiptEnded(ticket)` 由内核按 `{no, gen}` 核对。自然播完先在 `this.receipt === current` 时把引用清掉，再 `receiptEnded`。过期票是空操作 |
 | 宠物状态 | `PetSession.state`（`PetState`） | 纯函数 `brain.step` 产出；执行器无判断 |
 | 后台汇报什么时候开口 | `AnnounceScheduler`（[`src/app/announce-scheduler.ts`](../src/app/announce-scheduler.ts)）的队列 + `AnnounceFsm.phase`（`empty` / `queued` / `opening_mic` / `speaking` / `deferred`）+ 四道闸；持久化唯一真相在 `AnnouncementOutbox`（`FileBackgroundTaskLedgerV2.outbox` / `InMemoryAnnouncementOutbox`，见 [ADR-0006](adr/0006-ledger-v2-outbox-correlation-compaction.md)）；Pure Live 的开口结果在 `speakAnnounce`。**播报状态机与调度已从 `src/app/dialog.ts` 独立抽取**（`AnnounceFsm` + `AnnounceScheduler`），`DialogRuntime` 只作对外门面委托 | `queue.length > 0` → 宠物闸门 `floorFree` 不通过（`announcePending`），宠物自己不说话；`announce` 抢不动 `reply`。开口三态见 §5.7：`spoken` / `defer`（排回队首）/ `fallback`（`allowTtsFallback !== false` 时逐字 TTS，再静默回注；Pure Live 只展示文字）；清空时尚未开始的条目另结算 `dropped`，`speakAnnounce` 抛错只记失败并保持 `pending`，所有播报出口统一经 `outbox.recordAttempt` 回写。`AnnounceFsm`、纯决策函数与耦合不变量由 [`tests/announce-fsm-verify.ts`](../tests/announce-fsm-verify.ts) 和 [`tests/fsm-verify.ts`](../tests/fsm-verify.ts) 纳入 `npm run verify:formal` 穷举验证（可达状态空间 + **INV-A1..A9**）。见 §5.5 |
-| 后台任务跑到哪 | 持久化唯一真相在 `FileBackgroundTaskLedgerV2`（[ADR-0006](adr/0006-ledger-v2-outbox-correlation-compaction.md)），内存投影在 `BackgroundTaskBus`（单一六态 `TaskExecutionState`：`src/task-identity.ts`） | `queued → running → completed \| failed \| cancelled \| unknown`。同一 `turnNo` 上 `early_rule` 与 `tool_call` 去重，还在排队时 `tool_call` 升级查询；`fallbackDsh` 异步移交经 `adoptDispatched` 收编；宿主原生 `job/settled` / `subagent.finished` 按策略 A1 立即落执行终态（`enqueue: false`），自发轮正文 Phase B 入 Outbox；`memory_silent` 不进去重表也不播报。插话不取消，显式取消才停，迟到结果不再汇报。见 §5.7 |
+| 后台任务跑到哪 | 持久化唯一真相在 `FileBackgroundTaskLedgerV2`（[ADR-0006](adr/0006-ledger-v2-outbox-correlation-compaction.md)），内存投影在 `BackgroundTaskBus`，由 `ledger.subscribe` 在批提交后驱动（单一六态 `TaskExecutionState`：`src/task-identity.ts`） | `queued → running → completed \| failed \| cancelled \| unknown`。同一 `turnNo` 上 `early_rule` 与 `tool_call` 去重，还在排队时 `tool_call` 升级查询；`fallbackDsh` 异步移交经 `adoptDispatched` 收编；宿主原生 `job/settled` / `subagent.finished` 的完成或失败按策略 A1 立即落执行终态（`enqueue: false`），`aborted` / `cancelled` / `canceled` 与 `job/settled` 的 `kill` / `killed` 走 `onNativeCancelled`，不进 A1；自发轮正文 Phase B 入 Outbox；`memory_silent` 不进去重表也不播报。插话不取消，显式取消才停，迟到结果不再汇报。见 §5.7 |
 | 这一轮的出话泵 | `TurnRunner` 持有的那一个 `FastVoiceEngine` | `run()` 只 `for await` `respond()`。`VOICE_PIPELINE=live\|cascade` 启动时二选一，会话内不换泵。见 §5.9 与 [ADR-0004](adr/0004-flattened-pipelines.md) |
 | omni 车道状态 | `VoiceConnection.omni`（`OmniShadow.state`：`idle`/`connecting`/`ready`/`busy`/`broken`） | `FrontedAgent.audioLane.willServe()` / `explain()`；宿主只经这两个入口读，不复制状态 |
 | omni 那一份音频归谁 | `OmniShadow.claimedResp`（认领时绑定） | `AgentAudioAnswer.chunks` / `transcript()` 的闭包；**不许事后去 `resp` 里找**（见 §5.6） |
@@ -261,6 +261,8 @@ stateDiagram-v2
 
 `handoff` 存在的唯一理由：`user` 不可抢占，而一轮结束时话筒必须从 `user` 交到 `reply`。
 没有它就只能靠影子状态糊过去，那正是被删掉的 `speaker`。
+
+`userPartial()`（`src/app/session.ts`）在 `claim('user')` 成功后调用 `armUserFloorLease()`：`clock.after(5_000)`。到期时若会话未关且话筒仍是 `user`，就 `release('user')`。已经是 `user` 时 `acquire` 仍返回 `true`，后续 partial 会先清再重挂这 5 秒。`userFinal()` 以及话筒离开 `user` 时清掉租约。超时是字面量 `5_000`，没有单独的命名常量。
 
 FSM 状态到话筒的映射（`AppSession.onDialogState`）：
 
@@ -600,10 +602,9 @@ partial，段与段之间一个字都不吐（`071340` 轮 4 从 −764 ms 到 �
 `20261119-080409` 轮 11 的投机提前 **1370 ms**、文本与定稿一字不差，仍被重起，
 开轮时那趟只跑了 **2 ms**。
 
-已修（`830768d`）：变长时若旧文本覆盖新文本 ≥ `SPEC_MIN_COVERAGE`（认领用的就是这把尺），
-**沿用**，且不消耗每句 2 次的配额。
+变长且仍是前缀时，不再按覆盖率沿用。`speculatePartial`（`src/fronted-agent.ts`）在每句配额未满（最多 2 次）时重发更长版本；`speculateStarts >= 2` 才留下正在跑的那一趟、不再重发。`SPEC_MIN_COVERAGE` 在 `src/` 中已不存在。认领只走 `acceptsSpeculation`（`src/prefetch-slot.ts`）：去标点后与定稿完全一致，且不少于 `SPEC_MIN_CHARS`（默认 6）。
 
-「发出去的被自己扔了」确实存在且已修（`830768d`），但**它不是有效投机率低的主因**：
+「发出去的被自己扔了」在配额未满时仍会重发更长版本。它不是有效投机率低的主因：
 52 轮里能起跑的只有 2–5/14，且那 250 ms 的提前量里混着「陷阱类」。详见上面那张表。
 
 ⚠️ ①（停嘴→定稿）和 TTS 首包之外，**没有一处是物理硬地板**：
@@ -679,7 +680,7 @@ Pure Live（`VOICE_PIPELINE=live`）过了这四道闸之后不直接合成：�
 先等 `PRESENCE_GRACE_MS`（500 ms）防抢跑：`t = 0` 不出声；期间报来 `presence: true` 立刻取消
 静候窗开播，报来 `false` 转入暂缓，满 500 ms 仍未报则按未知放行。`VoiceConnection` 收到 v2
 `presence` 事件时**无条件**调 `dialog.onPresenceChanged(wearing)`（宠物关闭也生效），
-`onPresenceChanged(true)` 取消暂缓并立刻补播队首。`onClose()` 走 `dispose()` 仅作废本连接的内存调度队列，不再回灌已退役的 `announce.jsonl`（也不触发 `onAnnounceDropped`）：所有尚未确认播报的条目始终以 `pending` 留在统一 `AnnouncementOutbox`（`FileBackgroundTaskLedgerV2.outbox` / `InMemoryAnnouncementOutbox`，保真 `speech` / `verbatim` / `emotion` / `needsConfirm` / `query` / `sourceRefs`）；下次建连 `start()` 直接从 `outbox.listPending()` 恢复进 `enqueueAnnounce`，戴着后按同一 `announceId` 补播并回写 `outbox.recordAttempt`。`drainUnsentAnnounces()` 仍保留为无副作用读出未播条目的工具口（跳过 `shouldSkipAnnounce`，不触发 `dropped`）。
+`onPresenceChanged(true)` 取消暂缓并立刻补播队首。`onClose()` 走 `dispose()` 仅作废本连接的内存调度队列，不再回灌已退役的 `announce.jsonl`（也不触发 `onAnnounceDropped`）：所有尚未确认、且没有被队列溢出淘汰的播报条目以 `pending` 留在统一 `AnnouncementOutbox`（`FileBackgroundTaskLedgerV2.outbox` / `InMemoryAnnouncementOutbox`，保真 `speech` / `verbatim` / `emotion` / `needsConfirm` / `query` / `sourceRefs`）；下次建连 `start()` 直接从 `outbox.listPending()` 恢复进 `enqueueAnnounce`，戴着后按同一 `announceId` 补播并回写 `outbox.recordAttempt`。内存调度队列另有硬上限 `DEFAULT_MAX_ANNOUNCE_QUEUE = 64`（`src/app/announce-scheduler.ts`）：超出时 `trimQueueToLimit` 优先淘汰最旧的非当前优先目标，全是该目标时仍淘汰队首，再 `settleAnnounceDismissed(..., 'queue_overflow')` 经 `onAnnounceOutcome` 把 Outbox 记成 `dismissed`；重连只从 `listPending()` 恢复，这条不再补播。显式 `idempotencyKey` 且 `sourceRefs` 集合相同则返回已有公告；同 key、集合不同抛 `AnnouncementIdempotencyConflictError`，再按来源作用域重试，不静默合并。`drainUnsentAnnounces()` 仍保留为无副作用读出未播条目的工具口（跳过 `shouldSkipAnnounce`，不触发 `dropped`）。
 
 **清空与失败是两个不同结局**：
 
@@ -890,8 +891,8 @@ dsh 继续跑完；回来的答复交给 `setAnnouncer` —— 与「后台任�
   `onDetachedAnswer(userText, answer, spoken)` → `rememberDsh` + `injectAnsweredTurn`。
   跑完的活儿是真的，用户听没听到是另一回事；不记的话他之后提起这件事，
   两条车道都当没发生过。`spoken` 决定回注口径（"已经念过" vs "没来得及念"）。
-- **只有显式下令才取消**：`turn-router.isCancelRequest()`（整句就是"算了/别查了/取消"
-  那几个说法）→ `FrontedAgent.cancelRunningTask()` → `session/cancel`，**连已放手的轮
+- **只有显式下令才取消**：`isCancelRequest()` 即 `classifyStopRequest(text) === 'cancel'`
+  （`src/turn-router.ts`）。去掉空白和标点后合计 1..16 个码点，问号整句拒绝；短口语前导合计不超过 6 个码点、每句不超过 4，每个实义分句必须被指令项完全消费（一个分句里可以连着多条指令）；多种意图取最强：**取消 > 暂停 > 续播**。命中后 → `FrontedAgent.cancelRunningTask()` → `session/cancel`，**连已放手的轮
   一起取消**（`DshSession.cancelTurn` 认 `detached`，`isBusy()` 报有没有活儿）。
   插话 ≠ 取消，这两件事在真机上是完全不同的话术。暂停语（`isPauseRequest`）也不属于
   取消：它只置播报调度器的内存 hold，后台任务照跑。
@@ -1062,10 +1063,9 @@ Live 决策与 `guard_intercept` 形状没有 `why`，Cascade 快照的 `why` �
 | `signal.aborted` 或 `disposed` | 不再补派 |
 
 `live_direct` 里 omni 自己吐出 `delegate` 时，同一条 `finishLive` 也按 `tool_call` 派，
-只是没有「没调工具就补 `early_rule`」这一步。整段结束、没调工具、也没被守卫接走时，
-`detectSubjectHallucination`（`src/pipelines/entity-divergence.ts`）才看专名听岔。
-命中就派 `early_rule`，注记要求 `[原意: …]`。它不看动作句和实时事实句，和守卫轮、
-`DELEGATE_TOOL` 的专名描述不重叠。
+只是没有「没调工具就补 `early_rule`」这一步。`detectSubjectHallucination`
+（`src/pipelines/entity-divergence.ts`）仍是导出的纯函数；`src/` 里没有生产调用
+（只有定义，以及 `turn-router.ts` 里的一行注释），整段结束后不会再因专名听岔派 `early_rule`。
 
 ### `LiveSessionStore`
 
@@ -1091,6 +1091,8 @@ Live 决策与 `guard_intercept` 形状没有 `why`，Cascade 快照的 `why` �
 任务执行态统一收敛为单一六态 `TaskExecutionState`（`src/task-identity.ts`）：`queued` / `running` / `completed` / `failed` / `cancelled` / `unknown`（详见 [ADR-0006](adr/0006-ledger-v2-outbox-correlation-compaction.md)）。
 `[原意: …]` 由 `background-task-bus.ts` 从结论第一行剥下来，写进 `canonicalUser`。
 快照里的纠偏行是「已核实说法：第 N 轮「原转写」→「原意」」。静默记忆不进这份快照。
+
+委派被队列拒绝（句柄 `accepted === false` 或已 `cancelled`）时不写 `turn.delegated`，工具回执是 `{"status":"rejected_busy","reason":"background_queue_full"}`。按轮次去重交回已 `completed` / `failed`、但投影里已经没有该任务（`MAX_TERMINAL_TASKS = 64`，`src/pipelines/live-session-store.ts`）时，回执是 `{"status":"already_finished","taskId":...}`，同样不发 `turn.delegated`。成功路径仍是上表的 `accepted_running`。
 
 总线上「排队中的 `early_rule` 可被后到的 `tool_call` 升级」仍然有效
 （`clock_override` 就是进 omni 之前就派了 `early_rule`）。守卫轮自己不会在同一同步回合里先派粗查询。
@@ -1163,6 +1165,14 @@ stateDiagram-v2
 不 abort 在途 `execute`、不写账，只清本地追踪、扇出索引和原生回退计时器。
 账本里的 attempt 保持原状。缺少非空异步目标时不能进入 `handed_off`，改为
 `mark_unknown`（`missing_async_target`）。
+
+**账本提交后才投影。** `BackgroundTaskBus` 与 `LiveOrchestrator` 都 `ledger.subscribe()`（`src/background-task-ledger-v2.ts`）。`appendBatch` 先落盘，成功后才提交内存视图与 `nextSeq`，然后整批通知；订阅者抛错不回滚。`attempt.unknown` / `attempt.cancelled` 由 `onLedgerEvents` 推进本地相位。
+
+**早到宿主事件。** 绑定落盘前、且仍有在途轮次或扇出创建窗口时，`settled` / `cancelled` / `announcement` 进入 `UnboundHostEventInbox`（容量 `UNBOUND_HOST_EVENT_INBOX_CAPACITY = 64`，`src/unbound-host-event-inbox.ts`）。同键首份保留，满员淘汰最早一条。绑定成功后按到达顺序取出，重放时先 `settled` / `cancelled`（相对顺序不变），再公告。绑定失败丢掉匹配条目；在途轮次归零且不在扇出窗口时整箱清空。
+
+**原生取消。** `aborted` / `cancelled` / `canceled` 的 `subagent.finished` 不进 A1 的 `recordResult`。`DshSession.onNativeCancelled`（`src/session.ts`）把 `HostCancelledEvent` 交给 `cancelNativeExecution`：上述子代理状态、`job/settled` 的 `kill` / `killed`（`cause === 'teardown'` 不产生事件），以及 `subagent-settled` 停止通知。恰好一条可取消候选、且 child/target 在账本中唯一时才 `requestCancel` 再 `confirmCancelled`。多条候选或 child/target 不唯一时只审计。确认写失败补 `markUnknown('cancel_confirm_failed')`。还对不上可取消的已移交尝试、且有在途轮次或扇出窗口时先入收件箱；该目标在账本里已经取消过则只审计。
+
+**结果写失败。** `recordLedgerResult` 抛错后，`finishOk` / `finishErr` / 静默移交补 `markUnknown('result_record_failed')`。相位只随已提交的 `attempt.unknown` 进入 `unknown`；补写失败则本地投影不动。`rejectCancel` 写失败的原因是 `cancel_reject_failed`，收敛方式相同。
 
 要播报的失败句走 `classifyBackendError` 的固定中文，不念异常原文。
 取消或相位已经离开 `running_local` 之后，工人回来的结果不再另开一条汇报。
@@ -1364,13 +1374,14 @@ node --experimental-strip-types scripts/fsm-trace-check.ts <档案目录 | event
 `speech-residue.ts` 的 `collectAlreadyHeard` 只累计有声打断（`progress !== 'none'`）的非空
 `spokenText`。`LiveOrchestrator` 用它决定要不要加「接着刚才说」导语（`resumeLeadIn`）；
 正文只取 Outbox 的 `remainingText`，不再按全文倒切剩余。0 字的显式暂停不加导语。
-自动续播仍只挑没被更新播报盖过的 `partially_delivered`；显式「继续」才允许回退到最新一条已降级的部分投递。
+自动续播仍只挑没被更新播报盖过的 `partially_delivered`；显式「继续」才允许回退到最新一条已降级的部分投递。`listPartialNotes()` 最多 `MAX_PARTIAL_NOTES = 2` 条：只取 `remainingText` 非空的 `partially_delivered`，再按时间升序返回（`src/announcement-outbox.ts`）。降级注记正文按 `DEGRADED_PARTIAL_NOTE_MAX_CHARS = 48` 裁剪（`src/pipelines/live-session-store.ts`；超出时留 47 个码点再加省略号）。
 
 **异步移交。** 宿主给出 `asyncDispatches` 时按首次出现顺序去重，每条要有非空 `targetId`
 和 `job` / `continuable_subagent`。列表没有合法项才用单目标字段。`adoptDispatched`
 不启动工人。缺目标时 `mark_unknown`，不进入 `handed_off`。正文不参与移交判定
 （`control-tags.ts` 只管情绪头与 `[原意]`）。扇出至少两个目标、任务要播报、主标签非空且
 不同于当前查询时，在 `handed_off` 上把主查询改成该标签并发 `label_refined`；
+同一份查询写入 `binding.refinedQuery` 进 WAL，`copyHandoffBinding` 与压缩快照保留。重启后 `resolveOfflineAttemptQuery` 在它非空时直接用它，不再退回创建时的多问合并查询（见 [ADR-0006](adr/0006-ledger-v2-outbox-correlation-compaction.md) §2.6）。
 兄弟任务各自建账。原生终局若先于自发轮正文，缺省等 `2500` ms
 （`DEFAULT_NATIVE_SPEECH_FALLBACK_MS`）：`completed` 优先用缓存进度，只有清理后的
 `detail` 的 `clean` 长度至少是缓存的两倍、且不少于 40、且未被缓存包含时才改用它，避免多项汇总只剩最后一项；
@@ -1380,6 +1391,7 @@ node --experimental-strip-types scripts/fsm-trace-check.ts <档案目录 | event
 **等待上限与释放。** 总线缺省不挂 `asyncTimeoutMs`。生产装配传入
 `VOICE_ASYNC_TIMEOUT_MS`（缺省 `180000`），只在相位已是 `handed_off` 时挂一次性计时器；
 到期记 `unknown`，不发失败播报，严格匹配的迟到回调仍可从 `unknown` 收到终态。
+未传 `maxAsyncPending` 时同时最多 `DEFAULT_MAX_ASYNC_PENDING = 32` 条 `handed_off`（`src/background-task-bus.ts`）；再移交就 `expireAsync` 最旧一条，同样 `markUnknown`，原因串用当时的 `asyncTimeoutMs`（未配置则为 0）。`CascadeLedgerBridge` 传入 `Number.MAX_SAFE_INTEGER`，不按 32 条淘汰。
 `DialogRuntime` 的前台轮走一条 `serialChain`：排队槽归零且相位回到 `listening` 时
 `releaseQueuedSlot` 再 `flushAnnounce()` 一次，避免被跳过的排队轮把待播公告饿死。
 `AnnounceScheduler` 在 `opening_mic` / `speaking` 期间的 `flush` 只是重入，不插队；
@@ -1395,6 +1407,8 @@ node --experimental-strip-types scripts/fsm-trace-check.ts <档案目录 | event
 或已在 `staleItemIds`（上限 32）里的转写事件直接丢掉。`UtteranceAssembler.waitPendingDecode`
 最多等 `decodeWaitMs`（缺省 `DEFAULT_DECODE_WAIT_MS = 400`）。车道侧
 `omni/uplink-ledger.ts` 的 `MAX_HELD_BYTES` 同样是 8 s。
+
+**下行音频积压。** `Connection.sendAudio`（`src/transport.ts`）单连接待写上限 `DEFAULT_MAX_AUDIO_BACKLOG_BYTES = 512 * 1024`（512 KiB）。构造参数给出有限数时向下取整且至少 1 字节，否则用该缺省。`socket.writableLength + audioQueueBytes + pcm.length` 超过上限就丢掉当前帧并累加 `droppedAudioFrames`，不把这一帧排进队列。`sendCall` 见到 `audio.stop` / `session.end`，以及 `sendControl('stop')` / `sendControl('end_session')`，会先 `clearAudioQueue()`。
 
 **已知问题（没有复现或没有 PASS 审计，不记成已修复）。**
 

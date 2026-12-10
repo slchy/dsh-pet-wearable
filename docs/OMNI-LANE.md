@@ -573,12 +573,11 @@ onFrame(frame)      → assembler.addFrame(frame) → stt.feed(pcm, voiced)
   整段结束仍没有 `delegate`（包括 0 音频），才用原话再补一笔 `early_rule`（`supplemented` 挡住第二次）。
   中止，或 `dispose()` 已经置上 `disposed`，都不再派。
 - **`live_direct`**：同样进 Omni，但不挂这道后台守卫。封段认领和文本直答都没有，才
-  `fallbackDsh`（账本记 `dsh`）。整段结束、没调工具、也没被守卫接走时，才跑
-  [`detectSubjectHallucination`](../src/pipelines/entity-divergence.ts)：只认「在问某个具体专名是什么」
-  这种窄句，答复又换成一个对不上的实体。命中就派 `early_rule`，注记要求 dsh 第一行写
-  `[原意: 纠正后的用户原话]`。闲聊、代词、诚实的「没听清」返回 `null`，不派、不等。
-  这一支和 `DELEGATE_TOOL` 的专名领域、以及上面的守卫轮互不重叠：守卫轮在开口前就截住，
-  听岔复核只看守卫没接走、模型也没调工具的那一句。
+  `fallbackDsh`（账本记 `dsh`）。问具体专名且快照里还没有已核实说法时，由
+  [`hasEntityQuery`](../src/pipelines/entity-divergence.ts) 在首块音频前收进
+  `live_with_bg_guard`（`decideLiveTurn` 的 `entityGuard`）。
+  [`detectSubjectHallucination`](../src/pipelines/entity-divergence.ts) 仍导出，生产编排器不调用；
+  直答结束后不另派 `early_rule`。
 
 `tool_call` 出在 `delegate` 事件上。封段认领和 `answerFromText` 都进同一条
 `finishLive()`。编排器打上 `meta.nonBlocking`，垫话播完这一轮就结束。
@@ -609,7 +608,6 @@ omni 一个采样都没吐时，`enqueueSpeech` 让同一副嗓子补一句短�
 dsh 若在结论第一行写下 `[原意: …]` / `【原意：…】`（`background-task-bus.ts` 只认开头那一个标签），
 `canonicalUser` 写回对应轮次。和 ASR 原话不同时，快照里多一行「已核实说法：第 N 轮「原转写」→「原意」」，
 汇报上带 `previousUserText`。`emit_ui_asr_replace` 不再另发一条界面事件，字幕纠偏附在 `deliver_report` 上。
-听岔复核的注记也要求这个标签；原话本身准确就不要写。
 
 `needsVerbatimRead()` 决定这份结论能不能交给全双工自己说。下面任一为真，报告带上
 `verbatim`（清洗后的全文）和截到 160 个码点的 `summary`：
@@ -914,8 +912,8 @@ A2DP 是常数，**Δ 不变**，但它放大长尾的观感：级联 p90 服务
 [`protocol.ts`](../src/omni/protocol.ts) 的 `DELEGATE_TOOL` 注释、
 `LEAD_IN_CLAUSE` 的实测记录，以及 `DEFAULT_INSTRUCTIONS` 顶部的警告。
 专名边界写在同一份 `description` 里：具体书名、影名、论文、听不清的冷门专名、用户指出说错，必须调用。
-普通闲聊和「你看过星球大战没」不要调用。这和 `detectSubjectHallucination` 是两道闸：
-工具描述让模型自己委派；听岔复核只在 `live_direct` 里、模型没调工具、答复实体和 ASR 主语对不上时才派后台。
+普通闲聊和「你看过星球大战没」不要调用。专名问句由 `hasEntityQuery` 在首块音频前收进守卫轮。
+`detectSubjectHallucination` 仍由 `entity-divergence.ts` 导出，生产路径不调用。
 
 ### 10.1 委派轮那一声（垫话）
 
