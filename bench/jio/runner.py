@@ -5,6 +5,7 @@ import argparse
 from dataclasses import asdict
 import math
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -25,7 +26,8 @@ T = TypeVar("T")
 
 class RunConfig:
     def __init__(self, out_dir: Path = BENCH_DIR / "out", *, delay_scale: float = 1.0,
-                 node: Optional[str] = None, gap_s: float = 0.6) -> None:
+                 node: Optional[str] = None, gap_s: float = 0.6,
+                 tts_cache_dir: Optional[Path] = None) -> None:
         if not (math.isfinite(delay_scale) and delay_scale >= 0
                 and math.isfinite(gap_s) and gap_s >= 0):
             raise ValueError("delay_scale 和 gap_s 必须是有限的非负数")
@@ -33,6 +35,30 @@ class RunConfig:
         self.delay_scale = delay_scale
         self.node = node or os.environ.get("JIO_NODE") or "node"
         self.gap_s = gap_s
+        self.tts_cache_dir = (Path(tts_cache_dir).resolve() if tts_cache_dir is not None
+                              else (self.out_dir / "_audio" / "tts"))
+
+
+#: 上游配额/余额告警：服务进程可能**正常退出**，但整场其实没跑起来。
+_BILLING_MARKERS = ("insufficient balance", "arrearage", "billing_quota")
+
+
+def _classify_service_failure(service: dict[str, Any], log_path: Path) -> Optional[str]:
+    """把「服务看起来正常退出」的场次归因到进程崩溃或上游计费失败。"""
+    if service.get("forced") or service.get("returncode") not in (0, None):
+        return "service_crashed"
+    try:
+        if not log_path.is_file():
+            return None
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    lowered = text.lower()
+    if any(marker in lowered for marker in _BILLING_MARKERS):
+        return "upstream_billing_402"
+    if re.search(r"\b402\b", text):
+        return "upstream_billing_402"
+    return None
 
 
 class CaseRun:
@@ -71,11 +97,12 @@ class CaseRun:
 
     def run(self) -> dict[str, Any]:
         httpd = harness = client = pacer = None
+        service: Optional[dict[str, Any]] = None
         phase = "TTS 预检"
         try:
             self.dir.mkdir(parents=True, exist_ok=True)
             clean_case_dir(self.dir)
-            voice = audio_mod.UserVoice(self.cfg.out_dir / "_audio" / "tts")
+            voice = audio_mod.UserVoice(self.cfg.tts_cache_dir)
             texts = dict.fromkeys([r.text for r in self.case.requests]
                                   + [i.text for i in self.case.interventions])
             pcm = {text: voice.pcm(text) for text in texts}
@@ -123,6 +150,13 @@ class CaseRun:
                     archive = self._try("查找会话档案", harness.newest_archive)
                     if archive is not None:
                         self.artifact["paths"]["archive"] = str(archive)
+                if self.artifact.get("finish_reason") == "no_tool_call":
+                    classified = _classify_service_failure(
+                        service or {}, self.dir / "service.log")
+                    if classified is not None:
+                        self.artifact["finish_reason"] = classified
+                        self._error("服务异常归因", RuntimeError(classified),
+                                    status="infra_failed")
                 failure = self.state.failure
                 if failure:
                     self.artifact["finish_reason"] = "connection_failed"
@@ -191,7 +225,10 @@ class CaseRun:
                 continue
             try:
                 if asr is None:
-                    asr = audio_mod.PlayedAsr(self.dir / "asr")
+                    context_terms = audio_mod.build_asr_context_terms(
+                        [request.text for request in self.case.requests])
+                    asr = audio_mod.PlayedAsr(self.dir / "asr",
+                                              context_terms=context_terms)
                 text = asr.transcribe(seg.pcm, rate=24_000)
                 if not text.strip():
                     raise audio_mod.AudioUnavailable("非静音音频转写为空")
@@ -206,11 +243,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--cases", default=None)
     parser.add_argument("--delay-scale", type=float, default=1.0)
     parser.add_argument("--out-dir", default=str(BENCH_DIR / "out"))
+    parser.add_argument("--tts-cache-dir", default=None)
     args = parser.parse_args(argv)
 
     audio_mod.load_env_file()
     scenarios.assert_valid()
-    cfg = RunConfig(Path(args.out_dir), delay_scale=args.delay_scale)
+    cfg = RunConfig(Path(args.out_dir), delay_scale=args.delay_scale,
+                    tts_cache_dir=(Path(args.tts_cache_dir)
+                                   if args.tts_cache_dir else None))
     cases = scenarios.select(args.cases)
     if not cases:
         print("没有选中任何用例", file=sys.stderr)

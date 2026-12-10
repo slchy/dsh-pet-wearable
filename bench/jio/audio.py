@@ -30,7 +30,7 @@ import urllib.request
 import uuid
 import wave
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 RETRYABLE_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
 
@@ -314,11 +314,31 @@ class UserVoice:
 
 # ---------------------------------------------------------------- ASR
 
+def build_asr_context_terms(request_texts: Iterable[str], *, max_chars: int = 400) -> str:
+    """把用户提问侧文本压成 ASR 的提示词：去重保序、压空白、按上限截断。
+
+    只该传**用户原话**（`request.text`）。工具结果、锚点、期望值都是答案侧信息，
+    泄漏进 ASR 提示词会让转写朝着「已经知道答案」的方向猜。
+    """
+    if max_chars <= 0:
+        return ""
+    seen: set[str] = set()
+    unique: list[str] = []
+    for raw in request_texts:
+        text = " ".join((raw or "").split())
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        unique.append(text)
+    return " ".join(unique)[:max_chars]
+
+
 class PlayedAsr:
     """把「真正播出去的 PCM」转成文本。按音频哈希缓存，同一段只转一次。"""
 
     def __init__(self, cache_dir: Path, *, base_url: Optional[str] = None,
-                 model: Optional[str] = None, language: str = "zh") -> None:
+                 model: Optional[str] = None, language: str = "zh",
+                 context_terms: Optional[str] = None) -> None:
         self.cache_dir = cache_dir
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         #: `dashscope` = `qwen3-asr-flash` 的 OpenAI 兼容 `/chat/completions`
@@ -329,12 +349,25 @@ class PlayedAsr:
         default_model = (DASHSCOPE_ASR_MODEL if self.backend == "dashscope" else "gpt-4o-transcribe")
         self.model = model or os.environ.get("JIO_ASR_MODEL") or default_model
         self.language = language
+        self.context_terms = (context_terms or "").strip()
+
+    def _cache_key(self, wav: bytes) -> str:
+        """缓存键必须覆盖「会改变转写结果的一切」：后端、模型、语言、提示词、音频。
+
+        只哈希音频的话，换了模型或提示词仍会命中旧转写 —— 静默拿到上一轮的结果。
+        """
+        digest = hashlib.sha1()
+        for part in (self.backend, self.model, self.language, self.context_terms):
+            digest.update(str(part).encode("utf-8"))
+            digest.update(b"\x00")
+        digest.update(wav)
+        return digest.hexdigest()[:20]
 
     def transcribe(self, pcm: bytes, *, rate: int = 24_000) -> str:
         if is_silent_pcm(pcm):
             return ""
         wav = pcm16_to_wav_bytes(pcm, rate)
-        digest = hashlib.sha1(wav).hexdigest()[:20]
+        digest = self._cache_key(wav)
         cached = self.cache_dir / f"{digest}.txt"
         if cached.is_file():
             cached_text = cached.read_text(encoding="utf-8")
@@ -382,6 +415,11 @@ class PlayedAsr:
         传纯字符串会被服务端 400。
         """
         messages: list[dict[str, Any]] = []
+        if self.context_terms:
+            messages.append({
+                "role": "system",
+                "content": [{"type": "text", "text": self.context_terms}],
+            })
         messages.append({
             "role": "user",
             "content": [{
@@ -403,8 +441,11 @@ class PlayedAsr:
     def _call_openai(self, wav: bytes) -> str:
         boundary = f"jio{uuid.uuid4().hex}"
         parts: list[bytes] = []
-        for name, value in (("model", self.model), ("language", self.language),
-                            ("response_format", "json")):
+        fields = [("model", self.model), ("language", self.language),
+                  ("response_format", "json")]
+        if self.context_terms:
+            fields.append(("prompt", self.context_terms))
+        for name, value in fields:
             parts.append(
                 f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode()
             )

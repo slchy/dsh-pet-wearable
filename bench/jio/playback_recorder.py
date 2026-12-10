@@ -31,6 +31,7 @@ class PlaybackRecorder:
         self._dropped_total = 0
         self._cur = bytearray()
         self._cur_start_wall: Optional[float] = None
+        self._cur_drained = False
         self._drained_at: Optional[float] = None
         self._segments: list[PlayedSegment] = []
         self._stops: list[dict[str, float]] = []
@@ -71,12 +72,15 @@ class PlaybackRecorder:
         self._played_total += take
         self._last_played_wall = self._play_from + take / BYTES_PER_SECOND
         if self._pending:
+            self._cur_drained = False
             self._play_from = self._last_played_wall
         else:
             self._drained_at = self._last_played_wall
+            self._cur_drained = True
             self._play_from = None
 
     def _close_locked(self, *, truncated: bool = False) -> Optional[PlayedSegment]:
+        self._cur_drained = False
         if not self._cur or self._cur_start_wall is None:
             self._cur = bytearray()
             self._cur_start_wall = None
@@ -124,7 +128,8 @@ class PlaybackRecorder:
         with self._lock:
             now = self._clock() if at is None else at
             self._advance_locked(now)
-            return self._close_locked(truncated=reason == "final" and bool(self._pending))
+            return self._close_locked(
+                truncated=(reason == "final") and (not self._cur_drained) and bool(self._pending))
 
     def maybe_cut(self, *, at: Optional[float] = None, idle_s: float = GAP_CUT_S) -> Optional[PlayedSegment]:
         """播空满静默阈值就收段，与下一帧到达时使用同一个边界。"""
@@ -141,7 +146,7 @@ class PlaybackRecorder:
             now = self._clock() if at is None else at
             self._advance_locked(now)
             dropped = len(self._pending) + len(self._carry)
-            self._close_locked(truncated=bool(dropped))
+            self._close_locked(truncated=(not self._cur_drained) and bool(dropped))
             self._drained_at = None
             self._pending.clear()
             self._carry = b""
@@ -236,6 +241,7 @@ class PlaybackRecorder:
     def discard_pending(self) -> int:
         """收尾时丢掉还没播的尾巴（不记 `audio.stop`，那不是设备发来的）。"""
         with self._lock:
+            self._cur_drained = False
             dropped = len(self._pending) + len(self._carry)
             self._pending.clear()
             self._carry = b""

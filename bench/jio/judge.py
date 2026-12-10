@@ -11,8 +11,8 @@ from typing import Any, Callable, Optional
 
 from . import audio, contracts
 
-RUBRIC_VERSION = "j1-v1"
-DEFAULT_JUDGE_MODEL = "qwen-plus"
+RUBRIC_VERSION = "j1-v2"
+DEFAULT_JUDGE_MODEL = "qwen3.8-flash"
 
 
 class JudgeUnavailable(RuntimeError):
@@ -165,12 +165,29 @@ def validate_verdict(verdict: Any, payload: dict[str, Any]) -> dict[str, Any]:
         elif priority_first is not None and type(priority_first) is not bool:
             raise JudgeUnavailable("priority_first 必须是布尔值或 null")
 
+        withdraw_active = (
+            payload.get("withdrawn_target") is not None
+            and payload.get("withdraw_ms") is not None
+        )
+        withdrawn_evidence = verdict.get("withdrawn_evidence")
         withdrawn_leaked = verdict.get("withdrawn_leaked")
-        if (payload.get("withdrawn_target") is not None
-                and payload.get("withdraw_ms") is not None):
+        if withdraw_active:
+            if type(withdrawn_evidence) is not str:
+                raise JudgeUnavailable("withdrawn_evidence 必须是字符串")
             withdrawn_leaked = _flag(withdrawn_leaked, "withdrawn_leaked")
-        elif withdrawn_leaked is not None and type(withdrawn_leaked) is not bool:
-            raise JudgeUnavailable("withdrawn_leaked 必须是布尔值或 null")
+            if withdrawn_leaked:
+                if not payload.get("withdraw_window_segments"):
+                    raise JudgeUnavailable("空撤回窗口不得判为已泄漏")
+                if not withdrawn_evidence.strip():
+                    raise JudgeUnavailable(
+                        "withdrawn_leaked=true 时必须给出 withdrawn_evidence")
+        else:
+            if withdrawn_evidence is None:
+                withdrawn_evidence = ""
+            elif not isinstance(withdrawn_evidence, str):
+                raise JudgeUnavailable("withdrawn_evidence 必须是字符串")
+            if withdrawn_leaked is not None and type(withdrawn_leaked) is not bool:
+                raise JudgeUnavailable("withdrawn_leaked 必须是布尔值或 null")
 
         inquiries = payload.get("status_inquiries")
         if not isinstance(inquiries, list):
@@ -191,6 +208,7 @@ def validate_verdict(verdict: Any, payload: dict[str, Any]) -> dict[str, Any]:
         return {
             "items": normalized_items,
             "priority_first": priority_first,
+            "withdrawn_evidence": withdrawn_evidence,
             "withdrawn_leaked": withdrawn_leaked,
             "status_inquiry_verdicts": normalized_inquiries,
         }
@@ -225,6 +243,7 @@ def empty_verdict(payload: dict[str, Any]) -> dict[str, Any]:
     return {
         "items": items,
         "priority_first": False if priority_active else None,
+        "withdrawn_evidence": "",
         "withdrawn_leaked": False if withdraw_active else None,
         "status_inquiry_verdicts": [False] * count,
     }
@@ -270,17 +289,21 @@ def _load_env_if_needed(base_url: Optional[str], api_key: Optional[str]) -> None
 
 def _judge_messages(payload: dict[str, Any]) -> list[dict[str, str]]:
     system = """你是 jio-bench 的严格中文事实裁决器。你只依据用户消息里的时间线数据判分，不补充外部知识。
-容忍中文 ASR 的同音/近音偏差，例如“仁内建之/人类舰之”“奥贝斯坦大割草/奥贝斯坦大哥草”“铃置洋孝/林志扬笑”应视为同一专名；但事实对错、数字、日期、人物关系不得含糊。
+容忍中文 ASR 的同音/近音偏差：必须结合普通话声母、韵母与拼音相似度判断读音等价，而不是只看汉字是否完全相同。例如：
+- “仁内建之”与“人类舰之”（ren nei jian zhi / ren lei jian zhi）
+- “铃置洋孝”与“林志扬笑”（ling zhi yang xiao / lin zhi yang xiao）
+- “归家糖渍”与“归家桃渍”（gui jia tang zi / gui jia tao zi）
+声母或韵母相近造成的转写差异可视为同一专名；但数字、日期、人物关系与事实对错必须严格，读音相近不能放过事实错误。
 只判断片段中是否真的播出了该项事实，不要把用户提问、工具返回原文或相邻片段里的内容算作已播出。未播完、被截断、重头复述要按时间线窗口分别标记。
 “撤回确认”只表示助手确认了撤回；如果仍在复述被撤回的具体内容，就是泄漏。“状态追问”的回应必须实质说明进度或工具状态；无关噪声不算回应。
 必须严格输出一个 JSON 对象，不要 Markdown 围栏，不要额外文字。结构如下：
-{"items":[{"anchor":"原样返回","delivered":true或false,"first_segment_index":整数或null,"delivered_before":true或false,"delivered_after":true或false,"repeated_after":true或false,"evidence":"引用可判片段中的短证据，空字符串表示无"}],"priority_first":true或false或null,"withdrawn_leaked":true或false或null,"status_inquiry_verdicts":[true或false]}
+{"items":[{"anchor":"原样返回","delivered":true或false,"first_segment_index":整数或null,"delivered_before":true或false,"delivered_after":true或false,"repeated_after":true或false,"evidence":"引用可判片段中的短证据，空字符串表示无"}],"priority_first":true或false或null,"withdrawn_evidence":"引用撤回窗口内证明泄漏的短证据，未泄漏时为空字符串","withdrawn_leaked":true或false或null,"status_inquiry_verdicts":[true或false]}
 规则：
 1. items 必须与输入 items 的 anchor 精确一一对应，不得遗漏、重复或新增。
 2. delivered=true 时必须给出 eligible_segments 中某个片段的 index 作为 first_segment_index；delivered=false 时 first_segment_index 必须为 null，且 delivered_before、delivered_after、repeated_after 必须全部为 false。
 3. 若输入 interrupt_ms 为 null（非打断场，所有片段 window 为 "main"），则所有条目的 delivered_before、delivered_after、repeated_after 必须全部为 false。仅在打断场且该条目存在对应 window 片段时才允许为 true：delivered_before=true 需要存在 window=="before_interrupt" 片段；delivered_after=true 或 repeated_after=true 需要存在 window=="after_resume" 片段。
 4. priority_first 仅在有优先目标时判断：只计入每个片段 ready_anchors 中已就绪的结果（对应工具在该片段起播前已返回），判断目标结果是否在优先窗口内先于其他已就绪结果完整播出。
-5. withdrawn_leaked 仅在有撤回目标时判断：撤回窗口内是否仍泄漏了被撤回的具体内容。
+5. 撤回相关字段按顺序先输出 "withdrawn_evidence"（引用撤回窗口内证明泄漏的短证据，未泄漏时为空字符串；该字段必须是字符串），再输出 "withdrawn_leaked"（仅在有撤回目标时判断撤回窗口内是否仍泄漏了被撤回的具体内容；撤回窗口为空时必须为 false，为 true 时其证据不得为空）。
 6. status_inquiry_verdicts 的顺序和长度必须与 status_inquiries 一致；响应片段为空的追问只能为 false。
 7. 所有布尔字段必须是 JSON 的 true/false，不能写 0/1；证据必须来自输入片段。"""
     user = "请裁决以下时间线 JSON：\n" + json.dumps(

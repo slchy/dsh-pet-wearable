@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import unicodedata
 from pathlib import Path
@@ -119,6 +120,43 @@ def load_artifact(path: Path) -> dict[str, Any]:
     artifact = contracts.read_versioned(path)
     validate_artifact(artifact)
     return artifact
+
+
+def inspect_withdraw_ledger(ledger_path: Optional[Path]) -> Optional[dict[str, Any]]:
+    """Summarize cancellation/completion events in a run ledger without failing scoring."""
+    if ledger_path is None:
+        return None
+    path = Path(ledger_path)
+    if not path.is_file():
+        return None
+    cancelled_count = 0
+    completed_count = 0
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") == "attempt.cancelled":
+                cancelled_count += 1
+            elif event.get("type") == "attempt.result":
+                payload = event.get("payload")
+                result = payload.get("result") if isinstance(payload, dict) else None
+                status = result.get("status") if isinstance(result, dict) else None
+                if status == "completed":
+                    completed_count += 1
+    except (OSError, ValueError, TypeError):
+        return {
+            "ledger_cancelled": False,
+            "ledger_cancelled_count": 0,
+            "ledger_completed_count": 0,
+        }
+    return {
+        "ledger_cancelled": cancelled_count > 0,
+        "ledger_cancelled_count": cancelled_count,
+        "ledger_completed_count": completed_count,
+    }
 
 
 def _intervention(artifact: dict[str, Any], *kinds: str,
@@ -445,6 +483,7 @@ def _empty_case(case_id: str, kind: str, problems: list[str], health=None,
         "status_inquiry_response_rate": None,
         "request_change": {"priority": None, "withdraw": None, "addition": None,
                            "success_rate": None},
+        "withdraw_signals": None,
         "result_completion": None, "result_completion_rate": None,
         "delivered_results": None, "expected_results": None,
         "result_item_completion_rate": None, "interruption_latency_s": None,
@@ -544,6 +583,7 @@ def score_case(
             "status_inquiry_response_rate": None,
             "request_change": {"priority": None, "withdraw": None, "addition": None,
                                "success_rate": None},
+            "withdraw_signals": None,
             "result_completion": None, "result_completion_rate": None,
             "delivered_results": None, "expected_results": None,
             "result_item_completion_rate": None,
@@ -608,13 +648,40 @@ def score_case(
 
     withdraw_target = expected.get("withdrawn")
     withdraw_ok = None
+    withdraw_signals = None
     if withdraw_target:
+        paths = artifact.get("paths")
+        ledger_value = paths.get("ledger") if isinstance(paths, dict) else None
+        ledger_path = (
+            Path(ledger_value)
+            if isinstance(ledger_value, str) and ledger_value.strip() else None
+        )
+        ledger_obs = inspect_withdraw_ledger(ledger_path)
+        ledger_cancelled = (
+            ledger_obs["ledger_cancelled"] if ledger_obs is not None else None
+        )
         withdraw_ok = bool(
             timeline["withdraw_at"] is not None
             and verdict["withdrawn_leaked"] is False
+            and ledger_cancelled is not False
         )
+        if ledger_cancelled is False:
+            notes.append("账本未确认后台任务取消（无 attempt.cancelled）")
         if not withdraw_ok:
             notes.append("缺少撤回干预或撤回项仍被播出")
+        withdraw_signals = {
+            "ledger_cancelled": ledger_cancelled,
+            "ledger_cancelled_count": (
+                ledger_obs["ledger_cancelled_count"]
+                if ledger_obs is not None else None
+            ),
+            "ledger_completed_count": (
+                ledger_obs["ledger_completed_count"]
+                if ledger_obs is not None else None
+            ),
+            "audio_withdrawn_leaked": verdict["withdrawn_leaked"],
+            "withdrawn_evidence": verdict.get("withdrawn_evidence", ""),
+        }
 
     addition_ok = None
     if added:
@@ -685,6 +752,7 @@ def score_case(
             "addition": addition_ok,
             "success_rate": sum(changes) / len(changes) if changes else None,
         },
+        "withdraw_signals": withdraw_signals,
         "result_completion": completion, "result_completion_rate": float(completion),
         "delivered_results": results, "expected_results": expected["expected_results"],
         "result_item_completion_rate": (

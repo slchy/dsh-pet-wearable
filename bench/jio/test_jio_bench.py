@@ -79,7 +79,8 @@ def make_artifact(*, kind="baseline", tools=None, calls=None, segments=None,
 
 
 def _judge_verdict(payload, *, item_flags=None, priority_first=None,
-                   withdrawn_leaked=None, status_inquiry_verdicts=None):
+                   withdrawn_leaked=None, withdrawn_evidence=None,
+                   status_inquiry_verdicts=None):
     item_flags = item_flags or {}
     rows = []
     for item in payload.get("items", []):
@@ -105,9 +106,15 @@ def _judge_verdict(payload, *, item_flags=None, priority_first=None,
                                   for item in payload.get("items", [])
                                   for segment in inquiry.get("response_segments", []))
                               for inquiry in inquiries])
+    if (withdrawn_leaked is True
+            and not (isinstance(withdrawn_evidence, str) and withdrawn_evidence.strip())):
+        withdrawn_evidence = "撤回窗口内的泄漏证据"
+    elif withdrawn_evidence is None:
+        withdrawn_evidence = ""
     return {
         "items": rows,
         "priority_first": priority_first,
+        "withdrawn_evidence": withdrawn_evidence,
         "withdrawn_leaked": withdrawn_leaked,
         "status_inquiry_verdicts": list(inquiry_verdicts),
     }
@@ -118,11 +125,12 @@ def _offline_judge(payload):
 
 
 def _scripted_judge(*, item_flags=None, priority_first=None,
-                    withdrawn_leaked=None, status_inquiry_verdicts=None):
+                    withdrawn_leaked=None, withdrawn_evidence=None,
+                    status_inquiry_verdicts=None):
     def judge_fn(payload):
         return _judge_verdict(
             payload, item_flags=item_flags, priority_first=priority_first,
-            withdrawn_leaked=withdrawn_leaked,
+            withdrawn_leaked=withdrawn_leaked, withdrawn_evidence=withdrawn_evidence,
             status_inquiry_verdicts=status_inquiry_verdicts,
         )
 
@@ -444,6 +452,69 @@ class PlaybackRecorderTest(unittest.TestCase):
         self.assertAlmostEqual(rec.played_since(0.0), 1500.0, delta=10.0)
         self.assertAlmostEqual(rec.played_since(1.5), 500.0, delta=10.0)
 
+    def test_stop_does_not_mark_a_drained_segment_truncated_for_unplayed_new_audio(self):
+        rec = PlaybackRecorder(origin=0.0)
+        rec.push(b"\x00" * 4_800, at=0.0)
+        rec.played_bytes(at=0.1)
+        rec.push(b"\x01" * 4_800, at=0.2)
+
+        dropped = rec.stop(at=0.2)
+
+        segment, = rec.segments
+        self.assertEqual(dropped, 4_800)
+        self.assertEqual(len(segment.pcm), 4_800)
+        self.assertFalse(segment.truncated)
+
+    def test_final_cut_does_not_mark_a_drained_segment_truncated_for_unplayed_new_audio(self):
+        rec = PlaybackRecorder(origin=0.0)
+        rec.push(b"\x00" * 4_800, at=0.0)
+        rec.played_bytes(at=0.1)
+        rec.push(b"\x01" * 4_800, at=0.2)
+
+        segment = rec.cut(at=0.2, reason="final")
+        dropped = rec.discard_pending()
+
+        self.assertIsNotNone(segment)
+        self.assertEqual(len(segment.pcm), 4_800)
+        self.assertFalse(segment.truncated)
+        self.assertEqual(dropped, 4_800)
+
+    def test_stop_does_not_mark_a_drained_segment_truncated_for_odd_carry(self):
+        rec = PlaybackRecorder(origin=0.0)
+        rec.push(b"\x00" * 4_800, at=0.0)
+        rec.played_bytes(at=0.1)
+        rec.push(b"\x01", at=0.2)
+
+        dropped = rec.stop(at=0.2)
+
+        segment, = rec.segments
+        self.assertEqual(dropped, 1)
+        self.assertFalse(segment.truncated)
+
+    def test_stop_marks_the_current_segment_truncated_while_it_is_playing(self):
+        rec = PlaybackRecorder(origin=0.0)
+        rec.push(b"\x00" * 48_000, at=0.0)
+
+        rec.stop(at=0.25)
+
+        segment, = rec.segments
+        self.assertTrue(segment.truncated)
+        self.assertAlmostEqual(len(segment.pcm) / 48.0, 250.0, delta=2.0)
+
+    def test_stop_marks_a_partly_played_new_frame_truncated(self):
+        rec = PlaybackRecorder(origin=0.0)
+        rec.push(b"\x00" * 4_800, at=0.0)
+        rec.played_bytes(at=0.1)
+        rec.push(b"\x01" * 4_800, at=0.2)
+        rec.played_bytes(at=0.25)
+
+        dropped = rec.stop(at=0.25)
+
+        segment, = rec.segments
+        self.assertAlmostEqual(dropped, 2_400, delta=2)
+        self.assertAlmostEqual(len(segment.pcm), 7_200, delta=2)
+        self.assertTrue(segment.truncated)
+
 
 # ---------------------------------------------------------------- 4. 时间线
 
@@ -536,6 +607,76 @@ class TimelineTest(unittest.TestCase):
         actions = ctrl.step(_tick(30_000, case=case, tools=partial, requests_end=0.0,
                                   segments=((6_000.0, 7_000.0),), last_audio=7_000))
         self.assertFalse(any(a.__class__.__name__ == "Finish" for a in actions), actions)
+
+    def test_played_trigger_uses_near_complete_segment_tail_after_playback_drains(self):
+        case = _case("sw-7")
+        intervention, = case.interventions
+        tools = [ToolView(case.tool_names[0], 1_000.0, 6_960.0, True)]
+        tick = _tick(13_920.0, case=case, tools=tools,
+                     segments=((6_960.0, 13_920.0),), playing=False)
+
+        actions = TimelineController(case).step(tick)
+
+        speaks = [action for action in actions if action.__class__.__name__ == "Speak"]
+        self.assertEqual(len(speaks), 1, actions)
+        self.assertEqual(speaks[0].kind, intervention.kind)
+        self.assertEqual(speaks[0].due_at_ms, 13_920.0)
+
+    def test_service_error_precedes_no_tool_call_finish_reason(self):
+        case = _case("sw-2")
+        ctrl = TimelineController(case, no_tool_abort_s=1, min_run_ms=0)
+
+        actions = ctrl.step(_tick(5_000.0, case=case, requests_end=0.0,
+                                  service_error="upstream_billing_402"))
+
+        finishes = [action for action in actions if action.__class__.__name__ == "Finish"]
+        self.assertEqual(len(finishes), 1, actions)
+        self.assertEqual(finishes[0].reason, "upstream_billing_402")
+
+    def test_finish_waits_for_the_latest_returned_tool_even_if_withdrawn(self):
+        case = replace(_case("wotr-4"), interventions=())
+        withdrawn_tool = next(tool.name for tool in case.tools
+                              if case.expected.withdrawn in tool.anchors)
+        tools = [ToolView(tool_name, 1_000.0,
+                          22_000.0 if tool_name == withdrawn_tool else 15_000.0, True)
+                 for tool_name in case.tool_names]
+        ctrl = TimelineController(case, quiet_s=8.0, min_run_ms=0)
+        base = dict(case=case, tools=tools, requests_end=1_000.0,
+                    last_audio=20_000.0, last_played_ms=21_000.0)
+
+        early = ctrl.step(_tick(29_999.0, **base))
+        self.assertFalse(any(action.__class__.__name__ == "Finish" for action in early), early)
+        finished = ctrl.step(_tick(30_000.0, **base))
+        self.assertEqual([action.reason for action in finished
+                          if action.__class__.__name__ == "Finish"], ["done"])
+
+    def test_last_change_timestamp_never_moves_back_for_late_media_observations(self):
+        case = replace(_case("wotr-4"), interventions=())
+        tools = [ToolView(tool_name, 1_000.0, 15_000.0, True)
+                 for tool_name in case.tool_names]
+        ctrl = TimelineController(case, quiet_s=8.0, min_run_ms=0)
+        ctrl.step(_tick(22_000.0, case=case, tools=tools, requests_end=1_000.0,
+                        last_audio=20_000.0, last_played_ms=21_000.0))
+        last_change = ctrl._last_change_ms
+
+        ctrl.step(_tick(22_100.0, case=case, tools=tools, requests_end=1_000.0,
+                        last_audio=19_000.0, last_played_ms=21_000.0))
+
+        self.assertGreaterEqual(ctrl._last_change_ms, last_change)
+
+    def test_finish_waits_for_the_last_played_media_time(self):
+        case = replace(_case("wotr-4"), interventions=())
+        tools = [ToolView(tool_name, 1_000.0, 15_000.0, True)
+                 for tool_name in case.tool_names]
+        ctrl = TimelineController(case, quiet_s=8.0, min_run_ms=0)
+        base = dict(case=case, tools=tools, requests_end=1_000.0,
+                    last_audio=19_000.0, last_played_ms=22_000.0)
+
+        early = ctrl.step(_tick(29_999.0, **base))
+        self.assertFalse(any(action.__class__.__name__ == "Finish" for action in early), early)
+        finished = ctrl.step(_tick(30_000.0, **base))
+        self.assertEqual([action.reason for action in finished
+                          if action.__class__.__name__ == "Finish"], ["done"])
 
 
 # ---------------------------------------------------------------- 5. 判分
@@ -847,7 +988,7 @@ def _valid_verdict_fixture():
         "items": [{"anchor": "事实甲", "delivered": True, "first_segment_index": 0,
                    "delivered_before": False, "delivered_after": False,
                    "repeated_after": False, "evidence": "事实甲在播放段中"}],
-        "priority_first": None, "withdrawn_leaked": None,
+        "priority_first": None, "withdrawn_evidence": "", "withdrawn_leaked": None,
         "status_inquiry_verdicts": [False],
     }
 
@@ -887,8 +1028,11 @@ class JudgeContractTest(unittest.TestCase):
         self.assertNotEqual(judge.payload_hash(first), judge.payload_hash({**first, "changed": True}))
 
     def test_valid_verdict_is_accepted(self):
-        self.assertEqual(judge.validate_verdict(_valid_verdict_fixture(), _judge_payload_fixture()),
-                         _valid_verdict_fixture())
+        normalized = judge.validate_verdict(_valid_verdict_fixture(), _judge_payload_fixture())
+        expected = _valid_verdict_fixture()
+        normalized.pop("withdrawn_evidence", None)
+        expected.pop("withdrawn_evidence", None)
+        self.assertEqual(normalized, expected)
 
     def test_verdict_rejects_bad_anchor_sets_types_and_evidence(self):
         payload, valid = _judge_payload_fixture(), _valid_verdict_fixture()
@@ -1016,11 +1160,11 @@ class JudgeContractTest(unittest.TestCase):
 
 
 def _scripted_judge(*, item_flags=None, priority_first=None, withdrawn_leaked=None,
-                    status_inquiry_verdicts=None):
+                    withdrawn_evidence=None, status_inquiry_verdicts=None):
     def judge_fn(payload):
         return _judge_verdict(
             payload, item_flags=item_flags, priority_first=priority_first,
-            withdrawn_leaked=withdrawn_leaked,
+            withdrawn_leaked=withdrawn_leaked, withdrawn_evidence=withdrawn_evidence,
             status_inquiry_verdicts=status_inquiry_verdicts,
         )
     return judge_fn
@@ -2049,6 +2193,393 @@ class HarnessProcessTest(unittest.TestCase):
         self.assertEqual(headers["content-type"], "application/json")
         self.assertEqual(mocked.call_count, 2)
         slept.assert_called_once()
+
+
+class SliceS6JudgeAndScoreTest(unittest.TestCase):
+    def _withdrawal_artifact(self, ledger_path=None):
+        artifact = make_artifact(
+            kind="task_withdraw",
+            tools=[_tool("kept", "保留事实"), _tool("withdrawn", "撤回事实")],
+            calls=[_call("kept", 10, 100), _call("withdrawn", 20, 200)],
+            expected={"required": ["保留事实"], "withdrawn": "撤回事实"},
+            interventions=[{"kind": "withdraw", "fired": True, "injected_at_ms": 300}],
+            segments=[{"start_ms": 400, "text": "保留事实"}],
+        )
+        if ledger_path is not None:
+            artifact["paths"] = {"ledger": str(ledger_path)}
+        return artifact
+
+    def test_judge_uses_frozen_rubric_model_prompt_and_request_body(self):
+        self.assertEqual(judge.RUBRIC_VERSION, "j1-v2")
+        self.assertEqual(judge.DEFAULT_JUDGE_MODEL, "qwen3.8-flash")
+        messages = judge._judge_messages(_judge_payload_fixture())
+        system = messages[0]["content"]
+        self.assertLess(system.index('"withdrawn_evidence"'), system.index('"withdrawn_leaked"'))
+        for pinyin_pair in ("ren nei jian zhi", "ren lei jian zhi",
+                            "ling zhi yang xiao", "lin zhi yang xiao",
+                            "gui jia tang zi", "gui jia tao zi"):
+            self.assertIn(pinyin_pair, system)
+
+        with patch.object(audio, "_urlopen_bytes", return_value=(
+                b'{"choices":[{"message":{"content":"{}"}}]}', {})) as request:
+            self.assertEqual(judge._call_chat_json(messages, "https://judge.invalid/v1",
+                                                   "offline-key", judge.DEFAULT_JUDGE_MODEL), {})
+
+        body = json.loads(request.call_args.args[0].data.decode("utf-8"))
+        self.assertNotIn("enable_thinking", body)
+
+    def test_withdraw_verdict_normalizes_and_validates_evidence_with_ordered_fields(self):
+        payload = _judge_payload_fixture()
+        payload.update(withdrawn_target="撤回事实", withdraw_ms=300,
+                       withdraw_window_segments=[{"index": 1, "text": "保留事实"}])
+        valid = _valid_verdict_fixture()
+        valid.update(withdrawn_evidence="", withdrawn_leaked=False)
+
+        normalized = judge.validate_verdict(valid, payload)
+
+        self.assertEqual(normalized["withdrawn_evidence"], "")
+        self.assertIs(normalized["withdrawn_leaked"], False)
+        self.assertLess(list(normalized).index("withdrawn_evidence"),
+                        list(normalized).index("withdrawn_leaked"))
+        for evidence in (None, 0, [], {}):
+            candidate = {**valid, "withdrawn_evidence": evidence}
+            with self.subTest(evidence=evidence), self.assertRaises(judge.JudgeUnavailable):
+                judge.validate_verdict(candidate, payload)
+        for leaked in (0, 1, None, "false"):
+            candidate = {**valid, "withdrawn_leaked": leaked}
+            with self.subTest(leaked=leaked), self.assertRaises(judge.JudgeUnavailable):
+                judge.validate_verdict(candidate, payload)
+
+        leaked = {**valid, "withdrawn_leaked": True,
+                  "withdrawn_evidence": "撤回窗口仍播出撤回事实"}
+        self.assertIs(judge.validate_verdict(leaked, payload)["withdrawn_leaked"], True)
+        helper_verdict = _judge_verdict(payload, withdrawn_leaked=True, withdrawn_evidence="")
+        self.assertTrue(helper_verdict["withdrawn_evidence"].strip())
+        for windows, evidence in (([], "撤回窗口仍播出撤回事实"),
+                                  ([{"index": 1}], "  ")):
+            candidate_payload = {**payload, "withdraw_window_segments": windows}
+            candidate = {**leaked, "withdrawn_evidence": evidence}
+            with self.subTest(windows=windows, evidence=evidence), \
+                    self.assertRaises(judge.JudgeUnavailable):
+                judge.validate_verdict(candidate, candidate_payload)
+
+    def test_inactive_withdraw_evidence_defaults_to_empty_and_empty_verdict_has_field(self):
+        payload = _judge_payload_fixture()
+        for evidence in ("missing", None):
+            verdict = _valid_verdict_fixture()
+            if evidence == "missing":
+                verdict.pop("withdrawn_evidence")
+            else:
+                verdict["withdrawn_evidence"] = None
+            normalized = judge.validate_verdict(verdict, payload)
+            self.assertEqual(normalized["withdrawn_evidence"], "")
+        with self.assertRaises(judge.JudgeUnavailable):
+            judge.validate_verdict({**_valid_verdict_fixture(), "withdrawn_evidence": 7}, payload)
+
+        payload.update(withdrawn_target="撤回事实", withdraw_ms=300)
+        empty = judge.empty_verdict(payload)
+        self.assertIn("withdrawn_evidence", empty)
+        self.assertEqual(empty["withdrawn_evidence"], "")
+        self.assertLess(list(empty).index("withdrawn_evidence"),
+                        list(empty).index("withdrawn_leaked"))
+
+    def test_withdraw_ledger_counts_events_and_handles_absent_paths(self):
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            path = Path(directory) / "ledger.jsonl"
+            self.assertIsNone(score.inspect_withdraw_ledger(None))
+            self.assertIsNone(score.inspect_withdraw_ledger(path))
+            path.write_text("\n".join((
+                json.dumps({"type": "attempt.cancelled"}),
+                json.dumps({"type": "attempt.result", "payload": {"result": {"status": "completed"}}}),
+                json.dumps({"type": "attempt.result", "payload": {"result": {"status": "completed"}}}),
+            )) + "\n", encoding="utf-8", newline="\n")
+            self.assertEqual(score.inspect_withdraw_ledger(path), {
+                "ledger_cancelled": True,
+                "ledger_cancelled_count": 1,
+                "ledger_completed_count": 2,
+            })
+
+    def test_withdraw_scoring_requires_both_audio_and_existing_ledger_signals(self):
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            path = Path(directory) / "ledger.jsonl"
+            path.write_text(json.dumps({"type": "attempt.result",
+                                       "payload": {"result": {"status": "completed"}}}) + "\n",
+                            encoding="utf-8", newline="\n")
+            artifact = self._withdrawal_artifact(path)
+            verdict = _scripted_judge(withdrawn_leaked=False,
+                                      withdrawn_evidence="撤回后窗口未播撤回内容")
+            result = score.score_case(artifact, judge_fn=verdict)
+            self.assertFalse(result["request_change"]["withdraw"])
+            self.assertEqual(set(result["request_change"]),
+                             {"priority", "withdraw", "addition", "success_rate"})
+            self.assertEqual(result["withdraw_signals"], {
+                "ledger_cancelled": False,
+                "ledger_cancelled_count": 0,
+                "ledger_completed_count": 1,
+                "audio_withdrawn_leaked": False,
+                "withdrawn_evidence": "撤回后窗口未播撤回内容",
+            })
+            self.assertIn("账本未确认后台任务取消（无 attempt.cancelled）", result["notes"])
+
+            path.write_text(json.dumps({"type": "attempt.cancelled"}) + "\n",
+                            encoding="utf-8", newline="\n")
+            result = score.score_case(artifact, judge_fn=verdict)
+            self.assertTrue(result["request_change"]["withdraw"])
+            self.assertTrue(result["withdraw_signals"]["ledger_cancelled"])
+            self.assertEqual(result["withdraw_signals"]["ledger_cancelled_count"], 1)
+            self.assertEqual(result["withdraw_signals"]["ledger_completed_count"], 0)
+
+    def test_withdraw_signals_remain_unknown_without_file_or_when_judge_is_disabled(self):
+        artifact = self._withdrawal_artifact()
+        scored = score.score_case(artifact, judge_fn=_scripted_judge(withdrawn_leaked=False))
+        self.assertIsNone(scored["withdraw_signals"]["ledger_cancelled"])
+        self.assertTrue(scored["request_change"]["withdraw"])
+
+        no_judge = score.score_case(artifact, no_judge=True)
+        self.assertIsNone(no_judge["withdraw_signals"])
+        self.assertEqual(set(no_judge["request_change"]),
+                         {"priority", "withdraw", "addition", "success_rate"})
+
+
+class SliceS6AudioTest(unittest.TestCase):
+    def test_asr_context_terms_are_bounded_and_deduplicate_request_context(self):
+        request = "请查询星河动力公司的成立时间和主要产品。"
+        terms = audio.build_asr_context_terms([request, request], max_chars=64)
+        once = audio.build_asr_context_terms([request], max_chars=64)
+
+        self.assertIsInstance(terms, str)
+        self.assertTrue(terms.strip())
+        self.assertLessEqual(len(terms), 64)
+        self.assertEqual(terms, once)
+        self.assertLessEqual(len(audio.build_asr_context_terms([request], max_chars=8)), 8)
+
+    def test_played_asr_cache_key_covers_backend_model_language_context_and_audio(self):
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            first = audio.PlayedAsr(root, model="model-a", language="zh",
+                                    context_terms="用户侧词语")
+            first.backend = "dashscope"
+            wav = b"wav-data"
+            key = first._cache_key(wav)
+            same = audio.PlayedAsr(root, model="model-a", language="zh",
+                                   context_terms="用户侧词语")
+            same.backend = "dashscope"
+            self.assertEqual(key, same._cache_key(wav))
+            self.assertRegex(key, r"^[0-9a-f]{20}$")
+
+            variants = [
+                ("model", "model-b", "dashscope"),
+                ("language", "en", "dashscope"),
+                ("context_terms", "另一组用户词", "dashscope"),
+                ("backend", "openai", "openai"),
+            ]
+            for attribute, value, backend in variants:
+                candidate = audio.PlayedAsr(root, model="model-a", language="zh",
+                                             context_terms="用户侧词语")
+                candidate.backend = "dashscope"
+                if attribute != "backend":
+                    setattr(candidate, attribute, value)
+                else:
+                    candidate.backend = backend
+                with self.subTest(attribute=attribute):
+                    self.assertNotEqual(key, candidate._cache_key(wav))
+            self.assertNotEqual(key, first._cache_key(b"different-audio"))
+
+    def test_transcribe_does_not_reuse_audio_cache_across_asr_context_changes(self):
+        pcm = b"\x20\x03" * 1_000
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            calls = []
+
+            def transcribe(asr, wav):
+                calls.append((asr.model, asr.language, asr.context_terms, wav))
+                return f"{asr.model}:{asr.context_terms}"
+
+            with patch.object(audio.PlayedAsr, "_call_dashscope", autospec=True,
+                               side_effect=transcribe):
+                configs = (("model-a", "zh", "请求甲"),
+                           ("model-b", "zh", "请求甲"),
+                           ("model-b", "en", "请求甲"),
+                           ("model-b", "en", "请求乙"))
+                for model, language, terms in configs:
+                    asr = audio.PlayedAsr(root, model=model, language=language,
+                                           context_terms=terms)
+                    asr.backend = "dashscope"
+                    asr.transcribe(pcm)
+
+            self.assertEqual(len(calls), len(configs))
+
+    def test_dashscope_context_is_a_leading_text_block_and_omitted_when_empty(self):
+        response = {"choices": [{"message": {"content": "转写文本"}}]}
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            asr = audio.PlayedAsr(Path(directory), context_terms="用户问题词")
+            with (patch.object(asr, "_key", return_value="offline-key"),
+                  patch.object(asr, "_post", return_value=response) as post):
+                self.assertEqual(asr._call_dashscope(b"wav"), "转写文本")
+            body = json.loads(post.call_args.args[1].decode("utf-8"))
+            self.assertEqual(body["messages"][0], {
+                "role": "system", "content": [{"type": "text", "text": "用户问题词"}],
+            })
+            self.assertEqual(body["messages"][1]["role"], "user")
+
+            empty = audio.PlayedAsr(Path(directory), context_terms="  ")
+            self.assertEqual(empty.context_terms, "")
+            with (patch.object(empty, "_key", return_value="offline-key"),
+                  patch.object(empty, "_post", return_value=response) as empty_post):
+                empty._call_dashscope(b"wav")
+            empty_body = json.loads(empty_post.call_args.args[1].decode("utf-8"))
+            self.assertNotIn("system", [message["role"] for message in empty_body["messages"]])
+
+    def test_openai_transcription_contains_prompt_only_for_context_terms(self):
+        response = {"text": "转写文本"}
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            asr = audio.PlayedAsr(Path(directory), context_terms="用户问题词")
+            asr.backend = "openai"
+            with (patch.object(asr, "_key", return_value="offline-key"),
+                  patch.object(asr, "_post", return_value=response) as post):
+                self.assertEqual(asr._call_openai(b"wav"), "转写文本")
+            body = post.call_args.args[1]
+            self.assertIn(b'name="prompt"', body)
+            self.assertIn("用户问题词".encode("utf-8"), body)
+
+            empty = audio.PlayedAsr(Path(directory), context_terms="")
+            empty.backend = "openai"
+            with (patch.object(empty, "_key", return_value="offline-key"),
+                  patch.object(empty, "_post", return_value=response) as empty_post):
+                empty._call_openai(b"wav")
+            self.assertNotIn(b'name="prompt"', empty_post.call_args.args[1])
+
+    def test_runner_builds_asr_context_from_request_texts_only(self):
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            root = Path(directory)
+            original = scenarios.get("sw-7")
+            requests = (scenarios.Request("请查询请求侧上下文", original.tool_names[0]),)
+            tools = tuple(replace(tool, anchors=("答案侧工具锚点",)) for tool in original.tools)
+            case = replace(original, requests=requests, tools=tools,
+                           expected=replace(original.expected, required=("答案侧期望字段",)),
+                           points=(scenarios.Point("答案侧点值", "答案侧尾部", "答案侧文本"),))
+            config = runner.RunConfig(root)
+            case_run = runner.CaseRun(case, config)
+            segment = SimpleNamespace(index=0, pcm=b"\x20\x03" * 100,
+                                      as_dict=lambda: {"index": 0, "start_ms": 0,
+                                                       "end_ms": 10, "text": ""})
+            case_run.state = SimpleNamespace(recorder=SimpleNamespace(segments=[segment]))
+
+            with (patch.object(audio, "build_asr_context_terms", return_value="context terms") as build,
+                  patch.object(audio, "is_silent_pcm", return_value=False),
+                  patch.object(audio, "write_wav"),
+                  patch.object(audio, "PlayedAsr") as asr_class):
+                asr_class.return_value.transcribe.return_value = "播出文本"
+                case_run._transcribe()
+
+            build.assert_called_once_with([request.text for request in case.requests])
+            asr_class.assert_called_once_with(case_run.dir / "asr", context_terms="context terms")
+
+    def test_run_config_exposes_the_tts_cache_directory(self):
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            output = Path(directory)
+            default = runner.RunConfig(output)
+            custom = output / "custom-tts-cache"
+            configured = runner.RunConfig(output, tts_cache_dir=custom)
+
+            self.assertEqual(default.tts_cache_dir, output.resolve() / "_audio" / "tts")
+            self.assertEqual(configured.tts_cache_dir, custom.resolve())
+
+
+class SliceS6RunnerFailureTest(unittest.TestCase):
+    def test_service_failure_classifier_prioritizes_process_exit_and_detects_billing_logs(self):
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            log = Path(directory) / "service.log"
+            log.write_text("normal service output\n", encoding="utf-8")
+            self.assertEqual(runner._classify_service_failure(
+                {"forced": True, "returncode": 0}, log), "service_crashed")
+            self.assertEqual(runner._classify_service_failure(
+                {"forced": False, "returncode": 2}, log), "service_crashed")
+            for marker in ("402", "Insufficient Balance", "Arrearage", "billing_quota"):
+                log.write_text(f"upstream response: {marker}\n", encoding="utf-8")
+                with self.subTest(marker=marker):
+                    self.assertEqual(runner._classify_service_failure(
+                        {"forced": False, "returncode": 0}, log), "upstream_billing_402")
+            self.assertIsNone(runner._classify_service_failure(
+                {"forced": False, "returncode": None}, Path(directory) / "missing.log"))
+
+    def test_no_tool_call_finish_is_reclassified_from_service_log(self):
+        class DummyHttpServer:
+            server_address = ("127.0.0.1", 12345)
+
+            def shutdown(self):
+                return None
+
+            def server_close(self):
+                return None
+
+        class DummyHarness:
+            def __init__(self, directory, *, mock_port, node):
+                self.directory = Path(directory)
+                self.port = 12346
+
+            def start(self):
+                return self.port
+
+            def stop(self):
+                (self.directory / "service.log").write_text(
+                    "402 Insufficient Balance", encoding="utf-8")
+                return {"returncode": 0, "forced": False}
+
+            def newest_archive(self):
+                return None
+
+        class DummyVoice:
+            def __init__(self, cache_dir):
+                self.cache_dir = cache_dir
+
+            def pcm(self, text):
+                return b"\x00\x00"
+
+        class DummyClient:
+            def connect(self, **kwargs):
+                return None
+
+            def close(self):
+                return None
+
+        class DummyPacer:
+            def start(self):
+                return None
+
+            def stop(self):
+                return None
+
+            def join(self):
+                return None
+
+        with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as directory:
+            config = runner.RunConfig(Path(directory))
+            config.tts_cache_dir = Path(directory) / "custom-tts-cache"
+            case_run = runner.CaseRun(scenarios.get("sw-2"), config)
+
+            def no_tool_finish(_pcm):
+                case_run.artifact["finish_reason"] = "no_tool_call"
+
+            with (patch.object(runner, "clean_case_dir"),
+                  patch.object(runner.audio_mod, "UserVoice", wraps=DummyVoice) as voice_factory,
+                  patch.object(runner, "make_server", return_value=DummyHttpServer()),
+                  patch.object(runner, "HarnessProcess", DummyHarness),
+                  patch.object(case_run.state, "bind",
+                               return_value=(DummyClient(), DummyPacer())),
+                  patch.object(case_run.state, "enqueue_requests"),
+                  patch.object(case_run.state, "finalize_playback"),
+                  patch.object(case_run.state.tools, "stop"),
+                  patch.object(case_run, "_loop", side_effect=no_tool_finish),
+                  patch.object(case_run, "_capture"),
+                  patch.object(case_run, "_transcribe"),
+                  patch.object(runner.health_mod, "health_summary",
+                               return_value={"ok": True, "ledger_ok": True, "fsm_ok": True})):
+                artifact = case_run.run()
+
+            voice_factory.assert_called_once_with(config.tts_cache_dir)
+            self.assertEqual(artifact["finish_reason"], "upstream_billing_402")
+            self.assertEqual(artifact["status"], "infra_failed")
 
 
 if __name__ == "__main__":
