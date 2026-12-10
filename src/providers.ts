@@ -313,7 +313,8 @@ export interface AgentReplyView {
   readonly delegate?: DelegateReason;
   /**
    * 这一轮 dsh 已将任务异步派发给后台 `subagent` 或 `job`（`run_in_background: true`）
-   * 并主动结束主对话轮次：结果稍后由 dsh 自发回调轮经播报口回流，调用方不应把它当成终态完成。
+   * 并主动结束主对话轮次：由本轮宿主结构化目标推导，结果稍后由 dsh 自发回调轮经
+   * 播报口回流，调用方不应把它当成终态完成。
    */
   readonly asyncDispatched?: boolean;
   /**
@@ -326,6 +327,13 @@ export interface AgentReplyView {
   readonly asyncKind?: 'job' | 'continuable_subagent';
   /** 本轮观测到的全部宿主侧异步派发目标（含单轮多 subagent 并发扇出）。 */
   readonly asyncDispatches?: readonly AsyncDispatchTarget[];
+  /**
+   * 本轮已把全部合法目标的结果消耗在当轮正文里（A-S2.8）。
+   *
+   * 仅当每个合法目标的终局事件都在本轮窗口内到达、且清洗后正文非空时为
+   * `true`；否则省略该键。收编方据此走现有静默路径，不再启动原生回退播报。
+   */
+  readonly asyncConsumedInTurn?: true;
   /** 本轮 dsh 实际执行过的结构化工具回执（用于日志与档案观测）。 */
   readonly toolReceipts?: readonly SessionToolReceipt[];
 }

@@ -8,6 +8,8 @@
   `src/engines/live-voice-engine.ts`、`src/engines/cascade-voice-engine.ts`、
   `src/background-task-bus.ts`、`src/omni-shadow.ts`、`src/app/dialog.ts`
 
+> 注（2026-12-10）：§2.3 里「只有 `isCancelRequest` 才 `cancelAll`、`isPauseRequest` 只置内存 hold」描述的是**未注入**任务控制路由器时的本地同步回退。生产装配在有密钥且未设 `TASK_CONTROL_ROUTER=0` 时，取消 / 暂停 / 续播 / 进度 / 提优改由 [ADR-0007](0007-three-plane-task-control.md) 仲裁。打断后续播改为双上下文、不再按转写逆向裁切 `remainingText`，见 [ADR-0009](0009-dual-context-resume.md)。正文不改。
+
 ## 1 背景
 
 Live 是一条黑盒音频会话：模型自己听、自己说、自己决定什么时候 `tool_call`。

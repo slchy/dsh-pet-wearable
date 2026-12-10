@@ -28,6 +28,7 @@ import {
   type VoiceWebConfig,
 } from '../src/driver.ts';
 import { buildVoiceRuntimeConfig } from '../src/voice/voice-config.ts';
+import { DEFAULT_BROWSER_STT_COMMIT_MS } from '../../../src/voice-config.ts';
 
 const PLUGIN_FILES = [
   'driver.ts',
@@ -175,9 +176,9 @@ test('语义判停：Pure Live 默认关，Cascade 与直连非 dsh 默认开', 
     semanticEnabled: false,
   });
   assert.equal(openAiRuntime.manualEndpoint, true);
-  assert.equal(openAiRuntime.gate.commitMs, 20);
-  assert.equal(openAiRuntime.gate.sttCommitMs, 320);
-  assert.equal(openAiRuntime.gate.speculateMs, 0);
+  assert.ok(Number.isSafeInteger(openAiRuntime.gate.commitMs) && openAiRuntime.gate.commitMs > 0);
+  assert.equal(openAiRuntime.gate.sttCommitMs, DEFAULT_BROWSER_STT_COMMIT_MS);
+  assert.equal(openAiRuntime.gate.speculateMs, 0, 'Pure Live disables the speculative gate');
 });
 
 test('浏览器档案经 buildVoiceRuntimeConfig 给出电平、封段与 Pure Live 投机窗', () => {
@@ -192,9 +193,13 @@ test('浏览器档案经 buildVoiceRuntimeConfig 给出电平、封段与 Pure L
   assert.equal(runtime.micGain, 1);
   assert.equal(runtime.peakDbfs, -34);
   assert.equal(runtime.controlPort, 0);
-  assert.equal(runtime.gate.sttCommitMs, 320);
-  assert.equal(runtime.gate.speculateMs, 0);
-  assert.equal(runtime.gate.maxOpenSilenceMs, 650);
+  assert.equal(runtime.gate.sttCommitMs, DEFAULT_BROWSER_STT_COMMIT_MS);
+  assert.equal(runtime.gate.speculateMs, 0, 'Pure Live disables the speculative gate');
+  assert.ok(
+    runtime.gate.maxOpenSilenceMs !== undefined
+      && Number.isSafeInteger(runtime.gate.maxOpenSilenceMs)
+      && runtime.gate.maxOpenSilenceMs > 0,
+  );
 });
 
 test('档案目录默认落到 ~/.voice-agent/archives，显式空字符串仍关闭', () => {

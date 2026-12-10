@@ -779,6 +779,19 @@ ofo 2 / dsack 79`。三件事：
   尾部的静音帧不参与计时，实际门槛是**一整个上行包**。
 - 「模型变快后等待不再免费」—— 见原则 4。
 
+### 4.1 不进首声口径的墙上时钟
+
+下面几项都是墙上时间，**不是** ①②③，也没有新的首声 p50 基线。历史表（§1.2、§2）
+不要因为它们改数字。生成表里的默认值以 [`TIME-KNOBS.md`](./TIME-KNOBS.md) 为准。
+
+| 旋钮 / 常量 | 默认 | 落在哪 | 和首声的关系 |
+|---|---:|---|---|
+| 任务控制面单次上限 `DEFAULT_TIMEOUT_MS` | 2500 | 仅 live、且当前有控制上下文（活跃任务、待播/暂停公告、或正在播报）时，`LiveOrchestrator.respond` 在 `decideLiveTurn` 之前等它 | 超时、HTTP 失败、中止都变成 `{ kind: 'none' }`，不抛进热路径。没有控制上下文则 0 次调用、不加这段等待。`prefetch()` 可提前发出同一句，但仍返回 `false`，不预热外部 TTS。这段等待**没有**写进闭嘴→出声的预算 |
+| `DSH_TURN_TIMEOUT_MS` | 120000 | `DshSession` 等一整轮结束 | 整轮上限，比首声预算（`FIRST_WORD_BUDGET_MS = 1200`）大两个数量级。超时是 `DSH_TIMEOUT`，不是首块时刻 |
+| `VOICE_ASYNC_TIMEOUT_MS` | 180000 | 已移交的后台任务 | 到期记 `unknown`，不伪造失败口播，所以它不产生一条可算进首声的「失败轮」 |
+| ASR `MAX_HELD_BYTES` / `DEFAULT_MAX_BACKLOG_BYTES` | `32 * 8000`（代码注释：8 s、16 kHz PCM16） | `src/qwen-realtime-asr.ts` 解码窗口暂存与未就绪 backlog | 长尾解码时留住句首，避免 2–8 s 的窗口把开头丢掉。`DEFAULT_DECODE_TIMEOUT_MS = 8000` 是等 `.completed` 的看门狗。它们不改 ①②③ 的定义 |
+| 失败口播 | — | `classifyBackendError` → `BACKEND_FAILURE_SPEECH` | 后台 `failed` 的中文一句是播报，不是用户停嘴后的首声样本。异步等待到期的 `unknown` 不走这句 |
+
 ---
 
 ## 五、改动流程：五个问题

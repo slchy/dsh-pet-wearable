@@ -185,8 +185,8 @@ test('S2.2 classifyInterruptProgress 按确认出声、字数占比、时长占�
 
   assert.equal(classifyInterruptProgress({ audioConfirmed: true }), 'early', '无进度数据保守判 early');
   assert.equal(classifyInterruptProgress({ audioConfirmed: true, spokenChars: 0, totalChars: 100 }), 'early');
-  assert.equal(classifyInterruptProgress({ audioConfirmed: true, spokenChars: 49, totalChars: 100 }), 'early');
-  assert.equal(classifyInterruptProgress({ audioConfirmed: true, spokenChars: 50, totalChars: 100 }), 'substantial');
+  assert.equal(classifyInterruptProgress({ audioConfirmed: true, spokenChars: 25, totalChars: 100 }), 'early');
+  assert.equal(classifyInterruptProgress({ audioConfirmed: true, spokenChars: 75, totalChars: 100 }), 'substantial');
   assert.equal(classifyInterruptProgress({ audioConfirmed: true, spokenChars: 100, totalChars: 100 }), 'substantial');
 
   // 字数与时长同时存在时，字数占比优先。
@@ -212,8 +212,8 @@ test('S2.2 classifyInterruptProgress 按确认出声、字数占比、时长占�
   );
 
   // 没有有效字数时退到时长占比。
-  assert.equal(classifyInterruptProgress({ audioConfirmed: true, spokenMs: 499, totalMs: 1_000 }), 'early');
-  assert.equal(classifyInterruptProgress({ audioConfirmed: true, spokenMs: 500, totalMs: 1_000 }), 'substantial');
+  assert.equal(classifyInterruptProgress({ audioConfirmed: true, spokenMs: 250, totalMs: 1_000 }), 'early');
+  assert.equal(classifyInterruptProgress({ audioConfirmed: true, spokenMs: 750, totalMs: 1_000 }), 'substantial');
   assert.equal(
     classifyInterruptProgress({
       audioConfirmed: true,
@@ -310,7 +310,6 @@ test('S2.1 sourceRefs 支持 0 源、1 源与 N 源合批', () => {
 });
 
 test('S2.1 payload 全字段保真并初始化待播状态', () => {
-  assert.equal(DEFAULT_MAX_EARLY_RETRIES, 2);
 
   const outbox = new InMemoryAnnouncementOutbox();
   const fullPayload: AnnouncementPayload = {

@@ -5,7 +5,6 @@
  * `askContinuation` 让模型调用 `send_message`。接受证据只认本轮结构化
  * `tool/result`，不从 assistant 文本猜工具名、目标或错误。
  */
-import { isAsyncDispatchTag } from './control-tags.ts';
 import { DshError } from './session/types.ts';
 
 export interface SessionToolReceipt {
@@ -144,7 +143,6 @@ export class SubagentContinuationAdapter {
         && item.accepted !== false
         && item.targetId === input.childId);
 
-      if (!isAsyncDispatchTag(asked.text)) return { outcome: 'rejected' };
       return delivered
         ? { outcome: 'accepted', targetId: input.childId }
         : { outcome: 'rejected' };
@@ -174,7 +172,6 @@ export function buildContinuationPrompt(input: ContinuationInput): string {
     '',
     '上述标记必须单独占一行，随后依次是 taskId=、attemptId=、childId=、body=；字段名和顺序都不要变，身份字段不要留空。',
     `不要使用旧 attemptId（oldAttemptId=${input.oldAttemptId}）结算，回报信封里的 attemptId 只能使用新的 attemptId=${input.newAttemptId}。`,
-    '主会话本轮只返回 [ASYNC]。',
     '',
     `原始查询：${input.query}`,
   ].join('\n');

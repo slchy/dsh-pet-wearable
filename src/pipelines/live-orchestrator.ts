@@ -14,6 +14,7 @@
  * 再用本层让 omni 把那句说出来 —— 那是断线兜底，不是第二条人格。
  */
 import type { Clock } from '../app/clock.ts';
+import { isLegalHostAsyncTarget } from '../session/types.ts';
 import {
   BackgroundTaskBus,
   BackgroundTaskRetrier,
@@ -189,12 +190,21 @@ function appendHostClockNote(
 /**
  * S8.2a：宿主已经观察到异步派发目标，即使回复没有 `asyncDispatched: true`。
  *
- * 只要目标列表非空或单目标 id 非空，就必须收编进总线/账本；否则已创建的子代理
- * 或后台作业会成为没人认领的孤儿。
+ * 只要目标列表或旧单目标字段构成 {@link isLegalHostAsyncTarget} 认可的目标，
+ * 就必须收编进总线/账本；否则已创建的子代理或后台作业会成为没人认领的孤儿。
  */
 function hasObservedAsyncDispatches(reply: AgentReplyView): boolean {
-  return (reply.asyncDispatches?.length ?? 0) > 0
-    || (reply.asyncTargetId ?? '').trim() !== '';
+  for (const target of reply.asyncDispatches ?? []) {
+    if (target !== null && typeof target === 'object' && isLegalHostAsyncTarget(target)) {
+      return true;
+    }
+  }
+  const childId = (reply.asyncChildId ?? '').trim();
+  const targetId = (reply.asyncTargetId ?? '').trim() || childId;
+  if (targetId === '') return false;
+  const kind: 'job' | 'continuable_subagent' = reply.asyncKind
+    ?? (childId !== '' ? 'continuable_subagent' : 'job');
+  return isLegalHostAsyncTarget({ targetId, kind });
 }
 
 export interface LiveOrchestratorOptions {
@@ -1007,21 +1017,20 @@ export class LiveOrchestrator implements AgentProvider {
           }
           // 若主轮在 `inner.reply` 在途期间被取消，但宿主仍刚拉起了一个异步子代理/作业，
           // 必须立刻按精准目标收尾，避免产生无人认领的孤儿后台任务。
-          if (execSignal.aborted
-            && (reply.asyncDispatched === true
-              || (reply.asyncDispatches?.length ?? 0) > 0
-              || (reply.asyncTargetId ?? '').trim() !== '')) {
+          if (execSignal.aborted && hasObservedAsyncDispatches(reply)) {
             this.reapAbortedHandoff(reply);
             return { text: '', speech: '' };
           }
           // S15.6：可续作 handoff 需要本轮 dsh 主会话 id。宿主证据取 provider
           // 当前 sessionId（reply 返回时已切到本轮会话）；缺省就不伪造。
           const dshSessionId = this.inner.sessionId;
+          const asyncTargetObserved = hasObservedAsyncDispatches(reply);
           return {
             text: reply.text,
             speech: reply.speech,
             emotion: reply.emotion,
-            ...(reply.asyncDispatched === true ? { asyncDispatched: true } : {}),
+            ...(asyncTargetObserved ? { asyncDispatched: true } : {}),
+            ...(reply.asyncConsumedInTurn === true ? { asyncConsumedInTurn: true as const } : {}),
             ...(reply.asyncDispatches === undefined || reply.asyncDispatches.length === 0
               ? {}
               : { asyncDispatches: reply.asyncDispatches }),
@@ -3727,7 +3736,8 @@ export class LiveOrchestrator implements AgentProvider {
       if (signal.aborted) return;
       // S15.2：异步移交先于 yield meta 同步登记进总线/账本，避免生成器挂起期间
       // 宿主回调早到而找不到绑定的 attempt。
-      if (reply.asyncDispatched === true || hasObservedAsyncDispatches(reply)) {
+      const asyncTargetObserved = hasObservedAsyncDispatches(reply);
+      if (asyncTargetObserved) {
         const dshSessionId = this.inner.sessionId;
         this.bus.adoptDispatched(
           {
@@ -3735,6 +3745,8 @@ export class LiveOrchestrator implements AgentProvider {
             source: 'tool_call',
             query: refined.query,
             ...(refined.note === undefined ? {} : { note: refined.note }),
+            // A-S2.8：目标结果已经在本轮正文里播出，收编必须静默，不再挂原生回退。
+            ...(reply.asyncConsumedInTurn === true ? { silent: true } : {}),
           },
           {
             handoffToken,
@@ -3761,7 +3773,7 @@ export class LiveOrchestrator implements AgentProvider {
     yield reply.firstTokenMs === undefined ? meta : { ...meta, firstTokenMs: reply.firstTokenMs };
     // dsh 已把任务异步移交后台，本轮主对话到此为止：不要拿空文本去播报。
     // 前台用 omni 补一句短回执，账本记成 live（说话的是 omni）。
-    if (reply.asyncDispatched === true) {
+    if (reply.asyncDispatched === true && reply.speech.trim() === '') {
       const ack = yield* this.speakViaOmni(
         buildLiveAckPrompt('delegate', turn.text),
         signal,

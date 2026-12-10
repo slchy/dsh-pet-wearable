@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { InMemoryBackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
+import { clipSummary } from '../src/background-task-bus.ts';
 import { asCommitSeq, asTurnGen, asTurnNo, type TurnGen, type TurnNo } from '../src/causal.ts';
 import type { AudioFrame, EngineEvent, TurnInput } from '../src/engine-contract.ts';
 import type { LiveAudioLane } from '../src/engines/live-voice-engine.ts';
@@ -2422,8 +2423,9 @@ test('已核实的追问直接 live_direct，Omni 读全量单槽作答，不再
   dsh.release();
   await settle();
   const report = must(reports[0], '长报告');
-  assert.equal(report.summary.length, 160, '播报摘要仍然是 160 字');
   const verbatim = must(report.verbatim, '完整核实稿');
+  assert.ok([...report.summary].length < [...verbatim].length);
+  assert.equal(clipSummary(verbatim, [...report.summary].length), report.summary);
   assert.match(verbatim, /11月12日黄仁勋辞去CEO职务/);
   const verifiedSnapshot = lastSnapshot(lane);
   assert.ok(verifiedSnapshot.includes(report.taskId), '动态上下文应包含任务 ID');

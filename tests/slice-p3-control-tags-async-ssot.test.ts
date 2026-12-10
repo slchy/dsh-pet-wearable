@@ -6,17 +6,12 @@ import { test, type TestContext } from 'node:test';
 import { VoiceAgent } from '../src/agent.ts';
 import { InMemoryAnnouncementOutbox } from '../src/announcement-outbox.ts';
 import {
-  BackgroundTaskBus,
-  isAsyncDispatchTag as busIsAsyncDispatchTag,
   parseCanonicalUserTag as busParseCanonicalUserTag,
 } from '../src/background-task-bus.ts';
-import { InMemoryBackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
 import {
-  ASYNC_HANDOFF_TAG,
   CANONICAL_USER_TAG,
   endsWithDanglingPrefix,
   hasSubstantivePrefix,
-  isAsyncDispatchTag,
   normalizeForSubsumption,
   parseCanonicalUserTag,
   splitLeadingControlTags,
@@ -168,14 +163,10 @@ for (const { label, text, expected } of SPLIT_CASES) {
 
 test('P3.1 BackgroundTaskBus 原样再导出共享解析函数', () => {
   assert.strictEqual(busParseCanonicalUserTag, parseCanonicalUserTag);
-  assert.strictEqual(busIsAsyncDispatchTag, isAsyncDispatchTag);
 });
 
 test('P3.1 共享正则公开导出并匹配控制标签', () => {
-  assert.ok(ASYNC_HANDOFF_TAG instanceof RegExp);
   assert.ok(CANONICAL_USER_TAG instanceof RegExp);
-  assert.equal(ASYNC_HANDOFF_TAG.test('[ASYNC]'), true);
-  assert.equal(ASYNC_HANDOFF_TAG.test('[ASYNC] 额外说明'), false);
   assert.equal(CANONICAL_USER_TAG.exec('[原意: 查进度]\n正文')?.[1], '查进度');
 });
 
@@ -200,33 +191,6 @@ for (const { text, expected } of [
   test(`P3.1 原意提取与总线兼容导出的行为一致（${JSON.stringify(text)}）`, () => {
     assert.deepEqual(parseCanonicalUserTag(text), expected, text);
     assert.deepEqual(busParseCanonicalUserTag(text), expected, text);
-  });
-}
-
-const ASYNC_TAG_CASES = [
-  '[ASYNC]',
-  '【ASYNC】',
-  '[开心][ASYNC]',
-  '[原意: 查进度]\n\n[ASYNC]',
-  '[开心][原意: 查进度]\n[ASYNC]',
-  '[原意: 查进度]\n[开心][ASYNC]',
-];
-
-for (const text of ASYNC_TAG_CASES) {
-  test(`P3.1 异步标记支持可选控制头（${JSON.stringify(text)}）`, () => {
-    assert.equal(isAsyncDispatchTag(text), true, text);
-    assert.equal(busIsAsyncDispatchTag(text), true, text);
-  });
-}
-
-for (const text of [
-  '[原意: 查进度]\n已经查到结果',
-  '[ASYNC] 额外说明',
-  '[开心][ASYNC] 额外说明',
-]) {
-  test(`P3.1 实质正文不归为纯异步标记（${JSON.stringify(text)}）`, () => {
-    assert.equal(isAsyncDispatchTag(text), false, text);
-    assert.equal(busIsAsyncDispatchTag(text), false, text);
   });
 }
 
@@ -304,62 +268,14 @@ function makeVoice(t: TestContext, result: AskResult) {
   return { agent, ask, session, outbox };
 }
 
-test('P3.1 VoiceAgent.onAnnounce 静默丢弃带原意头的异步标记', (t) => {
-  const { agent, session, outbox } = makeVoice(t, askResult(''));
-  const spoken: string[] = [];
-  agent.setAnnouncer((speech) => spoken.push(speech));
-  assert.ok(session.onAnnounce);
-
-  session.onAnnounce('[原意: 查进度]\n[ASYNC]');
-
-  assert.deepEqual(spoken, []);
-  agent.setAnnouncer(null);
-  session.onAnnounce('[原意: 查进度]\n[ASYNC]');
-  assert.deepEqual(outbox.listPending(), []);
-});
-
-test('P3.1 BackgroundTaskBus 将带原意头的异步回调作为控制标记丢弃', (t) => {
-  const ledger = new InMemoryBackgroundTaskLedgerV2();
-  const reports: unknown[] = [];
-  const bus = new BackgroundTaskBus({
-    ledger,
-    runner: { async execute() { throw new Error('异步标记不能启动本地任务'); } },
-    onReport: (report) => reports.push(report),
-  });
-  t.after(() => bus.dispose());
-  const handle = bus.adoptDispatched({ query: '查进度', source: 'tool_call' }, {
-    taskId: 'task-1',
-    attemptId: 'attempt-1',
-    asyncTargetId: 'research-child',
-    asyncChildId: 'child-1',
-    asyncParentSessionId: SESSION_ID,
-    asyncKind: 'continuable_subagent',
-  });
-
-  bus.ingestExternalAnnouncement(
-    '[原意: 查进度]\n[ASYNC]',
-    undefined,
-    undefined,
-    'research-child',
-    { taskId: handle.taskId, attemptId: handle.attemptId, childId: 'child-1', targetId: 'research-child' },
-  );
-
-  const attempt = ledger.get(handle.taskId)?.attempts.find((entry) => entry.attemptId === handle.attemptId);
-  assert.ok(attempt);
-  assert.equal(attempt.state, 'running');
-  assert.equal(attempt.result, undefined);
-  assert.deepEqual(ledger.outbox.listPending(), []);
-  assert.deepEqual(reports, []);
-});
-
-test('P3.1 SubagentContinuationAdapter 接受带原意头的异步交接回执', async () => {
+test('P3.1 SubagentContinuationAdapter 按成功投递回执接受续作', async () => {
   const adapter = new SubagentContinuationAdapter({
     async resumeForContinuation(parentSessionId) {
       return { sessionId: parentSessionId, resumed: true, leaseId: 'lease-1' };
     },
     async askContinuation() {
       return {
-        text: '[原意: 查考据]\n[ASYNC]',
+        text: '',
         sessionId: SESSION_ID,
         resumed: true,
         toolReceipts: [{
@@ -540,8 +456,8 @@ const SDK_DISPATCH_CASES: readonly {
 ];
 
 for (const { label, scenario, expected } of SDK_DISPATCH_CASES) {
-  for (const text of [undefined, '[ASYNC]']) {
-    test(`P3.2 SDK ${text === undefined ? '空正文' : '控制标记'}轮返回宿主 asyncDispatches（${label}）`, async (t) => {
+  for (const text of [undefined, '宿主已经收到任务']) {
+    test(`P3.2 SDK ${text === undefined ? '空正文' : '普通正文'}轮返回宿主 asyncDispatches（${label}）`, async (t) => {
       mockSdk(t, { ...scenario, text });
       const session = new DshSession({ workDir: '.', mode: 'sdk', timeoutMs: 1_000 });
       t.after(() => session.stop());
@@ -636,7 +552,7 @@ test('P3.3 有宿主派发时保留实质正文并透传目标', async (t) => {
 
   assert.equal(ask.mock.callCount(), 1);
   assert.equal(reply.speech, '先告诉你第一条结论，剩下两条后台继续查。');
-  assert.notEqual(reply.asyncDispatched, true);
+  assert.equal(reply.asyncDispatched, true);
   assert.deepEqual(reply.asyncDispatches, ASYNC_DISPATCHES);
 });
 

@@ -5,9 +5,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 
 import { VoiceAgent } from '../src/agent.ts';
-import { asTurnGen, asTurnNo } from '../src/causal.ts';
 import { DshSession } from '../src/session.ts';
-import { TurnRouter } from '../src/session/turn-router.ts';
 import type { AskResult, JsonRpcNotice } from '../src/session/types.ts';
 import type { AnnounceMeta } from '../src/providers.ts';
 
@@ -120,8 +118,8 @@ function occurrences(text: string, fragment: string): number {
   return text.split(fragment).length - 1;
 }
 
-test('S10.1a 单步自发信封保留原始文本并透传身份，前台异步覆盖语义不变', async (t) => {
-  for (const ending of ['[ASYNC]', '  \n\t  ']) {
+test('S10.1a 单步自发信封保留原始文本并透传身份', async (t) => {
+  for (const ending of ['[平静]', '  \n\t  ']) {
     const harness = await createHarness(t);
     const rawEnvelope = envelope(
       'task-single-step',
@@ -131,11 +129,11 @@ test('S10.1a 单步自发信封保留原始文本并透传身份，前台异步�
     ).replace(/\n/gu, '\r\n');
     let assistantTextAfterEnding = '';
 
-    spontaneousRound(harness, ending === '[ASYNC]' ? 10 : 30, [rawEnvelope, ending], () => {
+    spontaneousRound(harness, ending === '[平静]' ? 10 : 30, [rawEnvelope, ending], () => {
       assistantTextAfterEnding = harness.internal.router.view().assistantText;
     });
 
-    assert.equal(assistantTextAfterEnding, rawEnvelope, '单步信封在空白或异步尾消息后必须逐字保留');
+    assert.equal(assistantTextAfterEnding, rawEnvelope, '单步信封在清洗后无正文的尾消息后必须逐字保留');
     assert.equal(harness.announcements.length, 1);
     assert.equal(harness.announcements[0]?.speech, '后台核对已经完成。');
     assert.equal(harness.announcements[0]?.emotion, 'happy');
@@ -153,15 +151,6 @@ test('S10.1a 单步自发信封保留原始文本并透传身份，前台异步�
     );
   }
 
-  const foreground = new TurnRouter();
-  void foreground.armForeground({ no: asTurnNo(1), gen: asTurnGen(1) }, '帮我查一下');
-  foreground.noteTurnStart(1, 1);
-  assert.equal(foreground.acceptAssistantText({ turn: 1 }, '先发出的正文'), true);
-  assert.equal(foreground.view().spontaneous.isActive, false);
-  assert.equal(foreground.acceptAssistantText({ turn: 1 }, '后发出的替换正文'), true);
-  assert.equal(foreground.view().assistantText, '后发出的替换正文', '非自发前台轮的实质正文保持覆盖语义');
-  assert.equal(foreground.acceptAssistantText({ turn: 1 }, '[ASYNC]'), true);
-  assert.equal(foreground.view().assistantText, '[ASYNC]');
 });
 
 test('S10.1b 自发多步合并互补正文并剥除多个尾随信封', async (t) => {

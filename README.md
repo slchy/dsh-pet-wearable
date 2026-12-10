@@ -64,6 +64,8 @@
                                   └──► KernelRuntime.dispatchAndApply() → KernelPorts
 ```
 
+有活跃任务或待播/可续播公告时，Pure Live 先走统一任务控制面（[`src/task-control-router.ts`](https://github.com/slchy/dsh-pet-wearable/blob/main/src/task-control-router.ts)）：把用户原话和短编号候选交给文本模型（默认 `qwen3.8-flash`，非思考 JSON，超时 2500 ms），再由编排层对**最新**快照和 attempt 令牌做本地复核。模型超时、HTTP 失败或校验不通过都落成 `none`，不产生取消或提优。`TASK_CONTROL_ROUTER=0`，或 `TASK_CONTROL_API_KEY` 与 `DASHSCOPE_API_KEY` 都为空时，装配返回 `null`，继续用本地同步判据。异步移交的目标以宿主结构化字段 `asyncDispatches` 为准（缺省才回退单目标字段）；正文不参与目标推导。
+
 **运行形态**：独立进程 [src/main.ts](https://github.com/slchy/dsh-pet-wearable/blob/main/src/main.ts) 是穿戴/服务端生产入口。Web 插件 [packages/dsh-voice-web](https://github.com/slchy/dsh-pet-wearable/blob/main/packages/dsh-voice-web/README.md) 已作为即插即用包发布至 npm（`dsh plugin --profile web add dsh-voice-web`），其 `src/driver.ts` 把同一套语音栈挂进 dsh 宿主（`/dsh-voice/*` 与 `/dsh-voice/ws`、进程内 `InProcessDshAgent`、前端三档语音配置面板与程序合成动态音效、未设 `MIAI_ARCHIVE_DIR` 时档案落 `~/.voice-agent/archives`）。包内 `src/voice/` 由包内 `scripts/sync-voice.mjs` 从仓根 `src/` 生成，不进 git，`typecheck` / `prepack` 时自动刷新。仓根 [src/driver.ts](https://github.com/slchy/dsh-pet-wearable/blob/main/src/driver.ts) 仍是配置骨架（`apply()` 只做配置校验与绑定安全检查），不建监听；即插即用入口在 Web 包。
 
 ---
@@ -137,6 +139,12 @@ VOICE_PIPELINE=cascade node src/main.ts --listen 8766 --stt qwen-realtime --tts 
 | `LIVE_API_KEY` / `OMNI_API_KEY` / `DASHSCOPE_API_KEY` / `OPENAI_API_KEY` | - | `live` 按 `LIVE_API_KEY` > `OMNI_API_KEY` > 方言回落（OpenAI 方言用 `OPENAI_API_KEY`，其余 `DASHSCOPE_API_KEY`）取音频 key；`cascade` 下配合 `OMNI_SHADOW=1` + `OMNI_ANSWER=off` 可挂只读测速探针 |
 | `FAST_LANE_API_KEY` / `FAST_LANE_MODEL` | - / `qwen-flash` | 仅 `cascade` 生效；`live` 不加载 `FastLlmClient` |
 | `FAST_LANE_SPECULATE` / `FAST_LANE_DELEGATE` | `1` / `0` | 仅 `cascade`：快慢双发投机开关 / `[[DELEGATE]]` 委派开关 |
+| `TASK_CONTROL_ROUTER` | （未设则按 key 装配） | 设 `0` 关闭统一任务控制面，编排层走本地同步判据。未设且能拿到 key 时装配 `TaskControlRouter` |
+| `TASK_CONTROL_API_KEY` | 回落 `DASHSCOPE_API_KEY` | 控制面的 DashScope 兼容 key。两者都空则不建路由器 |
+| `TASK_CONTROL_MODEL` | `qwen3.8-flash` | 控制面模型。缺省见 `DEFAULT_TASK_CONTROL_MODEL` |
+| `TASK_CONTROL_BASE_URL` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | 只在显式设置时覆盖；请求打到 `{baseUrl}/chat/completions` |
+| `VOICE_ASYNC_TIMEOUT_MS` | `180000` | Pure Live 已移交后台任务的等待上限（毫秒）。`0` 或非正值在总线上不挂计时器，到期记 `unknown` 而不是失败播报 |
+| `DSH_TURN_TIMEOUT_MS` | `120000` | 生产路径交给 `DshSession` 的单轮等待上限（毫秒），必须大于 0。类自身缺省仍是 60000，只在调用方没传 `timeoutMs` 时用 |
 | `MIAI_TOKENS` / `MIAI_TLS_KEY` / `MIAI_TLS_CERT` | - | 绑定非本机地址时强制要求鉴权 Token 与 TLS 证书 |
 | `PET_PROACTIVE` | `0` | 设 `1` 开启情境感知主动开口 |
 
@@ -193,10 +201,14 @@ node scripts/probe-omni-inject-speak.mjs          # 真 DashScope 后台同嗓�
 │   ├── runtime/                                         # 装配、provider 工厂、vad / turn-judge bootstrap
 │   ├── assembler/ · app/ · devices/                     # 语义闸与音频窗、应用层、v1/v2 协议
 │   ├── pet/                                             # 穿戴侧主动开口、brain 与虚拟时间仿真
-│   └── background-task-bus.ts · uplink-pipeline.ts      # 后台总线；32 ms 帧对齐的上行
+│   ├── background-task-bus.ts · task-control-router.ts  # 后台总线；统一任务控制面（可关）
+│   ├── backend-error.ts · control-tags.ts               # 后台错误的中文口播；`[原意]` 与情绪头
+│   ├── selective-cancel.ts · priority-promote.ts        # 路由器关闭时的本地取消 / 提优解析
+│   └── speech-residue.ts · uplink-pipeline.ts           # 已听前缀；32 ms 帧对齐的上行
 ├── packages/dsh-voice-web/                              # 桌宠插件：host-* 安全边界与 WS 桥，browser/pet-* 立绘
 │   └── src/voice/                                       # sync-voice.mjs 生成，不进 git
 ├── scripts/ · bench/ · tools/                           # 观测归因、回放探针、设备模拟器；bench/eval/ 为离线评测护栏
+│                                                        # bench/jio/ 是方案 J1 评审（量表 j1-v2，默认模型 qwen3.8-flash）
 ├── docs/ · tests/                                       # 架构/QoS/ADR 与根测试
 ```
 

@@ -38,8 +38,8 @@ import {
   type BusTaskPhase,
 } from './background-task-state.ts';
 import { asEpoch, nextEpoch, type Epoch } from './causal.ts';
-import { isAsyncDispatchTag, parseCanonicalUserTag } from './control-tags.ts';
-import { asEmotion, DEFAULT_EMOTION, parseEmotion } from './emotion.ts';
+import { parseCanonicalUserTag } from './control-tags.ts';
+import { asEmotion, DEFAULT_EMOTION, parseEmotion, stripLegacyAsyncMarker } from './emotion.ts';
 import {
   buildBatchIdempotencyKey,
   enqueueWithConflictScope,
@@ -85,7 +85,7 @@ import type {
   BackgroundTaskSource,
 } from './providers.ts';
 
-export { isAsyncDispatchTag, parseCanonicalUserTag };
+export { parseCanonicalUserTag };
 
 /** 给前台的逐字稿超过这个长度时，`summary` 只留这么多码点，全文在 `verbatim`。 */
 const SUMMARY_LIMIT = 160;
@@ -465,7 +465,7 @@ export interface BackgroundTaskBusOptions {
   readonly now?: () => number;
   readonly log?: (line: string) => void;
   /**
-   * `asyncDispatched` 后等 dsh 回调的上限（毫秒）。缺省**不设上限**。
+   * 已由宿主目标推导为异步移交后，等 dsh 回调的上限（毫秒）。缺省**不设上限**。
    *
    * 只有有限正值才挂一次性计时器；0、负数、NaN/Infinity 与缺省同义，
    * 任务一直 `running`，等 dsh 的真实回调。只约束已移交的等待，
@@ -820,7 +820,12 @@ function combineQueryTexts(queries: readonly string[]): string {
  * `[开心]` 前面，情绪会丢。所以先剥原意，再剥逐字标签，然后解析情绪。
  * 原意优先用 `text` 里非空的那条，没有再看 `speech`。
  */
-function speakable(text: string, speech: string | undefined, emotionHint: string | undefined): Spoken {
+function speakable(
+  text: string,
+  speech: string | undefined,
+  emotionHint: string | undefined,
+  log?: (line: string) => void,
+): Spoken {
   const fromText = parseCanonicalUserTag(text);
   const fromSpeech = speech === undefined ? undefined : parseCanonicalUserTag(speech);
   const canonicalUser = fromText.canonicalUser ?? fromSpeech?.canonicalUser;
@@ -837,7 +842,9 @@ function speakable(text: string, speech: string | undefined, emotionHint: string
   if (emotionHint !== undefined) emotion = asEmotion(emotionHint);
   const verbatim = needsVerbatimRead(textBody)
     || (speechBody !== undefined && speechBody !== textBody && needsVerbatimRead(speechBody));
-  const clean = cleanForSpeech(body);
+  const stripped = stripLegacyAsyncMarker(body);
+  if (stripped.stripped) log?.('  后台    ⚠ legacy_async_marker_stripped where=bus.speakable');
+  const clean = cleanForSpeech(stripped.text);
   if (canonicalUser === undefined) return { clean, emotion, verbatim };
   return { clean, emotion, verbatim, canonicalUser };
 }
@@ -2002,8 +2009,8 @@ export class BackgroundTaskBus {
   }
 
   /**
-   * 登记外部同步调用（如 `LiveOrchestrator.fallbackDsh`）返回 `asyncDispatched: true`
-   * 的已移交后台任务，使其进入账本与总线挂起集合，后续回调能唯一命中结算。
+   * 登记外部同步调用（如 `LiveOrchestrator.fallbackDsh`）的已移交后台任务
+   * （由宿主目标推导，而非文本标记），使其进入账本与总线挂起集合，后续回调能唯一命中结算。
    *
    * 这条路径没有本进程 `runner.execute`：任务已经由外部宿主移交，所以只写
    * `queued` → `running_local` → `handed_off` 的账本/投影，绝不 `kick()` 工人。
@@ -2440,7 +2447,7 @@ export class BackgroundTaskBus {
       if (evidenceTarget !== '') targetIds.add(evidenceTarget);
     }
     if (targetIds.size >= 2) return;
-    const spoken = speakable(speechSource, undefined, emotion);
+    const spoken = speakable(speechSource, undefined, emotion, (line) => this.writeLog(line));
     if (spoken.clean.trim() === '') return;
     const key = `${ref.taskId}:${ref.attemptId}`;
     if (!this.nativeProgressSpeech.has(key)
@@ -2489,10 +2496,6 @@ export class BackgroundTaskBus {
       return;
     }
     const body = envelope?.body ?? rawText;
-    if (isAsyncDispatchTag(body)) {
-      this.writeLog('  后台    异步移交标记，忽略');
-      return;
-    }
     const terminal = collectTerminalEvidences(meta);
     // S7.3：同一自发轮的多条终局证据按 targetId 确定性合批结算，绝不猜。
     // 信封被拆进 meta 时身份已经明确，不能再走无信封合批，否则会绕过 S6 身份校验。
@@ -2717,7 +2720,7 @@ export class BackgroundTaskBus {
       this.writeLog(`  后台    回调 target 不匹配 ${taskId}:${attemptId}，仅审计`);
       return;
     }
-    const spoken = speakable(body, undefined, emotion);
+    const spoken = speakable(body, undefined, emotion, (line) => this.writeLog(line));
     if (spoken.clean.trim() === '') {
       this.writeLog('  后台    外部播报为空，忽略');
       return;
@@ -2874,7 +2877,7 @@ export class BackgroundTaskBus {
       this.writeLog('  后台    中间进度回调不结算任何账本尝试，仅审计');
       return;
     }
-    const spoken = speakable(body, undefined, emotion);
+    const spoken = speakable(body, undefined, emotion, (line) => this.writeLog(line));
     if (spoken.clean.trim() === '') {
       this.writeLog('  后台    外部播报为空，忽略');
       return;
@@ -3132,7 +3135,7 @@ export class BackgroundTaskBus {
     meta: AnnounceMeta | undefined,
   ): void {
     const ledger = this.ledger;
-    const spoken = speakable(rawText, undefined, emotion);
+    const spoken = speakable(rawText, undefined, emotion, (line) => this.writeLog(line));
     if (spoken.clean.trim() === '') {
       this.writeLog('  后台    外部播报为空，忽略');
       return;
@@ -3614,7 +3617,7 @@ export class BackgroundTaskBus {
     if (status === 'failed') {
       const classified = classifyBackendError(detail);
       if (classified.category !== 'unknown') {
-        return speakable(classified.userSpeech, undefined, undefined);
+        return speakable(classified.userSpeech, undefined, undefined, (line) => this.writeLog(line));
       }
       const cleanDetail = this.parseCleanNativeDetail(taskId, attemptId, detail);
       // 仅对显式带人设情绪标签且无机器诊断噪声的中文口播说明透传（兼容 S8.1b）；
@@ -3628,7 +3631,7 @@ export class BackgroundTaskBus {
       ) {
         return cleanDetail;
       }
-      return speakable(classified.userSpeech, undefined, undefined);
+      return speakable(classified.userSpeech, undefined, undefined, (line) => this.writeLog(line));
     }
     const cached = this.nativeProgressSpeech.get(`${taskId}:${attemptId}`);
     const cleanDetail = this.parseCleanNativeDetail(taskId, attemptId, detail);
@@ -3668,7 +3671,7 @@ export class BackgroundTaskBus {
       if (!bare.matched && hasBareTaskEnvelopeHeader(detail)) return undefined;
       body = bare.matched ? bare.body : detail;
     }
-    const spoken = speakable(body, undefined, undefined);
+    const spoken = speakable(body, undefined, undefined, (line) => this.writeLog(line));
     return spoken.clean.trim() === '' ? undefined : spoken;
   }
 
@@ -5518,7 +5521,7 @@ export class BackgroundTaskBus {
     // runner 返回同步结果说明没有异步移交：早到回调不再属于这条 attempt。
     this.dropUnboundForAttempt(task, 'runner_completed_without_handoff');
     const raw = readResult(result);
-    const spoken = speakable(raw.text, raw.speech, raw.emotion);
+    const spoken = speakable(raw.text, raw.speech, raw.emotion, (line) => this.writeLog(line));
     if (task.phase.kind !== 'running_local' || this.isDisposed()) return;
     // ADR-0005：正常结果必须在 report / 播报 / 投影之前原子落账本。
     // 取消待决时只写 deferred，调用方不得播报，任务也保持 running。

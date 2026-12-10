@@ -107,8 +107,8 @@ function spontaneousRound(session: DshSession, seq: number, messages: readonly s
   status(session, 'idle');
 }
 
-test('S1 自发轮保留已有正文，前台异步移交仍覆盖正文', async (t) => {
-  for (const ending of ['[ASYNC]', '[平静][ASYNC]', '【ASYNC】', '   ']) {
+test('S1 自发轮保留已有正文并保持信封归属', async (t) => {
+  for (const ending of ['', '[平静]', '[原意: 查天气]', '   ']) {
     const directory = await temporaryDirectory(t);
     const session = new DshSession({
       workDir: directory,
@@ -143,7 +143,7 @@ test('S1 自发轮保留已有正文，前台异步移交仍覆盖正文', async
   const lateBody: string[] = [];
   lateBodyVoice.setAnnouncer((speech) => { lateBody.push(speech); });
   t.after(() => { lateBodyVoice.dispose(); lateBodySession.stop(); });
-  spontaneousRound(lateBodySession, 30, ['[ASYNC]', '后来拿到了完整检查结果。']);
+  spontaneousRound(lateBodySession, 30, ['', '后来拿到了完整检查结果。']);
   assert.deepEqual(lateBody, ['后来拿到了完整检查结果。']);
 
   const emptyDirectory = await temporaryDirectory(t);
@@ -156,16 +156,9 @@ test('S1 自发轮保留已有正文，前台异步移交仍覆盖正文', async
   const emptyAnnouncements: string[] = [];
   emptyVoice.setAnnouncer((speech) => { emptyAnnouncements.push(speech); });
   t.after(() => { emptyVoice.dispose(); emptySession.stop(); });
-  spontaneousRound(emptySession, 50, ['[ASYNC]']);
-  assert.deepEqual(emptyAnnouncements, [], '只有移交标记的自发轮必须静默');
+  spontaneousRound(emptySession, 50, ['']);
+  assert.deepEqual(emptyAnnouncements, [], '空正文自发轮必须静默');
 
-  const foreground = new TurnRouter();
-  void foreground.armForeground({ no: asTurnNo(1), gen: asTurnGen(1) }, '帮我查一下');
-  foreground.noteTurnStart(1, 1);
-  assert.equal(foreground.acceptAssistantText({ turn: 1 }, '先发出的正文'), true);
-  assert.equal(foreground.view().spontaneous.isActive, false);
-  assert.equal(foreground.acceptAssistantText({ turn: 1 }, '[ASYNC]'), true);
-  assert.equal(foreground.view().assistantText, '[ASYNC]');
 });
 
 test('S2 信封尾标签只从正文尾部剥离并保留严格头格式', () => {
@@ -268,12 +261,14 @@ test('S2 畸形同步信封 fail-closed，普通回复与异步移交维持原�
   assert.equal(normal.asyncDispatched, undefined);
 
   const asyncSession = new DshSession({ workDir: directory, sessionFile: join(directory, 'async-session.json'), log: () => {} });
-  const asyncAgent = makeVoiceAgent(asyncSession, '[平静][ASYNC]');
+  asyncSession.ask = async () => ({ ...askResult(''), asyncTargetId: 'e2e-job', asyncKind: 'job' });
+  const asyncAgent = new VoiceAgent(asyncSession, () => {}, null);
   t.after(() => { asyncAgent.dispose(); asyncSession.stop(); });
   const asyncReply = await asyncAgent.reply('继续异步处理');
   assert.equal(asyncReply.text, '');
   assert.equal(asyncReply.speech, '');
   assert.equal(asyncReply.asyncDispatched, true);
+  assert.equal(asyncReply.asyncTargetId, 'e2e-job');
 });
 
 test('S2 尾随附带的任务信封与 DSML 闭合标签在同步和自发通道都被剥离', async (t) => {
@@ -322,7 +317,7 @@ test('S2 尾随附带的任务信封与 DSML 闭合标签在同步和自发通�
   const announced: string[] = [];
   announceAgent.setAnnouncer((speech) => { announced.push(speech); });
   t.after(() => { announceAgent.dispose(); announceSession.stop(); });
-  spontaneousRound(announceSession, 80, [trailingRaw, '[ASYNC]']);
+  spontaneousRound(announceSession, 80, [trailingRaw, '']);
   assert.deepEqual(announced, ['[原意: 我现在几点了？]\n现在是晚上九点四十五分，十二月二号，星期三。']);
 
   assert.equal(

@@ -239,7 +239,7 @@ function hostContext(services: Record<string, unknown>): HostContext {
 
 /**
  * 跑一轮 async-first 派活：主轮注册一个子代理（可选再注册一个后台 job），
- * 然后用 `[ASYNC]` + `turn/end` 立即释放主对话。
+ * 然后以空正文和 `turn/end` 结束主轮，宿主目标保留给后台。
  */
 async function replyWithAsyncChild(
   mock: MockController,
@@ -260,11 +260,13 @@ async function replyWithAsyncChild(
       label: 'grep 日志',
     }));
   }
-  frames.push(assistantFrame(cursor + 3, '[平静][ASYNC]'));
+  frames.push(assistantFrame(cursor + 3, '[平静]'));
   frames.push(eventFrame(cursor + 4, 'turn/end', { turn: 1, reason: { kind: 'stop' } }));
   mock.enqueue(frames);
   const view = await agent.reply(`去查 ${label}`);
   assert.equal(view.asyncDispatched, true);
+  assert.equal(view.asyncTargetId, childId);
+  assert.equal(view.speech, '');
 }
 
 /** 推一轮由 `subagent-settled` 唤醒的自发轮：用户消息 + 正文 + turn/end。 */

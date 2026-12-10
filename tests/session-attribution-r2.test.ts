@@ -95,6 +95,7 @@ for (const { name, result } of unsuccessfulResults) {
     });
     h.plans.set('unsuccessful delivery', {
       turn: 2,
+      text: '普通答复',
       emit(sdk, sessionId) {
         sendCall(sdk, sessionId, 'unsuccessful', 2);
         if (result !== undefined) {
@@ -108,14 +109,14 @@ for (const { name, result } of unsuccessfulResults) {
     assert.deepEqual(asyncIdentity(success), {
       asyncTargetId: CHILD, asyncChildId: CHILD, asyncKind: 'continuable_subagent',
     });
-    assert.equal(unsuccessful.text, '[ASYNC]');
+    assert.deepEqual(unsuccessful.asyncDispatches ?? [], [], name);
     assert.deepEqual(asyncIdentity(unsuccessful), NO_ASYNC_IDENTITY, name);
   });
 }
 
 test('S14.2 上一轮及旧 SDK 的作业与 child 事实不能绑定本轮移交', async (t) => {
   const h = await makeHarness(t);
-  h.plans.set('old SDK', { turn: 1 });
+  h.plans.set('old SDK', { turn: 1, text: '普通答复' });
   await ask(h.session, 'old SDK');
   const retired = latestSdk(h);
   retired.exit();
@@ -135,10 +136,12 @@ test('S14.2 上一轮及旧 SDK 的作业与 child 事实不能绑定本轮移�
     });
     h.plans.set(late, {
       turn: turn + 1,
+      text: '普通答复',
       emit: (sdk, id) => sdk.event(id, type, { turn, [key]: fresh }),
     });
     h.plans.set(oldSdk, {
       turn: turn + 2,
+      text: '普通答复',
       // 轮号和会话 id 都匹配，只有接收帧的 SDK 代次能识别它过期。
       emit: (_sdk, id) => retired.event(id, type, { turn: turn + 2, [key]: oldSdk }),
     });
@@ -164,8 +167,8 @@ test('S14.2 上一轮及旧 SDK 的作业与 child 事实不能绑定本轮移�
 
 test('S14.2 上一轮及旧 SDK 的 user/message.source 不能归属后续自发播报', async (t) => {
   const h = await makeHarness(t);
-  h.plans.set('before restart', { turn: 1 });
-  h.plans.set('after restart', { turn: 2 });
+  h.plans.set('before restart', { turn: 1, text: '普通答复' });
+  h.plans.set('after restart', { turn: 2, text: '普通答复' });
   await ask(h.session, 'before restart');
   const retired = latestSdk(h);
   retired.exit();
@@ -201,6 +204,7 @@ test('S14.3 缺轮号的 call 和 result 不能与本轮带轮号的对侧事件
   const h = await makeHarness(t);
   h.plans.set('unscoped call', {
     turn: 1,
+    text: '普通答复',
     emit(sdk, id) {
       sendCall(sdk, id, 'unscoped-call');
       sdk.event(id, 'tool/result', { turn: 1, callId: 'unscoped-call', accepted: true });
@@ -208,6 +212,7 @@ test('S14.3 缺轮号的 call 和 result 不能与本轮带轮号的对侧事件
   });
   h.plans.set('unscoped result', {
     turn: 2,
+    text: '普通答复',
     emit(sdk, id) {
       sendCall(sdk, id, 'scoped-call', 2);
       sdk.event(id, 'tool/result', { callId: 'scoped-call', accepted: true });

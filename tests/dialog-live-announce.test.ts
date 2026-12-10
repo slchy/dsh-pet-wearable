@@ -2,12 +2,13 @@
  * Pure Live 后台播报：`speakAnnounce` 的三条出口，以及插话 / 双击把自定义口和
  * 逐字 TTS 一起掐掉。
  *
- * 时间全走 {@link VirtualClock}。`ANNOUNCE_QUIET_MS`（800）是 `src/app/dialog.ts`
+ * 时间全走 {@link VirtualClock}。安静窗直接使用播报调度器的配置。
  * 里那把安静尺子；这里提前到同一时刻，不睡墙钟。
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { ANNOUNCE_QUIET_MS } from '../src/app/announce-scheduler.ts';
 import type { AnnounceItem } from '../src/app/dialog.ts';
 import { DialogRuntime } from '../src/app/dialog.ts';
 import type { DeviceCall, DeviceCapabilities } from '../src/devices/primitives.ts';
@@ -15,9 +16,6 @@ import type { FastVoiceEngine } from '../src/engine-contract.ts';
 import { VirtualClock } from '../src/pet/sim/clock.ts';
 import type { AgentProvider, AgentReplyView, TtsProvider } from '../src/providers.ts';
 import type { DownlinkSink } from '../src/transport.ts';
-
-/** 与 `src/app/dialog.ts` 的 `ANNOUNCE_QUIET_MS` 相同。 */
-const QUIET_MS = 800;
 
 const CAPS = (listenStart: boolean): DeviceCapabilities => ({
   audioIn: 'pcm16',
@@ -239,7 +237,7 @@ async function assertDefer(mic: boolean): Promise<void> {
       `应记下排回队首，实际 ${JSON.stringify(r.logs)}`,
     );
 
-    await r.clock.runUntil(r.clock.now() + QUIET_MS);
+  await r.clock.runUntil(r.clock.now() + ANNOUNCE_QUIET_MS);
 
     assert.deepEqual(
       r.speeches,
@@ -346,7 +344,7 @@ test('speakAnnounce 进行中被 partial 插话：立刻 cancelAnnounce，第二
     assert.deepEqual(r.speeches, ['第一条汇报'], '插话之后循环要停，不能接着念第二条');
     assert.deepEqual(r.announces.at(-1), { pending: true, spoken: true });
 
-    await r.clock.runUntil(r.clock.now() + QUIET_MS);
+  await r.clock.runUntil(r.clock.now() + ANNOUNCE_QUIET_MS);
     assert.deepEqual(r.speeches, ['第一条汇报'], '用户这轮还没结束时，空窗重试也不该把第二条放出去');
     assert.equal(r.runtime.core.phase, 'thinking');
 

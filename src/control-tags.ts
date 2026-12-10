@@ -1,5 +1,5 @@
 /**
- * 语音链与 dsh 协议控制标签的单一真源（情绪头、`[原意: …]`、`[ASYNC]` 与尾随信封合并辅助）。
+ * 语音链与 dsh 协议控制标签的单一真源（情绪头、`[原意: …]` 与尾随信封合并辅助）。
  *
  * 只依赖 `./emotion.ts`：本模块被 agent、turn-router、background-task-bus、
  * subagent-continuation 共同引用，任何反向依赖都会成环。
@@ -11,9 +11,6 @@ import {
   stripEmotionTags,
   type Emotion,
 } from './emotion.ts';
-
-/** dsh 异步移交后只回这一行：`[ASYNC]` / `【ASYNC】`。 */
-export const ASYNC_HANDOFF_TAG = /^\s*[\[【]\s*ASYNC\s*[\]】]\s*$/iu;
 
 /**
  * 首行原意标签。只认文本开头那一个，标签本身必须在同一行。
@@ -106,17 +103,6 @@ export function parseCanonicalUserTag(text: string): {
   const body = text.slice(matched.length);
   if (canonicalUser === '') return { body };
   return { canonicalUser, body };
-}
-
-/**
- * 文本剥掉任意顺序的可选情绪标签与 `[原意: …]` 后是不是纯异步移交标记。
- *
- * `[ASYNC]` 有 5 个字，`parseEmotion` 的标签括号只认 1–4 个字，不会把它当情绪；
- * 但 `[开心][ASYNC]`、`[原意: …]\n[ASYNC]` 都会先剥掉控制头。这里按剥完的结果判断。
- */
-export function isAsyncDispatchTag(text: string): boolean {
-  if (typeof text !== 'string') return false;
-  return ASYNC_HANDOFF_TAG.test(splitLeadingControlTags(text).body.trim());
 }
 
 /** 剥离可选情绪标签和 `[原意: …]` 后是否还剩可朗读正文。 */

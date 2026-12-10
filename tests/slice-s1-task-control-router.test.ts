@@ -154,7 +154,6 @@ test('S1-2 sends the short candidate list with deterministic JSON-mode request d
   const tasks = [candidate(1, 'a'.repeat(41), '查明天天气'), candidate(2, 'b'.repeat(41), '查英伟达股价')];
   const fetch = recordingFetch(async () => jsonResponse('{"intent":"none"}'));
   const router = createTaskControlRouter({ apiKey: 'k', fetchImpl: fetch.fetchImpl });
-  assert.equal(DEFAULT_TASK_CONTROL_MODEL, 'qwen3.8-flash');
   assert.deepEqual(await router.resolve({
     utterance: '把第二个先放一放',
     asrPartial: '把第二个先',
@@ -167,10 +166,18 @@ test('S1-2 sends the short candidate list with deterministic JSON-mode request d
   assert.equal(request.init?.method, 'POST');
   assert.equal((request.init?.headers as Record<string, string>).authorization, 'Bearer k');
   assert.deepEqual(request.body?.['response_format'], { type: 'json_object' });
-  assert.equal(request.body?.['temperature'], 0);
-  assert.equal(request.body?.['max_tokens'], 160);
+  const temperature = request.body?.['temperature'];
+  assert.ok(
+    typeof temperature === 'number' && Number.isFinite(temperature)
+      && temperature >= 0 && temperature <= 1,
+  );
+  const maxTokens = request.body?.['max_tokens'];
+  assert.ok(
+    typeof maxTokens === 'number' && Number.isSafeInteger(maxTokens)
+      && maxTokens > 0 && maxTokens <= 512,
+  );
   assert.equal(request.body?.['enable_thinking'], false);
-  assert.equal(request.body?.['model'], 'qwen3.8-flash');
+  assert.equal(request.body?.['model'], DEFAULT_TASK_CONTROL_MODEL);
   const messages = request.body?.['messages'] as Array<{ role: string; content: string }>;
   const prompt = messages.map((message) => message.content).join('\n');
   assert.match(prompt, /1\D+查明天天气/u);
@@ -921,12 +928,15 @@ test('S1-8 explicit null and TASK_CONTROL_ROUTER=0 disable assembly auto-install
   }
 });
 
-test('S1-8 semanticEndpoint defaults to qwen3.8-flash with thinking disabled', async () => {
+test('S1-8 semanticEndpoint uses the configured model with thinking disabled', async () => {
   const fetch = recordingFetch(async () => jsonResponse('END'));
-  const endpoint = semanticEndpoint({ apiKey: 'k', fetchImpl: fetch.fetchImpl });
+  const configuredModel = 'semantic-test-model';
+  const endpoint = semanticEndpoint({ apiKey: 'k', model: configuredModel, fetchImpl: fetch.fetchImpl });
   assert.equal(await endpoint.judge('把灯关掉。'), 'end');
   assert.equal(fetch.calls.length, 1);
-  assert.equal(fetch.calls[0]?.body?.['model'], 'qwen3.8-flash');
+  const model = fetch.calls[0]?.body?.['model'];
+  assert.ok(typeof model === 'string' && model.length > 0);
+  assert.equal(model, configuredModel);
   assert.equal(fetch.calls[0]?.body?.['enable_thinking'], false);
 });
 

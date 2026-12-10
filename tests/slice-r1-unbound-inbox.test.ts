@@ -220,7 +220,7 @@ test('UnboundHostEventInbox uses a default capacity of 64 and evicts the oldest 
   const entries = Array.from({ length: UNBOUND_HOST_EVENT_INBOX_CAPACITY + 1 }, (_, index) =>
     announcement(`target-${index}`, `body-${index}`));
   for (const entry of entries) assert.equal(inbox.stage(entry), true);
-  assert.equal(inbox.size, 64);
+  assert.equal(inbox.size, UNBOUND_HOST_EVENT_INBOX_CAPACITY);
   assert.deepEqual(evicted, [entries[0]]);
   assert.deepEqual(inbox.drainFor({ targetId: 'target-0' }), []);
   const retained: UnboundHostEvent[] = [];
@@ -232,7 +232,7 @@ test('UnboundHostEventInbox uses a default capacity of 64 and evicts the oldest 
   for (const capacity of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
     const fallback = new UnboundHostEventInbox({ capacity });
     for (const entry of entries) assert.equal(fallback.stage(entry), true);
-    assert.equal(fallback.size, 64, `capacity=${String(capacity)} must use the default limit`);
+    assert.equal(fallback.size, UNBOUND_HOST_EVENT_INBOX_CAPACITY, `capacity=${String(capacity)} must use the default limit`);
   }
 });
 

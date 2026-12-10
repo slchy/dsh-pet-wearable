@@ -414,14 +414,14 @@ function cascadeFor(inner: AgentProvider, audit?: (name: string, data: Record<st
   return { agent, fastRequests };
 }
 
-test('S3 personaPrefix 保留长度上限、异步控制标记与工具边界', () => {
+test('S3 personaPrefix 保留长度上限与工具边界', () => {
   const yml = readFileSync(new URL('../mcp/profile.cordis.yml', import.meta.url), 'utf8');
   const block = yml.match(/^ {4}personaPrefix: \|-\r?\n((?:^ {6}[^\r\n]*\r?\n|^\r?\n)+)/m)?.[1];
   assert.ok(block, '应能从 YAML 的六空格字面块读取 personaPrefix');
   const persona = block.replace(/^ {6}/gm, '').replace(/\r\n/g, '\n').trimEnd();
   assert.ok(persona.length < 3_200, `personaPrefix 长度为 ${persona.length}`);
   assert.ok(persona.includes('【怎么干活】'), 'personaPrefix 必须保留工作规则小节');
-  assert.match(persona, /\[ASYNC\]/u, '必须保留异步控制标记');
+  assert.doesNotMatch(persona, /\[ASYNC\]/u);
   assert.match(persona, /mcp__\*[^\n]*subagent/u, '外部 MCP 工具必须收口到 subagent');
 });
 

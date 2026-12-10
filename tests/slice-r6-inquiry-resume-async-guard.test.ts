@@ -609,135 +609,56 @@ function makeVoice(t: TestContext, ...results: AskResult[]) {
   return { agent, ask };
 }
 
-test('S6.3a/b 裸异步标记触发一次纠正，重用原轮次票据并返回重试派发的目标', async (t) => {
-  const { agent, ask } = makeVoice(
-    t, { ...RAW_ASYNC, text: '[开心][ASYNC]', detached: false },
-    { ...RAW_ASYNC, text: '[开心][ASYNC]', asyncTargetId: 'research-job', asyncKind: 'job' },
-  );
-  const image: ImageAttachment = { mimeType: 'image/png', data: 'aW1hZ2U=' };
-  const reply = await agent.reply(ASR_TEXT, image, undefined, TURN);
-  assert.equal(ask.mock.callCount(), 2);
-  assert.equal(ask.mock.calls[0]?.arguments[1], image);
-  const [prompt, retryImage, retryTurn] = ask.mock.calls[1]!.arguments;
-  assert.equal(retryImage, undefined);
-  assert.deepEqual(retryTurn, TURN);
-  assert.ok(prompt.includes(ASR_TEXT));
-  assert.match(prompt, /\[ASYNC\]/iu);
-  assert.match(prompt, /(?:没有|未|没).{0,24}(?:工具|subagent)/isu);
-  assert.match(prompt, /(?:调用|派发|使用).{0,24}subagent/isu);
-  assert.match(prompt, /ID|标识|编号/iu);
-  assert.match(prompt, /直接.{0,14}(?:答复|回答|答|结果|正文)/su);
-  assert.equal(reply.asyncDispatched, true);
-  assert.equal(reply.asyncTargetId, 'research-job');
-  assert.equal(reply.asyncKind, 'job');
-  assert.equal(reply.emotion, 'happy');
-  assert.equal(reply.text, '');
-  assert.equal(reply.speech, '');
-});
-
-test('S6.3c 纠正轮直接回答时清洗成同步语音', async (t) => {
-  const speech = '阿索卡在瓦斯卡星帮丘巴卡翻译过伍基语。';
-  const { agent, ask } = makeVoice(t, RAW_ASYNC, { ...RAW_ASYNC, text: `[开心] **${speech}**` });
-  const reply = await agent.reply(ASR_TEXT, undefined, undefined, TURN);
-  assert.equal(ask.mock.callCount(), 2);
-  assert.equal(reply.speech, speech);
-  assert.equal(reply.emotion, 'happy');
-  assert.notEqual(reply.asyncDispatched, true);
-});
-
-test('S6.3c 纠正轮仍裸异步时最多询问两次并静默结束', async (t) => {
-  const { agent, ask } = makeVoice(t, RAW_ASYNC, { ...RAW_ASYNC, text: '[开心][ASYNC]' });
-  const reply = await agent.reply(ASR_TEXT, undefined, undefined, TURN);
-  assert.equal(ask.mock.callCount(), 2);
-  assert.deepEqual({
-    text: reply.text, speech: reply.speech, asyncDispatched: reply.asyncDispatched,
-    path: reply.path, emotion: reply.emotion, toolReceipts: reply.toolReceipts,
-  }, { text: '', speech: '', asyncDispatched: true, path: 'dsh', emotion: 'happy', toolReceipts: [] });
-  assert.equal(reply.asyncTargetId, undefined);
-  assert.equal(reply.asyncChildId, undefined);
-  assert.equal(reply.asyncDispatches, undefined);
-});
-
-for (const [label, text, message, metadata] of [
-  ['畸形信封', '【TASK_RESULT】\ntaskId=missing-fields', '任务结果信封不合法', { asyncTargetId: 'research-job' }],
-] as const) {
-  test(`S6.3c 纠正轮遇到${label}按原口径抛错并附带观测目标`, async (t) => {
-    const { agent, ask } = makeVoice(t, RAW_ASYNC, { ...RAW_ASYNC, text, ...metadata });
-    await assert.rejects(agent.reply(ASR_TEXT, undefined, undefined, TURN), { message, ...metadata });
-    assert.equal(ask.mock.callCount(), 2);
-  });
-}
-
-test('S6.3c 纠正轮仅有 asyncDispatches 且无正文时按宿主 SSOT 静默完成', async (t) => {
-  const { agent, ask } = makeVoice(t, RAW_ASYNC, {
-    ...RAW_ASYNC,
-    text: '[开心] ',
-    asyncDispatches: DISPATCHES,
-  });
-  const reply = await agent.reply(ASR_TEXT, undefined, undefined, TURN);
-  assert.equal(ask.mock.callCount(), 2);
-  assert.equal(reply.text, '');
-  assert.equal(reply.speech, '');
-  assert.equal(reply.asyncDispatched, true);
-  assert.deepEqual(reply.asyncDispatches, DISPATCHES);
-});
-
-for (const [label, text, message] of [
-  ['畸形信封', '【TASK_RESULT】\ntaskId=missing-fields', '任务结果信封不合法'],
-] as const) {
-  test(`S6.3c 纠正轮${label}异常保留仅有的 asyncChildId`, async (t) => {
-    const metadata = { asyncChildId: 'child-only-1' };
-    const { agent, ask } = makeVoice(t, RAW_ASYNC, { ...RAW_ASYNC, text, ...metadata });
-    await assert.rejects(agent.reply(ASR_TEXT, undefined, undefined, TURN), (error: unknown) => {
-      assert.ok(error instanceof Error);
-      assert.equal(error.message, message);
-      assert.equal((error as Error & { asyncChildId?: string }).asyncChildId, 'child-only-1');
-      return true;
+for (const metadata of [
+  { asyncTargetId: 'research-job', asyncKind: 'job' as const },
+  { asyncChildId: 'child-only-1' },
+  { asyncDispatches: DISPATCHES },
+]) {
+  for (const text of ['', '[开心] ', '已有第一条结论。']) {
+    test(`I-A2/I-A3 S6.3 宿主目标只询问一次 ${JSON.stringify({ metadata, text })}`, async (t) => {
+      const { agent, ask } = makeVoice(t, { ...RAW_ASYNC, text, ...metadata });
+      const image: ImageAttachment = { mimeType: 'image/png', data: 'aW1hZ2U=' };
+      const reply = await agent.reply(ASR_TEXT, image, undefined, TURN);
+      assert.equal(ask.mock.callCount(), 1);
+      assert.equal(ask.mock.calls[0]?.arguments[1], image);
+      assert.deepEqual(ask.mock.calls[0]?.arguments[2], TURN);
+      assert.equal(reply.asyncDispatched, true);
+      assert.equal(reply.speech, text === '已有第一条结论。' ? text : '');
+      for (const [key, value] of Object.entries(metadata)) {
+        assert.deepEqual(reply[key as keyof AskResult], value, key);
+      }
     });
-    assert.equal(ask.mock.callCount(), 2);
+  }
+}
+
+for (const text of ['[ASYNC]', '[开心][ASYNC]', '【ASYNC】', '［ASYNC］']) {
+  test(`I-A4 S6.3 无宿主目标的残留标记显式失败且不纠正 ${text}`, async (t) => {
+    const { agent, ask } = makeVoice(t, { ...RAW_ASYNC, text }, { ...RAW_ASYNC, text });
+    await assert.rejects(agent.reply(ASR_TEXT, undefined, undefined, TURN), {
+      message: '清洗后没有可朗读的内容',
+    });
+    assert.equal(ask.mock.callCount(), 1);
   });
 }
 
-test('S6.3c 纠正轮仅有 asyncChildId 且无正文时按宿主 SSOT 静默完成', async (t) => {
-  const { agent, ask } = makeVoice(t, RAW_ASYNC, {
-    ...RAW_ASYNC,
-    text: '[开心] ',
-    asyncChildId: 'child-only-1',
-  });
-  const reply = await agent.reply(ASR_TEXT, undefined, undefined, TURN);
-  assert.equal(ask.mock.callCount(), 2);
-  assert.equal(reply.text, '');
-  assert.equal(reply.speech, '');
-  assert.equal(reply.asyncDispatched, true);
-  assert.equal(reply.asyncChildId, 'child-only-1');
-});
-
-test('S6.3c 无宿主目标的空正文仍抛清洗后没有可朗读的内容', async (t) => {
-  const { agent, ask } = makeVoice(t, RAW_ASYNC, { ...RAW_ASYNC, text: '[开心] ' });
-  await assert.rejects(
-    agent.reply(ASR_TEXT, undefined, undefined, TURN),
-    { message: '清洗后没有可朗读的内容' },
-  );
-  assert.equal(ask.mock.callCount(), 2);
-});
-
-const NO_RETRY_CASES: ReadonlyArray<readonly [string, Partial<AskResult>]> = [
-  ['非空工具回执', { toolReceipts: [{ name: 'read_file', resultObserved: true }] }],
-  ['宿主目标 ID', { asyncTargetId: 'research-job' }],
-  ['子会话 ID', { asyncChildId: 'child-1' }],
-  ['宿主派发列表', { asyncDispatches: DISPATCHES }],
-  ['放手标记', { detached: true }],
-];
-
-for (const [label, evidence] of NO_RETRY_CASES) {
-  test(`S6.3d 守护首轮带${label}的异步标记只询问一次`, async (t) => {
-    const { agent, ask } = makeVoice(t, { ...RAW_ASYNC, ...evidence });
-    const reply = await agent.reply(ASR_TEXT, undefined, undefined, TURN);
+for (const metadata of [{ asyncTargetId: 'research-job' }, { asyncChildId: 'child-only-1' }]) {
+  test(`S6.3 畸形信封只询问一次并保留目标 ${JSON.stringify(metadata)}`, async (t) => {
+    const { agent, ask } = makeVoice(t, {
+      ...RAW_ASYNC, text: '【TASK_RESULT】\ntaskId=missing-fields', ...metadata,
+    });
+    await assert.rejects(agent.reply(ASR_TEXT, undefined, undefined, TURN), {
+      message: '任务结果信封不合法', ...metadata,
+    });
     assert.equal(ask.mock.callCount(), 1);
-    assert.equal(reply.asyncDispatched, true);
-    assert.equal(reply.speech, '');
-    for (const [key, value] of Object.entries(evidence)) {
-      assert.deepEqual(reply[key as keyof AskResult], value, key);
-    }
+  });
+}
+
+for (const text of ['', '[开心] ']) {
+  test(`A-S3.6 无目标空正文保留显式失败 ${JSON.stringify(text)}`, async (t) => {
+    const { agent, ask } = makeVoice(t, { ...RAW_ASYNC, text });
+    await assert.rejects(agent.reply(ASR_TEXT, undefined, undefined, TURN), {
+      message: '清洗后没有可朗读的内容',
+    });
+    assert.equal(ask.mock.callCount(), 1);
   });
 }

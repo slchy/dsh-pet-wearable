@@ -27,8 +27,6 @@ import type { AgentAudioAnswer, AgentProvider, AgentReplyView } from '../src/pro
 
 const PCM = Buffer.from([1, 2, 3, 4]);
 const ACK_PCM = Buffer.from([9, 9]);
-/** 总线默认只把仍在排队的任务计入 `maxQueue`。 */
-const DEFAULT_MAX_QUEUE = 16;
 const MAX_TERMINAL_TASKS = 64;
 
 interface LaneProbe {
@@ -136,7 +134,7 @@ function busOf(host: LiveOrchestrator): BackgroundTaskBus {
   return (host as unknown as { readonly bus: BackgroundTaskBus }).bus;
 }
 
-/** 一个执行槽 + 默认数量的排队位；总线的负载由真实实例产生。 */
+/** 一个执行槽 + 排队位；直到总线按自身上限拒收，不复制默认容量。 */
 async function saturateQueue(host: LiveOrchestrator): Promise<void> {
   const bus = busOf(host);
   const running = bus.dispatch({
@@ -146,14 +144,19 @@ async function saturateQueue(host: LiveOrchestrator): Promise<void> {
   });
   await flush();
   assert.equal(running.state(), 'running');
-  for (let i = 0; i < DEFAULT_MAX_QUEUE; i += 1) {
+  for (let i = 0; i <= 1_024; i += 1) {
     const queued = bus.dispatch({
       query: `队列占位 ${i}`,
       source: 'early_rule',
       turnNo: 101 + i,
     });
+    if (!queued.accepted) {
+      assert.equal(queued.state(), 'cancelled');
+      return;
+    }
     assert.equal(queued.state(), 'queued');
   }
+  assert.fail('总线在测试容量保护范围内仍未拒收任务');
 }
 
 async function dispatchAsync(

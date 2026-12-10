@@ -431,7 +431,9 @@ test('T5 归约阶段时不读时钟、不改入参，只有阶段变化才刷�
   assert.ok(trimmed);
   assert.match(trimmed, /^核对 附录条目/u);
   assert.doesNotMatch(trimmed, /[\r\n]/u);
-  assert.ok([...trimmed].length <= 32, trimmed);
+  const normalizedInput = `核对 ${'附录条目'.repeat(12)}`;
+  assert.equal(normalizedInput.startsWith(trimmed), true);
+  assert.ok([...trimmed].length < [...normalizedInput].length, trimmed);
 });
 
 test('T5 空阶段、未知任务、过期或畸形身份和静默任务都是严格 no-op', () => {

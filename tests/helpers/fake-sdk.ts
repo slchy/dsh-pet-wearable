@@ -108,7 +108,7 @@ export class FakeSdk extends EventEmitter implements DshChild {
   finish(sessionId: string, plan: FakeSdkPromptPlan): void {
     this.event(sessionId, 'assistant/message', {
       turn: plan.turn,
-      message: { content: [{ type: 'text', text: plan.text ?? '[ASYNC]' }] },
+      message: { content: [{ type: 'text', text: plan.text ?? '' }] },
     });
     this.event(sessionId, 'turn/end', {
       turn: plan.turn,

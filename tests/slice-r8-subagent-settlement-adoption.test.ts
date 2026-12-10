@@ -571,7 +571,7 @@ test('S8.3 cancellation clears cached progress before it can become a fallback',
   assert.equal(reports.length, 0);
 });
 
-test('S8.2a fallbackDsh adopts host dispatches without [ASYNC] and keeps the foreground speech', async (t) => {
+test('S8.2a I-A2 fallbackDsh adopts host targets and speaks the supplied body', async (t) => {
   const ledger = new InMemoryBackgroundTaskLedgerV2();
   const targets = [CHILD_A, CHILD_B, CHILD_C].map(child);
   const replySpeech = '前台同步回复正文仍由 Omni 播报。';
@@ -580,7 +580,7 @@ test('S8.2a fallbackDsh adopts host dispatches without [ASYNC] and keeps the for
     reply: async () => ({
       text: replySpeech,
       speech: replySpeech,
-      asyncDispatched: false,
+      asyncDispatched: true,
       asyncDispatches: targets,
     }),
   };
@@ -620,12 +620,12 @@ test('S8.2a fallbackDsh adopts host dispatches without [ASYNC] and keeps the for
     new Set(targets.map((target) => `${target.targetId} 的原生终局正文。`)));
 });
 
-test('S8.2a pure [ASYNC] still speaks a delegation acknowledgement and adopts every target', async (t) => {
+test('S8.2a I-A3 empty host handoff speaks a delegation acknowledgement and adopts every target', async (t) => {
   const ledger = new InMemoryBackgroundTaskLedgerV2();
   const targets = [CHILD_A, CHILD_B, CHILD_C].map(child);
   const inner: AgentProvider = {
     name: 'r8-pure-async',
-    reply: async () => ({ text: '[ASYNC]', speech: '', asyncDispatched: true, asyncDispatches: targets }),
+    reply: async () => ({ text: '', speech: '', asyncDispatched: true, asyncDispatches: targets }),
   };
   const host = new LiveOrchestrator({ inner, ledger, log: () => {} });
   const prompts: Array<{ readonly prompt: string; readonly kind?: string }> = [];

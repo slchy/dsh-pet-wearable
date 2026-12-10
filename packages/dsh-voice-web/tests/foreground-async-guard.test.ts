@@ -103,7 +103,7 @@ function foregroundFrames(
   frames.push(
     eventFrame(dispatch === undefined ? 16 : 17, 'assistant/message', {
       turn: 1,
-      message: { content: [{ type: 'text', text: '[ASYNC]' }] },
+      message: { content: [{ type: 'text', text: '[开心]' }] },
     }),
     eventFrame(dispatch === undefined ? 17 : 18, 'turn/end', {
       turn: 1,
@@ -124,7 +124,7 @@ async function replyWithFrames(
   return agent.reply('Bangumi T6');
 }
 
-test('前台结算通知后的尾步 [ASYNC] 保留纯文本正文', async (t) => {
+test('前台通知后不可播尾步保留纯文本正文', async (t) => {
   const plain = '已经核实这一卷的正式标题。';
   const plainReply = await replyWithFrames(t, foregroundFrames(plain));
   assert.equal(plainReply.text, plain);
@@ -132,22 +132,22 @@ test('前台结算通知后的尾步 [ASYNC] 保留纯文本正文', async (t) =
   assert.notEqual(plainReply.asyncDispatched, true);
 });
 
-test('前台结算通知后的尾步 [ASYNC] 保留合法任务信封正文', async (t) => {
+test('前台通知后不可播尾步保留合法任务信封', async (t) => {
   const wrapped = envelope('后台核对结果仍须保留。');
   const wrappedReply = await replyWithFrames(t, foregroundFrames(wrapped));
   assert.ok(wrappedReply.text.includes('body=后台核对结果仍须保留。'));
   assert.ok(wrappedReply.speech.includes('后台核对结果仍须保留。'));
-  assert.notEqual(wrappedReply.text, '[ASYNC]');
+  assert.equal(wrappedReply.text, wrapped);
   assert.notEqual(wrappedReply.asyncDispatched, true);
 });
 
-test('通知后新派发的 subagent/catalog 仍让尾步 [ASYNC] 作为异步移交', async (t) => {
+test('通知后新派发的 subagent/catalog 决定异步移交', async (t) => {
   const reply = await replyWithFrames(t, foregroundFrames('已找到第一条正文。', 'subagent/catalog'));
   assert.equal(reply.asyncDispatched, true);
   assert.equal(reply.asyncTargetId, 'child-new');
 });
 
-test('无夹入通知时，合法任务信封单独保护前台尾步 [ASYNC]', async (t) => {
+test('无通知时合法任务信封仍受尾步保护', async (t) => {
   const wrapped = envelope('无通知场景下的信封正文必须保留。');
   const frames: HostSessionFollowFrame[] = [
     { type: 'snapshot', cursor: 10, records: [], hasMore: false },
@@ -158,7 +158,7 @@ test('无夹入通知时，合法任务信封单独保护前台尾步 [ASYNC]', 
     }),
     eventFrame(13, 'assistant/message', {
       turn: 1,
-      message: { content: [{ type: 'text', text: '[ASYNC]' }] },
+      message: { content: [{ type: 'text', text: '[开心]' }] },
     }),
     eventFrame(14, 'turn/end', { turn: 1, reason: { kind: 'stop' } }),
   ];
@@ -168,7 +168,7 @@ test('无夹入通知时，合法任务信封单独保护前台尾步 [ASYNC]', 
   assert.notEqual(reply.asyncDispatched, true);
 });
 
-test('同轮派出的子代理已结算后，正文与尾步 [ASYNC] 不再误判未结算异步移交', async (t) => {
+test('同轮目标已结算仍保留正文与宿主目标字段', async (t) => {
   const plain = '子代理同轮已完成并产出最终结论。';
   const frames: HostSessionFollowFrame[] = [
     { type: 'snapshot', cursor: 10, records: [], hasMore: false },
@@ -189,14 +189,15 @@ test('同轮派出的子代理已结算后，正文与尾步 [ASYNC] 不再误�
     }),
     eventFrame(17, 'assistant/message', {
       turn: 1,
-      message: { content: [{ type: 'text', text: '[ASYNC]' }] },
+      message: { content: [{ type: 'text', text: '[开心]' }] },
     }),
     eventFrame(18, 'turn/end', { turn: 1, reason: { kind: 'stop' } }),
   ];
   const reply = await replyWithFrames(t, frames);
   assert.equal(reply.text, plain);
   assert.equal(reply.speech, plain);
-  assert.notEqual(reply.asyncDispatched, true);
+  assert.equal(reply.asyncDispatched, true);
+  assert.equal(reply.asyncTargetId, 'child-same-turn');
 });
 
 test('纯空白 assistant/message 不得覆盖先前已提交正文', async (t) => {
@@ -233,7 +234,7 @@ test('同轮先结算子代理后仍有未结算后台 job 时 asyncTargetId 改
     }),
     eventFrame(16, 'assistant/message', {
       turn: 1,
-      message: { content: [{ type: 'text', text: '[ASYNC]' }] },
+      message: { content: [{ type: 'text', text: '[开心]' }] },
     }),
     eventFrame(17, 'turn/end', { turn: 1, reason: { kind: 'stop' } }),
   ];
@@ -269,5 +270,6 @@ test('同轮 subagent.finished 在 subagent-settled 之前到达即视为该子�
   const reply = await replyWithFrames(t, frames);
   assert.equal(reply.text, plain);
   assert.equal(reply.speech, plain);
-  assert.notEqual(reply.asyncDispatched, true);
+  assert.equal(reply.asyncDispatched, true);
+  assert.equal(reply.asyncTargetId, 'child-fast');
 });

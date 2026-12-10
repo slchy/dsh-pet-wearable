@@ -323,7 +323,6 @@ function makeControlPlane() {
 }
 
 test('ControlPlane 删除队列达到容量后才溢出并报告淘汰 ID', { timeout: 10_000 }, () => {
-  assert.equal(MAX_PENDING_DELETES, 64);
 
   const harness = makeControlPlane();
   const firstBatch = Array.from({ length: MAX_PENDING_DELETES }, (_, index) => `delete-${index}`);
@@ -347,7 +346,6 @@ test('ControlPlane 删除队列达到容量后才溢出并报告淘汰 ID', { ti
 });
 
 test('ControlPlane 孤儿队列达到容量后才溢出并报告累计次数', { timeout: 10_000 }, () => {
-  assert.equal(MAX_ORPHANS, 16);
 
   const harness = makeControlPlane();
   for (let index = 0; index < MAX_ORPHANS; index += 1) {

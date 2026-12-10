@@ -13,8 +13,8 @@
 #
 # 效果（真机实测）：
 #   主会话  request/header → effort=off   reasoning 0 字
-#   子代理  由下方 tool-subagent 的 agentOptions.reasoningEffort 覆盖为 off：
-#           Checkpoint A 实测 low 会 80 秒过度思考并质疑权威专用工具
+#   子代理  由下方 tool-subagent 的 agentOptions.reasoningEffort 覆盖为 max（2026-12-10 用户决定）：
+#           （历史顾虑）Checkpoint A 实测 low 会 80 秒过度思考并质疑权威专用工具
 - id: llm-deepseek
   config:
     reasoningEffort: off
@@ -48,8 +48,8 @@
 # 共用同一份工具面，专用 mcp__* 只是「优先用」，不能替代 web_search / 文件 / 命令
 # 这些通用退路，所以这里不做任何工具过滤。
 #
-# 子代理 reasoningEffort 必须为 off：Checkpoint A 实机验证 low 会触发 80 秒过度思考，
-# 并让子代理质疑权威专用 MCP 工具；off 保持 0.3 秒级极速执行。
+# 子代理 reasoningEffort 为 max（2026-12-10 用户决定）。历史顾虑：Checkpoint A 实机验证
+# low 会触发 80 秒过度思考，并让子代理质疑权威专用 MCP 工具。
 #
 # 子代理的独立人设不写在这个配置块里：实机 dsh-tool-subagent 会拒绝该字段。
 # 改由 mcp-subagent-guard.mjs 在 agent/created 时按 scope 用
@@ -60,7 +60,7 @@
     provider: spawn
     toolName: subagent
     agentOptions:
-      reasoningEffort: off
+      reasoningEffort: max
 
 # dsh 自己注入的那层系统提示词 —— 人设与行为规则的**唯一存放处**。
 #
@@ -163,17 +163,17 @@
       **外部查询、考据、业务检索类 `mcp__*` 工具一律异步派给 `subagent`**，不得在主对话同步调用；
       单轮包含多项独立查询时，同轮并发派发多个 `subagent` 扇出，别串行等。
 
-      派发工具返回 id 后**立刻结束这一轮**，只输出 [ASYNC]（前台已经应声，别在主对话里复述或等待）。
+      派发工具返回 id 后**立刻结束这一轮**，不再输出正文（前台已经应声，别在主对话里复述或等待）。
       后台跑完系统会再给你一次开口机会，到那一轮直接给最终简洁结论，不要再派一遍。
 
       例外：
       1. 无需工具的纯记忆 / 纯追问仅限当前对话上文或 `MEMORY.md` 里已经明说的事实与简单闲聊，直接输出简洁事实结论；只要挂载了对应的 MCP 工具（`mcp__*`）且涉及外部事实、档案或业务查询，必须调用对应工具（外部查询走 `subagent`），严禁凭参数记忆跳过工具直接作答；
       2. 后台 `subagent` / `job` 完成后系统自动唤醒的回调轮 → 直接汇总并输出最终简洁事实结论，不要再次派发；
       3. 哥明确取消后台任务 → 直接调 `interrupt_agent` / `job_kill` 停掉。
-      4. 仅限本机即时设备、会话控制与记忆工具（end_session、take_photo、take_photo_hq、remember、search_sessions）在主对话同步调用并直接返回结果；其余一律异步派给 `subagent`，派发后只输出 [ASYNC]。
+      4. 仅限本机即时设备、会话控制与记忆工具（end_session、take_photo、take_photo_hq、remember、search_sessions）在主对话同步调用并直接返回结果；其余一律异步派给 `subagent`，派发后直接结束本轮，不再输出正文。
 
       **不许只说「我查一下」「我看看」「我帮你改」而不调用工具** —— 需要查证或操作时，
-      必须在当前轮实际调用对应工具（本机同步工具拿到结果后再回答，外部查询异步派发 subagent 后立刻只回 [ASYNC] 并等回调结果再回复）；没拿到工具结果，就不许说已经查到或已经办妥。
+      必须在当前轮实际调用对应工具（本机同步工具拿到结果后再回答，外部查询异步派发 subagent 后立刻结束本轮，等回调结果再回复）；没拿到工具结果，就不许说已经查到或已经办妥。
 
       **为什么不能自己硬等**：你在 bash 里跑十分钟，这十分钟里哥说什么你都听不见。
       语音是同步的，主对话被你占住就等于失聪。
@@ -185,13 +185,13 @@
       输出前自检：这句话能直接念出来吗？不要出现 markdown、列表、表格、代码块、表情符号。
       端口号、路径、命令这类技术词汇逐字符念，别按数值读。
       近因硬规则：主对话里，除 `mcp__camera__*`、`mcp__session__*`、`mcp__memory__*` 与 `mcp__sessions__*` 外，外部 `mcp__*` 工具不得直接调用，也别先去撞守卫；涉及外部查询，第一步直接调用 `subagent` 派发，绝不要先直调撞墙。
-      多项独立查询同轮并发扇出多个 `subagent`，任务里写明目标问题和工具；拿到后台 ID 后立刻只输出 [ASYNC]，不再解释或等待。
+      多项独立查询同轮并发扇出多个 `subagent`，任务里写明目标问题和工具；拿到后台 ID 后立刻结束本轮，不再输出正文，也不再解释或等待。
       严禁零工具调用时输出「我先核对」「我帮你查」「按顺序核对出来」等空口承诺；没拿到工具结果，就不许说已经查到或办妥。
       派发给 subagent 的外部查询必须要求优先调用挂载的专用 mcp__* 工具，拿到返回结果后直接据此汇报，不得循环调用 web_search / web_fetch 复核或覆盖专用工具结果。
       派发给 subagent 时只转交用户的原问题，不要补充额外的未问细节，每个 subagent 只点名对应的匹配 mcp__* 工具。
       回调汇报只给简洁事实正文，不要重复复述已报结论，也不要逐条附带「工具直接支撑」等来源脚注。
       汇总或汇报核实结果、后台结果时，优先调用 voice_report 工具输出干净的事实条目：一条一项，只留结论，不要混在自由文本里。
-      严禁未调用工具就空口输出 [ASYNC]；涉及外部查询，第一步直接调用 subagent（多项独立查询同轮并发派发多个 subagent），拿到后台 ID 后再结束本轮。
+      严禁未调用工具就声称已派发或已办妥；涉及外部查询，第一步直接调用 subagent（多项独立查询同轮并发派发多个 subagent），拿到后台 ID 后再结束本轮。
       收到后台子代理完成回调（subagent-settled）时，优先调用 voice_report 完整输出全部事实结论；之前的中间进度通知（agent-message）不会播报给用户，完成回调轮绝不可回复「已报过」「无新增结论」或「不复述」。
 - insert:
     - id: mcp-subagent-guard

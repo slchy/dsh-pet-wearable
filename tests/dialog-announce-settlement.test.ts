@@ -17,6 +17,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { ANNOUNCE_QUIET_MS } from '../src/app/announce-scheduler.ts';
 import type { AnnounceItem, AnnounceMic, DialogOptions } from '../src/app/dialog.ts';
 import { DialogRuntime } from '../src/app/dialog.ts';
 import type { DeviceCall, DeviceCapabilities } from '../src/devices/primitives.ts';
@@ -32,9 +33,7 @@ import { VirtualClock } from '../src/pet/sim/clock.ts';
 import type { AgentProvider, BackgroundTaskReport, TtsProvider } from '../src/providers.ts';
 import type { DownlinkSink } from '../src/transport.ts';
 
-/** 播报安静窗；与 `src/app/dialog.ts` 的 `ANNOUNCE_QUIET_MS` 相同。 */
-const QUIET_MS = 800;
-
+/** 播报安静窗取自共享调度器。 */
 const CAPS = (listenStart: boolean): DeviceCapabilities => ({
   audioIn: 'pcm16',
   capture: {},
@@ -319,7 +318,7 @@ test(
       assert.deepEqual(errors, ['备用口失败:备用口第一次失败']);
       assert.deepEqual(attempts, ['备用口失败']);
 
-      await advance(clock, QUIET_MS - 1);
+      await advance(clock, ANNOUNCE_QUIET_MS - 1);
       assert.deepEqual(attempts, ['备用口失败'], '退避未满不得重试');
 
       await advance(clock, 1);
@@ -365,7 +364,7 @@ test('defer 不回归：排回队首、不提前念下一条，空窗后按原�
     );
 
     await advance(clock, 200);
-    assert.deepEqual(attempts, ['第一条 defer'], `不足 ${QUIET_MS} ms 不应重试`);
+    assert.deepEqual(attempts, ['第一条 defer'], `不足 ${ANNOUNCE_QUIET_MS} ms 不应重试`);
 
     await advance(clock, 5_000);
     assert.deepEqual(
@@ -880,7 +879,7 @@ test(
         '失败恢复的同一个微任务里不能立刻重试',
       );
 
-      await advance(clock, QUIET_MS - 600);
+      await advance(clock, ANNOUNCE_QUIET_MS - 600);
       assert.deepEqual(attempts, ['第一条活动'], '安静窗未走完时不能复活');
       assert.equal(failures.length, 1, '不应重复报告同一次失败');
 

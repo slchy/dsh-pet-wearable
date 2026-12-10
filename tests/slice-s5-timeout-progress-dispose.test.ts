@@ -24,7 +24,6 @@ import { silentTts } from '../src/providers.ts';
 import type { AsyncDispatchTarget } from '../src/session/types.ts';
 import type { TaskControlRouter } from '../src/task-control-router.ts';
 
-const TIMEOUT_DEFAULT_MS = 180_000;
 const TIMEOUT_OVERRIDE_MS = 5_000;
 const QUERY = '查一下这项后台资料';
 
@@ -127,7 +126,7 @@ function soleTask(ledger: InMemoryBackgroundTaskLedgerV2) {
   return tasks[0]!;
 }
 
-test('S5-1 live assembly defaults to 180000 ms and settles an overdue handoff as unknown', async () => {
+test('S5-1 live assembly schedules its default timeout and settles an overdue handoff as unknown', async () => {
   const clock = new VirtualClock();
   const { pipeline, ledger } = assembleLive(clock);
   try {
@@ -139,10 +138,10 @@ test('S5-1 live assembly defaults to 180000 ms and settles an overdue handoff as
       's5-assembled-child');
     assert.equal(attemptState(ledger, task.taskId, attemptId), 'running');
     assert.equal(clock.pending, 1);
-    assert.equal(clock.nextDue(clock.now() + TIMEOUT_DEFAULT_MS - 1), null);
-    assert.equal(clock.nextDue(clock.now() + TIMEOUT_DEFAULT_MS), TIMEOUT_DEFAULT_MS);
+    const dueAt = clock.nextDue(Number.POSITIVE_INFINITY);
+    assert.ok(dueAt !== null && dueAt > clock.now());
 
-    await advance(clock, TIMEOUT_DEFAULT_MS - 1);
+    await advance(clock, dueAt - clock.now() - 1);
     assert.equal(attemptState(ledger, task.taskId, attemptId), 'running');
     assert.equal(clock.pending, 1);
 

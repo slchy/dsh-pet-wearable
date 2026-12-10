@@ -134,7 +134,7 @@ async function* replyFrames(
     }));
   }
 
-  const text = initialChildId === undefined ? '在的' : '[平静][ASYNC]';
+  const text = initialChildId === undefined ? '在的' : '[平静]';
   const message = assistantMessage(text);
   frames.push(
     textDelta(text),
@@ -259,7 +259,7 @@ watcherTest('S1a 显式分步时保留正文和来源，后续独立结算仍去
     { type: 'step/end', data: { step: 1 } },
     { type: 'step/start', data: { step: 2 } },
     childMessage('subagent-settled', 'child-1'),
-    assistantMessage('[ASYNC]'),
+    assistantMessage(''),
     { type: 'step/end', data: { step: 2 } },
   ]);
 
@@ -267,7 +267,7 @@ watcherTest('S1a 显式分步时保留正文和来源，后续独立结算仍去
   await assertDuplicateSettlementSuppressed(fixture, 'child-1', '黎曼猜想结论');
 });
 
-for (const marker of ['[平静][ASYNC]', '【ASYNC】']) {
+for (const marker of ['[平静]', '[原意: 查资料]']) {
   watcherTest(`S1b 无显式分步时 ${marker} 保留前一步正文、情绪和来源`, async (fixture) => {
     await fixture.runTurn([
       childMessage('agent-message', 'child-1'),
@@ -281,16 +281,14 @@ for (const marker of ['[平静][ASYNC]', '【ASYNC】']) {
   });
 }
 
-watcherTest('S2 只有流式增量的前一步保留完整正文，不混入后一步的标记', async (fixture) => {
+watcherTest('S2 只有流式增量的前一步保留完整正文，不混入后一步的控制头', async (fixture) => {
   await fixture.runTurn([
     childMessage('agent-message', 'child-1'),
     { delta: '卷一' },
     { delta: '结论' },
     childMessage('subagent-settled', 'child-1'),
-    { delta: '[' },
-    { delta: 'ASYNC' },
-    { delta: ']' },
-    assistantMessage('[ASYNC]'),
+    { delta: '[平静]' },
+    assistantMessage(''),
   ]);
 
   assertAnnouncement(fixture.announced, '卷一结论', 'child-1');
@@ -382,19 +380,21 @@ watcherTest('S5b 同一子代理的结算更新正文，后续独立结算仍去
   await assertDuplicateSettlementSuppressed(fixture, 'child-1', '终版结论');
 });
 
-watcherTest('S6 独立自发轮仅输出 [ASYNC] 时静默', async (fixture) => {
+watcherTest('S6 独立自发轮空正文时记录 noop', async (fixture) => {
   await fixture.runTurn([
     childMessage('agent-message', 'child-1'),
-    assistantMessage('[ASYNC]'),
+    assistantMessage(''),
   ]);
 
   assert.deepEqual(fixture.announced, []);
+  assert.equal(fixture.logs.filter((line) => line.includes('callback_turn_empty_noop')).length, 1);
 });
 
 watcherTest('S6 独立自发轮无助手输出时静默', async (fixture) => {
   await fixture.runTurn([childMessage('agent-message', 'child-1')]);
 
   assert.deepEqual(fixture.announced, []);
+  assert.equal(fixture.logs.filter((line) => line.includes('callback_turn_empty_noop')).length, 1);
 });
 
 const dispatches: readonly TurnEvent[] = [
@@ -411,7 +411,7 @@ for (const dispatch of dispatches) {
       dispatch,
       { type: 'step/end', data: { step: 1 } },
       { type: 'step/start', data: { step: 2 } },
-      assistantMessage('[ASYNC]'),
+      assistantMessage(''),
       { type: 'step/end', data: { step: 2 } },
     ]);
 

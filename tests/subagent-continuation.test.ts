@@ -105,7 +105,7 @@ test('S7-P1 resume 明确失败时拒绝，不开新主会话也不发送 prompt
   assert.equal(calls.prompts, 0, 'resume 失败后不可偷偷创建会话继续');
 });
 
-test('S7-P2 只有本轮目标 child 的成功 send_message result 与 [ASYNC] 才 accepted', async () => {
+test('S7-P2 本轮目标 child 的成功 send_message result 即 accepted', async () => {
   const { host, calls } = fixedHost(askResult('[ASYNC]', [receipt()]));
   const adapter = await adapterFor(host);
 
@@ -147,11 +147,11 @@ test('S7-P3 正常文本中的 send_message call 缺 result 时不能 accepted',
   assert.equal(calls.prompts.length, 1);
 });
 
-test('S7-P3 有成功工具 result、最终文本却没有 [ASYNC] 时拒绝', async () => {
+test('I-A5 T-A10 成功投递后普通正文仍 accepted', async () => {
   const { host } = fixedHost(askResult('我已经通知了子代理。', [receipt()]));
   const adapter = await adapterFor(host);
 
-  assert.equal((await adapter.continue(INPUT)).outcome, 'rejected');
+  assert.equal((await adapter.continue(INPUT)).outcome, 'accepted');
 });
 
 test('S7-P3 正常结束且没有工具回执时拒绝', async () => {
@@ -277,6 +277,8 @@ test('S7-P7 prompt 带 old/new attempt 与 child，并要求只回报新 attempt
   assert.match(prompt, /child-7/);
   assert.match(prompt, /attemptId=attempt-new/);
   assert.match(prompt, /不要使用旧 attemptId/);
+  assert.match(prompt, /【TASK_RESULT】/u);
+  assert.doesNotMatch(prompt, /[\[【［]\s*ASYNC\s*[\]】］]/iu);
 });
 
 // S7 coverage matrix:

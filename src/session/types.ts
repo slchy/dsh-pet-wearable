@@ -111,6 +111,17 @@ export interface AsyncDispatchTarget {
 }
 
 /**
+ * 合法宿主异步目标的唯一判据（A-S2.9）。
+ *
+ * `targetId` 去空白后必须非空，且 `kind` 只能是被收编的两类宿主目标。
+ * agent / Live / Cascade 的收编判定都走这里，不再各自抄一份条件。
+ */
+export function isLegalHostAsyncTarget(target: AsyncDispatchTarget): boolean {
+  return target.targetId.trim() !== ''
+    && (target.kind === 'job' || target.kind === 'continuable_subagent');
+}
+
+/**
  * 宿主派发标签的唯一边界规范化（S3-1）。
  *
  * 只接受非空字符串：任意空白（含 `\t` / `\r` / `\n` / 全角空格）折叠成单个
@@ -146,8 +157,8 @@ export interface AskResult {
   /**
    * 本轮由宿主事件观察到的异步目标：本轮**匹配成功**的 `send_message`
    * tool/result（resultObserved、非 error、非 accepted:false），或本轮的
-   * `job/registered` / `subagent/catalog`。只在 `[ASYNC]` 轮有意义；缺失时调用方
-   * 不得用信封自报字段补位，也不得从上一轮或旧 SDK 代次的事件补。
+   * `job/registered` / `subagent/catalog`。是否异步移交只由这些结构化目标推导；
+   * 缺失时调用方不得用信封自报字段补位，也不得从上一轮或旧 SDK 代次的事件补。
    *
    * 真实宿主的 `job/registered` / `subagent/catalog` 不带 `turn`，按当前 SDK
    * 代次与本轮 `turn/start` → `turn/end` 的到达窗口归属；窗口外迟到的事件不算。
@@ -158,6 +169,14 @@ export interface AskResult {
   asyncKind?: 'job' | 'continuable_subagent';
   /** 本轮观测到的全部宿主侧异步派发目标（含单轮多 subagent 并发扇出）。 */
   readonly asyncDispatches?: readonly AsyncDispatchTarget[];
+  /**
+   * 本轮已把**每一个**合法目标的结果消耗在当轮正文里（A-S2.8）。
+   *
+   * 仅当所有合法目标的终局事件都落在本轮窗口内、且清洗后的正文非空时才置
+   * `true`；其余情况省略该键（不写 `false`）。下游据此把收编走静默路径，
+   * 防止同一结论先由正文播出、再被原生回退播一遍。
+   */
+  readonly asyncConsumedInTurn?: true;
 }
 
 /**

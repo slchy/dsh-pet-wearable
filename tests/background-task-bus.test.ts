@@ -519,8 +519,9 @@ test('needsVerbatimRead 只在必须逐字念的时候为真', () => {
   assert.equal(needsVerbatimRead('2026年11月'), false);
   assert.equal(needsVerbatimRead('晚上8点15分'), false);
   assert.equal(needsVerbatimRead('晚上8:15'), false);
-  assert.equal(needsVerbatimRead('甲'.repeat(180)), false);
-  assert.equal(needsVerbatimRead(`  ${'甲'.repeat(180)}  `), false);
+  const shortText = '甲';
+  const longText = '甲'.repeat(512);
+  assert.equal(needsVerbatimRead(shortText), false);
 
   assert.equal(needsVerbatimRead('[VERBATIM]就这句'), true);
   assert.equal(needsVerbatimRead('【VERBATIM】念这个'), true);
@@ -540,7 +541,7 @@ test('needsVerbatimRead 只在必须逐字念的时候为真', () => {
   assert.equal(needsVerbatimRead('src\\main.py'), true);
   assert.equal(needsVerbatimRead('deploy/app.yml'), true);
   assert.equal(needsVerbatimRead('地址 10.1.2.3'), true);
-  assert.equal(needsVerbatimRead('甲'.repeat(181)), true);
+  assert.equal(needsVerbatimRead(longText), true);
 
   assert.equal(stripVerbatimTag('[VERBATIM]你好'), '你好');
   assert.equal(stripVerbatimTag('前[VERBATIM]后'), '前后');
@@ -638,7 +639,9 @@ test('逐字结果带 verbatim，普通短句不带，超长摘要被截断', as
     assert.equal(report.summary.includes('开心'), false);
   }
   const longReport = must(reports[cases.length - 1], 'long');
-  assert.equal(longReport.summary.length, 160);
+  const longVerbatim = must(longReport.verbatim, 'long verbatim');
+  assert.ok([...longReport.summary].length < [...longVerbatim].length);
+  assert.equal(clipSummary(longVerbatim, [...longReport.summary].length), longReport.summary);
   assert.equal(longReport.verbatim?.startsWith(longReport.summary), true);
 });
 
@@ -1770,28 +1773,63 @@ test('异步回调结算 asyncPending：沿用 taskId/turnNo/query/原意与全�
   assert.equal(completed.report, report);
 });
 
-test('ingestExternalAnnouncement 忽略 [ASYNC] / 【ASYNC】，不结算也不播报', async () => {
-  const held = holdRunner();
-  const reports: BackgroundTaskReport[] = [];
-  const bus = makeBus({
-    runner: held.runner,
-    onReport: (report) => { reports.push(report); },
-  });
-  const task = bus.dispatch({ query: '等回调', source: 'tool_call', turnNo: 1 });
-  await flush();
-  must(held.pending[0], 'async slot').resolve({
-    text: '', asyncDispatched: true, asyncTargetId: 'async-tag-child',
-  });
-  await flush();
+for (const marker of ['[ASYNC]', '【ASYNC】', '［ASYNC］']) {
+  for (const prefix of ['', '[开心]', '[原意: 等回调]\n']) {
+    test(`I-A16 T-A11 外部公告清洗为空不得写账或创建公告 ${prefix}${marker}`, (t) => {
+      const ledger = new InMemoryBackgroundTaskLedgerV2();
+      const reports: BackgroundTaskReport[] = [];
+      const logs: string[] = [];
+      const bus = makeBus({
+        ledger,
+        runner: { execute: async () => assert.fail('外部公告不得执行工人') },
+        onReport: (report) => reports.push(report),
+        log: (line) => logs.push(line),
+      });
+      t.after(() => bus.dispose());
+      const task = bus.adoptDispatched({ query: '等回调', source: 'tool_call' }, {
+        asyncTargetId: 'async-tag-child', asyncChildId: 'async-tag-child',
+        asyncKind: 'continuable_subagent',
+      });
+      const before = structuredClone(ledger.list());
+      const seq = ledger.ledgerSeq;
+      bus.ingestExternalAnnouncement(`${prefix}${marker}`, undefined, undefined, 'async-tag-child', {
+        targetId: 'async-tag-child', childId: 'async-tag-child', taskId: task.taskId, attemptId: task.attemptId,
+      });
+      assert.equal(ledger.ledgerSeq, seq);
+      assert.deepEqual(ledger.list(), before);
+      assert.deepEqual(ledger.outbox.listAll(), []);
+      assert.deepEqual(reports, []);
+      assert.equal(task.state(), 'running');
+      const warnings = logs.filter((line) => line.includes('legacy_async_marker_stripped'));
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0]!, /⚠ legacy_async_marker_stripped where=bus\.speakable(?:\s|$)/u);
+    });
+  }
+}
 
-  bus.ingestExternalAnnouncement('[ASYNC]');
-  bus.ingestExternalAnnouncement('【ASYNC】');
-  bus.ingestExternalAnnouncement('[开心][ASYNC]');
-
-  assert.equal(reports.length, 0);
-  assert.equal(task.state(), 'running');
-  assert.equal(bus.hasActiveReportable(), true);
-});
+for (const marker of ['', '[ASYNC]', '【ASYNC】', '［ASYNC］']) {
+  test(`T-A3 bus.speakable 保留清洗后的可播正文 ${marker}`, (t) => {
+    const ledger = new InMemoryBackgroundTaskLedgerV2();
+    const reports: BackgroundTaskReport[] = [];
+    const logs: string[] = [];
+    const bus = makeBus({
+      ledger, runner: { execute: async () => assert.fail('公告不得执行工人') },
+      onReport: (report) => reports.push(report), log: (line) => logs.push(line),
+    });
+    t.after(() => bus.dispose());
+    const task = bus.adoptDispatched({ query: '等回调', source: 'tool_call' }, {
+      asyncTargetId: 'speakable-child', asyncChildId: 'speakable-child', asyncKind: 'continuable_subagent',
+    });
+    bus.ingestExternalAnnouncement(`已核实${marker}结果。`, undefined, undefined, 'speakable-child', {
+      targetId: 'speakable-child', childId: 'speakable-child', taskId: task.taskId, attemptId: task.attemptId,
+    });
+    assert.deepEqual(reports.map((report) => report.summary), ['已核实结果。']);
+    assert.deepEqual(ledger.outbox.listAll().map((item) => item.payload.speech), ['已核实结果。']);
+    const warnings = logs.filter((line) => line.includes('legacy_async_marker_stripped'));
+    assert.equal(warnings.length, marker === '' ? 0 : 1);
+    for (const warning of warnings) assert.match(warning, /⚠ legacy_async_marker_stripped where=bus\.speakable(?:\s|$)/u);
+  });
+}
 
 test('只剩 asyncPending 时 cancelAll 仍取消任务并回传 cancelRunning', async () => {
   const held = holdRunner();

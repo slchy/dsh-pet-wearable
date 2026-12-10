@@ -162,8 +162,8 @@ interface FastLaneAudioLane {
 
 [`LiveAudioLane`](../src/engines/live-voice-engine.ts) 在这张契约上再加 Pure Live 要用的几项：
 `canAnswerText` / `answerFromText`、`enqueueSpeech`、`sendFunctionCallOutput`、
-`updateDynamicContext`、`deleteItems`。`OmniShadow` 都实现了。没有
-`updateDynamicContext` 的测试假车道，编排器才退回下面的 `injectAnswer`。
+`updateDynamicContext`、`deleteItems`。`OmniShadow` 都实现了。`LiveOrchestrator`
+只调用 `updateDynamicContext`，不因车道缺这个方法而改走 `injectAnswer`。
 
 **车道层仍不含「要不要用」的判断。** `live` 前台不调用 `routeTurn()`。
 分支是纯函数 `decideLiveTurn()`（取消、识图、钟点、`live_with_bg_guard`、
@@ -334,9 +334,9 @@ response.done 到达 → assistantItemIds：role==='assistant' 或 type==='funct
 `45495f5` 之后，带 `updateDynamicContext` 的真车道**不再**把每条后台结论堆成一次 `injectAnswer`。
 唯一状态在 [`live-session-store.ts`](../src/pipelines/live-session-store.ts)，变了就发**一整份**
 `session.update`（局部 update 会把 `turn_detection` 或 `tools` 清掉）。
-`injectAnswer` 还在 [`shadow.ts`](../src/omni/shadow.ts) 里，只留给**没有**
-`updateDynamicContext` 的兼容测试假车道：`flushUnspoken` 与
-`noteFallbackAnnounceSpoken` 看到 `laneUsesSnapshot()` 为真就直接返回。
+`injectAnswer` 还在 [`shadow.ts`](../src/omni/shadow.ts) 里，给仍然按文本回注的调用方
+（例如级联账本那条 `injectAnsweredTurn`）。`LiveOrchestrator` 不再有
+`flushUnspoken` / `laneUsesSnapshot`：真车道的未播结论只走单槽 `updateDynamicContext`。
 
 ### 4.9 待认领槽、同句删项、工具回执（`bc908d1`）
 
@@ -355,7 +355,9 @@ Silero 把判停提前之后，TurnJudge（进程内 ONNX 声学判停，`src/tu
 
 `response.output_item.added` 且 `item.type === 'function_call'` 时，当场把 `resp.delegate` 标成 `'delegate'`，并记下 `call_id`。真服务上这条比首块音频早约 **150 ms**，守卫轮才能在出声前知道已经委派。`function_call_arguments.delta` / `.done` 会再标一次；`request` 仍从 `.done` 解析。
 
-`deleteOnDone` 在 `finish()` 里按 item id 发 `conversation.item.delete`。编排器可能又对同一批 id 调了 `deleteItems`，那些 id 进 `ControlPlane.pendingDeletes`。同一 id 发两次会连着两条协议错误，车道被打成 `broken`。所以 `finish()` 删完后把 `pendingDeletes` 里已经发过的 id 拿掉。`deleteItems` 入队时也跳过空串和已经在队列里的 id（上限 32，再多丢掉最早的）。
+`deleteOnDone` 在 `finish()` 里按 item id 发 `conversation.item.delete`。编排器可能又对同一批 id 调了 `deleteItems`，那些 id 进 `ControlPlane.pendingDeletes`。同一 id 发两次会连着两条协议错误，车道被打成 `broken`。所以 `finish()` 删完后把 `pendingDeletes` 里已经发过的 id 拿掉。`deleteItems` 入队时也跳过空串和已经在队列里的 id（`MAX_PENDING_DELETES = 64`，再多丢掉最早的）。
+
+工具名按 `call_id` 回查 `functionCallNames`。事件带了不认识的 `call_id`、而本轮已经有别的映射时，返回 `__unknown__`，不借用另一条 `call_id` 的 `lastFunctionCallName`。
 
 `flushReady` 的顺序固定：orphans → deletes → 工具回执 → 整份 `session.update` → 旧的 `injectAnswer` 队列。门是 `ready`、没有在途回复、socket 已开。
 
@@ -380,13 +382,13 @@ ack；会话是否就绪仍只看 `session.updated`。
   整份 `session.update` → 回注。
 - **删项 / 孤儿不套用队头阻塞。** `pendingDeletes` 与 `orphans` 逐项尽力发送；
   单条失败只留它自己，其余项继续，避免一个坏 id 卡住整批。
-- **`LiveOrchestrator` 的 effect 提交再上一层。** `reduceLiveSession` 只给出
-  desired；`commitSnapshot` / `commitToolOutput` / `commitDelete` /
-  `commitReport` 只有车道方法**同步返回**才记成已送达，抛错进入各自待补投。
-  下一次 `respond()` 开头或后台生命周期先补投失败项，单项失败不挡同批；换车道
-  会清空旧代际的失败值。这里的「已送达」只是车道接住了调用，不等于服务端处理了
-  `session.update` —— 后者由上一段的本地写回执继续管；车道内部异步队列写失败
-  也不会同步抛回编排器。
+- **`LiveOrchestrator.runEffect` 再上一层。** `reduceLiveSession` 只给出 desired。
+  快照、工具回执、删项当场调用车道方法，同步抛错只记日志，不再各留一本编排层待补投账。
+  只有 `deliver_report` 进 `pendingReports`，下一次 `respond()` 开头或后台生命周期
+  用 `flushPendingReports()` 再试。换车道清空这份汇报待投。`sendFunctionCallOutput`
+  在 `callId` 为空、车道 `broken` 或 socket 未开时直接返回，不入队。这里的「发出去」
+  只是本进程调用没抛，不等于服务端处理了 `session.update` —— 后者由上一段的本地写回执
+  继续管；车道内部异步队列写失败也不会同步抛回编排器。
 
 ### 4.10 委派轮回注的协议约束（历史实测，仍然成立）
 
@@ -525,14 +527,15 @@ onFrame(frame)      → assembler.addFrame(frame) → stt.feed(pcm, voiced)
 
 `respond()` 按这个顺序做：
 
-1. `flushPendingEffects()`：把上一次外部意图之后仍失败的快照、工具回执、删项、
-   汇报各补投一次。只补失败的那一类，不重放已成功的；换车道后的旧代际失败值
-   已经清掉。
-2. `flushUnspoken()`。真车道的未播结论已经在单槽快照里，这里直接返回。
-   只有没有 `updateDynamicContext` 的旧假车道，才把还没念的结论各
-   `injectAnswer(..., 'unspoken')` 一次，免得下一轮被问「跑完没」时现编。
+1. `flushPendingReports()`：只补投上次没交出去的汇报。快照 / 工具回执 / 删项
+   没有编排层待补投表（见 §4.9.1）。换车道会清掉 `pendingReports`。
+2. 装配了 `TaskControlRouter` 且当前快照有控制上下文时，先 `resolve`（失败或超时
+   是 `none`），再用 await 之后的快照和 attempt 令牌做 `validateControlDecision`。
+   `none` 不劫持。混合句先做控制副作用，再用 `remainingRequest` 继续。
+   `TASK_CONTROL_ROUTER=0` 或没有 key 时路由器是 `null`，这步零调用。
 3. 纯函数 `decideLiveTurn()` 定这一支，只走一条：取消 → 识图 → 钟点 →
    `live_with_bg_guard` / `live_direct` → `fallback_dsh`。
+   有路由器时，取消 / 选择性取消 / 暂停 / 续播 / 提优 / 进度只由已校验的决策驱动。
    `live_with_bg_guard` 的判据是六类守卫任一命中：`isActionRequest`、
    `isRealtimeFactRequest`、`needsBackendVerification`、`awaitingBackendReply`、
    `pendingBackendQuestion`（最新一条待播追问 + 用户这句给了实质补参，不是纯短应声），
@@ -543,11 +546,13 @@ onFrame(frame)      → assembler.addFrame(frame) → stt.feed(pcm, voiced)
    成功和失败都不播报，也不挡住前台（§零 的 716–776 ms，委派垫话的
    `response.done` 约 700–960 ms，见 §10.1）。
 
-**effect 提交不等于状态推进。** `reduceLiveSession` 只写 desired；真正送到车道的
-是 `commitSnapshot` / `commitToolOutput` / `commitDelete` / `commitReport`。
-单项抛错只留它自己待补投，下一次用户开口或后台生命周期补投；已成功项不重放。
+**effect 执行不等于状态推进。** `reduceLiveSession` 只写 desired；`runEffect`
+当场把快照、工具回执、删项交给车道，汇报才进 `pendingReports`。
 `control-plane.ts` 再往下才轮到本地写回执（§4.9.1）—— 那层的 `false` 是异步队列
 内部的，不会同步抛回编排器，所以两层各自记自己的账。
+
+各支里的取消 / 暂停 / 续播，在路由器为 `null` 时仍看 `isCancelRequest` /
+`isPauseRequest` / `isResumeRequest`；有路由器时改看已校验的决策，正则不再抢同一句。
 
 各支：
 
@@ -630,7 +635,7 @@ TTS」说的是另开一条朗读连接去念 dsh 正文，不是这条空窗汇
 | 可以开口，但 0 字节且 `wasCancelled() === true`（车道取消） | 按早段打断（`progress: 'none'`）走 `defer_cancelled`：条目先排回队首，**不立即写 `announce.settled`**，等下一个空窗重试；重试耗尽后才结算 `interrupted_settled`。并记 `announce.outcome` |
 | `canSpeakBackground()` 为假 | `'defer'`：条目排回队首，等下一个 800 ms 空窗。忙着发 `response.create` 会被服务端丢掉（§4.2） |
 | 车道已断，或既没有 `enqueueSpeech` 也没有 `speakFromText` | `'fallback'`。`pipelineMode === 'live'` 时 `allowTtsFallback` 为 false：只把文字交给界面，不调用 `speakCanned`。`onFallbackAnnounceSpoken(item, true)` 把投递记成 `interrupted` |
-| 旧假车道、没有 `updateDynamicContext`、而且没被打断 | `noteFallbackAnnounceSpoken` 才 `injectAnswer(..., 'spoken')` 一次。真车道在记完 `announce.settled` 之后返回 |
+| 播报出口结算 | `noteFallbackAnnounceSpoken` 把结局写成 `spoken` 或 `interrupted`。编排器不调用 `injectAnswer` |
 
 `dispose()` 之后 `speakBackgroundReport` 直接 `'defer'`，在途的 `finishLive` 也不再补派。
 
@@ -941,7 +946,7 @@ TTS 链路合成回执，就是两句不同的嗓子接在一起，而且还多�
 同一轮 `turn.delegated` 若带了 `call_id`，立刻 `sendFunctionCallOutput`：
 `accepted_running` / `executed: false`，告诉 omni 这事还没做完，禁止把「交代了」说成「做完了」。
 结论进单槽快照（全量 `session.update`），空窗再用 `enqueueSpeech` / `speakFromText` 说出来。
-多次 `injectAnswer` 旁注只留给没有 `updateDynamicContext` 的假车道。
+直播编排不把同一结论再 `injectAnswer` 一遍。
 [`scripts/probe-omni-inject-speak.mjs`](../scripts/probe-omni-inject-speak.mjs)
 （§12.5）仍按旧实验故意不回执，用来复现 dangling call 之后注入还能不能出声。
 脚本自己嵌了一份工具描述，不 import `.ts`；现行 `DELEGATE_TOOL` 以 `src/omni/protocol.ts` 为准。
@@ -980,7 +985,7 @@ Pure Live 的规矩：
 | 用户干了什么 | 处理 | 为什么 |
 |:--|:--|:--|
 | **插话**（说别的事） | `interrupt()` 前台 omni。总线上已经派出去的任务继续跑 | 回执等于**承诺了答案**。`cancelTurn` 只取消同步兜底那一次 `inner.reply`，不取消总线 |
-| 用户已经在说下一句，结论还没念 | **不补播**。真车道的未播结论留在单槽里；旧假车道才 `injectAnswer(..., 'unspoken')` | 补播会打断他；快照没更新的话下一轮 omni 会现编 |
+| 用户已经在说下一句，结论还没念 | **不补播**。未播结论留在单槽里，等下一次 `sync_omni_snapshot` | 补播会打断他；快照没更新的话下一轮 omni 会现编 |
 | 空窗到了（`listening` + `FloorArbiter` 上 `reply` 已放开 + 静音 800 ms） | 同一副嗓子说结论，含 `verbatim`。真车道靠 `announce.settled` 刷新快照，不静默回注 | 见 §6.2 |
 | 用户**显式下令取消**（「算了 / 别查了 / 取消」，`turn-router.isCancelRequest()`）且确有要汇报的任务 | `cancelAll('user_cancel')`。迟到结果丢掉。前台说「好，不查了。」`memory_silent` 默认不停 | 「不要了」才是真的不要了 |
 
@@ -1031,7 +1036,7 @@ Pure Live 的规矩：
 | 无 `created_ms` | 无（`created` 只是内部布尔） | 没用到 |
 | `~380 行`，`fronted-agent.ts` 零改动 | 850 + 4 处改动 | 记忆复用 `pending` |
 | 无「删半句」 | `discard()` 标 `deleteOnDone`，`done` 到了才删（见 §4.7） | 那会儿才有 item id |
-| 无「回注」 | 协议层仍是 `injectAnswer()`（§4.10 的实测）。`45495f5` 起真车道改单槽 `updateDynamicContext`；`injectAnswer` 只留给没有这个方法的假车道 | 委派轮 omni 会失忆；旁注堆多次也会把历史灌满 |
+| 无「回注」 | 协议层仍有 `injectAnswer()`（§4.10 的实测）。`45495f5` 起真车道改单槽 `updateDynamicContext`。`LiveOrchestrator` 不调用 `injectAnswer`；级联账本仍可用 `injectAnsweredTurn` | 委派轮 omni 会失忆；旁注堆多次也会把历史灌满 |
 | 委派在前台等 dsh 再合成 | `tool_call` / `early_rule` / 识图进 `BackgroundTaskBus`，空窗用 `speakFromText` | 前台轮停在垫话的约 700 ms，不堵在 dsh 上 |
 | 快车道与 omni 逐轮混选 | `VOICE_PIPELINE` 启动期二选一。`live` 的 `useCascadeFastLane` 恒为 false | 同一次会话里没有文本投机可以接住「车道挂了」 |
 | 写在 `QOS.md` 里 | 独立本文 + `QOS.md` 附录一行 | 篇幅 |
@@ -1051,7 +1056,7 @@ Pure Live 的规矩：
 4. **上下文双轨**：omni 的服务端历史与 `LiveSessionStore` 各记一份。
    对齐的口子是 `turn.recorded` / `turn.reconciled`、单槽快照、`sendFunctionCallOutput`，
    以及 `enqueueSpeech` / `speakFromText`（汇报本身进会话）。
-   `injectAnswer` 的 `spoken` / `unspoken` 只还服务没有 `updateDynamicContext` 的假车道。
+   `injectAnswer` 仍在 `OmniShadow` 上，直播编排不调用它。
    `CascadeAgent` 与更早的 `FrontedAgent.pending` 是级联那本账。这是 pipe 形态的固有代价。
 
 ### 12.2 已解决的（留作来由）

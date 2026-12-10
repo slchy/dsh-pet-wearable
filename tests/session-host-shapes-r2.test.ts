@@ -129,6 +129,7 @@ test('S19.1 真实 message.isError 与 data.error 都配对为失败且不产生
   for (const item of cases) {
     harness.plans.set(item.prompt, {
       turn: item.turn,
+      text: '普通答复',
       emit(sdk, sessionId) {
         sendMessageCall(sdk, sessionId, item.turn, item.callId, CHILD);
         toolResult(sdk, sessionId, item.turn, item.callId, item);
@@ -175,6 +176,7 @@ test('S19.1 非 JSON arguments 或缺 agent_id 的真实 send_message 回执没�
   for (const item of cases) {
     harness.plans.set(item.prompt, {
       turn: item.turn,
+      text: '普通答复',
       emit(sdk, sessionId) {
         sdk.event(sessionId, 'tool/call', {
           turn: item.turn,

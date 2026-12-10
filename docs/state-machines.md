@@ -986,8 +986,17 @@ Live 决策与 `guard_intercept` 形状没有 `why`，Cascade 快照的 `why` �
 
 ### 前台决策 `decideLiveTurn`
 
-`respond()` 开头把这一轮收成一张纯函数表，再 `switch`。穷尽，没有落在表外的分支。
-表的**行序就是优先级**，第一个命中的行胜出：
+`respond()` 开头先 `flushPendingReports()`（只补投没交出去的汇报）。
+若装配了 `TaskControlRouter` 且有控制上下文（快照里有候选、暂停/可续播、正在播报，或内层还有活跃后台）：先 `resolve`
+（超时缺省 2500 ms，失败回 `none`），再按 **await 之后**的快照和 attempt 令牌做
+`validateControlDecision`。令牌变了、目标不在快照里、或是静默任务，子集取消和提优
+降成 `ambiguous` 或 `none`，零副作用。`none` 不劫持。混合句先执行控制副作用，
+再用 `remainingRequest` 继续下面这张表。路由器为 `null`（`TASK_CONTROL_ROUTER=0`
+或没有 key）时这步零调用，六类控制标志仍由本地正则计算。
+
+注入路由器之后，取消 / 选择性取消 / 暂停 / 续播 / 提优 / 进度**只**由已校验的决策
+驱动；下面这张表的行序不变。然后把这一轮收成一张纯函数表，再 `switch`。穷尽，
+没有落在表外的分支。表的**行序就是优先级**，第一个命中的行胜出：
 
 `cancel_bg` > `cancel_selective` > `pause_hold` > `resume_partial` > `promote_priority` >
 `photo_delegate` / `clock_override` / `progress_inquiry` / `live_with_bg_guard` / `confirm_asr` /
@@ -1063,12 +1072,12 @@ Live 决策与 `guard_intercept` 形状没有 `why`，Cascade 快照的 `why` �
 **持有**：`LiveOrchestrator.state`（`src/pipelines/live-session-store.ts`）。
 **驱动**：`reduceLiveSession(state, event)`。纯函数，没有 IO。同一串事件得到同一份状态和同一批意图。
 编排器 `apply` 之后按意图调用车道 / 汇报口：`sendFunctionCallOutput`、`deleteItems`、
-`updateDynamicContext`、`deliver_report`。调用成功 / 失败另记在提交账（见下），不复用
-reducer 的 state。快照字符串没变就不发 `sync_omni_snapshot`。空快照是空串。
+`updateDynamicContext`、`deliver_report`。快照、回执、删项失败只记日志；只有汇报留在
+`pendingReports`（见下）。快照字符串没变就不发 `sync_omni_snapshot`。空快照是空串。
 
 | 事件 | 状态 | 意图 |
 |---|---|---|
-| `lane.replaced` | `epoch++`。上一代 `pending` 投递改成 `dropped`。旧 item id 清掉。在途任务不改成 `cancelled` | 无（reducer）。新连接上删不到旧 id；编排器侧清空 effect 提交账并按代际重投 desired 快照，见下 |
+| `lane.replaced` | `epoch++`，清空 `sentToolCallIds`，轮次上的 omni item id 清掉。账本播种的任务重基到新 epoch，**不**把 `pending` 改成 `dropped`，在途任务也不改成 `cancelled` | 无（reducer 不产 effect）。编排器另清 `pendingReports`；快照没变但已有代际或非空快照时再 `syncDesiredSnapshot()` |
 | `turn.delegated` | 记下任务和这一轮的工具 id | 有 `call_id` 就 `send_tool_output`：`accepted_running`，`executed: false` |
 | `turn.early_guarded` | 记 `early_rule`。未核实助手项只清一次（`unverifiedReplyCleared`） | `delete_omni_items`。同句用户音频不在这张单子里 |
 | `turn.recorded` | 写入 `assistantSpoken` 和 `lane`。有正文才更新 `lastAnsweredLane` | 快照若变了就同步 |
@@ -1086,58 +1095,84 @@ reducer 的 state。快照字符串没变就不发 `sync_omni_snapshot`。空快
 总线上「排队中的 `early_rule` 可被后到的 `tool_call` 升级」仍然有效
 （`clock_override` 就是进 omni 之前就派了 `early_rule`）。守卫轮自己不会在同一同步回合里先派粗查询。
 
-### effect 的提交账本：desired 与「已送达」分开
+### effect 的执行：desired 与车道调用分开
 
-`reduceLiveSession` 给出的只是 **desired**（外部世界应该变成什么）。`LiveOrchestrator`
-另外按 effect 记「已确认送达」与「失败待补投」，不能拿 reducer 里的状态冒充外部已收到：
+`reduceLiveSession` 给出的只是 **desired**。`LiveOrchestrator.runEffect` 当场执行，
+不另维持快照 / 工具回执 / 删项三本待补投账：
 
-| 意图 | 成功判据 | 失败后 |
+| 意图 | 做什么 | 失败后 |
 |---|---|---|
-| `sync_omni_snapshot` | `updateDynamicContext()` 调用返回且不抛 | 只留**最新一份**待补投（带 `epoch`）；下一次 `respond()` 或后台生命周期补投 |
-| `send_tool_output` | `sendFunctionCallOutput()` 不抛 | 按 `callId` 留待补投；同一 `callId` 成功一次后不再发，换 `callId` 照发 |
-| `delete_omni_items` | `deleteItems()` 不抛 | 失败的 id 留待补投；已确认的 id 不重发 |
-| `deliver_report` | `taskReporter` / announcer 不抛 | 按 `taskId` 留待补投；成功一次后不再发 |
+| `sync_omni_snapshot` | `updateDynamicContext(snapshot)` | 只记日志。控制面自己的脏标记与 FIFO 见 §5.6 |
+| `send_tool_output` | `sendFunctionCallOutput(callId, output)` | 只记日志。`callId` 为空、车道 `broken` 或 socket 未开时，控制面直接返回，不入队 |
+| `delete_omni_items` | 滤掉空 id 后 `deleteItems` | 只记日志 |
+| `deliver_report` | `commitReport` | 按汇报键留在 `pendingReports`；`flushPendingReports()` 在下一次 `respond()` 开头和后台生命周期里再试 |
+| `mark_source_covered` | 写 Outbox 覆盖 | 单条失败记日志，继续其余引用 |
+| `emit_ui_asr_replace` | 不单发 | 纠偏字幕附在 `deliver_report` 上 |
 
-- 一条 effect 失败**不挡同批其它 effect**；补投只补失败的那一类，不整批重放，已成功的
-  前缀不重发。
-- `lane.replaced` 时编排器先清空整本提交账（旧连接的失败值不可达），再按当前代际重投
-  desired 快照：`epoch > 1` 或此前有过投递时必投；否则新会话本来就是空的，不必额外发
-  空快照。
-- 没有对应车道方法的旧假车道按「已确认」处理（它没有可失败的投递）；真车道挂上来时
-  只重投当前 desired 快照，不重放旧工具回执 / 删项 / 汇报。
-- 这里的「确认」是**车道调用没有同步抛错**，不是服务端业务确认；控制面自己的 `send`
-  回执口径见 §5.6。
+- 一条 effect 抛错**不挡同批其它 effect**（`sendSnapshot` 把同步异常吞进日志）。
+- `lane.replaced` 清空 `pendingReports`，不把旧连接上没交出去的汇报带进新车道；
+  快照若没变、但 `epoch >= 1` 或本地已有非空快照，再 `syncDesiredSnapshot()` 一次。
+- 车道方法缺失时可选调用直接跳过。这里的「发出去」只是本进程调用没抛，
+  不是服务端确认。
 
 ### 每条后台任务
 
-合法转移只有这些。`completed` / `failed` / `cancelled` 是终态。取消或
-`dispose` 之后 runner 才回来的结果**不再**发 `BackgroundTaskReport`。
+内部相位唯一归 [`src/background-task-state.ts`](../src/background-task-state.ts) 的
+`transitionBusTask`。表上没有的边一律拒绝，相位原样留下。`completed` / `failed` /
+`cancelled` 是终态；`unknown` 不是，迟到的匹配回调仍可以 `complete` / `fail`。
+`cancelling` 对外生命周期仍是 `running`（`lifecycleStateOf`）。
 
-| 从 | 到 | 何时 |
+| 事件 | 接受的来源 | 到达 |
 |---|---|---|
-| `queued` | `running` | 工人循环取到它。一次只跑一个 `execute` |
-| `queued` | `cancelled` | `cancelAll`，或 `dispose` |
-| `running` | `completed` | `execute` 成功，且取结果时状态仍是 `running` |
-| `running` | `failed` | `execute` 抛错，且当时仍是 `running`。要播报的任务给一句兜底，不把异常原文念出去 |
-| `running` | `cancelled` | `cancelAll` 停掉正在跑的那条（要播报的才算）；`dispose` 只 abort 信号，**不**调用 `cancelRunning` |
+| `start` | `queued` | `running_local` |
+| `handoff` | `running_local` | `handed_off`（带 `asyncTargetId`）。总线在目标为空时不发这条边，改为 `mark_unknown` |
+| `complete` / `fail` | `running_local` / `handed_off` / `unknown` | `completed` / `failed` |
+| `mark_unknown` | `running_local` / `handed_off` / `cancelling` | `unknown` |
+| `cancel_queued` | `queued` | `cancelled` |
+| `cancel_requested` | `running_local` / `handed_off` / `unknown` | `cancelling`（记住 `prior`） |
+| `cancel_confirmed` | `cancelling` | `cancelled` |
+| `cancel_rejected` | `cancelling` | 回到 `prior` |
 
 ```mermaid
 stateDiagram-v2
     [*] --> queued : dispatch
-    queued --> running : 工人取到
-    queued --> cancelled : cancelAll / dispose
-    running --> completed : execute 成功且仍是 running
-    running --> failed : execute 抛错且仍是 running
-    running --> cancelled : cancelAll / dispose
+    queued --> running_local : start
+    queued --> cancelled : cancel_queued
+    running_local --> handed_off : handoff
+    running_local --> completed : complete
+    running_local --> failed : fail
+    running_local --> unknown : mark_unknown
+    running_local --> cancelling : cancel_requested
+    handed_off --> completed : complete
+    handed_off --> failed : fail
+    handed_off --> unknown : mark_unknown
+    handed_off --> cancelling : cancel_requested
+    unknown --> completed : complete
+    unknown --> failed : fail
+    unknown --> cancelling : cancel_requested
+    cancelling --> cancelled : cancel_confirmed
+    cancelling --> unknown : mark_unknown
     completed --> [*]
     failed --> [*]
     cancelled --> [*]
 ```
 
+`cancel_rejected` 回到进入 `cancelling` 之前的 `prior`（`running_local`、`handed_off` 或 `unknown`），图上不单画。
+工人循环的相位是另一台小机器：`idle → scheduled → draining → idle|scheduled`；
+`disposed` 进得去、出不来。`dispose()` **不是**上面的取消边：不 `requestCancel`、
+不 abort 在途 `execute`、不写账，只清本地追踪、扇出索引和原生回退计时器。
+账本里的 attempt 保持原状。缺少非空异步目标时不能进入 `handed_off`，改为
+`mark_unknown`（`missing_async_target`）。
+
+要播报的失败句走 `classifyBackendError` 的固定中文，不念异常原文。
+取消或相位已经离开 `running_local` 之后，工人回来的结果不再另开一条汇报。
+
 工人循环晚一个微任务才取队列。去重键是 `turnNo`，只对要播报的任务。
 守卫轮不靠「同一回合里先粗后细」：`tool_call` 在 `delegate` 到达时才派，
 `early_rule` 只在整段结束仍没有 `delegate` 时补上（见上一节）。
-下面这张升级表留给确实会先入队 `early_rule` 的路径（例如 `clock_override`）：
+下面这张升级表留给确实会先入队 `early_rule` 的路径（例如 `clock_override`）。
+表里的 `running` 是 `lifecycleStateOf` 的对外态，含 `running_local` / `handed_off` / `cancelling`。
+`unknown` 不占这张去重表。
 
 | 规则 | 行为 |
 |---|---|
@@ -1157,8 +1192,9 @@ stateDiagram-v2
 | 事件 | 总线 |
 |---|---|
 | 前台插话（`cancelTurn` / `abortSpeculation('barge_in')`） | **不取消**。`cancelTurn` 只在同步兜底那一次 `inner.reply` 还在等时，才把取消转进那一次 dsh。已经派进总线的任务继续跑，结果仍要说 |
-| 显式 `isCancelRequest`（整句就是「算了 / 别查了 / 取消」那几个说法）且 `hasActiveReportable()` | `cancelAll('user_cancel')`：停掉排队的和正在跑的**要播报**任务。`memory_silent` 不动 |
-| 取消或 `dispose` 之后 runner 才 resolve / reject | 状态已经离开 `running`，`finishOk` / `finishErr` 直接返回。不发汇报，失败也不会再变成兜底句 |
+| 显式取消（路由器为 `null` 时看 `isCancelRequest`；有路由器时只认已校验的 `cancel_all`）且还有要汇报的任务或待播/部分播报 | `cancelReportable()`：停掉要播报的排队和在跑任务。`memory_silent` 不动 |
+| `dispose()` | 不走取消。总线进 `disposed`，本地任务表清掉，在途 dsh 不被 abort。之后的工人回调看到吸收态就停 |
+| 取消确认之后 runner 才 resolve / reject | 相位已经不是 `running_local` 时 `finishOk` / `finishErr` 直接返回。不发汇报 |
 
 已经 `deliver` 进播报队列的汇报不由 `cancelAll` 撤回。没念出去的抑制发生在
 「还没变成 `BackgroundTaskReport`」这一侧。
@@ -1181,8 +1217,8 @@ omni 这边再加一道空闲闸，空闲的定义是 `canSpeakBackground()`，�
 | 结果 | 条件 | 然后 |
 |---|---|---|
 | `spoken` | `canSpeakBackground()` 为真，`enqueueSpeech` 或 `speakFromText` 非 null，并且播过字节；或 0 字节但已确认打断（车道取消的早期重试耗尽后才走到这里；非车道取消的 0 字节打断直接结算） | `announce.settled` 写成 `spoken` 或 `interrupted`，单槽快照跟着变。真车道不再 `injectAnswer` |
-| `defer` | 还没开口就 `disposed`、车道不空闲，或 `speakFromText` 返回 null；开口后 0 字节且已经 `disposed`；0 字节且 `wasCancelled() === true` 且早期重试未耗尽（早段打断，`progress: 'none'`，`defer_cancelled`） | **排回队首**，不立即写 `announce.settled`、不 `markInjected`。`finally` 再排一个 800 ms 重试；重试耗尽后才结算 `interrupted_settled` |
-| `fallback` | 车道没有 `enqueueSpeech` / `speakFromText`，或开口后 0 字节、不是打断且未 `disposed` | `allowTtsFallback !== false` 时 `speakCanned`。`VOICE_PIPELINE=live` 关掉这个开关：只展示文字。`noteFallbackAnnounceSpoken` 在真车道上只记 `announce.settled`；没有 `updateDynamicContext` 的假车道、且没被打断，才 `injectAnswer(..., 'spoken')` |
+| `defer` | 还没开口就 `disposed`、车道不空闲，或 `speakFromText` 返回 null；开口后 0 字节且已经 `disposed`；0 字节且 `wasCancelled() === true` 且早期重试未耗尽（早段打断，`progress: 'none'`，`defer_cancelled`） | **排回队首**，不立即写 `announce.settled`。`finally` 再排一个 800 ms 重试；重试耗尽后才结算 `interrupted_settled` |
+| `fallback` | 车道没有 `enqueueSpeech` / `speakFromText`，或开口后 0 字节、不是打断且未 `disposed` | `allowTtsFallback !== false` 时 `speakCanned`。`VOICE_PIPELINE=live` 关掉这个开关：只展示文字。`noteFallbackAnnounceSpoken` 只把结局写成 `spoken` 或 `interrupted`，不调用 `injectAnswer` |
 
 各出口都记 `announce.outcome`（`outcome` / `spoken_bytes` / `interrupted` /
 `cancelled_by_lane`），含 `spoken`、`defer_*`、`fallback_zero_bytes`、
@@ -1198,8 +1234,9 @@ omni 这边再加一道空闲闸，空闲的定义是 `canSpeakBackground()`，�
 由 omni 念，不调用 `speakCanned`。只有这个开关还开着的旧路径，才在 `verbatim` 时跳过
 `speakAnnounce`、直接 `speakCanned`。
 
-用户在安静窗到来之前先开口：真车道的未播结论已经在单槽里，`flushUnspoken` 直接返回。
-没有 `updateDynamicContext` 的假车道才把每条未播结论 `injectAnswer(..., 'unspoken')` 一次。
+用户在安静窗到来之前先开口：真车道的未播结论已经在单槽里，靠下一次
+`sync_omni_snapshot` 对齐。`LiveOrchestrator` 不再调用 `flushUnspoken`。
+`injectAnswer` 仍留在 `OmniShadow`，给按文本回注的调用方，不作为直播编排的第二条结论通道。
 
 ```mermaid
 stateDiagram-v2
@@ -1318,6 +1355,54 @@ node --experimental-strip-types scripts/fsm-trace-check.ts <档案目录 | event
 票据 + `invalidated` 标志只作一次；`settleTurn` 端口只收下内核给的那份快照，执行层不
 另算。`turnReport` 只写 `ledger.lastReport`，不产 Effect、不在 `PHASE_EVENTS` 里，
 所以连接已进入 `closed` 之后，失败轮的收尾仍能落账。
+
+## 5.10 续播、异步移交、上行水位（2026-12 对齐）
+
+这一节只补 §5.7 / §9 没写到、但代码里已经在跑的转移。数字都来自当前 `src/`。
+
+**双上下文续播。** 被打断或显式暂停的公告把已听片段放在投递记录的 `spokenText` 里。
+`speech-residue.ts` 的 `collectAlreadyHeard` 只累计有声打断（`progress !== 'none'`）的非空
+`spokenText`。`LiveOrchestrator` 用它决定要不要加「接着刚才说」导语（`resumeLeadIn`）；
+正文只取 Outbox 的 `remainingText`，不再按全文倒切剩余。0 字的显式暂停不加导语。
+自动续播仍只挑没被更新播报盖过的 `partially_delivered`；显式「继续」才允许回退到最新一条已降级的部分投递。
+
+**异步移交。** 宿主给出 `asyncDispatches` 时按首次出现顺序去重，每条要有非空 `targetId`
+和 `job` / `continuable_subagent`。列表没有合法项才用单目标字段。`adoptDispatched`
+不启动工人。缺目标时 `mark_unknown`，不进入 `handed_off`。正文不参与移交判定
+（`control-tags.ts` 只管情绪头与 `[原意]`）。扇出至少两个目标、任务要播报、主标签非空且
+不同于当前查询时，在 `handed_off` 上把主查询改成该标签并发 `label_refined`；
+兄弟任务各自建账。原生终局若先于自发轮正文，缺省等 `2500` ms
+（`DEFAULT_NATIVE_SPEECH_FALLBACK_MS`）：`completed` 优先用缓存进度，只有清理后的
+`detail` 的 `clean` 长度至少是缓存的两倍、且不少于 40、且未被缓存包含时才改用它，避免多项汇总只剩最后一项；
+同一 attempt 一旦 Phase B 入队，回退计时器摘掉，不二次开口。`failed` 不读缓存，
+口播走 `classifyBackendError`。
+
+**等待上限与释放。** 总线缺省不挂 `asyncTimeoutMs`。生产装配传入
+`VOICE_ASYNC_TIMEOUT_MS`（缺省 `180000`），只在相位已是 `handed_off` 时挂一次性计时器；
+到期记 `unknown`，不发失败播报，严格匹配的迟到回调仍可从 `unknown` 收到终态。
+`DialogRuntime` 的前台轮走一条 `serialChain`：排队槽归零且相位回到 `listening` 时
+`releaseQueuedSlot` 再 `flushAnnounce()` 一次，避免被跳过的排队轮把待播公告饿死。
+`AnnounceScheduler` 在 `opening_mic` / `speaking` 期间的 `flush` 只是重入，不插队；
+同一 `announceId` 在途时，续播迁回 `pending` 先放进 `pendingReenqueue`，不并列第二条。
+`AnnounceFsm.enter` 在 `disposed` 之后只接受 `'empty'`。
+
+**上行水位（ASR / 车道）。** `AsrFront` 用 `commitVoicedAt` 记下每个 `commitSeq` 封段瞬间的
+有声水位（最近 `32` 个号），`lastAcceptedCommitVoicedAtMs` 只随被接受的新号前进，
+同号重解码不能把它拖回去。`QwenRealtimeAsr` 在解码窗口里最多暂存 `32 * 8000` 字节
+（8 s 16 kHz PCM16，`MAX_HELD_BYTES`），未就绪 backlog 默认同样是
+`DEFAULT_MAX_BACKLOG_BYTES`。音频与 `commit` 边界在 backlog / held 里按到达顺序排列，
+写失败从失败点起按原序退回，不把后面的段插到前面。服务端 `item_id` 对不上当前在途解码、
+或已在 `staleItemIds`（上限 32）里的转写事件直接丢掉。`UtteranceAssembler.waitPendingDecode`
+最多等 `decodeWaitMs`（缺省 `DEFAULT_DECODE_WAIT_MS = 400`）。车道侧
+`omni/uplink-ledger.ts` 的 `MAX_HELD_BYTES` 同样是 8 s。
+
+**已知问题（没有复现或没有 PASS 审计，不记成已修复）。**
+
+- 解码期补推时，若本段前面若干帧 `append` 已经写进随后失败的连接，这些已写出的前缀
+  不会回到 backlog（`flushHeld` 只从失败的那一帧起重排）。未复现。
+- 续作重试是否把等待上限接到新 attempt，以及 `dispose` 期间扇出兄弟会不会被误取消：
+  `adoptContinuationHandoff` 里有 `armAsyncTimeout`，扇出循环里有 `isDisposed()` 提前退出，
+  两处都没有通过审计。
 
 ## 6 一轮对话的完整时序
 
@@ -1605,7 +1690,9 @@ stateDiagram-v2
 Qwen 的 `drop` 与 `close` 共用 `resetSessionState`：清 `dirty`、`awaitingDecode`、
 `pendingVoice`、`holdActive`、`commitDeferred`、`commitWhenReady`、`discardLeft`、
 积压缓冲，并 `resolveDecode()`，`whenDecoded()` 不会一直挂着。
-未就绪时 Qwen 的 `backlog` 是 `{ pcm, voiced }`，`session.updated` 置就绪后按 FIFO 补发。
+未就绪时 Qwen 的 `backlog` 是音频帧或 `commit` 边界，`session.updated` 置就绪后按到达顺序补发；
+套接字中途不再 `OPEN` 时，剩余条目放回队尾，不在死连接上继续推。
+解码窗口的暂存上限和 `item_id` 隔离见 §5.10。
 Aliyun 的积压是裸 PCM；`TranscriptionStarted` 里先按到达顺序刷完，再把 `ready` 置上。
 
 `OmniShadow` 不在这张表里：它的吸收态是 `broken`，清理只走 `teardown()`（§5.6）。

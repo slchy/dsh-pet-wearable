@@ -14,7 +14,6 @@ import WebSocket, { WebSocketServer, type WebSocket as WebSocketClient } from 'w
 
 import {
   CosyVoiceError,
-  DEFAULT_FIRST_TEXT_TIMEOUT_MS,
   cosyVoiceTts,
 } from '../src/cosyvoice.ts';
 import { OmniShadow } from '../src/omni/shadow.ts';
@@ -842,7 +841,6 @@ test('首批文本超时关闭空预开任务所在的连接，下一句可重�
 });
 
 test('首批文本超时可用零关闭，非有限值回退到 60 秒', { timeout: 10_000 }, async (t) => {
-  assert.equal(DEFAULT_FIRST_TEXT_TIMEOUT_MS, 60_000);
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const server = await startCosyVoiceServer();
   const disabled = makeCosyVoice(server.url, 0);

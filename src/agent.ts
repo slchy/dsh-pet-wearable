@@ -26,6 +26,7 @@ import type {
   ImageAttachment,
 } from './session.ts';
 import { DshSession } from './session.ts';
+import { isLegalHostAsyncTarget } from './session/types.ts';
 import type { AnnouncementOutbox } from './announcement-outbox.ts';
 import type {
   AgentAnnouncer,
@@ -35,11 +36,10 @@ import type {
   DelegateReason,
   RollbackOutcome,
 } from './providers.ts';
-import { cleanForSpeech } from './emotion.ts';
+import { cleanForSpeech, containsLegacyAsyncMarker } from './emotion.ts';
 import {
   endsWithDanglingPrefix,
   hasSubstantivePrefix,
-  isAsyncDispatchTag,
   splitLeadingControlTags,
   stripDuplicateLeadingEmotion,
   tailSubsumesPrefix,
@@ -200,7 +200,7 @@ export interface AgentReply extends AskResult {
   path?: 'fast' | 'dsh';
   /** 交给慢车道的原因（`VoiceAgent` 自己不会产生，由 `FrontedAgent` 覆盖） */
   delegate?: DelegateReason;
-  /** dsh 已把本轮异步移交后台，结果稍后从播报口回流（见 {@link isAsyncDispatchTag}） */
+  /** dsh 已把本轮异步移交后台（由宿主目标推导），结果稍后从播报口回流。 */
   asyncDispatched?: boolean;
   /** 异步移交的底层目标 id（`subagent` 的 `childId`/`agent_id` 或后台 `jobId`），回调时精确配对。 */
   asyncTargetId?: string;
@@ -216,13 +216,22 @@ export interface AgentReply extends AskResult {
 /**
  * 宿主是否真的观测到了本轮异步目标。
  *
- * 只认结构化字段：`asyncTargetId` / `asyncChildId` / `asyncDispatches`。
- * 模型在正文里写 `[ASYNC]` 不算证据 —— 没有这些字段的裸标记必须纠正重试。
+ * 只认结构化字段：`asyncDispatches` 的每个目标、或旧的单目标字段
+ * `asyncTargetId` / `asyncChildId`，合法性统一由
+ * {@link isLegalHostAsyncTarget} 判定。模型正文里的任何文本都不算证据。
  */
 function hasObservedAsyncTarget(r: AskResult): boolean {
-  return (r.asyncTargetId?.trim() ?? '') !== ''
-    || (r.asyncChildId?.trim() ?? '') !== ''
-    || (r.asyncDispatches?.length ?? 0) > 0;
+  for (const target of r.asyncDispatches ?? []) {
+    if (target !== null && typeof target === 'object' && isLegalHostAsyncTarget(target)) {
+      return true;
+    }
+  }
+  const childId = r.asyncChildId?.trim() ?? '';
+  const targetId = (r.asyncTargetId?.trim() ?? '') !== '' ? r.asyncTargetId!.trim() : childId;
+  if (targetId === '') return false;
+  const kind: 'job' | 'continuable_subagent' = r.asyncKind
+    ?? (childId !== '' ? 'continuable_subagent' : 'job');
+  return isLegalHostAsyncTarget({ targetId, kind });
 }
 
 /** 原样透传宿主已观测到的异步目标，避免旧单目标字段或整轮扇出列表在返回时丢失。 */
@@ -302,9 +311,8 @@ export class VoiceAgent implements AgentProvider {
       const tags = splitLeadingControlTags(content);
       const emotion: string | undefined = tags.emotion;
       const canonicalPrefix = tags.canonicalHeader;
-      // 异步移交标记不是给人听的内容；带原意头 / 情绪头的 `[ASYNC]` 也要静默丢掉。
-      if (isAsyncDispatchTag(content)) {
-        return;
+      if (containsLegacyAsyncMarker(content)) {
+        this.log('  dsh     ⚠ legacy_async_marker_stripped where=agent.announce');
       }
       const body = tags.body;
       const speech = cleanForSpeech(body);
@@ -515,131 +523,86 @@ export class VoiceAgent implements AgentProvider {
     // 本轮真正变化的东西：可选的系统注记 + 哥说的话。
     const context = note === undefined ? '' : `（系统注记：${note}）\n`;
     const prompt = `${context}哥刚才说：\n${asrText}`;
-    // S6.3：无工具且无后台目标的裸 `[ASYNC]` 自动纠正一次。最多两轮：
-    // attempt 0 首答，attempt 1 纠正重答；第二次无论结果如何都不再重试。
-    const correctionPrompt = `${context}（系统纠正：你上一轮没有调用任何工具或 subagent，`
-      + '却输出了 [ASYNC]，后台实际上没有开始执行。现在必须立刻调用 subagent 或所需工具去办，'
-      + '在拿到后台 ID 之后再回复 [ASYNC]；如果不需要后台任务，就直接给出具体答复，'
-      + `不要再输出 [ASYNC]。）\n哥刚才说：\n${asrText}`;
-    let r = await this.session.ask(prompt, image, turn);
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      // S2：同步回复也可能是顶层或尾随的任务结果信封（带 UUID 头）。必须先拆信封再清洗，
-      // 否则 `taskId=` / `attemptId=` 会被当正文念出去、污染 summary 与账本。
-      // 标记在但形状不合法 → fail-closed，绝不把畸形头泄漏到 speech / text。
-      const resolved = resolveTaskResultText(r.text, { allowEmptyChildId: true });
-      if (!resolved.ok) {
-        this.log('  dsh     任务结果信封不合法，拒绝输出');
-        throw this.attachObservedAsyncTargets(new Error('任务结果信封不合法'), r);
-      }
-      const envelope = resolved.envelope;
-      const content = resolved.content;
-      const textRewritten = resolved.rewritten;
-      // 情绪标签与 `[原意: …]` 可能以任意顺序挡在前面；统一拆控制头，剩下的才是要念的话。
-      const tags = splitLeadingControlTags(content);
-      const emotion = tags.emotion;
-      const canonicalPrefix = tags.canonicalHeader;
-      const body = tags.body;
-      const receipts = r.toolReceipts ?? [];
-      const toolsSummary = `tools=${receipts.length}${receipts.length > 0 ? `[${receipts.map((t) => t.name).join(',')}]` : ''}`;
-      // P3.3：宿主结构化事件才是异步移交的单一真源；模型文本里的 `[ASYNC]` 只是可选提示。
-      const observedTarget = hasObservedAsyncTarget(r);
-      const asyncTagOnly = isAsyncDispatchTag(content);
-      const speech = cleanForSpeech(body);
-      // dsh 已把这一轮异步移交后台：不要当失败，也不要有声 —— 结果稍后从播报口回流。
-      // 合法任务结果信封不是异步移交标记，即使正文恰好含 `[ASYNC]` 也按同步结果处理。
-      if (envelope === null && asyncTagOnly) {
-        if (attempt === 0 && receipts.length === 0 && !observedTarget && r.detached !== true) {
-          // S6.3a/b：首轮裸 [ASYNC] 不直接当成功移交，追加恰好一次纠正调用。
-          this.log('  dsh     收到无工具且无后台目标的裸 [ASYNC]，自动纠正重试一次');
-          r = await this.session.ask(correctionPrompt, undefined, turn);
-          continue;
-        }
-        if (receipts.length === 0 && !observedTarget && r.detached !== true) {
-          // S6.3c：纠正轮仍是无工具无目标的裸 [ASYNC] → fail-closed，静默结束。
-          this.log('  dsh     纠正后仍是无工具裸 [ASYNC]，本轮静默结束');
-          return {
-            ...r,
-            text: '',
-            speech: '',
-            emotion,
-            path: 'dsh',
-            toolReceipts: receipts,
-            asyncDispatched: true,
-          };
-        }
-        this.log(`  dsh     异步移交后台，本轮主对话结束  ${toolsSummary}`);
-        // 旧版 DshSession 可能只给 `[ASYNC]`；新版若已从 host 事件带出目标身份，
-        // 这里必须原样透传，后续才能先 bind handoff 再接收 child 回调。
-        return {
-          ...r,
-          text: '',
-          speech: '',
-          emotion,
-          path: 'dsh',
-          toolReceipts: receipts,
-          asyncDispatched: true,
-          ...observedAsyncMeta(r),
-        };
-      }
-      // P3.3：宿主已观测到异步目标，清洗后却没有实质播报正文（空文本、只有情绪头 /
-      // 原意头）。此时按宿主 SSOT 直接归为异步移交：绝不重试，也不抛「没有可朗读的内容」。
-      if (envelope === null && !asyncTagOnly && observedTarget && speech === '') {
-        this.log(`  dsh     宿主已观测到异步目标，本轮无播报正文  ${toolsSummary}`);
-        return {
-          ...r,
-          text: '',
-          speech: '',
-          emotion,
-          path: 'dsh',
-          toolReceipts: receipts,
-          asyncDispatched: true,
-          ...observedAsyncMeta(r),
-        };
-      }
-      // 与 `onAnnounce` 同口径：可选的 `[原意: …]` 首行原样保留给上游抽
-      // `canonicalUser`（`cleanForSpeech` 会啃掉左括号），标签后的正文才清洗。
-      if (!speech) {
-        // 放手的那一轮：这一轮已经作废，空答复不是失败 —— 真正的答案之后从播报口出来
-        if (r.detached === true) {
-          this.log('  dsh     已放手（用户走了），答案之后从播报口出');
-          return {
-            ...r,
-            ...(textRewritten ? { text: content } : {}),
-            speech: '',
-            emotion,
-            path: 'dsh',
-          };
-        }
-        throw this.attachObservedAsyncTargets(new Error('清洗后没有可朗读的内容'), r);
-      }
-      const out = canonicalPrefix !== '' ? `${canonicalPrefix.trimEnd()}\n${speech}` : speech;
-      const usage = r.usage;
-      this.log(
-        `  dsh     ${(r.durationMs / 1000).toFixed(2)} s  `
-        + `${r.resumed ? '续会话' : '新会话'}  `
-        + `情绪=${emotion}  `
-        + `tokens=${usage?.inputTokens ?? '?'}/${usage?.outputTokens ?? '?'}`
-        + ` cache=${usage?.cacheReadTokens ?? 0}`
-        // 上下文规模：压缩阈值（12.5 万）看的是这条，累加的 input 看不出问题
-        + ` ctx=${usage?.contextTokens ?? '?'}`
-        + this.compactionHint(usage?.contextTokens)
-        + ` ${toolsSummary}`,
-      );
-      if (looksLikeUnbackedPromise(speech, receipts.length)) {
-        this.log('  dsh     ⚠ 空工具口头承诺（toolCalls=0，回复含待查/已办表述）');
-      }
+    const r = await this.session.ask(prompt, image, turn);
+    // S2：同步回复也可能是顶层或尾随的任务结果信封（带 UUID 头）。必须先拆信封再清洗，
+    // 否则 `taskId=` / `attemptId=` 会被当正文念出去、污染 summary 与账本。
+    // 标记在但形状不合法 → fail-closed，绝不把畸形头泄漏到 speech / text。
+    const resolved = resolveTaskResultText(r.text, { allowEmptyChildId: true });
+    if (!resolved.ok) {
+      this.log('  dsh     任务结果信封不合法，拒绝输出');
+      throw this.attachObservedAsyncTargets(new Error('任务结果信封不合法'), r);
+    }
+    const content = resolved.content;
+    const textRewritten = resolved.rewritten;
+    // 情绪标签与 `[原意: …]` 可能以任意顺序挡在前面；统一拆控制头，剩下的才是要念的话。
+    const tags = splitLeadingControlTags(content);
+    const emotion = tags.emotion;
+    const canonicalPrefix = tags.canonicalHeader;
+    const body = tags.body;
+    const receipts = r.toolReceipts ?? [];
+    const toolsSummary = `tools=${receipts.length}${receipts.length > 0 ? `[${receipts.map((t) => t.name).join(',')}]` : ''}`;
+    if (containsLegacyAsyncMarker(content)) {
+      this.log('  dsh     ⚠ legacy_async_marker_stripped where=agent.reply');
+    }
+    const speech = cleanForSpeech(body);
+    // A-S2.1：`asyncDispatched` 只由宿主目标推导 —— 有合法目标就是异步移交，
+    // 与正文是否为空、文本里写了什么无关。
+    const observedTarget = hasObservedAsyncTarget(r);
+    if (observedTarget && speech === '') {
+      this.log(`  dsh     宿主已观测到异步目标，本轮无播报正文  ${toolsSummary}`);
       return {
         ...r,
-        // 信封只用于路由：对外 `text` 也不得带 UUID 头，否则上游会把它当正文。
-        ...(textRewritten ? { text: content } : {}),
-        speech: out,
+        text: '',
+        speech: '',
         emotion,
         path: 'dsh',
         toolReceipts: receipts,
+        asyncDispatched: true,
+        ...observedAsyncMeta(r),
       };
     }
-    // 两轮都已走完：attempt 1 的每个分支都会 return 或抛错，这里只是类型兜底。
-    throw new Error('无工具裸 [ASYNC] 纠正轮未产出结果');
+    // 与 `onAnnounce` 同口径：可选的 `[原意: …]` 首行原样保留给上游抽
+    // `canonicalUser`（`cleanForSpeech` 会啃掉左括号），标签后的正文才清洗。
+    if (!speech) {
+      // 放手的那一轮：这一轮已经作废，空答复不是失败 —— 真正的答案之后从播报口出来
+      if (r.detached === true) {
+        this.log('  dsh     已放手（用户走了），答案之后从播报口出');
+        return {
+          ...r,
+          ...(textRewritten ? { text: content } : {}),
+          speech: '',
+          emotion,
+          path: 'dsh',
+        };
+      }
+      throw this.attachObservedAsyncTargets(new Error('清洗后没有可朗读的内容'), r);
+    }
+    const out = canonicalPrefix !== '' ? `${canonicalPrefix.trimEnd()}\n${speech}` : speech;
+    const usage = r.usage;
+    this.log(
+      `  dsh     ${(r.durationMs / 1000).toFixed(2)} s  `
+      + `${r.resumed ? '续会话' : '新会话'}  `
+      + `情绪=${emotion}  `
+      + `tokens=${usage?.inputTokens ?? '?'}/${usage?.outputTokens ?? '?'}`
+      + ` cache=${usage?.cacheReadTokens ?? 0}`
+      // 上下文规模：压缩阈值（12.5 万）看的是这条，累加的 input 看不出问题
+      + ` ctx=${usage?.contextTokens ?? '?'}`
+      + this.compactionHint(usage?.contextTokens)
+      + ` ${toolsSummary}`,
+    );
+    if (looksLikeUnbackedPromise(speech, receipts.length)) {
+      this.log('  dsh     ⚠ 空工具口头承诺（toolCalls=0，回复含待查/已办表述）');
+    }
+    return {
+      ...r,
+      // 信封只用于路由：对外 `text` 也不得带 UUID 头，否则上游会把它当正文。
+      ...(textRewritten ? { text: content } : {}),
+      speech: out,
+      emotion,
+      path: 'dsh',
+      toolReceipts: receipts,
+      ...(observedTarget ? { asyncDispatched: true, ...observedAsyncMeta(r) } : {}),
+    };
   }
 
   /** 把本轮已观测到的异步宿主目标附到异常上，便于中止路径定向收尾已派发子代理/作业。 */

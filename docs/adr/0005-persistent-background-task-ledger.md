@@ -29,6 +29,8 @@
 
 local continuable child 的持久 Session 是续作前提；resident activation、inbox、父子所有权图、活动执行和 parent mailbox 不视为跨进程事实。重启后由主会话重新调用 `send_message`。当前仓库没有直接 child delivery API，也没有消费 `send_message` 的 `tool/result`；实现必须补上结构化观察端口，不能只信模型文本 `[ASYNC]`。
 
+> 注（2026-12-10）：初次异步移交的绑定证据已由 [ADR-0008](0008-cordis-async-dispatch-ssot.md) 收口为宿主 `asyncDispatches`（唯一目标时才填单目标字段）。本段正文不改。本段对模型文本 `[ASYNC]` 的依赖已被 [ADR-0010](0010-remove-async-text-protocol.md) 取代：正文不参与移交判定。
+
 普通 bash/pwsh job 的进程和输出 ring 不恢复。持久账本只能记录它进入 `unknown`，由用户明确要求后重新执行。
 
 `asyncTargetId` 能定位 child 或 job，却不能识别同一个 child 的不同执行尝试。重试后必须增加 `attemptId`，回调只按尝试信封结算。`session/fork` 返回值里的 child 是新主会话，不是本文的 subagent `childId`，两者不得混用。
@@ -259,6 +261,8 @@ interface BackgroundTaskLedger {
 
 首次派发和 continuation 都必须在 child 指令中携带相同 `【TASK_RESULT】` 信封要求。结构化 host 观察一旦给出 child/job 目标，必须先把 `attempt.handoff` 持久化，再把对应回调交给路由。只有 `[ASYNC]` 而没有 host child/job 观察值时，可维持当前进程的旧兼容路径，但不得写入伪造的 child 索引，恢复查询的 `canContinue=false`。
 
+> 注（2026-12-10）：已由 [ADR-0008](0008-cordis-async-dispatch-ssot.md) 修订。现行初次移交不再把「只有 `[ASYNC]`」维持成旧兼容绑定：无工具且无宿主目标时先纠正重试一次，仍无目标则静默结束，不写伪造 child/job。本段正文不改。其中「只有 `[ASYNC]`」的兼容路径与纠正重试已被 [ADR-0010](0010-remove-async-text-protocol.md) 取代：无目标且清洗后无可朗读内容时直接显式失败。
+
 若外部派发已经发生而 handoff 尚未落盘就崩溃，该 attempt 只能进入 `unknown` 并等待用户决策；由于缺少持久目标绑定，迟到回调不得自动结算。恢复文档不得承诺这个窗口可凭 task/attempt 单独补结果。
 
 `asyncPending` 仍是当前进程的调度集合。启动恢复不把旧 `unknown` 直接塞进它，而是由续作适配器创建新尝试后再进入总线。
@@ -409,6 +413,8 @@ childId: <childId>
 
 `[ASYNC]` 单独不构成接受证明。host 明确拒绝、工具结果错误、主轮正常结束但没有匹配工具调用，均为 `rejected`；RPC 超时、进程断开或结果归属不明为 `unknown`。
 
+> 注（2026-12-10）：本段是**续作**接受条件，`src/subagent-continuation.ts` 仍同时要求结构化 `send_message` 成功与正文 `isAsyncDispatchTag`。初次派发的接受证明已改由 [ADR-0008](0008-cordis-async-dispatch-ssot.md) 的宿主 `asyncDispatches` 承担，不以本段第 4 条为准。本段正文不改。续作对正文 `[ASYNC]` 的要求（§6.2 提示末行、第 4 条与「`[ASYNC]` 单独不构成接受证明」）已被 [ADR-0010](0010-remove-async-text-protocol.md) 取代：接受只看结构化投递回执，正文不再要求任何标记。
+
 ### 6.3 尝试生成时序
 
 1. `ledger.retry(taskId)` 写 `attempt.retry_started`，旧尝试记录 `supersededBy`，生成新的 `attemptId`，并在新尝试上持久化预期 child/target/session 索引。
@@ -430,6 +436,8 @@ childId: <childId>
 | external subagent provider | 标记 `unknown`，重新发起外部执行 |
 | 有副作用任务 | 查询展示 `unknown`，重试前要求用户明确确认 |
 | 无 host child/job 证据的旧 `[ASYNC]` | `canContinue=false`，只能新建普通任务，不伪造续作 |
+
+> 注（2026-12-10）：上表「无 host 证据的旧 `[ASYNC]`」一行与 [ADR-0008](0008-cordis-async-dispatch-ssot.md) 的绑定规则一致。初次移交的证明改为宿主目标列表；本行正文不改。该行对 `[ASYNC]` 的依赖已被 [ADR-0010](0010-remove-async-text-protocol.md) 取代：没有宿主目标的旧标记不再形成任何任务或续作入口。
 
 ## 7. 启动恢复顺序
 
@@ -507,6 +515,8 @@ dsh 主会话仍在第一次 `ask()` 时惰性 resume；启动不为了账本额
 7. `unknown` 查询展示 child、parent session 和可续作能力；缺 host 证据时 `canContinue=false`。
 8. 首次派发与 continuation 的 prompt 都含 task/attempt 身份，并要求 child 回报同一身份。
 9. continuation 只有匹配的成功 `tool/result + [ASYNC]` 才 accepted；仅文本、tool/call、错误结果、目标不符分别拒绝。
+
+> 注（2026-12-10）：本条仍是续作口径（见 [ADR-0008](0008-cordis-async-dispatch-ssot.md) §2.4）。初次移交不再以「正文 `[ASYNC]` + 宿主观察」为接受证明。本条正文不改。续作接受对正文 `[ASYNC]` 的要求已被 [ADR-0010](0010-remove-async-text-protocol.md) 取代：配对 `send_message` 成功即 accepted，与正文内容无关。
 10. continuation 超时/断线归 unknown，不自动重发。
 11. child 回调缺信封、childId 不符或 targetId 缺失/不符时不结算。
 12. 取消确认后的迟到回调不会产生播报或 Omni 快照更新。

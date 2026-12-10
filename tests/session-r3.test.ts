@@ -447,6 +447,7 @@ test('S26.1 窗口内 toolCall.callId 不属于本轮调用的 job/registered �
   const h = await makeHarness(t);
   h.plans.set('wrong job call', {
     turn: 1,
+    text: '普通答复',
     emit(sdk, sessionId) {
       genericToolCall(sdk, sessionId, 1, 'known-call');
       registerJob(sdk, sessionId, 'foreign-job', 'foreign-call');
@@ -464,6 +465,7 @@ test('S26.2 一个带 callId 与一个无 callId 的 send_message 不得配对�
   const h = await makeHarness(t);
   h.plans.set('mixed send calls', {
     turn: 1,
+    text: '普通答复',
     emit(sdk, sessionId) {
       sendMessageCall(sdk, sessionId, 1, 'child-with-id', 'with-call-id');
       sendMessageCall(sdk, sessionId, 1, 'child-without-id');
@@ -533,7 +535,7 @@ test('S21.9 ended 前台不接收 turn/end 后下一轮的回执与宿主事实'
   const h = await makeHarness(t);
   h.plans.set('ended foreground', {
     turn: 1,
-    text: '[ASYNC]',
+    text: '普通答复',
     afterEnd: [
       { type: 'turn/start', data: { turn: 2 } },
       {

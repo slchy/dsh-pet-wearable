@@ -623,8 +623,9 @@ async function runSdkTailScenario(input: {
     turn, message: { content: [{ type: 'text', text: input.ending }] },
   });
   sessionEvent(session, seq, 'turn/end', { turn, reason: { kind: 'stop' } });
+  const asyncDispatches = router.readAsyncDispatches();
   router.finishForeground();
-  session.ask = async () => taskResultAsk(router.view().assistantText);
+  session.ask = async () => ({ ...taskResultAsk(router.view().assistantText), asyncDispatches });
   const agent = new VoiceAgent(session, () => {}, null);
   const reply = await agent.reply('Bangumi T6');
   return { session, agent, reply, router };
@@ -659,22 +660,16 @@ test('S4 无新异步派发时，合法任务信封单独保护前台尾步正�
   assert.notEqual(noNotice.reply.asyncDispatched, true);
 });
 
-test('S4 普通前台正文之后的尾步 [ASYNC] 仍覆盖为异步移交', async (t) => {
-  const plain = '已经核对到这一卷的正式标题。';
-  const plainGuard = await runSdkTailScenario({ body: plain, ending: '[ASYNC]' });
-  t.after(() => { plainGuard.agent.dispose(); plainGuard.session.stop(); });
-  assert.equal(plainGuard.router.view().assistantText, '[ASYNC]');
-  assert.equal(plainGuard.reply.asyncDispatched, true);
-});
-
-test('S4 通知之后观测到新的异步派发时尾步 [ASYNC] 仍覆盖正文', async (t) => {
+test('S4 通知之后新宿主目标决定空尾步异步移交', async (t) => {
   const plain = '已经核对到这一卷的正式标题。';
   for (const dispatch of ['subagent/catalog', 'job/registered', 'subagent.started'] as const) {
     await t.test(dispatch, async (subtest) => {
-      const guarded = await runSdkTailScenario({ body: plain, notice: 'subagent-settled', dispatch, ending: '[ASYNC]' });
+      const guarded = await runSdkTailScenario({ body: plain, notice: 'subagent-settled', dispatch, ending: '' });
       subtest.after(() => { guarded.agent.dispose(); guarded.session.stop(); });
-      assert.equal(guarded.router.view().assistantText, '[ASYNC]', `${dispatch} 后新的移交仍应覆盖正文`);
+      assert.equal(guarded.router.view().assistantText, '', `${dispatch} 后新的移交仍应覆盖正文`);
       assert.equal(guarded.reply.asyncDispatched, true);
+      assert.equal(guarded.reply.asyncDispatches?.length, 1);
+      assert.equal(guarded.reply.asyncDispatches?.[0]?.targetId, dispatch === 'job/registered' ? 'job-new' : 'child-new');
     });
   }
 });

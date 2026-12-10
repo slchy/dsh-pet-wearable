@@ -18,6 +18,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { OmniShadow, type OmniShadowOptions } from '../src/omni-shadow.ts';
+import { MAX_PENDING_DELETES } from '../src/omni/control-plane.ts';
+import { MAX_STATIC_MEMORY_CHARS } from '../src/omni/protocol.ts';
 import { OMNI_SHORT_INSTRUCTIONS } from '../src/persona.ts';
 import type { AgentAudioAnswer } from '../src/providers.ts';
 import type { RealtimeSocket } from '../src/qwen-realtime-asr.ts';
@@ -1512,9 +1514,9 @@ test('长期记忆超过 600 字截断；缺的事实块和空热词都不写', 
   assert.equal(memoryText.startsWith(OMNI_SHORT_INSTRUCTIONS), true);
   assert.equal(memoryText.includes('【当前日期参考】'), false);
   const fact = memoryText.slice(OMNI_SHORT_INSTRUCTIONS.length + marker.length);
-  assert.equal(fact, `头${'记'.repeat(599)}`);
-  assert.equal(fact.length, 600);
-  assert.equal(memoryText.length, OMNI_SHORT_INSTRUCTIONS.length + marker.length + 600);
+  assert.equal(fact, `头${'记'.repeat(MAX_STATIC_MEMORY_CHARS - 1)}`);
+  assert.equal(fact.length, MAX_STATIC_MEMORY_CHARS);
+  assert.equal(memoryText.length, OMNI_SHORT_INSTRUCTIONS.length + marker.length + MAX_STATIC_MEMORY_CHARS);
 
   const clockOnly = make('off', {
     instructions: 'BASE',
@@ -2216,14 +2218,14 @@ test('deleteItems：忙时排队，ready 时删除；discard 删得掉 function_
   capped.ready();
   capped.shadow.restart([Buffer.alloc(MS * 20)]);
   capped.shadow.seal(1, 5);
-  capped.shadow.deleteItems(Array.from({ length: 65 }, (_, i) => `id_${i}`));
+  capped.shadow.deleteItems(Array.from({ length: MAX_PENDING_DELETES + 1 }, (_, i) => `id_${i}`));
   capped.socket.message({ type: 'response.done', response: { status: 'completed' } });
   const deletedIds = capped.socket.sent
     .filter((frame) => frame.type === 'conversation.item.delete')
     .map((frame) => frame.item_id);
-  assert.equal(deletedIds.length, 64);
+  assert.equal(deletedIds.length, MAX_PENDING_DELETES);
   assert.equal(deletedIds[0], 'id_1');
-  assert.equal(deletedIds.at(-1), 'id_64');
+  assert.equal(deletedIds.at(-1), `id_${MAX_PENDING_DELETES}`);
 
   const dead = make('full');
   dead.ready();

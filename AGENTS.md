@@ -94,6 +94,13 @@ ssh -i $k user@host "echo $b64 | base64 -d | bash -s"
 `personaPrefix` 里那八个标签也必须与 `EMOTION_LABELS` 对齐（快车道六种是刻意的既有
 行为，见 `persona.ts` 注释，别顺手「修正」成八种）。
 
+独立 spawn 的子代理另有一份**执行器**人设，不是第二份米馍：
+`mcp/mcp-subagent-guard.mjs` 的 `SUBAGENT_PERSONA` 只描述查证行为，不含语音寒暄。
+`subagent_fork` 复用主会话前缀，不改写它。不要把它抄进 `persona.ts`，也不要在
+子代理提示里再写一份米馍。同一文件还拦住主对话对非白名单外部 `mcp__*` 的同步调用
+（白名单缺省 `camera` / `session` / `memory` / `sessions`），并给根会话注册
+`voice_report`。这是工具面约束，不是语音人设，也不改「守卫轮」那一节的委派口径。
+
 ## 跨层数据要一路接到底
 
 **一处产生、另一处需要的数据，中间每一层的签名都必须带上它。** 用可选字段
@@ -106,7 +113,7 @@ ssh -i $k user@host "echo $b64 | base64 -d | bash -s"
 | 情绪标签 | 模型回复开头 `[开心]` | `providers.ts` 的 `setAnnouncer` 只声明了 `speech` | 后台汇报永远平静语气 |
 | 电量 / 佩戴 | 设备上行 `{"kind":"power","percent":77}` | 只喂给宠物环，`agent` 那条路上没有 | 问「眼镜还剩多少电」，答「读不到，没有接口」 |
 | 情绪标签（离线） | 同上 | `announceStore` 只存 `text` | 离线攒的播报补播时又变回平静 |
-| 「放手」的答复 | `DshSession.onDetachedAnswer` | `DshAgent` **根本没实现 `detachTurn()`**，而 `FrontedAgent` 写的是 `inner.detachTurn?.(ticket)` | 插话后委派轮跑完既没播报也没回注，日志里连一行都不出（上线以来一次没生效） |
+| 「放手」的答复 | `DshSession.onDetachedAnswer` | 当时 `DshAgent` 没实现 `detachTurn()`，而 `FrontedAgent` 写的是 `inner.detachTurn?.(ticket)`。现在 `agent.ts` 的 `detachTurn` 转到 `session.detachTurn` | 插话后委派轮跑完既没播报也没回注，日志里连一行都不出（补上之前一次没生效） |
 | `voiced`（门控后的人声态） | 能量门 | `qwen-realtime-asr` 的 provider 包装写成 `feed:(pcm)=>asr.feed(pcm)` | 尾静音过滤上线一次没生效，幻觉定音照样入库 |
 
 **可选能力的透传已经不再靠手抄**：`src/keepalive.ts` 的 `trackActivity()` 用 `Proxy`

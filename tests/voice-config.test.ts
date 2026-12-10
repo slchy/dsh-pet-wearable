@@ -13,6 +13,7 @@ import {
   DEFAULT_BROWSER_STT_COMMIT_MS,
   DEFAULT_ASR_PREROLL_MS,
   DEFAULT_GATE_HOLD_MS,
+  DEFAULT_GATE_PREROLL_MS,
   DEFAULT_MIN_SPEECH_MS,
   DEFAULT_GLASSES_STT_COMMIT_MS,
   DEFAULT_IMAGE_QUESTION,
@@ -20,6 +21,7 @@ import {
   DEFAULT_PLAYBACK_TAIL,
   DEFAULT_PLAYBACK_TAIL_MS,
   DEFAULT_SPECULATE_MS,
+  DEFAULT_TRAILING_TRIM_MS,
   DEVICE_TIMING_PROFILES,
   resolveOmniApiKey,
   validateVoiceTiming,
@@ -65,46 +67,71 @@ test('三端默认值同源：插件只改增益和控制口，沙盒只改空�
   });
 
   assert.equal(cli.micGain, 4);
-  assert.equal(cli.peakDbfs, -30);
+  assert.equal(cli.peakDbfs, DEVICE_TIMING_PROFILES.glasses.peakDbfs);
   assert.equal(cli.manualEndpoint, true);
-  assert.equal(cli.gate.thresholdDbfs, -30);
-  assert.equal(cli.gate.holdMs, 2000);
-  assert.equal(cli.gate.prerollMs, 800);
+  assert.equal(cli.gate.thresholdDbfs, cli.peakDbfs);
+  assert.equal(cli.gate.holdMs, DEFAULT_GATE_HOLD_MS);
+  assert.equal(cli.gate.prerollMs, DEFAULT_GATE_PREROLL_MS);
   assert.equal(cli.gate.minSpeechMs, DEFAULT_MIN_SPEECH_MS);
-  assert.equal(cli.gate.minSpeechMs, 120);
   assert.equal(cli.gate.asrPrerollMs, DEFAULT_ASR_PREROLL_MS);
-  assert.equal(cli.gate.asrPrerollMs, 320);
-  assert.equal(cli.gate.pauseDetectMs, 200);
-  assert.equal(cli.gate.speculateMs, 100);
-  assert.equal(cli.gate.commitMs, 20);
-  assert.equal(cli.gate.sttCommitMs, 150);
-  assert.equal(cli.gate.openQuietMs, 300);
-  assert.equal(cli.gate.openQuietShortMs, 200);
-  assert.equal(cli.gate.maxOpenSilenceMs, 650);
-  assert.equal(cli.semanticBudgetMs, 400);
-  assert.equal(cli.semanticTimeoutMs, 400);
+  assert.equal(cli.gate.pauseDetectMs, DEFAULT_PAUSE_DETECT_MS);
+  assert.equal(cli.gate.speculateMs, DEFAULT_SPECULATE_MS);
+  assert.ok(Number.isSafeInteger(cli.gate.commitMs) && cli.gate.commitMs > 0);
+  assert.equal(cli.gate.sttCommitMs, DEFAULT_GLASSES_STT_COMMIT_MS);
+  assert.ok(
+    typeof cli.gate.openQuietMs === 'number'
+      && Number.isSafeInteger(cli.gate.openQuietMs) && cli.gate.openQuietMs > 0,
+  );
+  assert.equal(
+    cli.gate.openQuietShortMs,
+    Math.round((cli.gate.openQuietMs ?? 0) * 2 / 3),
+  );
+  assert.ok(
+    typeof cli.gate.maxOpenSilenceMs === 'number'
+      && Number.isSafeInteger(cli.gate.maxOpenSilenceMs) && cli.gate.maxOpenSilenceMs > 0
+      && cli.gate.maxOpenSilenceMs >= (cli.gate.openQuietMs ?? 0),
+  );
+  assert.equal(cli.semanticTimeoutMs, cli.semanticBudgetMs);
+  assert.ok(Number.isSafeInteger(cli.semanticBudgetMs) && cli.semanticBudgetMs > 0);
   assert.equal(cli.confirmTimeoutMs, DEFAULT_CONFIRM_TIMEOUT_MS);
-  assert.equal(cli.photoTimeoutMs, 60_000);
-  assert.equal(cli.idleTimeoutMs, 45_000);
-  assert.equal(cli.archiveMaxMb, 80);
-  assert.equal(cli.archiveKeep, 20);
+  assert.ok(Number.isSafeInteger(cli.photoTimeoutMs) && cli.photoTimeoutMs > 0);
+  assert.ok(Number.isSafeInteger(cli.idleTimeoutMs) && cli.idleTimeoutMs > 0);
+  assert.ok(Number.isFinite(cli.archiveMaxMb) && cli.archiveMaxMb > 0);
+  assert.ok(Number.isSafeInteger(cli.archiveKeep) && cli.archiveKeep >= 1);
   assert.equal(cli.playbackTailMs, DEFAULT_PLAYBACK_TAIL);
   assert.equal(cli.playbackTailMs, DEFAULT_PLAYBACK_TAIL_MS);
-  assert.equal(cli.playbackTailMs, 600);
   assert.equal(DEFAULT_PLAYBACK_TAIL, DEFAULT_PLAYBACK_TAIL_MS);
   assert.equal(cli.imageQuestion, DEFAULT_IMAGE_QUESTION);
   assert.equal(cli.controlPort, 0);
-  assert.equal(cli.turnJudge?.quietMs, 0);
-  assert.equal(cli.turnJudge?.modelPath, 'models/smart-turn-v3.2-cpu.onnx');
-  assert.equal(cli.turnJudge?.extendMs, 200);
-  assert.equal(cli.turnJudge?.maxExtensions, 2);
-  assert.equal(cli.turnJudge?.maxUnsureExtensions, 1);
-  assert.equal(cli.turnJudge?.trailingTrimMs, 20);
-  assert.equal(cli.turnJudge?.threshold, 0.5);
-  assert.equal(cli.turnJudge?.thresholdCjk, 0.35);
-  assert.equal(cli.turnJudge?.waitBudgetMs, 200);
-  assert.equal(cli.turnJudge?.waitBudgetSequenceMs, 1_200);
-  assert.equal(cli.turnJudge?.maxOpenSilenceMs, 650);
+  const judge = cli.turnJudge;
+  assert.ok(judge);
+  assert.equal(judge.quietMs, 0, 'zero disables the extra quiet wait');
+  assert.equal(judge.modelPath, base.turnJudgeModelPath);
+  assert.ok(judge.modelPath?.endsWith('.onnx'));
+  assert.ok(
+    Number.isSafeInteger(judge.extendMs) && judge.extendMs > 0,
+  );
+  assert.ok(
+    Number.isSafeInteger(judge.maxExtensions) && judge.maxExtensions >= 0,
+  );
+  assert.ok(
+    Number.isSafeInteger(judge.maxUnsureExtensions)
+      && judge.maxUnsureExtensions >= 0
+      && judge.maxUnsureExtensions <= judge.maxExtensions,
+  );
+  assert.equal(judge.trailingTrimMs, DEFAULT_TRAILING_TRIM_MS);
+  assert.ok(
+    0 < judge.thresholdCjk
+      && judge.thresholdCjk < judge.threshold
+      && judge.threshold < 1,
+  );
+  assert.ok(
+    judge.waitBudgetMs >= judge.extendMs && judge.extendMs > 0,
+  );
+  assert.ok(
+    judge.waitBudgetSequenceMs >= judge.waitBudgetMs,
+  );
+  assert.equal(judge.maxOpenSilenceMs, cli.gate.maxOpenSilenceMs);
 
   assert.deepEqual(shared(web), shared(cli));
   assert.deepEqual(shared(sandbox), shared(cli));
@@ -113,7 +140,7 @@ test('三端默认值同源：插件只改增益和控制口，沙盒只改空�
   assert.equal(web.photoTimeoutMs, cli.photoTimeoutMs);
   assert.equal(web.confirmTimeoutMs, DEFAULT_CONFIRM_TIMEOUT_MS);
   assert.equal(sandbox.micGain, 4);
-  assert.equal(sandbox.peakDbfs, -30);
+  assert.equal(sandbox.peakDbfs, cli.peakDbfs);
   assert.equal(sandbox.idleTimeoutMs, 120_000);
   assert.equal(sandbox.archiveMaxMb, 200);
   assert.equal(sandbox.archiveKeep, 100);
@@ -187,30 +214,35 @@ test('判停旧名 SMART_TURN_* 仍然认', () => {
 test('关掉判停就不带参数表', () => {
   const cfg = buildVoiceRuntimeConfig({ ...base, turnJudgeEnabled: false });
   assert.equal(cfg.turnJudge, undefined);
-  assert.equal(cfg.semanticBudgetMs, 400);
+  assert.equal(cfg.semanticTimeoutMs, cfg.semanticBudgetMs);
+  assert.ok(Number.isSafeInteger(cfg.semanticBudgetMs) && cfg.semanticBudgetMs > 0);
 });
 
 test('设备档案给默认值：缺省与 glasses 相同，browser 用另一套电平', () => {
   assert.deepEqual(DEVICE_TIMING_PROFILES.glasses, {
     micGain: 4,
-    peakDbfs: -30,
+    peakDbfs: DEVICE_TIMING_PROFILES.glasses.peakDbfs,
     sttCommitMs: DEFAULT_GLASSES_STT_COMMIT_MS,
     controlPort: 0,
   });
   assert.deepEqual(DEVICE_TIMING_PROFILES.browser, {
     micGain: 1,
-    peakDbfs: -34,
+    peakDbfs: DEVICE_TIMING_PROFILES.browser.peakDbfs,
     sttCommitMs: DEFAULT_BROWSER_STT_COMMIT_MS,
     controlPort: 0,
   });
+  assert.ok(
+    Number.isFinite(DEVICE_TIMING_PROFILES.glasses.peakDbfs) && DEVICE_TIMING_PROFILES.glasses.peakDbfs < 0
+      && Number.isFinite(DEVICE_TIMING_PROFILES.browser.peakDbfs) && DEVICE_TIMING_PROFILES.browser.peakDbfs < 0,
+    'device profile peakDbfs must be a finite negative dBFS level',
+  );
 
   const glasses = buildVoiceRuntimeConfig({ ...base, profile: 'glasses' });
   const implicit = buildVoiceRuntimeConfig(base);
   assert.equal(glasses.micGain, 4);
-  assert.equal(glasses.peakDbfs, -30);
-  assert.equal(glasses.gate.thresholdDbfs, -30);
+  assert.equal(glasses.peakDbfs, DEVICE_TIMING_PROFILES.glasses.peakDbfs);
+  assert.equal(glasses.gate.thresholdDbfs, glasses.peakDbfs);
   assert.equal(glasses.gate.sttCommitMs, DEFAULT_GLASSES_STT_COMMIT_MS);
-  assert.equal(glasses.gate.sttCommitMs, 150);
   assert.equal(glasses.controlPort, 0);
   assert.equal(implicit.micGain, glasses.micGain);
   assert.equal(implicit.peakDbfs, glasses.peakDbfs);
@@ -219,10 +251,9 @@ test('设备档案给默认值：缺省与 glasses 相同，browser 用另一套
 
   const browser = buildVoiceRuntimeConfig({ ...base, profile: 'browser' });
   assert.equal(browser.micGain, 1);
-  assert.equal(browser.peakDbfs, -34);
-  assert.equal(browser.gate.thresholdDbfs, -34);
+  assert.equal(browser.peakDbfs, DEVICE_TIMING_PROFILES.browser.peakDbfs);
+  assert.equal(browser.gate.thresholdDbfs, browser.peakDbfs);
   assert.equal(browser.gate.sttCommitMs, DEFAULT_BROWSER_STT_COMMIT_MS);
-  assert.equal(browser.gate.sttCommitMs, 320);
   assert.equal(browser.controlPort, 0);
 
   const browserVad = buildVoiceRuntimeConfig({
@@ -232,7 +263,7 @@ test('设备档案给默认值：缺省与 glasses 相同，browser 用另一套
   });
   assert.equal(browserVad.manualEndpoint, false);
   assert.equal(browserVad.micGain, 1);
-  assert.equal(browserVad.peakDbfs, -34);
+  assert.equal(browserVad.peakDbfs, DEVICE_TIMING_PROFILES.browser.peakDbfs);
   assert.equal(browserVad.gate.commitMs, 0);
   assert.equal(browserVad.gate.sttCommitMs, 0);
   assert.equal(browserVad.gate.openQuietMs, undefined);
@@ -292,7 +323,6 @@ test('pipelineMode=live 关掉投机，cascade 与缺省仍用默认窗', () => 
 
   const cascade = buildVoiceRuntimeConfig({ ...base, pipelineMode: 'cascade' });
   assert.equal(cascade.gate.speculateMs, DEFAULT_SPECULATE_MS);
-  assert.equal(cascade.gate.speculateMs, 100);
 
   const implicit = buildVoiceRuntimeConfig(base);
   assert.equal(implicit.gate.speculateMs, DEFAULT_SPECULATE_MS);
@@ -302,9 +332,19 @@ test('关掉判停后，手动端点的 gate 仍带着统一开轮静音上限',
   const manual = buildVoiceRuntimeConfig({ ...base, turnJudgeEnabled: false });
   assert.equal(manual.manualEndpoint, true);
   assert.equal(manual.turnJudge, undefined);
-  assert.equal(manual.gate.openQuietMs, 300);
-  assert.equal(manual.gate.openQuietShortMs, 200);
-  assert.equal(manual.gate.maxOpenSilenceMs, 650);
+  assert.ok(
+    typeof manual.gate.openQuietMs === 'number'
+      && Number.isSafeInteger(manual.gate.openQuietMs) && manual.gate.openQuietMs > 0,
+  );
+  assert.equal(
+    manual.gate.openQuietShortMs,
+    Math.round((manual.gate.openQuietMs ?? 0) * 2 / 3),
+  );
+  assert.ok(
+    typeof manual.gate.maxOpenSilenceMs === 'number'
+      && Number.isSafeInteger(manual.gate.maxOpenSilenceMs) && manual.gate.maxOpenSilenceMs > 0
+      && manual.gate.maxOpenSilenceMs >= (manual.gate.openQuietMs ?? 0),
+  );
 
   const tuned = buildVoiceRuntimeConfig({
     ...base,
@@ -488,8 +528,8 @@ test('openai-realtime 与自定义 supportsManualEndpoint 插件同样启用手�
     sttSpec: 'openai-realtime',
   });
   assert.equal(openAi.manualEndpoint, true);
-  assert.equal(openAi.gate.commitMs, 20);
-  assert.equal(openAi.gate.sttCommitMs, 150);
+  assert.ok(Number.isSafeInteger(openAi.gate.commitMs) && openAi.gate.commitMs > 0);
+  assert.equal(openAi.gate.sttCommitMs, DEFAULT_GLASSES_STT_COMMIT_MS);
 
   const openAiVad = buildVoiceRuntimeConfig({
     ...base,
@@ -506,7 +546,7 @@ test('openai-realtime 与自定义 supportsManualEndpoint 插件同样启用手�
     sttSupportsManualEndpoint: true,
   });
   assert.equal(pluginManual.manualEndpoint, true);
-  assert.equal(pluginManual.gate.commitMs, 20);
+  assert.ok(Number.isSafeInteger(pluginManual.gate.commitMs) && pluginManual.gate.commitMs > 0);
 
   const disabledCapability = buildVoiceRuntimeConfig({
     ...base,

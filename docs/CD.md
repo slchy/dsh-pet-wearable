@@ -272,9 +272,10 @@ RestartSec=3
 
 现行规则（逐条对应代码）：
 
-1. `scripts/install-profile-patch.mjs` 把 `mcp/profile.cordis.yml` 复制到
-   `<DSH_HOME>/profiles/sdk/cordis.patch.yml`；`DSH_HOME` 缺省 `~/.dsh`，空串/纯空白
-   按未设处理。
+1. `scripts/install-profile-patch.mjs` 先把 `mcp/mcp-subagent-guard.mjs` 原子写到
+   `<DSH_HOME>/profiles/sdk/mcp-subagent-guard.mjs`，再把 `mcp/profile.cordis.yml`
+   原子写到 `<DSH_HOME>/profiles/sdk/cordis.patch.yml`。`DSH_HOME` 缺省 `~/.dsh`，
+   空串/纯空白按未设处理。只看到 patch、没有守卫模块时，profile 里的插件会加载失败。
 2. `remote-deploy.sh` 只在调用安装脚本的那一行把 `DEPLOY_DSH_HOME` 映射成 `DSH_HOME`：
    `DSH_HOME="${DEPLOY_DSH_HOME}" node .../install-profile-patch.mjs`。
    **它不修改 systemd，也不把 `DEPLOY_DSH_HOME` 传给 dsh 子进程。**
@@ -308,7 +309,7 @@ sudo cat "/proc/${pid}/environ" | tr '\0' '\n' | grep -E '^(HOME|DSH_HOME)='
 #    DEPLOY_DSH_HOME=<服务用户 HOME>/.dsh
 
 # 4) 部署后核对 patch 的落点和时间
-ls -l "<服务用户 HOME>/.dsh/profiles/sdk/cordis.patch.yml"
+ls -l "<服务用户 HOME>/.dsh/profiles/sdk/cordis.patch.yml" "<服务用户 HOME>/.dsh/profiles/sdk/mcp-subagent-guard.mjs"
 ```
 
 还要保证执行 `remote-deploy.sh` 的 SSH 用户**能进入并写入**这个目录。服务用户 HOME

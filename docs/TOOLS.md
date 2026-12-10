@@ -452,7 +452,7 @@ inline 回退时同一位置写 `主线程 inline`。
 | `scripts/probe-stream-shape.mjs` | 长回答时 `assistant/message` 推几次（能不能做流式 TTS 的决定性证据） |
 | `scripts/probe-api-speed.sh` | 裸 DeepSeek API 的 TTFT + token/s（判断慢在模型还是 dsh 层） |
 | `scripts/probe-announce.mjs` | 「后台 job 结算 → 播报」这条链路走不走得通 |
-| `scripts/patch-sdk-cancel.mjs` | 给 dsh SDK 补 `session/cancel`（`--check` 返回 0 = 已打） |
+| `scripts/patch-sdk-cancel.mjs` | 给 dsh SDK 补 `session/cancel` **v2**（主轮 + `childIds` / `jobIds` 定向取消）。`--check` 退出码 0 = v2 在，3 = 不在（只打过 v1 也算不在） |
 | `scripts/patch-sdk-fork.mjs` | 给 dsh SDK 补 `session/fork`（双轨撤回用；`--check` 返回 0 = 已打） |
 | `bench/latency/probe-dsh-fork.mjs` | 验 fork 能不能用、切点取在哪才干净（起真 dsh，跑两轮再切掉第二轮） |
 | `bench/eot/our_judge_adapter.py` | 把线上判停器接到公开基准 `livekit/eot-bench` 上（numpy + onnxruntime，不装 torch）；跑法见 `bench/eot/README.md`，结果见 `docs/EOT-BENCH-RESULTS.md` |
@@ -461,7 +461,59 @@ inline 回退时同一位置写 `主线程 inline`。
 | `bench/eot/turn_open_probe.py` | 量「开轮时静音多长」和「开早了之后发生什么」（结局 a/b/c 三分类） |
 | `bench/eot/judge_extend_probe.py` | 数每一次 `extend` 到底救到没有（窗口内用户有没有重新出声） |
 | `bench/eot/paired_replay.py` / `degrade_probe.py` | 判停模型的**唯一有效评估口径**（真机配对重放）+ 把 bench 音频走真机链路的消融（分离「音频链路」与「问题定义」） |
-| `scripts/install-profile-patch.mjs` | 把人设 patch 装进本机 dsh sdk profile（`npm run install-profile`） |
+| `scripts/install-profile-patch.mjs` | 把人设 patch **和** `mcp/mcp-subagent-guard.mjs` 装进本机 dsh sdk profile（`npm run install-profile`）。先落守卫模块，再原子换 `cordis.patch.yml` |
+
+### 9.1 主会话工具面：守卫、目录、`voice_report`
+
+人设仍只在 `mcp/profile.cordis.yml`。同一份 profile 用 `insert` 挂上
+`mcp-subagent-guard`（`allowedServers`：`camera` / `session` / `memory` / `sessions`）。
+`npm run install-profile` 把这两份文件都写到 `<DSH_HOME>/profiles/sdk/`
+（守卫模块名 `mcp-subagent-guard.mjs`，与 patch 里的 `./mcp-subagent-guard.mjs` 相对）。
+没装守卫时，profile 会因为插件模块缺失而加载失败。
+
+守卫只动**根会话**（`mcp/mcp-subagent-guard.mjs`）：
+
+- **白名单。** 缺省 `DEFAULT_ALLOWED_MCP_SERVERS` 就是上面四个服务名；profile 里的
+  `allowedServers` 显式数组优先（空数组 = 没有白名单）。服务名从
+  `mcp__<server>__<tool>` 的**第一个** `__` 切开。白名单内的 MCP、以及根本不是
+  `mcp__*` 的工具，主会话可以直接调。`memory` 在这份白名单里，所以
+  `remember` 这条记忆工具留在主会话，不跟外部查询一起赶去子代理。
+- **外部 MCP 不得在主对话直调。** 白名单外的 `mcp__*` 会 `restrict({ deny })`
+  从主会话工具面拿掉；守卫再挡一层，返回中文拒绝理由，要求改走 `subagent`。
+  子代理执行（`session.header.origin === 'subagent'`，或合法的
+  `delegationDepth > 0`）放行。没有外部工具时**不**对空集合调用 `restrict`。
+- **目录。** 根会话动态上下文名是 `voice-external-mcp-catalog`（`order` 130）。
+  文本由 `buildExternalMcpCatalogText` 生成：服务名、工具名按字典序；有简介时写成
+  `名字（简介）`，简介压成单行，超过 48 个码点就留前 47 个再加 `…`。
+  目录写明这些工具已从主对话隐藏，外部查询要调 `subagent`，多项独立查询同轮并发。
+  子代理不注册这份目录，也不 `restrict`。
+- **`voice_report`。** 只在根会话注册。参数 `items`（至少一条非空字符串）必填；
+  可选 `emotion`（八个标签，与 `src/emotion.ts` 的 `EMOTION_LABELS` 同值：
+  开心 / 得意 / 惊讶 / 平静 / 担心 / 委屈 / 生气 / 厌恶）、`canonical_user`、
+  `needs_confirm`。成功时 `concludeTurn()`，`presentationMeta` 带
+  `kind: 'voice_report'`。`src/session/turn-router.ts` 的 `parseVoiceReport`
+  只接受 `ok === true` 且条目非空的载荷；`meta.kind` 不是 `voice_report` 时直接拒绝，
+  不回退自由文本。情绪不在枚举里整份作废。
+- **子代理人设与 effort。** `mcp/profile.cordis.yml` 里 `llm-deepseek` 是 `off`，
+  `tool-subagent.agentOptions` 的是 `max`（2026-12-10 用户决定）。注释保留历史顾虑：
+  子代理用 `low` 会长时间过度思考并质疑专用 MCP 工具。独立 `spawn` 的子代理
+  （`isSeeded !== true`）用 `SUBAGENT_PERSONA` 盖掉 `deployment:persona-prefix` /
+  `persona-suffix`；`subagent_fork` 复用父会话前缀，不改这两段。这段人设只描述查证，
+  不含语音寒暄，并要求优先采信专用 `mcp__*`、不要 `send_message`。
+- **扇出与每目标标签。** 提示词（`src/persona.ts` 的 `LIVE_BACKEND_TASK_DIRECTIVE`，
+  以及 profile 的 `personaSuffix`）要求外部 `mcp__*` 交给 `subagent`，同轮多项查询并发
+  派发，派发后主对话直接结束本轮、不再输出正文。宿主侧目标以 `asyncDispatches` 为准
+  （`src/session/types.ts` 的 `AsyncDispatchTarget`：`targetId` + `kind`，可选
+  `label`）。`label` 来自 `subagent/catalog.label` / `job/registered.label`，
+  经 `normalizeDispatchLabel`：空白折叠、`trim`、按码点截到 60。扇出（至少两个目标）
+  且任务仍在 `handed_off`、非静默时，主任务查询可被这条标签换成更短的宿主标签
+  （`src/background-task-bus.ts` 的 `fanoutRefinedLabel`）；对不上或为空就保持原查询。
+
+`scripts/patch-sdk-cancel.mjs` 打的是 v2：`session/cancel` 仍接受只带 `sessionId`
+的旧调用（`cancelMain` 缺省会取消主轮），另外可带 `childIds` / `jobIds`。
+一个目标失败不影响其余目标；返回里只列真正打断/杀掉的 id。升级 dsh 会覆盖补丁，
+要重跑；`--check` 认不出 v2 就退出 3。补丁不在时客户端收到 `-32603`，取消退化为
+`src/session.ts` 里 `cancelTurn` 的兜底，不会把进程打崩。
 
 ## 10. τ²-bench
 

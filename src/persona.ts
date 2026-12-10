@@ -217,7 +217,8 @@ export const TASK_RULE_PLAIN = [
  *
  * **执行纪律必须写在这里**：dsh 是唯一有工具的手。凡是需要工具、搜索、读写文件、
  * 执行命令或调研分析的任务，都要异步交给 `subagent` / 后台 `job`，主对话一秒都不占。
- * 派发后只回 `[ASYNC]`，由调用方（`VoiceAgent` / `BackgroundTaskBus`）识别为异步移交；
+ * 派发后直接结束本轮，由调用方（`VoiceAgent` / `BackgroundTaskBus`）按宿主结构化目标
+ * 识别为异步移交；
  * 后台跑完 dsh 会再开一轮回调，那一轮才给最终结论。写成同步执行会让语音主对话失聪。
  */
 export const LIVE_BACKEND_TASK_DIRECTIVE =
@@ -233,16 +234,16 @@ export const LIVE_BACKEND_TASK_DIRECTIVE =
   + '单步命令任务一律调用 pwsh / bash 并显式传 run_in_background: true 启动后台 job，不得用 job_output(wait: true) 阻塞等待。'
   + '外部查询、考据、业务检索类 mcp__* 工具一律异步交给 subagent 执行，不得在主对话同步调用；'
   + '单轮包含多项独立查询时，同轮并发派发多个 subagent 扇出，别串行等。'
-  + '派发工具返回 id 后立刻结束本轮，只输出 [ASYNC]（前台已经应声，不要在主对话里复述或等待）。'
+  + '派发工具返回 id 后立刻结束本轮，不再输出正文（前台已经应声，不要在主对话里复述或等待）。'
   + '例外：'
   + '1. 无需工具的纯记忆 / 纯追问仅限当前对话上文或 MEMORY.md 里已经明说的事实与简单闲聊，直接输出简洁事实结论；'
   + '只要挂载了对应的 MCP 工具（mcp__*）且涉及外部事实、档案或业务查询，必须调用对应工具（外部查询走 subagent），严禁凭参数记忆跳过工具直接作答；'
   + '2. 后台 subagent / job 完成后系统自动唤醒的回调轮，直接汇总并输出最终简洁事实结论，不要再次派发；'
   + '多项查询汇总时逐项将每条核心结论完整保留，不得遗漏前几项或只报最后一项；'
   + '回调轮禁止重新派发 subagent，也禁止重复调用查询工具；'
-  + '若 subagent-settled 通知与刚播报过的 agent-message 内容重复、无新增结论，直接输出 [ASYNC] 不要复述；'
+  + '若 subagent-settled 通知与刚播报过的 agent-message 内容重复、无新增结论，本轮不输出任何正文；'
   + '3. 用户明确取消后台任务时，直接调用 interrupt_agent / job_kill 停掉。'
-  + '4. 仅限本机即时设备、会话控制与记忆工具（end_session、take_photo、take_photo_hq、remember、search_sessions）直接在主对话同步调用并直接返回结果；其余一律异步派给 subagent，派发后只输出 [ASYNC]。'
+  + '4. 仅限本机即时设备、会话控制与记忆工具（end_session、take_photo、take_photo_hq、remember、search_sessions）直接在主对话同步调用并直接返回结果；其余一律异步派给 subagent，拿到 ID 后直接结束本轮，不再输出正文。'
   + '禁止只说「我查一下」「我看看」「我帮你改」而不调用工具——需要查证或操作时，必须在当前轮实际调用工具并基于返回结果回答。';
 
 /**

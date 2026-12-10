@@ -39,10 +39,12 @@ test('S20 评测沙盒调用同一份配置并按 Ledger v2 / Outbox 隔离装�
   const server = readFileSync(new URL('./server.ts', import.meta.url), 'utf8');
 
   assert.match(server, /buildVoiceRuntimeConfig\(/u);
-  assert.match(server, /idleTimeoutMs:\s*120_000/u);
-  assert.match(server, /archiveMaxMb:\s*200/u);
-  assert.match(server, /archiveKeep:\s*100/u);
-  assert.match(server, /photoTimeoutMs:\s*20_000/u);
+  const configCall = server.match(/buildVoiceRuntimeConfig\(\s*\{[\s\S]*?\n\s*\}\);/u)?.[0] ?? '';
+  assert.notEqual(configCall, '');
+  assert.match(configCall, /overrides:\s*\{/u);
+  for (const key of ['idleTimeoutMs', 'archiveMaxMb', 'archiveKeep', 'photoTimeoutMs']) {
+    assert.match(configCall, new RegExp(`\\b${key}\\s*:`, 'u'));
+  }
   assert.equal(/-46/u.test(server), false);
   assert.equal(/MIC_GAIN',\s*2/u.test(server), false);
 

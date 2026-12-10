@@ -25,7 +25,6 @@
 import {
   endsWithDanglingPrefix,
   hasSubstantivePrefix,
-  isAsyncDispatchTag,
   normalizeForSubsumption,
   splitLeadingControlTags,
   stripDuplicateLeadingEmotion,
@@ -387,9 +386,9 @@ function sendMessageTargetId(data: Record<string, unknown> | undefined): string 
   return argumentString(toolArguments(data), ['agent_id']);
 }
 
-/** 是否已有可播的实质正文（不是空白，也不是只有 `[ASYNC]`）。 */
+/** 是否已有可播的实质正文（先剥控制头、再播报前清洗后非空）。 */
 function hasSubstantiveText(text: string): boolean {
-  return text.trim() !== '' && !isAsyncDispatchTag(text);
+  return cleanForSpeech(splitLeadingControlTags(text).body) !== '';
 }
 
 /**
@@ -667,6 +666,13 @@ export class TurnRouter {
   private activeSubagents = new Map<string, number>();
   /** 当前主会话仍存活的后台作业（id → 单调激活序号，用于过滤迟到取消确认）。 */
   private activeJobs = new Map<string, number>();
+  /**
+   * 本轮到达窗口内已观测到终局的目标 id（A-S2.8）。
+   *
+   * 只收 `subagent.finished` / `job/settled` / `user/message(subagent-settled)`
+   * 的有效终局；取消/中止/kill/teardown 不算。`beginAsk` / `clearTurnState` 清空。
+   */
+  private settledTargetsInTurn = new Set<string>();
   /** 活跃目标单调版本号：防止在途取消 RPC 迟到响应删掉期间重新派发的同 id 目标。 */
   private activeTargetSeq = 0;
   /**
@@ -721,6 +727,10 @@ export class TurnRouter {
         || stopReason === 'error' || stopReason === 'failed'
         ? 'failed'
         : 'completed';
+      // A-S2.8：只有落在本轮到达窗口内的终局才算「本轮已消耗」。
+      if (this.windowCovers(null, generation)) {
+        this.noteSettledTargetInTurn(childSessionId);
+      }
       return {
         targetId: childSessionId,
         kind: 'continuable_subagent',
@@ -740,7 +750,7 @@ export class TurnRouter {
       && this.windowCovers(foreground.turn, generation)
     ) {
       this.catalogChildren.add(childSessionId);
-      // 通知之后又派了新 child：尾步 `[ASYNC]` 仍代表一次新的异步移交。
+      // 通知之后又派了新 child：新派发只看宿主事件。
       this.foregroundNoticeSplicedAfterText = false;
     }
     return null;
@@ -1094,7 +1104,7 @@ export class TurnRouter {
       const sendTarget = this.successfulSendMessageTarget(observed);
       if (sendTarget !== undefined) {
         // 成功投递过的子代理可定向取消；同时这是通知之后的新异步派发，
-        // 尾步 `[ASYNC]` 仍然有效。
+        // 新派发只看宿主事件。
         this.markSubagentActive(sendTarget);
         this.foregroundNoticeSplicedAfterText = false;
       }
@@ -1268,7 +1278,12 @@ export class TurnRouter {
       ) {
         this.activeJobs.delete(settledJobId);
       }
-      return this.recordSettledJob(data, openSessionId, generation);
+      const settled = this.recordSettledJob(data, openSessionId, generation);
+      // A-S2.8：job/settled 不要求带轮号，但同样只在当前到达窗口内算本轮消耗。
+      if (settled !== null && this.windowCovers(null, generation)) {
+        this.noteSettledTargetInTurn(settled.targetId);
+      }
+      return settled;
     }
     if (type !== 'job/registered' && type !== 'subagent/catalog') return null;
 
@@ -1308,6 +1323,12 @@ export class TurnRouter {
     return null;
   }
 
+  /** 记下本轮窗口内已经到达终局的目标（A-S2.8，按 trim 后的目标 id 去重）。 */
+  private noteSettledTargetInTurn(targetId: string): void {
+    const id = targetId.trim();
+    if (id !== '') this.settledTargetsInTurn.add(id);
+  }
+
   /** 窗口内直接观察到的宿主事实。 */
   private recordHostFact(
     type: string,
@@ -1320,7 +1341,7 @@ export class TurnRouter {
         const label = normalizeDispatchLabel(data?.['label']);
         if (label !== undefined) this.jobLabels.set(jobId, label);
         this.markJobActive(jobId);
-        // 通知之后又登记了新 job：尾步 `[ASYNC]` 仍代表新的异步移交。
+        // 通知之后又登记了新 job：新派发只看宿主事件。
         this.foregroundNoticeSplicedAfterText = false;
       }
       return;
@@ -1520,6 +1541,8 @@ export class TurnRouter {
       // 宿主明确说「子代理被中止」：这不是终局完成证据，不能拿去当播报归属，
       // 也不能让取消通知压过同轮真正的完成通知。
       if (kind === 'subagent-settled' && isCancelledSubagentNotice(data)) return;
+      // A-S2.8：有效 subagent-settled 终局，按目标 id 记入本轮消耗。
+      if (kind === 'subagent-settled') this.noteSettledTargetInTurn(targetId);
       // 同一宿主终局通知可能被重复投递：`user/message.data.id` 是通知级幂等键，
       // 同 child 同非空 noticeId 已在证据里时原样返回，不重复覆盖、不增项。
       if (
@@ -1654,6 +1677,12 @@ export class TurnRouter {
     return [];
   }
 
+  /** 本轮窗口内是否已观测到该目标的终局事件（A-S2.8，按 trim 后 id 匹配）。 */
+  wasAsyncTargetSettledInTurn(targetId: string): boolean {
+    const id = targetId.trim();
+    return id !== '' && this.settledTargetsInTurn.has(id);
+  }
+
   /** 有合法标签才展开 `label` 属性；空值绝不生成 `label: undefined`。 */
   private labelField(
     labels: ReadonlyMap<string, string>,
@@ -1664,7 +1693,7 @@ export class TurnRouter {
   }
 
   /**
-   * 本轮 `[ASYNC]` 的宿主侧目标。只有唯一候选才返回；多个候选属于归属不明，
+   * 本轮宿主侧异步目标。只有唯一候选才返回；多个候选属于归属不明，
    * 调用方不得用信封自报字段补位。
    *
    * `send_message` 目标只来自**本轮配对成功的** call/result（R2 S14.1）：
@@ -1695,6 +1724,7 @@ export class TurnRouter {
     // 收纳这中间到达的宿主事实/播报来源（迟到事件在上一轮 turn/end 已关窗）。
     this.apply({ type: 'begin_ask' });
     this.announceEvidences = [];
+    this.settledTargetsInTurn.clear();
   }
 
   /**
@@ -1792,6 +1822,7 @@ export class TurnRouter {
     // 换代 / reset / stop：旧会话的结算候选不能给新会话的通知当目标。
     this.settledJobs = [];
     this.announceEvidences = [];
+    this.settledTargetsInTurn.clear();
     this.spontaneous.suppress(false);
     this.spontaneous.reset();
   }
@@ -2092,10 +2123,14 @@ export class TurnRouter {
     data: Record<string, unknown> | undefined,
     hasAnnounce: boolean,
   ): TurnEffect[] {
-    // 只把错误记到它真正所属的前台轮：旧轮迟到、已被新轮顶掉、放手租约都不能
-    // 污染下一轮。记账发生在 apply 之前，`turn_end` 一执行前台就变成 `ended`，
-    // 那时再判归属已经晚了。
-    if (this.turnOwnsError(turn)) {
+    // 只把错误记到它真正所属的当前轮（前台或自发轮）：旧轮迟到、已被新轮顶掉、
+    // 放手租约都不能污染下一轮。记账发生在 apply 之前，`turn_end` 一执行前台就变成
+    // `ended`，那时再判归属已经晚了。
+    const spontaneousOwnsError = this.spontaneous.isActive
+      && (turn === null
+        ? this.state.currentTurn === null
+        : this.state.currentTurn === turn);
+    if (this.turnOwnsError(turn) || spontaneousOwnsError) {
       const error = turnErrorFromReason(data);
       if (error !== null) this.turnError = error;
     }
@@ -2164,12 +2199,12 @@ export class TurnRouter {
     if (output === undefined || output.type !== 'assistant_routed') return false;
     if (output.to !== 'foreground') return false;
     if (this.foregroundStructuredReport) return true;
-    // S1/S4：已有实质正文时，后续纯空白或只剩 `[ASYNC]` 的消息不能把正文冲掉。
+    // S1/S4：已有实质正文时，后续清洗后无可播内容的消息不能把正文冲掉。
     // - 自发轮：多步追加，不是后一条覆盖前一条（S1）；
     // - 前台轮：宿主通知被拼在正文之后（S4），或正文是合法任务信封且本轮没有
     //   新的异步派发目标（S4 条件 3）；
-    // - 其余前台轮保持既有覆盖语义（含「先说话、后回 [ASYNC]」触发异步移交）。
-    if (hasSubstantiveText(this.assistantText) && (text.trim() === '' || isAsyncDispatchTag(text))) {
+    // - 其余前台轮保持既有覆盖语义；新派发只看宿主事件。
+    if (hasSubstantiveText(this.assistantText) && !hasSubstantiveText(text)) {
       if (
         this.spontaneous.isActive
         || this.foregroundNoticeSplicedAfterText
@@ -2182,7 +2217,8 @@ export class TurnRouter {
     // 覆盖前一条。只在这个分支做合并；前台轮与单步自发轮的原有语义不变。
     if (
       this.spontaneous.isActive
-      && hasSubstantiveText(this.assistantText)
+      && (hasSubstantiveText(this.assistantText)
+        || splitLeadingControlTags(this.assistantText).header !== '')
       && hasSubstantiveText(text)
     ) {
       const merged = mergeSpontaneousAssistantText(this.assistantText, text);
@@ -2229,8 +2265,8 @@ export class TurnRouter {
       return { effects: [], swallowed: false, settledIdle: false };
     }
     // 有的宿主把本轮错误挂在 `session.status` 而不是 `turn/end.reason`：
-    // 前台轮还在等 idle 时同样要记下来，交给 `askSdk` 透传。
-    if (this.hasActiveForeground()) {
+    // 前台轮或自发轮还在等 idle 时同样要记下来，交给 `askSdk` / 自发轮结算透传。
+    if (this.hasActiveForeground() || this.spontaneous.isActive) {
       const error = turnErrorFromStatusPayload(payload);
       if (error !== null) this.turnError = error;
     }
@@ -2245,7 +2281,8 @@ export class TurnRouter {
     }
     // 在推进等待者之前记下：租约一旦结清就不能再用来判断这次 idle 的归属。
     const hasDetachedLease = this.state.lease.kind !== 'none';
-    const effects = this.consumeMainStatus(status);
+    const sessionId = typeof eventSessionId === 'string' ? eventSessionId : '';
+    const effects = this.consumeMainStatus(status, sessionId);
     return {
       effects,
       swallowed: false,
@@ -2263,7 +2300,7 @@ export class TurnRouter {
   }
 
   /** 已经通过会话与吞尾守卫的主会话状态。 */
-  private consumeMainStatus(status: string): TurnEffect[] {
+  private consumeMainStatus(status: string, sessionId: string): TurnEffect[] {
     if (this.state.lease.kind !== 'none') {
       this.syncSpontaneous();
       if (status === 'idle' && this.onIdle !== null) {
@@ -2293,14 +2330,19 @@ export class TurnRouter {
       // 主证据优先选终局（非进度）；全是进度时退到最后一个，保证不丢归属。
       const evidence = evidences.find((item) => item.isProgress !== true)
         ?? evidences[evidences.length - 1];
-      return text === ''
-        ? []
-        : [{
-            type: 'announce',
-            text,
-            ...(evidence === undefined ? {} : { evidence }),
-            ...(evidences.length === 0 ? {} : { evidences }),
-          }];
+      // A-S3.2：清洗后无可播内容的自发轮不产出 announce。正常结束记一条 noop，
+      // 让「空回调」在日志里可见；本轮有错误时沿用既有错误日志，不再记 noop。
+      if (!hasSubstantiveText(text)) {
+        return this.turnError === null
+          ? [{ type: 'log', line: `callback_turn_empty_noop session=${sessionId}` }]
+          : [];
+      }
+      return [{
+        type: 'announce',
+        text,
+        ...(evidence === undefined ? {} : { evidence }),
+        ...(evidences.length === 0 ? {} : { evidences }),
+      }];
     }
     if (status === 'idle' && this.onIdle !== null) {
       const fire = this.onIdle;

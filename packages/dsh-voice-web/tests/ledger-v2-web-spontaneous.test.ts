@@ -395,7 +395,7 @@ test('S13.1 same-turn relay then settled notice retains substantive text and ter
     kind: 'subagent-settled',
     senderSessionId: 'child-same',
   }));
-  watcher.push(assistantFrame(106, '[平静][ASYNC]'));
+  watcher.push(assistantFrame(106, '[原意: 核对结论]'));
   watcher.push(eventFrame(107, 'turn/end', { turn: 2, reason: { kind: 'stop' } }));
   await until(() => received.length === 1);
 
@@ -545,7 +545,7 @@ test('S13.2 reply includes async handoff metadata for subagents and jobs', OPTS,
   mock.enqueue([
     { type: 'snapshot', cursor: 1, records: [], hasMore: false },
     eventFrame(2, 'subagent/catalog', { childId: 'child-meta-1', label: 'research' }),
-    assistantFrame(3, '[平静][ASYNC]'),
+    assistantFrame(3, '[平静]'),
     eventFrame(4, 'turn/end', { turn: 1, reason: { kind: 'stop' } }),
   ]);
   const subagent = await agent.reply('派发子代理');
@@ -558,7 +558,7 @@ test('S13.2 reply includes async handoff metadata for subagents and jobs', OPTS,
   mock.enqueue([
     { type: 'snapshot', cursor: 10, records: [], hasMore: false },
     eventFrame(11, 'job/registered', { jobId: 'job-meta-1', kind: 'pwsh', label: 'build' }),
-    assistantFrame(12, '[平静][ASYNC]'),
+    assistantFrame(12, '[平静]'),
     eventFrame(13, 'turn/end', { turn: 2, reason: { kind: 'stop' } }),
   ]);
   const job = await agent.reply('派发后台作业');

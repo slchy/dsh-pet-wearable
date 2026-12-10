@@ -11,8 +11,9 @@ import { randomUUID } from 'node:crypto';
 
 import type { AnnouncementOutbox } from './voice/announcement-outbox.ts';
 import type { BackgroundTaskLedgerV2 } from './voice/background-task-ledger-v2.ts';
+import { hasSubstantivePrefix, splitLeadingControlTags } from './voice/control-tags.ts';
 import type { TurnTicket } from './voice/dialog-fsm.ts';
-import { cleanForSpeech, parseEmotion } from './voice/emotion.ts';
+import { cleanForSpeech, containsLegacyAsyncMarker, parseEmotion } from './voice/emotion.ts';
 import { extractBackgroundJobIdsFromNotice } from './voice/host-notice-parser.ts';
 import { LedgerSpontaneousSettlement } from './voice/ledger-spontaneous-bridge.ts';
 import type {
@@ -23,8 +24,10 @@ import type {
   AnnounceMeta,
   TurnContext,
 } from './voice/providers.ts';
+import { isLegalHostAsyncTarget } from './voice/session/types.ts';
 import type {
   AnnounceEvidence,
+  AsyncDispatchTarget,
   HostSettledEvent,
   HostSettledStatus,
 } from './voice/session/types.ts';
@@ -261,7 +264,7 @@ class TurnState {
   /**
    * 本轮已有实质正文之后，宿主又在主会话里夹入了一条通知
    * （`subagent-settled` / `agent-message` / `tool-jobs`）。尾步可能只回
-   * `[ASYNC]`（宿主为拼接通知另起的 step），那是通知的收尾，不是新答案。
+   * 一个遗留标记（宿主为拼接通知另起的 step），那是通知的收尾，不是新答案。
    */
   noticeSplicedAfterCommitted = false;
   firstTokenMs: number | null = null;
@@ -342,30 +345,85 @@ class TurnState {
     return false;
   }
 
-  /** 本轮异步移交绑定的目标：优先未结算的精确目标，否则依次取首个未结算子代理或后台 job。 */
-  resolvedAsyncTargetId(): string | undefined {
-    const primary = this.asyncTargetId;
+  /**
+   * 本轮观测到的全部合法宿主异步目标（A-S2.9 统一判据），按首次出现顺序去重。
+   *
+   * 只认本轮的 catalog / send_message / job 注册 id；没有 childId 的匿名派发
+   * 无法按 id 匹配终局，不是合法目标。
+   */
+  legalAsyncTargets(): readonly AsyncDispatchTarget[] {
+    const targets: AsyncDispatchTarget[] = [];
+    const seen = new Set<string>();
+    const add = (targetId: string, kind: AsyncDispatchTarget['kind']): void => {
+      const key = `${kind}:${targetId}`;
+      if (seen.has(key)) return;
+      const target: AsyncDispatchTarget = { targetId, kind };
+      if (!isLegalHostAsyncTarget(target)) return;
+      seen.add(key);
+      targets.push(target);
+    };
+    for (const childId of this.startedSubagentIds) add(childId, 'continuable_subagent');
+    for (const jobId of this.startedJobIds) add(jobId, 'job');
+    // 单目标字段通常与上面的集合重复；只有它还没被登记时才补一次，避免
+    // `resolvedAsyncTargetId()` 改写过 `asyncKind` 后把同一 id 记成另一种目标。
     if (
-      primary !== null
-      && primary !== ''
-      && !this.settledSubagentIds.has(primary)
-      && !this.settledJobIds.has(primary)
+      this.asyncTargetId !== null
+      && this.asyncKind !== null
+      && !this.startedSubagentIds.has(this.asyncTargetId)
+      && !this.startedJobIds.has(this.asyncTargetId)
     ) {
-      return primary;
+      add(this.asyncTargetId, this.asyncKind);
     }
-    for (const childId of this.startedSubagentIds) {
-      if (!this.settledSubagentIds.has(childId)) {
-        this.asyncKind = 'continuable_subagent';
-        this.asyncChildId = childId;
-        return childId;
-      }
+    return targets;
+  }
+
+  /** 本轮是否观测到宿主侧异步目标：只认结构化 id，与正文、结算状态都无关。 */
+  hasObservedAsyncTarget(): boolean {
+    return this.legalAsyncTargets().length > 0;
+  }
+
+  /**
+   * A-S2.8：本轮每个合法目标都已观测到终局（`subagent.finished` /
+   * `job/settled` / `user/message` 的 `subagent-settled`）。
+   *
+   * 只看目标 id 是否在本轮结算集合里；是否可静默收编还要由调用方叠加
+   * 「清洗后正文非空」。任一目标未终局（或本轮根本没有合法目标）即返回 false。
+   */
+  allLegalTargetsConsumedInTurn(): boolean {
+    const targets = this.legalAsyncTargets();
+    if (targets.length === 0) return false;
+    return targets.every((target) => (target.kind === 'job'
+      ? this.settledJobIds.has(target.targetId)
+      : this.settledSubagentIds.has(target.targetId)));
+  }
+
+  /**
+   * 本轮异步移交绑定的目标：优先未结算的精确目标，否则依次取首个未结算子代理或后台 job。
+   * 全部已结算时仍返回本轮观测到的目标 —— `asyncDispatched` 只看宿主目标，不看结算状态。
+   * 候选一律来自 {@link legalAsyncTargets}，目标合法性只走统一判据。
+   */
+  resolvedAsyncTargetId(): string | undefined {
+    const targets = this.legalAsyncTargets();
+    const primary = this.asyncTargetId;
+    const settled = (target: AsyncDispatchTarget): boolean => (target.kind === 'job'
+      ? this.settledJobIds.has(target.targetId)
+      : this.settledSubagentIds.has(target.targetId));
+    const primaryTarget = primary === null
+      ? undefined
+      : targets.find((target) => target.targetId === primary);
+    if (primaryTarget !== undefined && !settled(primaryTarget)) return primaryTarget.targetId;
+    const unsettled = targets.find((target) => !settled(target));
+    if (unsettled !== undefined) {
+      this.asyncKind = unsettled.kind;
+      this.asyncChildId = unsettled.kind === 'continuable_subagent' ? unsettled.targetId : null;
+      return unsettled.targetId;
     }
-    for (const jobId of this.startedJobIds) {
-      if (!this.settledJobIds.has(jobId)) {
-        this.asyncKind = 'job';
-        this.asyncChildId = null;
-        return jobId;
-      }
+    if (primaryTarget !== undefined) return primaryTarget.targetId;
+    const first = targets[0];
+    if (first !== undefined) {
+      this.asyncKind = first.kind;
+      this.asyncChildId = first.kind === 'continuable_subagent' ? first.targetId : null;
+      return first.targetId;
     }
     this.asyncKind = null;
     this.asyncChildId = null;
@@ -586,6 +644,8 @@ type WatcherOrigin = 'unknown' | 'voice_prompt' | 'web_user' | 'spontaneous';
  */
 interface WatcherTurn {
   seq: number;
+  /** 本轮见过 `turn/start` 才算一次真正的回调轮；单条 `idle` 只是收尾帧。 */
+  sawTurnStart: boolean;
   origin: WatcherOrigin;
   /** 唤醒这一轮的用户消息类型：`agent-message` / `subagent-settled` / `tool-jobs` / `schedule`。 */
   sourceKind: string;
@@ -604,6 +664,13 @@ interface WatcherTurn {
   /** 当前 step 的整段正文 / 流式增量；step 边界或 turn 结束时封存。 */
   stepCommitted: string;
   stepStreamed: string;
+  /**
+   * 已封存但只有控制头（情绪头 / `[原意]`）的 step。
+   *
+   * 与仓根 `mergeSpontaneousAssistantText` 同语义：这种 step 不丢弃，而是把
+   * 头部并进下一个有实质正文的 step，避免下一步把情绪/原意整条盖掉。
+   */
+  pendingStepHeader: string;
   /** 本轮已封存的最新有效可播报结果；空串 = 还没念得出口的正文。 */
   substantiveText: string;
   spawnedSubagent: boolean;
@@ -614,6 +681,7 @@ interface WatcherTurn {
 function newWatcherTurn(seq: number): WatcherTurn {
   return {
     seq,
+    sawTurnStart: false,
     origin: 'unknown',
     sourceKind: '',
     sourceTargetId: '',
@@ -624,6 +692,7 @@ function newWatcherTurn(seq: number): WatcherTurn {
     stepIgnored: false,
     stepCommitted: '',
     stepStreamed: '',
+    pendingStepHeader: '',
     substantiveText: '',
     spawnedSubagent: false,
     startedJobIds: new Set<string>(),
@@ -1240,15 +1309,14 @@ export class InProcessDshAgent implements AgentProvider {
         const previous = turn.committed;
         /*
          * 宿主把 `subagent-settled` / `agent-message` / `tool-jobs` 通知拼进本轮
-         * 之后，可能再补一个只回 `[ASYNC]` 的尾步。那只是通知收尾，不能把已经
+         * 之后，可能再补一个清洗后无可播内容的尾步。那只是通知收尾，不能把已经
          * 产出的正文（或合法任务信封）冲成空答复。
          */
         if (
-          isAsyncTagOnly(text)
+          !hasSubstantivePrefix(text)
           && !turn.hasUnsettledAsyncWork()
           && previous !== null
-          && previous.trim() !== ''
-          && !isAsyncTagOnly(previous)
+          && hasSubstantivePrefix(previous)
           && (turn.noticeSplicedAfterCommitted || hasResolvableTaskEnvelope(previous))
         ) {
           return;
@@ -1281,7 +1349,7 @@ export class InProcessDshAgent implements AgentProvider {
    * 本轮已有实质正文之后，主会话又夹入了宿主通知。
    *
    * 宿主会把「子代理结算 / 中继消息 / 后台作业结果」拼进当前轮，再为它们补一个
-   * 尾步；尾步常常只有 `[ASYNC]`。记下这个事实，避免把通知的收尾当成新答案。
+   * 尾步；尾步常常只有一个遗留标记。记下这个事实，避免把通知的收尾当成新答案。
    */
   private noteHostNoticeSpliced(
     turn: TurnState,
@@ -1299,7 +1367,7 @@ export class InProcessDshAgent implements AgentProvider {
       if (senderId !== '') turn.settledSubagentIds.add(senderId);
     }
     const committed = turn.committed;
-    if (committed === null || committed.trim() === '' || isAsyncTagOnly(committed)) return;
+    if (committed === null || !hasSubstantivePrefix(committed)) return;
     turn.noticeSplicedAfterCommitted = true;
   }
 
@@ -1314,7 +1382,7 @@ export class InProcessDshAgent implements AgentProvider {
     if (turn.awaitingPriorTurnEnd && !turn.sawTurnStart) return;
     if (event.type === 'subagent/catalog') {
       // catalog 可能挂在主会话上，也可能带子代理自己的 sessionId，两种都算派过活。
-      // 又派了新活：之前夹入的通知不再代表本轮的收尾，尾步 `[ASYNC]` 应恢复覆盖。
+      // 又派了新活：之前夹入的通知不再代表本轮的收尾，尾步的遗留标记应恢复覆盖。
       turn.noticeSplicedAfterCommitted = false;
       const childId = typeof event.data?.['childId'] === 'string' ? event.data['childId'].trim() : '';
       if (childId !== '') {
@@ -1443,20 +1511,27 @@ export class InProcessDshAgent implements AgentProvider {
     const raw = (turn.committed !== null && turn.committed.trim() !== ''
       ? turn.committed
       : turn.streamed).trim();
+    if (containsLegacyAsyncMarker(raw)) {
+      this.log('  dsh     ⚠ legacy_async_marker_stripped where=web.view');
+    }
     const parsed = parseEmotion(raw);
+    const speech = cleanForSpeech(parsed.rest);
     /*
-     * `[ASYNC]` 是 dsh 明说「活派出去了，别等这一轮」；`hasUnsettledAsyncWork()`
-     * 兜住「模型忘了写标签」的情况。两种都必须立刻放开主对话 —— 让语音侧
-     * 干等一个已经结束的轮次，用户会以为卡死了。
+     * 宿主已经观测到异步目标 ⇒ 这一轮就是派活，立刻放开主对话；正文有可播内容时
+     * 照常播报，只有清洗后无可播正文才置空。目标只认结构化 id，不看正文里写了什么。
      */
-    if (isAsyncTagOnly(raw) || turn.hasUnsettledAsyncWork()) {
+    if (turn.hasObservedAsyncTarget()) {
       this.log('  dsh     已异步派发后台（subagent/job），立即释放主对话');
+      const substantive = hasSubstantivePrefix(raw);
+      // A-S2.8：只有正文真的能播、且每个合法目标都已在本轮终局时，才把
+      // 「已消耗」交给收编方走静默路径；否则省略该键（不写 false）。
+      const consumedInTurn = substantive && speech !== '' && turn.allLegalTargetsConsumedInTurn();
       const asyncTargetId = turn.resolvedAsyncTargetId();
       const asyncKind = turn.asyncKind ?? undefined;
       const asyncChildId = turn.asyncChildId ?? undefined;
       return {
-        text: '',
-        speech: '',
+        text: substantive ? raw : '',
+        speech: substantive ? speech : '',
         emotion: parsed.emotion,
         path: 'dsh',
         asyncDispatched: true,
@@ -1464,10 +1539,10 @@ export class InProcessDshAgent implements AgentProvider {
         ...(asyncKind === undefined ? {} : { asyncKind }),
         ...(asyncChildId === undefined ? {} : { asyncChildId }),
         ...(turn.sessionId.trim() === '' ? {} : { asyncParentSessionId: turn.sessionId }),
+        ...(consumedInTurn ? { asyncConsumedInTurn: true as const } : {}),
       };
     }
-    const speech = cleanForSpeech(parsed.rest);
-    if (speech === '') throw new Error('清洗后没有可朗读的内容');
+    if (!hasSubstantivePrefix(raw)) throw new Error('清洗后没有可朗读的内容');
     if (turn.firstTokenMs === null) {
       return { text: raw, speech, emotion: parsed.emotion, path: 'dsh' };
     }
@@ -1499,15 +1574,15 @@ export class InProcessDshAgent implements AgentProvider {
     if (raw === '') return;
     const parsed = parseEmotion(raw);
     const speech = cleanForSpeech(parsed.rest);
-    // 只有 `[ASYNC]` 的轮次没有内容可念（念出来就是「ASYNC」）；结果之后由看门狗转播。
-    const asyncOnly = isAsyncTagOnly(raw);
-    const willSpeak = !asyncOnly && this.announcer !== null && this.active === null && speech !== '';
+    // 清洗后无可播正文的轮次没有内容可念；结果之后由看门狗转播。
+    const noSpeechable = !hasSubstantivePrefix(raw);
+    const willSpeak = !noSpeechable && this.announcer !== null && this.active === null && speech !== '';
     try {
       this.detachedSink?.(turn.userText, raw, willSpeak);
     } catch (error) {
       this.log(`  放手    ✗ 回注失败：${asError(error).message}`);
     }
-    if (speech === '' || asyncOnly) return;
+    if (speech === '' || noSpeechable) return;
     if (this.active !== null) {
       this.log('  放手    答案回来时用户已经问了新问题 → 不补播（已回注记忆）');
       return;
@@ -1769,7 +1844,7 @@ export class InProcessDshAgent implements AgentProvider {
    * 常驻看门狗：只认「dsh 自己开的轮次」。
    *
    * 三种不该念：我们自己 prompt 的轮（`voice_prompt`，正文已经由 `reply()` 出）、
-   * 用户在网页里打的字（`web_user`）、以及又一次 `[ASYNC]` / 派活的轮。
+   * 用户在网页里打的字（`web_user`）、以及又一次派活但没有正文的轮。
    * 其余 `agent-message` / `subagent-settled` / `tool-jobs` / `schedule` 唤醒的
    * 轮次，就是后台任务的结果，念出来。
    */
@@ -1855,7 +1930,7 @@ export class InProcessDshAgent implements AgentProvider {
         }
         // 子代理的事件只喂 TaskMemo（它自己的 `job/*` 也要记），不参与本轮累加。
         if (event.sessionId !== null && event.sessionId !== sessionId) continue;
-        // 一步结束 / 下一步开始：先封存当前步，后一步的 [ASYNC] 才不会盖掉正文。
+        // 一步结束 / 下一步开始：先封存当前步，后一步的遗留标记才不会盖掉正文。
         if (event.type === 'step/start' || event.type === 'step/end') {
           this.sealWatcherStep(turn);
           continue;
@@ -1892,6 +1967,7 @@ export class InProcessDshAgent implements AgentProvider {
         if (event.type === 'turn/start') {
           turnSeq += 1;
           turn = newWatcherTurn(turnSeq);
+          turn.sawTurnStart = true;
           continue;
         }
         if (event.type === 'user/message') {
@@ -1911,8 +1987,10 @@ export class InProcessDshAgent implements AgentProvider {
           turn = newWatcherTurn(turnSeq);
           continue;
         }
+        // 本轮正常结束还是错误结束，只看这条终态事件本身（与仓根错误口径一致）。
+        const turnError = isErrorTerminalEnd(event.type, event.data);
         this.sealWatcherStep(turn);
-        this.emitWatcherTurn(turn);
+        this.emitWatcherTurn(turn, sessionId, turnError);
         turn = newWatcherTurn(turnSeq);
       }
     } finally {
@@ -2122,10 +2200,21 @@ export class InProcessDshAgent implements AgentProvider {
     }
   }
 
-  /** 同一 step 内的整段正文：`[ASYNC]` 只允许填空，不得覆盖已有正文。 */
+  /** 同一 step 内的整段正文：清洗后无可播内容的尾步只允许填空，不得覆盖已有正文。 */
   private commitWatcherStep(turn: WatcherTurn, text: string): void {
     if (text === '') return;
-    if (isAsyncTagOnly(text) && turn.stepCommitted.trim() !== '') return;
+    const previous = turn.stepCommitted;
+    if (!hasSubstantivePrefix(text)) {
+      if (previous.trim() !== '') return;
+      turn.stepCommitted = text;
+      return;
+    }
+    if (previous !== '' && splitLeadingControlTags(previous).header !== ''
+      && !hasSubstantivePrefix(previous)) {
+      // 同一 step 内先来一个只有控制头的整段、再来正文：与跨 step 同样并入。
+      turn.stepCommitted = mergeWatcherHeader(previous, text);
+      return;
+    }
     turn.stepCommitted = text;
   }
 
@@ -2133,7 +2222,7 @@ export class InProcessDshAgent implements AgentProvider {
    * 把当前 step 的缓冲封存成「本轮最新有效正文」。
    *
    * 同一次宿主 turn 内可能连续跑多个 step：先是 `agent-message` 的正文，随后
-   * `subagent-settled` 只回一句 `[ASYNC]`。封存时只认可播报的正文；已取消的
+   * `subagent-settled` 只回一句遗留标记。封存时只认可播报的正文；已取消的
    * 结算不算，绝不能把前序有效正文覆盖掉。`agent-message` / `subagent-settled`
    * 都是合法来源，结算来源不再强行改回中继来源。
    */
@@ -2141,6 +2230,7 @@ export class InProcessDshAgent implements AgentProvider {
     if (turn.origin === 'voice_prompt' || turn.origin === 'web_user' || turn.stepIgnored) {
       turn.stepCommitted = '';
       turn.stepStreamed = '';
+      turn.pendingStepHeader = '';
       return;
     }
     if (
@@ -2153,14 +2243,23 @@ export class InProcessDshAgent implements AgentProvider {
     ) {
       turn.stepCommitted = '';
       turn.stepStreamed = '';
+      turn.pendingStepHeader = '';
       return;
     }
     const raw = (turn.stepCommitted.trim() !== '' ? turn.stepCommitted : turn.stepStreamed).trim();
     turn.stepCommitted = '';
     turn.stepStreamed = '';
-    if (raw === '' || isAsyncTagOnly(raw)) return;
-    if (watcherUtterance(raw) === null) return;
-    turn.substantiveText = raw;
+    const tags = splitLeadingControlTags(raw);
+    if (tags.header !== '' && !hasSubstantivePrefix(raw)) {
+      // 只有控制头的一步：并入下一个有实质正文的 step（A-S3.7）。
+      turn.pendingStepHeader = combineWatcherHeaders(turn.pendingStepHeader, tags.header);
+      return;
+    }
+    if (!hasSubstantivePrefix(raw)) return;
+    const merged = mergeWatcherHeader(turn.pendingStepHeader, raw);
+    turn.pendingStepHeader = '';
+    if (watcherUtterance(merged) === null) return;
+    turn.substantiveText = merged;
   }
 
   private consumeWatcherAssistant(turn: WatcherTurn, frame: HostSessionFollowFrame): void {
@@ -2189,8 +2288,12 @@ export class InProcessDshAgent implements AgentProvider {
    * `origin === 'unknown'` 只在完全没有主轮在跑时才算自发 —— 那多半是看门狗
    * 连上时错过 `user/message` 的那一小段，宁可少念一句，也不要把用户刚问的
    * 那一轮重复播一遍。
+   *
+   * 清洗后无可播正文时按仓根同一口径记一条 `callback_turn_empty_noop`：只有
+   * 正常结束才记；带错误的轮次沿用错误日志。单条 `idle` 收尾帧（没有
+   * `turn/start`）不是一轮回调，不在这里记。
    */
-  private emitWatcherTurn(turn: WatcherTurn): void {
+  private emitWatcherTurn(turn: WatcherTurn, sessionId: string, turnError: boolean): void {
     if (turn.origin === 'voice_prompt' || turn.origin === 'web_user') return;
     if (turn.origin === 'unknown' && (this.active !== null || this.background !== null)) return;
 
@@ -2222,7 +2325,6 @@ export class InProcessDshAgent implements AgentProvider {
     const raw = (turn.substantiveText !== ''
       ? turn.substantiveText
       : (turn.stepCommitted.trim() !== '' ? turn.stepCommitted : turn.stepStreamed)).trim();
-    if (raw === '') return;
 
     // 路由头只进信封，绝不进语音正文；非法信封整条丢弃。
     const envelope = parseTaskResultEnvelope(raw);
@@ -2231,8 +2333,16 @@ export class InProcessDshAgent implements AgentProvider {
       return;
     }
     const effectiveRaw = envelope?.body ?? raw;
+    if (containsLegacyAsyncMarker(effectiveRaw)) {
+      this.log('  自发    ⚠ legacy_async_marker_stripped where=web.watcher');
+    }
+    if (!hasSubstantivePrefix(effectiveRaw)) {
+      // 与仓根同一口径：正常结束才记 noop；带错误或只是单条 idle 收尾帧都不记。
+      if (turnError || !(turn.sawTurnStart || turn.origin === 'spontaneous')) return;
+      this.log(`  自发    callback_turn_empty_noop session=${sessionId}`);
+      return;
+    }
     if (watcherHasUnsettledAsync(turn)) return;
-    if (isAsyncTagOnly(effectiveRaw)) return;
     const utterance = watcherUtterance(effectiveRaw);
     if (utterance === null) return;
     const { speech, emotion, canonicalPrefix } = utterance;
@@ -2587,23 +2697,6 @@ const CANONICAL_USER_TAG =
   /^\s*[\[【][^\S\r\n]*原意[^\S\r\n]*[:：][^\S\r\n]*([^\r\n\]】]*?)[^\S\r\n]*[\]】][^\S\r\n]*(?:\r?\n)?/u;
 
 /**
- * `[ASYNC]` / `【ASYNC】`（情绪标签可以写在前面）—— dsh 明说这一轮只是派活，
- * 结果之后自己开一轮说。
- */
-function isAsyncTagOnly(raw: string): boolean {
-  return /^[\[【]\s*ASYNC\s*[\]】]$/iu.test(parseEmotion(raw).rest.trim());
-}
-
-/** 剥掉情绪标签和首行 `[原意: …]` 后，是否还剩可朗读正文。 */
-function hasSubstantivePrefix(prefix: string): boolean {
-  const { rest } = parseEmotion(prefix);
-  const canonical = CANONICAL_USER_TAG.exec(rest);
-  const afterCanonical = canonical !== null ? rest.slice((canonical[0] ?? '').length) : rest;
-  const { rest: body } = parseEmotion(afterCanonical);
-  return cleanForSpeech(body) !== '';
-}
-
-/**
  * 这段正文能否解析出合法的 `【TASK_RESULT】` 信封。
  *
  * 与仓根 `src/agent.ts` 的 `resolveTaskResultText` 判定一致：顶层严格信封，
@@ -2617,6 +2710,55 @@ function hasResolvableTaskEnvelope(raw: string): boolean {
   if (trailing === null) return false;
   if (hasSubstantivePrefix(trailing.before)) return false;
   return parseTaskResultEnvelope(trailing.tail) !== null;
+}
+
+/**
+ * 合并两段控制头：同类型头优先保留 `primary`，其缺失时继承 `secondary` 独有的头。
+ *
+ * 与仓根 `combineSpontaneousHeaders` 同语义；生成副本不导出后者，因此这里保留
+ * 一份最小等价实现（只用于 watcher 多步封存，不参与其他判定）。
+ */
+function combineWatcherHeaders(primary: string, secondary: string): string {
+  const prev = splitLeadingControlTags(primary);
+  const next = splitLeadingControlTags(secondary);
+  const emotion = prev.emotionHeader !== '' ? prev.emotionHeader : next.emotionHeader;
+  const canonical = prev.canonicalHeader !== '' ? prev.canonicalHeader : next.canonicalHeader;
+  if (prev.emotionHeader !== '' && prev.canonicalHeader !== '') return prev.header;
+  if (emotion === '' && canonical === '') return '';
+  if (emotion !== '' && canonical === '') return emotion;
+  if (emotion === '' && canonical !== '') return canonical;
+  return `${emotion}${canonical}`;
+}
+
+/**
+ * 把前序「只有控制头」的 step 并进当前实质正文（A-S3.7）。
+ *
+ * 普通正文按仓根 `mergeSpontaneousAssistantText` 的形状拼成
+ * `头部 + '\n' + 正文`；合法顶层 `【TASK_RESULT】` 信封则保持信封身份，
+ * 只把控制头放进 `body=`，否则信封归属会在合并时丢掉。
+ */
+function mergeWatcherHeader(pendingHeader: string, raw: string): string {
+  if (pendingHeader === '') return raw;
+  const tags = splitLeadingControlTags(raw);
+  const header = combineWatcherHeaders(pendingHeader, tags.header);
+  if (raw.trimStart().startsWith('【TASK_RESULT】')) {
+    const envelope = parseTaskResultEnvelope(raw);
+    // 畸形顶层信封保持原样，交给 emitWatcherTurn 按既有规则 fail-closed 丢弃。
+    if (envelope === null) return raw;
+    // 顶层信封只继承情绪头：`[原意]` 是路由注记，不能进信封后的播报正文
+    // （锁定用例 I-A13 要求信封步的播报正文保持裸结论）。
+    const emotionHeader = splitLeadingControlTags(header).emotionHeader;
+    const body = emotionHeader === '' ? envelope.body : `${emotionHeader}\n${envelope.body}`;
+    const wrapped = [
+      '【TASK_RESULT】',
+      `taskId=${envelope.taskId}`,
+      `attemptId=${envelope.attemptId}`,
+      `childId=${envelope.childId}`,
+      `body=${body}`,
+    ].join('\n');
+    return parseTaskResultEnvelope(wrapped) === null ? raw : wrapped;
+  }
+  return `${header}\n${tags.body}`;
 }
 
 /**
@@ -2728,6 +2870,43 @@ function isAbortedTerminal(type: string, data: Record<string, unknown> | undefin
   const record = asRecord(reason);
   if (record !== null && isAbortReason(record['kind'])) return true;
   return isAbortReason(data?.['status']);
+}
+
+/** 错误 payload 是否带得出可用的 message；与仓根 `parseTurnError` 的非空结论一致。 */
+function describesTurnError(value: unknown, fallback?: unknown): boolean {
+  if (typeof value === 'string') return value.trim() !== '';
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const message = (value as Record<string, unknown>)['message'];
+    if (typeof message === 'string' && message.trim() !== '') return true;
+  }
+  return typeof fallback === 'string' && fallback.trim() !== '';
+}
+
+/**
+ * 终态事件是不是本轮错误结束。
+ *
+ * 口径与仓根 `turnErrorFromReason` / `turnErrorFromStatusPayload` 一致：
+ * `turn/end` 系列只看 `reason.kind === 'error'`；状态载荷再看 `reason` 或 `error`。
+ */
+function isErrorTerminalEnd(type: string, data: Record<string, unknown> | undefined): boolean {
+  if (data === undefined) return false;
+  const reason = asRecord(data['reason']);
+  if (
+    reason !== null
+    && reason['kind'] === 'error'
+    && describesTurnError(reason['error'] ?? reason['message'], reason['message'])
+  ) {
+    return true;
+  }
+  if (
+    type === 'turn/end'
+    || type === 'turn/done'
+    || type === 'turn/complete'
+    || type === 'turn/completed'
+  ) {
+    return false;
+  }
+  return data['error'] !== undefined && describesTurnError(data['error']);
 }
 
 function textFromAssistantData(data: Record<string, unknown> | undefined): string {

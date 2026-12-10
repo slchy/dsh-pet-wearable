@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import {
   composeInstructions,
   DELEGATE_TOOL,
+  MAX_STATIC_MEMORY_CHARS,
   parseDelegateRequest,
 } from '../src/omni/protocol.ts';
 import {
@@ -89,8 +90,8 @@ test('长期记忆超过 600 字截断，不加省略号', () => {
   const marker = '\n\n【关于哥的已知长期记忆（仅供如实回答，不要主动复述）】\n';
   assert.equal(text.startsWith(OMNI_SHORT_INSTRUCTIONS), true);
   const fact = text.slice(OMNI_SHORT_INSTRUCTIONS.length + marker.length);
-  assert.equal(fact, `头${'记'.repeat(599)}`);
-  assert.equal(fact.length, 600);
+  assert.equal(fact, `头${'记'.repeat(MAX_STATIC_MEMORY_CHARS - 1)}`);
+  assert.equal(fact.length, MAX_STATIC_MEMORY_CHARS);
   assert.equal(fact.endsWith('…'), false);
 });
 

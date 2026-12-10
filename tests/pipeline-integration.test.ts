@@ -2,11 +2,12 @@
  * 两条主管道的端到端：真实 DialogRuntime + KernelRuntime + TurnRunner 单泵。
  *
  * Live 用真 OmniShadow（假 socket）和挂起的 dsh。Cascade 用假的快模型与流式 TTS。
- * 时间走 VirtualClock，安静窗就是 dialog 里那 800 ms，不睡墙钟。
+ * 时间走 VirtualClock，安静窗取自播报调度器，不睡墙钟。
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { ANNOUNCE_QUIET_MS } from '../src/app/announce-scheduler.ts';
 import { DialogRuntime, type AnnounceItem } from '../src/app/dialog.ts';
 import type { DeviceCall, DeviceCapabilities } from '../src/devices/primitives.ts';
 import { EVENTS } from '../src/events.ts';
@@ -29,8 +30,6 @@ import type {
 } from '../src/providers.ts';
 import type { DownlinkSink } from '../src/transport.ts';
 
-/** 与 `src/app/dialog.ts` 的 `ANNOUNCE_QUIET_MS` 相同。 */
-const QUIET_MS = 800;
 const DELEGATE_HINT_MARK =
   '【前台对用户意图的猜测（仅供参考，可能听岔或跑偏；若与用户原话或最近前台对话冲突，例如用户在纠正或质疑编造，一律以用户原话和上文为准）】';
 /** 24 kHz 下 96 字节 ≈ 2 ms，播放等待只占一个 100 ms 轮询。 */
@@ -504,7 +503,7 @@ test('插话不取消后台 dsh；忙时 defer；播报中再插话立刻停', a
     assert.equal(h.runtime.core.phase, 'listening');
     assert.equal(h.dsh.cancelCount(), 0);
 
-    await advance(h.clock, QUIET_MS);
+  await advance(h.clock, ANNOUNCE_QUIET_MS);
     const creates = h.socket.count('response.create');
     h.shadow.restart([Buffer.alloc(32)]);
     h.shadow.feed(Buffer.alloc(64), true);
@@ -618,7 +617,7 @@ test('别查了：取消后台 dsh，迟到结果不播，回答好，不查了'
 
     h.dsh.setResult({ text: '迟到的港口结论XYZ', speech: '迟到的港口结论XYZ' });
     h.dsh.release();
-    await advance(h.clock, QUIET_MS + 800);
+  await advance(h.clock, ANNOUNCE_QUIET_MS + 800);
 
     assert.equal(h.outcomes.length, 0, '被取消的任务不得再入播报队列');
     assert.deepEqual(h.ttsTexts, []);
@@ -646,7 +645,7 @@ test('静默记忆：立刻用 omni 回答，dsh 后台记下，零汇报', asyn
     assert.deepEqual(h.ttsTexts, []);
 
     h.dsh.release();
-    await advance(h.clock, QUIET_MS + 800);
+  await advance(h.clock, ANNOUNCE_QUIET_MS + 800);
     assert.equal(h.outcomes.length, 0, 'memory_silent 不得产生汇报');
     assert.deepEqual(h.ttsTexts, []);
     assert.equal(
@@ -680,7 +679,7 @@ test('逐字汇报：TTS 原文朗读，绕开 speakFromText，并按 spoken 回
 
     h.dsh.setResult({ text: verbatim, speech: verbatim });
     h.dsh.release();
-    await advance(h.clock, QUIET_MS + 800);
+  await advance(h.clock, ANNOUNCE_QUIET_MS + 800);
 
     assert.ok(h.ttsTexts.includes(verbatim), `TTS 要逐字念，实际 ${JSON.stringify(h.ttsTexts)}`);
     assert.equal(
@@ -928,7 +927,7 @@ test('现场 20261126-073558：前台 Omni 读单槽讲完后，后台播报队�
     // 回 listening 后队列空转：不开麦、不再让 omni 念、不调外部 TTS、0 字节。
     const outcomesBefore = h.outcomes.length;
     const createsAfterTurn = h.socket.count('response.create');
-    await advance(h.clock, QUIET_MS + 1_600);
+  await advance(h.clock, ANNOUNCE_QUIET_MS + 1_600);
     assert.equal(h.outcomes.length, outcomesBefore, '不得再尝试播报同一条结论');
     assert.equal(h.socket.count('response.create'), createsAfterTurn, '不得为旧结论再开一张 response');
     assert.deepEqual(h.ttsTexts, []);

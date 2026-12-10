@@ -290,7 +290,7 @@ test('P2.1 外部 MCP 目录文本为空时为空，非空时列出服务与可�
   );
   assert.ok(withTools.includes('mcp__alpha__search'));
   assert.ok(withTools.includes('mcp__zeta__lookup'));
-  assert.match(withTools, /\[ASYNC\]/u);
+  assert.doesNotMatch(withTools, /\[ASYNC\]/u);
   assert.equal(withTools.includes('\n'), false);
 });
 
@@ -707,7 +707,8 @@ test('P2.4 profile 只配置一个通用 tool-subagent 并要求 voice_report �
   const block = sections[subagentIndex] ?? '';
   assert.match(block, /provider:\s*spawn/u);
   assert.match(block, /toolName:\s*subagent/u);
-  assert.match(block, /agentOptions:\s*\n\s+reasoningEffort:\s*off/u);
+  assert.match(block, /agentOptions:\s*\n\s+reasoningEffort:\s*(?:off|low|high|max)\b/u);
+  assert.doesNotMatch(block, /thinking:\s*disabled/u);
   for (const forbidden of ['persona', 'toolFilter', 'backgroundMode']) {
     assert.doesNotMatch(block, new RegExp(`^\\s+${forbidden}\\s*:`, 'mu'));
   }

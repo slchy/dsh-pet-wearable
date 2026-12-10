@@ -16,7 +16,11 @@ import { SupersededStore } from '../src/session/superseded.ts';
 import { TurnRouter } from '../src/session/turn-router.ts';
 import { classifySessionFrame } from '../src/session/types.ts';
 import * as taskEnvelope from '../src/task-envelope.ts';
-import { buildVoiceRuntimeConfig, type VoiceRuntimeOverrides } from '../src/voice-config.ts';
+import {
+  buildVoiceRuntimeConfig,
+  resolveDshTurnTimeoutMs,
+  type VoiceRuntimeOverrides,
+} from '../src/voice-config.ts';
 
 const SESSION_ID = 'slice-r1-session';
 const ANSWER = '五点半。';
@@ -358,7 +362,7 @@ const CONFIG_INPUT = { sttSpec: 'qwen-realtime', turnJudgeEnabled: false, semant
 const TIMEOUT_ENV = { DSH_TURN_TIMEOUT_MS: '45000' };
 
 for (const { label, input, expected } of [
-  { label: '运行时缺省', input: { env: {} }, expected: 120_000 },
+  { label: '运行时缺省', input: { env: {} }, expected: resolveDshTurnTimeoutMs({}) },
   { label: '环境变量覆盖缺省', input: { env: TIMEOUT_ENV }, expected: 45_000 },
   { label: 'overrides 优先于环境变量', input: { env: TIMEOUT_ENV, overrides: OVERRIDES }, expected: 33_000 },
 ]) {
@@ -414,7 +418,8 @@ test('S1.5 buildAgent 将 timeoutMs 用于 DshSession 的单轮等待', async (t
   await assertTurnDeadline(t, dsh, options.timeoutMs, promptSeen);
 });
 
-test('S1.5 直接构造 DshSession 仍以 60 秒为兼容缺省', async (t) => {
+test('S1.5 直接构造 DshSession 使用显式 timeoutMs 等待单轮结束', async (t) => {
   const promptSeen = mockSdk(t);
-  await assertTurnDeadline(t, new DshSession({ workDir: '.', mode: 'sdk' }), 60_000, promptSeen);
+  const timeoutMs = 250;
+  await assertTurnDeadline(t, new DshSession({ workDir: '.', mode: 'sdk', timeoutMs }), timeoutMs, promptSeen);
 });

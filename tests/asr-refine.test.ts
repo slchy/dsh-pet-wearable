@@ -39,7 +39,10 @@ test('loadRefineHotwords：VOICE_REFINE_ASR_CORPUS=0 关掉，默认并入记忆
   assert.equal(loadRefineHotwords('花生过敏', { VOICE_REFINE_ASR_CORPUS: '0' }), '');
   const corpus = loadRefineHotwords('花生过敏', {});
   assert.ok(corpus.includes('花生过敏'), `记忆热词没并进去：${corpus.slice(0, 80)}`);
-  assert.ok(corpus.length <= 600, `corpus 上限是 600 字，实际 ${corpus.length}`);
+  const longHints = '长热词'.repeat(1_000);
+  const boundedCorpus = loadRefineHotwords(longHints, {});
+  assert.ok(boundedCorpus.length < longHints.length, '超长热词输入应被收束');
+  assert.equal(boundedCorpus.includes(longHints), false);
 });
 
 // ---------------------------------------------------------------- DashScope

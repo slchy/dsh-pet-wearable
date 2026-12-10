@@ -145,8 +145,24 @@ test('SileroVadModel 共享会话，双流隔离，静音低、元音高', { tim
 });
 
 test('EnergyGate 神经滞回、播报期护栏、能量模式 +6 dB', () => {
+  const vadThresholds = {
+    start: 0.6,
+    release: 0.2,
+    speakingStart: 0.8,
+    noiseFloorDbfs: -55,
+  };
+  const configuredGate = () => new EnergyGate({
+    sampleRate: SAMPLE_RATE,
+    thresholdDbfs: -40,
+    holdMs: 2_000,
+    prerollBytes: 0,
+    vadStartThreshold: vadThresholds.start,
+    vadReleaseThreshold: vadThresholds.release,
+    vadSpeakingStartThreshold: vadThresholds.speakingStart,
+    vadNoiseFloorDbfs: vadThresholds.noiseFloorDbfs,
+  });
   const loud = pcmOf(8_000, 640);
-  assert.ok(pcm16PeakDbfs(loud) > -62);
+  assert.ok(pcm16PeakDbfs(loud) > vadThresholds.noiseFloorDbfs);
   const mid = pcmDb(-37);
   const midPeak = pcm16PeakDbfs(mid);
   assert.ok(midPeak > -40 && midPeak <= -34, `中等电平 ${midPeak} 应落在 (-40, -34]`);
@@ -154,45 +170,45 @@ test('EnergyGate 神经滞回、播报期护栏、能量模式 +6 dB', () => {
   assert.ok(pcm16PeakDbfs(above) > -34);
   const digitalSilence = Buffer.alloc(640);
 
-  const hysteresis = gateAt();
-  const tooLow = hysteresis.process(loud, 0, 0.44);
+  const hysteresis = configuredGate();
+  const tooLow = hysteresis.process(loud, 0, vadThresholds.start / 2);
   assert.equal(tooLow.voiced, false);
   assert.equal(tooLow.forward, false);
-  const opened = hysteresis.process(loud, 20, 0.45);
+  const opened = hysteresis.process(loud, 20, vadThresholds.start);
   assert.equal(opened.voiced, true);
   assert.ok(opened.opened);
-  const held = hysteresis.process(loud, 40, 0.3);
+  const held = hysteresis.process(loud, 40, vadThresholds.release);
   assert.equal(held.voiced, true);
   assert.equal(held.forward, true);
-  const released = hysteresis.process(loud, 60, 0.29);
+  const released = hysteresis.process(loud, 60, vadThresholds.release / 2);
   assert.equal(released.voiced, false);
-  assert.equal(released.forward, true, '跌破 0.30 只结束本段人声，保持窗内门还开着');
+  assert.equal(released.forward, true, '跌破维持阈值只结束本段人声，保持窗内门还开着');
 
-  const floor = gateAt();
+  const floor = configuredGate();
   const silentHot = floor.process(digitalSilence, 0, 0.99);
   assert.equal(silentHot.forward, false, '数字静音即使概率很高也不开门');
 
-  const echo = gateAt();
+  const echo = configuredGate();
   for (let i = 0; i < 3; i += 1) {
-    const early = echo.process(loud, i * 32, 0.7, { speaking: true });
+    const early = echo.process(loud, i * 32, vadThresholds.speakingStart, { speaking: true });
     assert.equal(early.voiced, false, `播报期第 ${i + 1} 帧还没攒够 4 帧`);
     assert.equal(early.forward, false);
   }
-  const fourth = echo.process(loud, 96, 0.7, { speaking: true });
+  const fourth = echo.process(loud, 96, vadThresholds.speakingStart, { speaking: true });
   assert.equal(fourth.voiced, true);
-  const still = echo.process(loud, 128, 0.3, { speaking: true });
-  assert.equal(still.voiced, true, '已经确认的人声用 0.30 维持，不再要求 0.65');
+  const still = echo.process(loud, 128, vadThresholds.release, { speaking: true });
+  assert.equal(still.voiced, true, '已经确认的人声用维持阈值，不再要求更高的播报期起音阈值');
 
-  const blocked = gateAt();
+  const blocked = configuredGate();
   for (let i = 0; i < 4; i += 1) {
-    const soft = blocked.process(loud, i * 32, 0.5, { speaking: true });
-    assert.equal(soft.voiced, false, '播报期 0.50 低于 0.65，四帧也不开门');
+    const soft = blocked.process(loud, i * 32, vadThresholds.start, { speaking: true });
+    assert.equal(soft.voiced, false, '播报期未达到更高的起音阈值，四帧也不开门');
   }
 
-  const plain = gateAt();
+  const plain = configuredGate();
   assert.equal(plain.process(mid, 0).voiced, true, '不在播报期，中等电平按原门限开门');
 
-  const speakingEnergy = gateAt();
+  const speakingEnergy = configuredGate();
   const guarded = speakingEnergy.process(mid, 0, undefined, { speaking: true });
   assert.equal(guarded.voiced, false);
   assert.equal(guarded.forward, false);

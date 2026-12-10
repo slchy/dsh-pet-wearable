@@ -2,6 +2,7 @@
 
 - 状态：已落地实施
 - 替代：[ADR-0005 持久化后台任务账本与子代理续作](./0005-persistent-background-task-ledger.md)
+
 - 对应切片规格（Slice 1–7 实施记录，纯文本摘要，不链接到未跟踪的规格目录）：
   - Slice 1：执行与投递解耦 + 独立 Announcement Outbox + Schema v2。
   - Slice 2：账本唯一真相 + 统一播报结算 + 退役 v1 与 `announce.jsonl`。
@@ -11,6 +12,8 @@
   - Slice 6：原生 settled 即时落账 + 零回退 + 执行状态并集。
   - Slice 7：bench 迁移与隔离、播报媒体时间分级、早段重播与 clear 结算、账本写失败不推进内存、CLI/Web 解析与归属原语共享。
 - 适用范围：后台任务执行账本、播报投递、宿主回调归属、子代理续作与账本压缩
+
+> 注（2026-12-10）：第二轮 S5 不改本文的执行 / 投递分离，也不把已移交 attempt 写成用户 `cancelled`。生产装配把 `VOICE_ASYNC_TIMEOUT_MS`（默认 `180000`；`0` 或非正值在总线上等于不设硬超时）传入 `LiveOrchestrator`。`dispose` 仍只停本地跟踪。正文不改。
 
 本 ADR 保留 ADR-0005 关于跨进程事实、attempt 级身份、`unknown` 状态、单写者锁和显式取消的结论；改变的是执行与投递的建模、真相源数量、回调归属协议以及 WAL 的生命周期。
 
@@ -114,6 +117,8 @@ ADR-0005 把投递身份定义为 `deliveryId = taskId + ":" + attemptId`。这�
 
 **自动压缩。** `open({ autoCompact })` 默认 `enabled: true`、`maxBytes: 1_048_576`（1 MiB）、`maxEvents: 2_000`；`0` 表示该维度不触发。回放并处理完尾部半行 / 未完成事务后，事件数或字节数超阈值即调用一次 `compact(...)`。自动压缩失败只记录日志，不阻断 `open()`：原 WAL 完整保留，内存保持回放态。
 
+**压缩后的消费标记 `speechEnqueued`（S3，`439e677`）。** `PersistedAttemptV2` 带可选单调标记 `readonly speechEnqueued?: true`（`src/background-task-ledger-v2.ts:104`），含义是该 attempt 的 Phase B 正文至少有一次已入 Outbox。写入点在 `applyEvent` 处理 `announce.enqueued` 时（约 1585–1594 行）：遍历公告的 `sourceRefs`，把对应 `(taskId, attemptId)` 的 attempt 置为 `speechEnqueued: true`；实时写入、WAL 回放与 `compact()` 生成的 `ledger.snapshot` 共用同一解析（`copyAttemptV2`），所以标记随快照保留。终结公告默认不留存（`retainTerminalAnnouncements: 0`），压缩后 Outbox 里可能已经查不到这条公告，标记仍在 attempt 上。`attempt.retry_started` 新建的 attempt 只带 `attemptId`、`state`、`processEpoch` 与 `binding`，不继承旧 attempt 的标记，重试后的新正文仍可入队一次。`toAwaitingSpeechCandidate`（`src/ledger-spontaneous-bridge.ts:119`）先检查 `attempt.speechEnqueued === true`，再检查 Outbox 覆盖引用；`outboxHasSourceRef` 作为补充检查保留。该标记关闭了同代次压缩后重新武装 Phase B 的 `Inv_NoDup` 缺陷，由 `tests/slice-s3-outbox-ledger-v2.test.ts` 的 S3.7 用例与 formal v7 验证（`C:\formal-audit\v7-head`，核对 `ce40d7a`）。
+
 ### 2.5 后续演进：Slice 5–6 收口决策
 
 Slice 5–6 在不改变上述执行 / 投递分离、单一账本与宿主显式关联的前提下，补齐 Web 自发轮与离线直连的证据链，并把宿主原生终局事件提升为执行层的即时结算依据。
@@ -124,6 +129,8 @@ Slice 5–6 在不改变上述执行 / 投递分离、单一账本与宿主显�
 - **F2 离线 `ledger` 直连与真实 `sourceRefs`。** `InProcessDshAgent` 在无播报连接时直接写 `ledger`，按信封 / 单目标 / 多目标三种严格匹配得到真实 `(taskId, attemptId)` 后入队 Outbox，绝不把任务结果降级成 `sourceRefs: []` 的系统公告；未命中或歧义只审计。
 - **F3 `agent-message` 恒为中继进度。** `agent-message` 无论 `activeSubagents` 是否为空都标 `isProgress: true`，只允许发独立进度通告，绝不结算 attempt；终局只由 `subagent-settled` / 原生 `subagent.finished` 提供。
 - **F4 `BackgroundTaskBus.adoptDispatched`。** 外部同步调用（如 `LiveOrchestrator.fallbackDsh`）返回 `asyncDispatched: true` 时，用 `adoptDispatched` 把已移交任务收编进账本与总线挂起集合（`queued → running → handed_off`，带真实 `binding`），不另造一条绕过账本的旁路。
+
+> 注（2026-12-10）：`asyncDispatched` 已改为由宿主目标推导（见 [ADR-0010](0010-remove-async-text-protocol.md)），正文不参与该标志。
 
 **Slice 6（原生 settled 即时落账与状态收口）：**
 

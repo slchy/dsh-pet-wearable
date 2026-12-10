@@ -48,9 +48,13 @@ node src/main.ts --listen 8766 --stt qwen-realtime --tts cosyvoice --agent dsh -
 
 ## Profile patch 安装与 DSH 目录
 
-人设与模型参数在 `mcp/profile.cordis.yml`。安装动作只有一件：把它复制到
-`<DSH_HOME>/profiles/sdk/cordis.patch.yml`；`DSH_HOME` 缺省 `~/.dsh`，空串或纯空白
-按未设处理。本地改完必须：
+人设与模型参数在 `mcp/profile.cordis.yml`。安装要落**两份**文件，顺序写死在
+`scripts/install-profile-patch.mjs`：先原子写入
+`<DSH_HOME>/profiles/sdk/mcp-subagent-guard.mjs`，再原子写入
+`<DSH_HOME>/profiles/sdk/cordis.patch.yml`。profile 里的插件路径是
+`./mcp-subagent-guard.mjs`，守卫没先落盘的话，切换 patch 会指向一个还不存在的模块。
+`DSH_HOME` 缺省 `~/.dsh`，空串或纯空白按未设处理。本地改完 `mcp/profile.cordis.yml`
+或 `mcp/mcp-subagent-guard.mjs` 都必须：
 
 ```bash
 npm run install-profile
@@ -102,7 +106,8 @@ profile 装上了。
 仓里两份都在：`mcp/profile.cordis.yml` + `mcp/camera.yml`（full），以及
 `mcp/profile.delegate.cordis.yml` + `mcp/camera.delegate.yml`（delegate）。**当前仓内
 没有代码读 `MIAI_AGENT_SHAPE`**：`grep` 只会在文档和测试注释里命中它；
-`install-profile-patch.mjs` 固定安装 `profile.cordis.yml`，`remote-deploy.sh` 固定把
+`install-profile-patch.mjs` 固定安装 `profile.cordis.yml` 和同目录的
+`mcp-subagent-guard.mjs`，不读 delegate 那一对；`remote-deploy.sh` 固定把
 `shared/camera.yml` 挂成 `mcp/camera.yml`。
 
 所以：
@@ -277,10 +282,59 @@ npm run pair -- new --device pixel-9 --host 203.0.113.10 --port 8766 --tls
 | `VOICE_VAD` | 缺省 `auto`。`energy` / `0` / `off` / `false` 退回能量门，不加载 ONNX。其它值（含 `auto`）尝试 Silero v5。见下节 |
 | `VOICE_VAD_MODEL` | 非空则原样当模型路径（相对路径也可以，存在性由加载时再查）。空则按下面的顺序找 `models/silero_vad.onnx`；显式给了但文件缺失时**不会**自动下载 |
 | `--host` | 缺省 `127.0.0.1`；上公网由部署方显式给 `0.0.0.0`（**且必须配齐 `MIAI_TLS_*` 与 `MIAI_TOKENS`**） |
+| `TASK_CONTROL_ROUTER` | 仅精确等于 `0` 时关闭 Pure Live 的任务控制面。其它值（含未设置）只要下面的 key 非空就会装配。只接在 `VOICE_PIPELINE=live` 的装配里（`src/runtime/pipeline-assembly.ts` 的 `autoTaskControlRouter`） |
+| `TASK_CONTROL_API_KEY` | 控制面的 key。`trim` 后为空则改用 `DASHSCOPE_API_KEY`；两者都空则**不装配**路由器，编排层继续走本地同步判据。不读 `OMNI_API_KEY` / `LIVE_API_KEY` |
+| `TASK_CONTROL_MODEL` | 控制面模型。`trim` 后为空则用 `src/task-control-router.ts` 的 `DEFAULT_TASK_CONTROL_MODEL`（`qwen3.8-flash`） |
+| `TASK_CONTROL_BASE_URL` | 控制面 OpenAI 兼容根地址。`trim` 后为空则用代码缺省 `https://dashscope.aliyuncs.com/compatible-mode/v1`（请求路径再接 `/chat/completions`） |
+| `VOICE_ASYNC_TIMEOUT_MS` | Pure Live 异步后台等待上限，缺省 `180000`（`pipeline-assembly.ts` 的 `envNum`）。`0` 与其它非正值在 `BackgroundTaskBus` 里不挂计时器。到期把该 attempt 记成 `unknown`，**不**发失败播报 |
+| `DSH_TURN_TIMEOUT_MS` | `DshSession` 等一轮结束的上限，缺省 `120000`（`src/voice-config.ts` 的 `resolveDshTurnTimeoutMs`）。空串或 `"0"` 被 `envNumberFrom` 当成未设置，退回缺省；解析结果不是正数则启动抛 `RangeError`。超时抛 `DshError`，`kind: 'timeout'`（码 `DSH_TIMEOUT`） |
 
 `DSH_BIN` / `DSH_PATCH` 属于 dsh 的启动环境。某些 dsh 版本会拒绝 `.env` 里出现
 `only the launching environment may set` 的键，这类值放 systemd unit 或显式 `export`，
 不要只写进 `shared/.env`。
+
+### 任务控制面与后台失败口播
+
+路由器只在 **live** 装配、且 key 齐、且 `TASK_CONTROL_ROUTER` 不是 `0` 时存在。
+单次 HTTP 上限是 `src/task-control-router.ts` 的 `DEFAULT_TIMEOUT_MS = 2500`
+（另有一条 `timeoutMs + 50` 的硬超时，防止自定义 `fetch` 不看 `AbortSignal`）。
+请求体固定 `temperature: 0`、`max_tokens: 160`、`enable_thinking: false`、
+`response_format: json_object`。空话、或快照里既没有候选也没有暂停/可续播/正在播的公告，
+直接 `{ kind: 'none' }`，不发 HTTP。HTTP 非 2xx、解析失败、超时、调用方中止，都同样落
+`none`，不把异常抛进热路径。
+
+`LiveOrchestrator.respond` 只在 `hasTaskControlContext` 为真时才等这次仲裁
+（有候选、有暂停/可续播公告、正在播报，或 inner 报告还有后台活）。没有上下文则
+0 次调用。`prefetch()` 可以在定稿时先发同一句（按文本 + 快照 `version` 复用），
+但它固定返回 `false`，不触发外部 TTS 预热。裁决还要过本地护栏；对不上当前快照就降级。
+路由器在场时，Omni 的 `cancel_task` 事件被忽略，取消只走控制面。`none` **不会**再被
+旧的取消/暂停正则接过去。
+
+后台执行失败的口播不念原始英文。`src/backend-error.ts` 的 `classifyBackendError`
+把错误收成六类，每类一句固定中文（`BACKEND_FAILURE_SPEECH`）：
+
+| 类别 | 什么时候落到这里 | 念出来的话 |
+|---|---|---|
+| `billing_quota` | HTTP 402，或远端码如 `insufficient_balance` / `quota_exceeded` | 后台服务余额不足，刚才那个任务暂时没法查。 |
+| `rate_limit` | HTTP 429，或 `rate_limit` / `too_many_requests` | 后台服务现在请求太频繁，刚才那个任务没查成，稍后再试试。 |
+| `timeout` | `kind === 'timeout'`、码 `DSH_TIMEOUT`、HTTP 408/504，或文本里的 timeout / 超时 | 刚才那个任务查得太久超时了，稍后可以再让我试一次。 |
+| `upstream_unavailable` | `kind` 为 `disconnected` / `not_ready`，码 `DSH_DISCONNECTED` / `DSH_NOT_READY`，其它 5xx，或连接类文本 | 后台服务暂时连不上，刚才那个任务没查成，稍后再试试。 |
+| `cancelled` | `name === 'AbortError'` 或码 `ABORT_ERR`，或文本里的 cancelled / 已取消 | 刚才那个任务已经取消了。 |
+| `unknown` | 上面都没对上 | 刚才那个任务没跑成，稍后可以再让我试一次。 |
+
+`DSH_TURN_ERROR` 和 `DSH_EMPTY_ANSWER` 是 `src/session/types.ts` 里的 `DshError` 码，
+**不是**上面表里的类别。结构化字段对不上时才看文本；文本也没有 timeout / 断连 / 取消
+这些词，就落 `unknown`。沿 `cause` 最多看 16 层。
+
+原生终局是 `failed` 时，回退播报用这段分类口播（`BackgroundTaskBus.resolveNativeFallbackSpeech`），
+不把缓存进度当失败正文。`detail` 只有在已经带情绪标签、是中文、且没有
+`request_id` / 堆栈这类机器噪声时才原样保留。回退计时缺省
+`DEFAULT_NATIVE_SPEECH_FALLBACK_MS = 2500`；静默任务或把回退设成非正值时不挂计时器。
+这和 `VOICE_ASYNC_TIMEOUT_MS` 不是一回事：异步等待到期只 `markUnknown`，明确不播「失败」。
+
+`scripts/patch-sdk-cancel.mjs` 现在补的是 v2 定向取消（`childIds` / `jobIds`）。
+`--check` 退出码 0 表示 v2 在，3 表示不在；只剩 v1 的主轮取消也算不在，重跑脚本会原地升级。
+用法与退路见 [TOOLS.md](./TOOLS.md) §9.1。
 
 最短人声与分层预卷属于 `src/voice-config.ts` 的二级热路径常量（不通过环境变量覆盖），由 `buildVoiceRuntimeConfig` 直接填进 `gate`：
 

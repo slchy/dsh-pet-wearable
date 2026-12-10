@@ -57,7 +57,7 @@ function exceptionOf(rules: string, number: 1 | 4): string {
 for (const [source, rules] of [
   ['LIVE_BACKEND_TASK_DIRECTIVE', LIVE_BACKEND_TASK_DIRECTIVE],
 ] as const) {
-  test('S3.1 ' + source + ' 外部 MCP 查询强制异步、同轮并发，派发后只输出 [ASYNC]', () => {
+  test('S3.1 ' + source + ' 外部 MCP 查询强制异步、同轮并发，派发后直接结束且无文本标记', () => {
     const policy = rules.split(/例外[：:]/u)[0]!.replace(/[\x60]/gu, '').replace(/\*\*/gu, '').replace(/\s+/gu, ' ');
     assert.match(policy, /(?:外部查询|外部事实|外部检索)[\s\S]*?mcp__\*|mcp__\*[\s\S]*?(?:外部查询|外部事实|外部检索)/iu);
     assert.match(policy, /考据/u);
@@ -65,7 +65,8 @@ for (const [source, rules] of [
     assert.match(policy, /(?:必须|一律|只能|全部)[^。！？]*(?:异步[^。！？]*\bsubagent\b|\bsubagent\b[^。！？]*异步)/u);
     assert.match(policy, /(?:同轮|单轮|一轮|本轮)[^。！？]*(?:独立|并发)[^。！？]*(?:多个|多项|多条)[^。！？]*\bsubagent\b|(?:多项|多个|多条)[^。！？]*独立[^。！？]*(?:并发|扇出)[^。！？]*\bsubagent\b/u);
     assert.match(policy, /(?:独立[^。！？]*并发|并发[^。！？]*独立)/u);
-    assert.match(policy, /(?:派发|返回)[^。！？]*\bid\b[^。！？]*(?:立刻|立即)[^。！？]*(?:只|仅)(?:输出|回(?:复)?)\s*\[ASYNC\]/iu);
+    assert.doesNotMatch(policy, /\[ASYNC\]/iu);
+    assert.match(policy, /(?:ID|id)[^。！？]*(?:结束|正文)/u);
   });
 
   test('S3.1 ' + source + ' 例外 4 只同步本机设备、会话控制与记忆工具', () => {
@@ -304,7 +305,7 @@ function envelope(ref: { taskId: string; attemptId: string }, childId: string, b
 }
 
 for (const withFanout of [false, true]) {
-  test('S3.2 ' + (withFanout ? '有扇出目标时 [ASYNC] 覆盖正文' : '守护无派发目标时 [ASYNC] 保留合法信封正文'), () => {
+  test('S3.2 ' + (withFanout ? '有扇出目标时空尾步覆盖正文' : '无派发目标时空尾步保留合法信封正文'), () => {
     const router = openRouter();
     const text = envelope({ taskId: 'task-r3', attemptId: 'attempt-r3' }, CHILD_A, RESULT_A);
     assert.equal(router.acceptAssistantText(TURN, text), true);
@@ -314,8 +315,8 @@ for (const withFanout of [false, true]) {
     } else {
       assertDispatches(router, []);
     }
-    assert.equal(router.acceptAssistantText(TURN, '[ASYNC]'), true);
-    assert.equal(router.readAssistantText(), withFanout ? '[ASYNC]' : text);
+    assert.equal(router.acceptAssistantText(TURN, ''), true);
+    assert.equal(router.readAssistantText(), withFanout ? '' : text);
   });
 }
 

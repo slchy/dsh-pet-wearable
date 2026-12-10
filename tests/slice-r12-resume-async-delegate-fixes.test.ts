@@ -43,112 +43,45 @@ function makeVoice(t: TestContext, ...results: AskResult[]) {
   return { agent, ask };
 }
 
-test('S12.1 bare async with canonical prefix retries and preserves metadata', async (t) => {
-  const canonical = '[原意: 帮我查一下战舰坠毁几年后恢复了航线]';
-  const { agent, ask } = makeVoice(
-    t,
-    askResult(`${canonical}\n\n[ASYNC]`),
-    askResult(`${canonical}\n[开心][ASYNC]`, {
-      asyncTargetId: 'research-job',
-      asyncChildId: 'child-r12',
-      asyncParentSessionId: 'r12-session',
-      asyncKind: 'job',
-      asyncDispatches: [{ targetId: 'research-job', childId: 'child-r12', kind: 'job' }],
-    }),
-  );
-
-  const reply = await agent.reply('帮我查一下战舰坠毁几年后恢复了航线', undefined, undefined, TURN);
-  assert.equal(ask.mock.callCount(), 2);
-  const retryPrompt = ask.mock.calls[1]?.arguments[0];
-  assert.equal(typeof retryPrompt, 'string');
-  assert.match(retryPrompt as string, /\[ASYNC\]/u);
-  assert.match(retryPrompt as string, /(?:工具|subagent)/u);
-  assert.equal(reply.asyncDispatched, true);
-  assert.equal(reply.speech, '');
-  assert.equal(reply.text, '');
-  assert.equal(reply.emotion, 'happy');
-  assert.equal(reply.asyncTargetId, 'research-job');
-  assert.equal(reply.asyncChildId, 'child-r12');
-  assert.equal(reply.asyncParentSessionId, 'r12-session');
-  assert.equal(reply.asyncKind, 'job');
-  assert.deepEqual(reply.asyncDispatches, [{ targetId: 'research-job', childId: 'child-r12', kind: 'job' }]);
-});
-
-test('S12.1 bare async correction that remains bare fails closed silently', async (t) => {
-  const { agent, ask } = makeVoice(
-    t,
-    askResult('[原意: 查一下战舰坠毁几年后]\n[ASYNC]'),
-    askResult('[原意: 查一下战舰坠毁几年后]\n[ASYNC]'),
-  );
-  const reply = await agent.reply('查一下战舰坠毁几年后', undefined, undefined, TURN);
-  assert.equal(ask.mock.callCount(), 2);
-  const retryPrompt = ask.mock.calls[1]?.arguments[0];
-  assert.equal(typeof retryPrompt, 'string');
-  assert.match(retryPrompt as string, /\[ASYNC\]/u);
-  assert.deepEqual({
-    text: reply.text,
-    speech: reply.speech,
-    asyncDispatched: reply.asyncDispatched,
-    emotion: reply.emotion,
-  }, { text: '', speech: '', asyncDispatched: true, emotion: 'calm' });
-});
-
-for (const [label, text, emotion] of [
-  ['emotion before canonical', '[开心][原意: 查一下战舰坠毁几年后]\n[ASYNC]', 'happy'],
-  ['canonical before emotion', '[原意: 查一下战舰坠毁几年后][平静][ASYNC]', 'calm'],
-] as const) {
-  test(`S12.1 ${label} bare async retries before speech`, async (t) => {
-    const { agent, ask } = makeVoice(
-      t,
-      askResult(text),
-      askResult(text, { asyncTargetId: 'observed-job', asyncKind: 'job' }),
-    );
-    const reply = await agent.reply('查一下战舰坠毁几年后', undefined, undefined, TURN);
-    assert.equal(ask.mock.callCount(), 2);
-    const retryPrompt = ask.mock.calls[1]?.arguments[0];
-    assert.equal(typeof retryPrompt, 'string');
-    assert.match(retryPrompt as string, /\[ASYNC\]/u);
-    assert.equal(reply.asyncDispatched, true);
-    assert.equal(reply.speech, '');
-    assert.equal(reply.emotion, emotion);
-    assert.equal(reply.asyncTargetId, 'observed-job');
-    assert.equal(reply.asyncKind, 'job');
-  });
-
-  for (const [evidenceLabel, evidence] of [
-    ['observed target', {
-      asyncTargetId: 'observed-job',
-      asyncChildId: 'child-r12',
-      asyncParentSessionId: 'r12-session',
-      asyncKind: 'job',
-      asyncDispatches: [{ targetId: 'observed-job', childId: 'child-r12', kind: 'job' }],
-    }],
-    ['tool receipt', { toolReceipts: [{ name: 'subagent', resultObserved: true }] }],
-  ] as const) {
-    test(`S12.1 ${label} with ${evidenceLabel} settles as async`, async (t) => {
-      const { agent, ask } = makeVoice(t, askResult(text, evidence));
-      const reply = await agent.reply('查一下战舰坠毁几年后', undefined, undefined, TURN);
-      assert.equal(ask.mock.callCount(), 1);
-      assert.equal(reply.asyncDispatched, true);
-      assert.equal(reply.text, '');
-      assert.equal(reply.speech, '');
-      assert.equal(reply.emotion, emotion);
-      for (const [key, value] of Object.entries(evidence)) {
-        assert.deepEqual(reply[key as keyof AskResult], value, key);
-      }
+for (const text of [
+  '[原意: 查一下]\n[ASYNC]',
+  '[开心][原意: 查一下]\n[ASYNC]',
+  '[原意: 查一下][平静][ASYNC]',
+]) {
+  test(`I-A4 S12.1 无目标残留标记不触发纠正 ${JSON.stringify(text)}`, async (t) => {
+    const { agent, ask } = makeVoice(t, askResult(text), askResult(text));
+    await assert.rejects(agent.reply('查一下', undefined, undefined, TURN), {
+      message: '清洗后没有可朗读的内容',
     });
-  }
+    assert.equal(ask.mock.callCount(), 1);
+  });
 }
 
-test('S12.1 tool receipt proves bare async dispatch without retry', async (t) => {
-  const { agent, ask } = makeVoice(t, askResult('[原意: 查一下]\n[ASYNC]', {
-    toolReceipts: [{ name: 'subagent', resultObserved: true }],
-  }));
-  const reply = await agent.reply('查一下', undefined, undefined, TURN);
+for (const text of ['', '[开心]', '已有核实结论。']) {
+  test(`I-A2/I-A3 S12.1 目标决定异步字段且保留正文 ${JSON.stringify(text)}`, async (t) => {
+    const metadata = {
+      asyncTargetId: 'research-job', asyncKind: 'job' as const,
+      asyncDispatches: [{ targetId: 'research-job', kind: 'job' as const }],
+    };
+    const { agent, ask } = makeVoice(t, askResult(text, metadata));
+    const reply = await agent.reply('查一下', undefined, undefined, TURN);
+    assert.equal(ask.mock.callCount(), 1);
+    assert.equal(reply.asyncDispatched, true);
+    assert.equal(reply.speech, text === '已有核实结论。' ? text : '');
+    assert.equal(reply.asyncTargetId, metadata.asyncTargetId);
+    assert.deepEqual(reply.asyncDispatches, metadata.asyncDispatches);
+  });
+}
+
+test('I-A4 S12.1 同步工具回执没有目标仍显式失败', async (t) => {
+  const result = askResult('[ASYNC]', {
+    toolReceipts: [{ name: 'read_file', resultObserved: true }],
+  });
+  const { agent, ask } = makeVoice(t, result, result);
+  await assert.rejects(agent.reply('查一下', undefined, undefined, TURN), {
+    message: '清洗后没有可朗读的内容',
+  });
   assert.equal(ask.mock.callCount(), 1);
-  assert.equal(reply.asyncDispatched, true);
-  assert.equal(reply.speech, '');
-  assert.deepEqual(reply.toolReceipts, [{ name: 'subagent', resultObserved: true }]);
 });
 
 test('S12.1 canonical prefix remains on an ordinary answer', async (t) => {

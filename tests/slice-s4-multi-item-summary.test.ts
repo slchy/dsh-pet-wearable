@@ -308,7 +308,8 @@ test('S4-3 backend directive retains asynchronous delegation and existing except
   const policy = normalized.split(/例外[：:]/u)[0]!;
   assert.match(policy, /(?:同轮|单轮|一轮|本轮)[^。！？]*(?:独立|并发)[^。！？]*(?:多个|多项|多条)[^。！？]*\bsubagent\b|(?:多项|多个|多条)[^。！？]*独立[^。！？]*(?:并发|扇出)[^。！？]*\bsubagent\b/iu);
   assert.match(policy, /(?:独立[^。！？]*并发|并发[^。！？]*独立)/u);
-  assert.match(policy, /(?:派发|返回)[^。！？]*\bid\b[^。！？]*(?:立刻|立即)[^。！？]*(?:只|仅)(?:输出|回(?:复)?)\s*\[ASYNC\]/iu);
+  assert.match(policy, /(?:派发|委派)\s*工具[^。！？；]*(?:返回|给出)\s*(?:的\s*)?(?:任务\s*)?\bid\b\s*(?:之)?后\s*(?:(?:请|应|须|就|即|立刻|立即|直接)\s*)*(?:结束|终止)\s*(?:本轮|当前轮次?|这(?:一)?轮)[。；;，,\s]*(?:并(?:且)?\s*|也\s*)?(?:不(?:再|得|要)?|禁止)\s*(?:输出|返回)\s*(?:任何\s*)?正文/iu);
+  assert.doesNotMatch(rules, /\bASYNC\b/iu);
 
   const exception1 = exceptionOf(rules, 1);
   assert.match(exception1, /纯记忆\s*[\/／、或和与]\s*纯追问/u);

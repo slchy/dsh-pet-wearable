@@ -10,7 +10,7 @@ import {
   type AdoptedAsyncHandoff, type BackgroundRetryDispatchInput,
 } from '../background-task-bus.ts';
 import type { BackgroundTaskLedgerV2, RecordResultV2Outcome } from '../background-task-ledger-v2.ts';
-import { normalizeDispatchLabel, type AsyncDispatchTarget } from '../session/types.ts';
+import { isLegalHostAsyncTarget, normalizeDispatchLabel, type AsyncDispatchTarget } from '../session/types.ts';
 import { attemptRefKey, type AttemptRef } from '../task-identity.ts';
 import type {
   AgentAnnouncer, AgentImage, AgentProvider, AgentReplyView, AnnounceMeta,
@@ -99,7 +99,11 @@ export class CascadeLedgerBridge {
         }
         return;
       }
-      this.bus.adoptDispatched({ source: 'early_rule', query, silent: false }, adoptedHandoff(turn, token, evidence));
+      this.bus.adoptDispatched({
+        source: 'early_rule', query,
+        // A-S2.8：本轮正文已消耗目标结果时走既有静默收编，不启动原生回退播报。
+        silent: value.asyncConsumedInTurn === true,
+      }, adoptedHandoff(turn, token, evidence));
       if (token !== undefined) this.bus.endExternalHandoff(token);
     }, () => {
       const token = this.turnTokens.get(key); this.turnTokens.delete(key);
@@ -161,7 +165,9 @@ export class CascadeLedgerBridge {
     if (evidence !== null) {
       const outcome = this.bus.adoptRetryHandoff({
         taskId: input.taskId, attemptId: input.attemptId, query: input.query,
-        source: input.source, silent: input.silent,
+        source: input.source,
+        // A-S2.8：重试回复若已在本轮正文消耗目标，同样静默收编。
+        silent: input.silent || reply.asyncConsumedInTurn === true,
         ...(input.handoff ? { previousHandoff: input.handoff } : {}),
       }, adoptedHandoff(ref, token, evidence));
       this.bus.endExternalHandoff(token);
@@ -226,7 +232,6 @@ export class CascadeLedgerBridge {
 
 /** 异步移交的宿主证据：缺 target/kind（可续作还缺 child）一律不绑定。 */
 function asyncEvidence(reply: AgentReplyView, sessionId: string | null | undefined): AsyncEvidence | null {
-  if (reply.asyncDispatched !== true) return null;
   const dshSessionId = (sessionId ?? '').trim();
   const parentHint = (reply.asyncParentSessionId ?? '').trim();
   if (reply.asyncDispatches !== undefined && reply.asyncDispatches.length > 0) {
@@ -236,22 +241,30 @@ function asyncEvidence(reply: AgentReplyView, sessionId: string | null | undefin
       if (raw === null || typeof raw !== 'object') return null;
       const rec = raw as unknown as Record<string, unknown>;
       const targetId = typeof rec['targetId'] === 'string' ? rec['targetId'].trim() : '';
-      const kind = rec['kind'];
-      if (targetId === '' || (kind !== 'job' && kind !== 'continuable_subagent')) return null;
+      const target: AsyncDispatchTarget = {
+        targetId,
+        kind: rec['kind'] as AsyncDispatchTarget['kind'],
+      };
+      if (!isLegalHostAsyncTarget(target)) return null;
       if (seen.has(targetId)) continue;
       const childId = typeof rec['childId'] === 'string' ? rec['childId'].trim() : '';
       const parent = (typeof rec['parentSessionId'] === 'string' ? rec['parentSessionId'].trim() : '') || parentHint || dshSessionId;
       const label = normalizeDispatchLabel(rec['label']);
       seen.add(targetId);
-      dispatches.push({ targetId, kind, ...(kind === 'continuable_subagent' ? { childId: childId || targetId } : {}), ...(parent ? { parentSessionId: parent } : {}), ...(label === undefined ? {} : { label }) });
+      dispatches.push({ targetId, kind: target.kind, ...(target.kind === 'continuable_subagent' ? { childId: childId || targetId } : {}), ...(parent ? { parentSessionId: parent } : {}), ...(label === undefined ? {} : { label }) });
     }
     const first = dispatches[0];
     if (first !== undefined) {
       return { asyncTargetId: first.targetId, kind: first.kind, asyncDispatches: dispatches, ...(first.childId ? { childId: first.childId } : {}), ...(first.parentSessionId ? { parentSessionId: first.parentSessionId } : {}), ...(dshSessionId ? { dshSessionId } : {}) };
     }
   }
-  const asyncTargetId = (reply.asyncTargetId ?? '').trim(); const kind = reply.asyncKind;
-  if (asyncTargetId === '' || (kind !== 'job' && kind !== 'continuable_subagent')) return null;
+  const asyncTargetId = (reply.asyncTargetId ?? '').trim();
+  const legacyTarget: AsyncDispatchTarget = {
+    targetId: asyncTargetId,
+    kind: reply.asyncKind as AsyncDispatchTarget['kind'],
+  };
+  if (!isLegalHostAsyncTarget(legacyTarget)) return null;
+  const kind = legacyTarget.kind;
   const childId = (reply.asyncChildId ?? '').trim();
   if (kind === 'continuable_subagent' && childId === '') return null;
   return { asyncTargetId, kind, ...(kind === 'continuable_subagent' ? { childId } : {}), ...(parentHint ? { parentSessionId: parentHint } : {}), ...(dshSessionId ? { dshSessionId } : {}) };

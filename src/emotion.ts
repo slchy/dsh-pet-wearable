@@ -114,6 +114,33 @@ export function parseEmotion(text: string): { emotion: Emotion; rest: string } {
 }
 
 /**
+ * 遗留文本协议标记：`[ASYNC]` / `【ASYNC】` / `［ASYNC］` 及其大小写、空白变体。
+ *
+ * 这是宿主结构化异步事件成为唯一事实源之前的历史写法，只作为播报前清洗的兼容
+ * 规则保留；任何行为判定都不得再读文本里的标记。括号必须成对，左右允许混用。
+ */
+const LEGACY_ASYNC_MARKER = /[\[【［]\s*ASYNC\s*[\]】］]/giu;
+
+/** 同形但**不带 `g`**：`test()` 不会推进 `lastIndex`，连续调用结果一致。 */
+const LEGACY_ASYNC_MARKER_TEST = /[\[【［]\s*ASYNC\s*[\]】］]/iu;
+
+/**
+ * 播报前剥离遗留 `[ASYNC]` / `【ASYNC】` / `［ASYNC］` 标记（任意位置）。
+ *
+ * 只认被成对括号包住的 `ASYNC`，裸词与 `[ASYNCHRONOUS]` 都不动。纯函数，不打日志；
+ * 命中与否由持有日志的播报入口按 `stripped` 记一条 warn。
+ */
+export function stripLegacyAsyncMarker(text: string): { readonly text: string; readonly stripped: boolean } {
+  const strippedText = text.replace(LEGACY_ASYNC_MARKER, '');
+  return { text: strippedText, stripped: strippedText !== text };
+}
+
+/** 是否含遗留异步标记。使用不带 `g` 的同形正则，连续调用不会交替返回。 */
+export function containsLegacyAsyncMarker(text: string): boolean {
+  return LEGACY_ASYNC_MARKER_TEST.test(text);
+}
+
+/**
  * 兜底：TTS 前再清洗一遍，挡住模型偶尔漏掉的格式。
  *
  * 情绪标签只该出现在开头（{@link parseEmotion} 已经剥过一次）；模型有时会在
@@ -124,7 +151,7 @@ export function parseEmotion(text: string): { emotion: Emotion; rest: string } {
  * `agent.ts` 继续转出这个名字，旧的导入不用改。
  */
 export function cleanForSpeech(text: string): string {
-  return stripEmotionTags(text)
+  return stripEmotionTags(stripLegacyAsyncMarker(text).text)
     // 标签表之外的自造语气标签（`[笑]` `[叹气]`）抓不到，同样会被念出来。
     // 只列「不可能是正常内容」的词：`[两]` 这类正常方括号必须保留（见 tests）。
     .replace(/(?:\[|【)\s*(?:轻?笑|笑声|苦笑|冷笑|叹气|轻叹|哭声?|哼|小声|低声)\s*(?:\]|】)/g, '')

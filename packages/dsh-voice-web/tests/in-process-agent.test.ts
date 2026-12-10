@@ -875,7 +875,7 @@ test('队列模式忽略旧轮的 turn/end，不把上一轮收尾当本轮结�
   assert.equal(view.speech, '本轮答案');
 });
 
-test('subagent + [ASYNC] 立即释放主对话，子代理仍记在后台任务里', OPTS, async () => {
+test('subagent 宿主目标和空正文立即释放主对话，子代理仍记在后台任务里', OPTS, async () => {
   const mock = new MockController();
   const logs: string[] = [];
   const agent = new InProcessDshAgent({
@@ -887,7 +887,7 @@ test('subagent + [ASYNC] 立即释放主对话，子代理仍记在后台任务�
   mock.enqueue([
     { type: 'snapshot', cursor, records: [], hasMore: false },
     eventFrame(cursor + 1, 'subagent/catalog', { childId: 'child-1', label: '查天气' }),
-    assistantFrame(cursor + 2, '[得意][ASYNC]'),
+    assistantFrame(cursor + 2, '[得意]'),
     eventFrame(cursor + 3, 'turn/end', { turn: 1, reason: { kind: 'stop' } }),
   ]);
 
@@ -908,7 +908,7 @@ test('subagent + [ASYNC] 立即释放主对话，子代理仍记在后台任务�
   assert.equal(status.includes('还没回结果'), true);
 });
 
-test('未结算的 job/registered 也算异步派发，哪怕正文只有一句“已启动”', OPTS, async () => {
+test('job/registered 推导异步字段并保留已有正文', OPTS, async () => {
   const mock = new MockController();
   const agent = new InProcessDshAgent({ controller: mock, workDir: WORK });
   const cursor = 5;
@@ -922,7 +922,7 @@ test('未结算的 job/registered 也算异步派发，哪怕正文只有一句�
   const view = await agent.reply('跑个构建');
 
   assert.equal(view.asyncDispatched, true);
-  assert.equal(view.speech, '');
+  assert.equal(view.speech, '已启动后台任务');
   assert.equal(agent.dshBusy(), false);
   const status = agent.taskStatus();
   assert.equal(status.includes('pwsh「npm run build」'), true);
@@ -943,7 +943,8 @@ test('job 在同轮内 register 又 settle 时照常返回正文', OPTS, async (
 
   const view = await agent.reply('跑个编译');
 
-  assert.equal(view.asyncDispatched, undefined);
+  assert.equal(view.asyncDispatched, true);
+  assert.equal(view.asyncTargetId, 'j1');
   assert.equal(view.text, '[开心]编译通过');
   assert.equal(view.speech, '编译通过');
   assert.equal(view.emotion, 'happy');
@@ -952,7 +953,7 @@ test('job 在同轮内 register 又 settle 时照常返回正文', OPTS, async (
   assert.equal(status.includes('刚结束'), true);
 });
 
-test('常驻看门狗只念自发轮：网页输入、语音 prompt、[ASYNC] 全部跳过', OPTS, async () => {
+test('常驻看门狗只念自发结论：网页输入、语音 prompt、空回调全部跳过', OPTS, async () => {
   const mock = new MockController();
   const watcher = new LiveFollow();
   const announced: Array<{ speech: string; emotion: string | undefined }> = [];
@@ -1027,10 +1028,10 @@ test('常驻看门狗只念自发轮：网页输入、语音 prompt、[ASYNC] �
   watcher.push(assistantFrame(208, '已开始后台任务'));
   watcher.push(eventFrame(209, 'turn/end', { turn: 7, reason: { kind: 'stop' } }));
 
-  // 6) 纯 [ASYNC] 的自发轮也不念。
+  // 6) 空正文的自发轮不产出播报。
   watcher.push(eventFrame(210, 'turn/start', { turn: 8 }));
   watcher.push(eventFrame(211, 'user/message', { source: { kind: 'tool-jobs' } }));
-  watcher.push(assistantFrame(212, '[平静][ASYNC]'));
+  watcher.push(assistantFrame(212, '[平静]'));
   watcher.push(eventFrame(213, 'turn/end', { turn: 8, reason: { kind: 'stop' } }));
   await delay(60);
   assert.equal(announced.length, 2);
@@ -1058,7 +1059,7 @@ test('无票据 cancelTurn 在主轮空闲时也停掉子代理和后台 job', O
     { type: 'snapshot', cursor, records: [], hasMore: false },
     eventFrame(cursor + 1, 'subagent/catalog', { childId: 'child-9', label: '深挖资料' }),
     eventFrame(cursor + 2, 'job/registered', { jobId: 'j9', kind: 'pwsh', label: 'grep 日志' }),
-    assistantFrame(cursor + 3, '[平静][ASYNC]'),
+    assistantFrame(cursor + 3, '[平静]'),
     eventFrame(cursor + 4, 'turn/end', { turn: 1, reason: { kind: 'stop' } }),
   ]);
 
@@ -1115,7 +1116,7 @@ test('send_message 复用子代理时返回 asyncTargetId：JSON 字符串与对
       name: 'send_message',
       arguments: '{"agent_id":"sub-9","message":"继续卷二"}',
     }),
-    assistantFrame(3, '[平静][ASYNC]'),
+    assistantFrame(3, '[平静]'),
     eventFrame(4, 'turn/end', { turn: 1, reason: { kind: 'stop' } }),
   ]);
   const first = await agent.reply('继续卷二');
@@ -1128,7 +1129,7 @@ test('send_message 复用子代理时返回 asyncTargetId：JSON 字符串与对
       name: 'send_message',
       arguments: { agentId: 'sub-10' },
     }),
-    assistantFrame(12, '[平静][ASYNC]'),
+    assistantFrame(12, '[平静]'),
     eventFrame(13, 'turn/end', { turn: 2, reason: { kind: 'stop' } }),
   ]);
   const second = await agent.reply('继续卷三');
@@ -1143,7 +1144,7 @@ test('subagent/catalog 与 job/registered 也把目标 id 带进 asyncTargetId',
   mock.enqueue([
     { type: 'snapshot', cursor: 1, records: [], hasMore: false },
     eventFrame(2, 'subagent/catalog', { childId: 'child-7', label: '查天气' }),
-    assistantFrame(3, '[平静][ASYNC]'),
+    assistantFrame(3, '[平静]'),
     eventFrame(4, 'turn/end', { turn: 1, reason: { kind: 'stop' } }),
   ]);
   const child = await agent.reply('查天气');
@@ -1157,6 +1158,7 @@ test('subagent/catalog 与 job/registered 也把目标 id 带进 asyncTargetId',
     eventFrame(13, 'turn/end', { turn: 2, reason: { kind: 'stop' } }),
   ]);
   const job = await agent.reply('跑个构建');
+  assert.equal(job.speech, '已启动后台任务');
   assert.equal(job.asyncDispatched, true);
   assert.equal(job.asyncTargetId, 'j-1');
 });
@@ -1310,7 +1312,7 @@ test('第一波播报后再次 send_message 唤醒同一子代理，第二波结
     name: 'send_message',
     arguments: '{"agent_id":"child-1","message":"继续卷二"}',
   }));
-  watcher.push(assistantFrame(107, '[平静][ASYNC]'));
+  watcher.push(assistantFrame(107, '[平静]'));
   watcher.push(eventFrame(108, 'turn/end', { turn: 3, reason: { kind: 'stop' } }));
   await delay(40);
 
@@ -1372,7 +1374,7 @@ test('send_message 唤醒的子代理可被无票据 cancelTurn 取消', OPTS, a
       name: 'send_message',
       arguments: { agent_id: 'child-cont' },
     }),
-    assistantFrame(3, '[平静][ASYNC]'),
+    assistantFrame(3, '[平静]'),
     eventFrame(4, 'turn/end', { turn: 1, reason: { kind: 'stop' } }),
   ]);
   const view = await agent.reply('继续卷一');

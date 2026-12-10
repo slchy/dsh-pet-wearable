@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { asTurnGen, asTurnNo, type TurnGen, type TurnNo } from '../src/causal.ts';
+import { clipSummary } from '../src/background-task-bus.ts';
 import {
   foregroundCoveredReport,
   hasVerifiedContextFor,
@@ -1131,7 +1132,10 @@ const NVIDIA_POINT3 = '第三，11月12日黄仁勋辞去CEO职务，11月23日�
 const NVIDIA_SOURCES = '信源：[英伟达投资者关系](https://investor.nvidia.com/earnings) https://example.com/nvidia-news\n'
   + '来源：https://example.com/nvidia-only-source';
 const NVIDIA_VERBATIM = `${NVIDIA_LEAD}${NVIDIA_FILLER}${NVIDIA_POINT3}\n${NVIDIA_SOURCES}`;
-const NVIDIA_SUMMARY = [...NVIDIA_VERBATIM].slice(0, 160).join('');
+const NVIDIA_SUMMARY = clipSummary(
+  NVIDIA_VERBATIM,
+  [...NVIDIA_LEAD].length + Math.floor([...NVIDIA_FILLER].length / 2),
+);
 
 function nvidiaCompletedState(): LiveSessionState {
   return step(initialLiveSessionState(), {
@@ -1148,7 +1152,8 @@ function nvidiaCompletedState(): LiveSessionState {
 
 test('长报告全文进 Omni 单槽：160 字 summary 之外的第三点也能被追问', () => {
   assert.ok([...NVIDIA_VERBATIM].length > 1_000, '构造的是千字级长报告');
-  assert.equal([...NVIDIA_SUMMARY].length, 160);
+  assert.ok([...NVIDIA_SUMMARY].length < [...NVIDIA_VERBATIM].length);
+  assert.equal(NVIDIA_VERBATIM.startsWith(NVIDIA_SUMMARY), true);
   assert.equal(NVIDIA_SUMMARY.includes('黄仁勋'), false, 'summary 只覆盖前半段，第三点被截在外面');
 
   const snapshot = projectOmniSnapshot(nvidiaCompletedState());

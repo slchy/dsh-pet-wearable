@@ -595,7 +595,7 @@ export const DIALOG_SCENARIOS: readonly DialogScenario[] = [
           name: 'sim-live-inner',
           async reply(): Promise<AgentReplyView> {
             return {
-              text: '[ASYNC]',
+              text: '',
               speech: '',
               asyncDispatched: true,
               asyncKind: 'job',
