@@ -100,7 +100,10 @@ export class OmniSocket {
    */
   observeProtocolError(message: string): ProtocolVerdict {
     this.log(`[omni] 服务端错误：${message.slice(0, 160)}`);
-    if (message.includes('before response.created')) {
+    if (
+      message.includes('before response.created')
+      || message.includes('Unknown function call id')
+    ) {
       return 'ignore';
     }
     this.protocolErrors += 1;

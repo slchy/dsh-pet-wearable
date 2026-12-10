@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { InMemoryBackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
+import { asCommitSeq } from '../src/causal.ts';
 import type { AgentAudioAnswer, AgentProvider, TtsProvider } from '../src/providers.ts';
 import { DELEGATE_TOOL, buildSessionUpdate } from '../src/omni/protocol.ts';
 import {
@@ -1171,4 +1172,70 @@ test('S1-2/S1-6/S1-7 final hardening: batch priority defer, grounded remainingRe
   const replyRes = await replyPromise;
   assert.equal(replyRes.text, '');
   assert.equal(rigDispose.calls.length, callsBeforeDispose);
+});
+
+test('S1 live hardening: multi-sentence turns suppress stale single-sentence asrPartial and dead lanes fall back instead of deferring forever', async (t) => {
+  const seenInputs: TaskControlResolveInput[] = [];
+  const router: TaskControlRouter = {
+    async resolve(input) {
+      seenInputs.push(input);
+      return { kind: 'none' };
+    },
+  };
+  const rig = makeLiveRig({ router });
+  t.after(() => rig.host.dispose());
+  await dispatchTask(rig, '查帝国军总舰数', 1);
+
+  await collect(rig.host.toEngine().respond({
+    ...testTurn('最后查一下鲁宾斯基自尽岁数。诸神的黄昏总件数那个不用查了。', 2),
+    asrCandidates: [
+      {
+        commitSeq: asCommitSeq(1),
+        preCommitPartial: '最后查一下鲁宾斯基自尽岁数。',
+        stableAtMs: 100,
+        finalSentence: '最后查一下鲁宾斯基自尽岁数。',
+        editRatio: 0,
+      },
+      {
+        commitSeq: asCommitSeq(2),
+        preCommitPartial: '诸神的黄昏总件数那个不用查了。',
+        stableAtMs: 200,
+        finalSentence: '诸神的黄昏总件数那个不用查了。',
+        editRatio: 0,
+      },
+    ],
+  }, new AbortController().signal));
+  assert.equal(seenInputs.length, 1);
+  assert.equal(seenInputs[0]?.asrPartial, undefined);
+
+  await collect(rig.host.toEngine().respond({
+    ...testTurn('最后查一下鲁宾斯基自尽岁数。诸神的黄昏总件数那个不用查了。', 3),
+    asrCandidates: [
+      {
+        commitSeq: asCommitSeq(3),
+        preCommitPartial: '最后查一下鲁宾斯基自尽岁数。',
+        stableAtMs: 300,
+        finalSentence: '最后查一下鲁宾斯基自尽岁数。',
+        editRatio: 0,
+      },
+    ],
+  }, new AbortController().signal));
+  assert.equal(seenInputs.length, 2);
+  assert.equal(seenInputs[1]?.asrPartial, undefined);
+
+  const deadRig = makeLiveRig({ router: null });
+  t.after(() => deadRig.host.dispose());
+  deadRig.host.attachAudioLane({
+    willServe: () => false,
+    claim: () => null,
+    discard: () => {},
+    isLaneAvailable: () => false,
+    canSpeakBackground: () => false,
+    enqueueSpeech: () => null,
+  } as LiveAudioLane);
+  const outcome = await deadRig.host.speakBackgroundReport(
+    { speech: '后台结论', query: '测试' },
+    async () => ({ spokenBytes: 0, interrupted: false, transcript: '' }),
+  );
+  assert.equal(outcome, 'fallback');
 });

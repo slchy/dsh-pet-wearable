@@ -60,6 +60,10 @@ test('before response.created 不计协议错误', () => {
     socket.observeProtocolError('again: before response.created'),
     'ignore',
   );
+  assert.equal(
+    socket.observeProtocolError('Unknown function call id: call_123456'),
+    'ignore',
+  );
   assert.equal(socket.protocolErrors, 0);
   assert.equal(socket.disposition, 'ok');
 });

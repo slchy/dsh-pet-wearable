@@ -199,6 +199,8 @@ export interface FastLaneAudioLane {
    * 必须同时满足 `ready`、无在途回复、无排队封段、无脏音频缓冲。
    */
   canSpeakBackground?(): boolean;
+  /** 车道是否仍存活可用（false 表示已永久停用/断连，后台播报应直接回落而非无限 defer）。 */
+  isLaneAvailable?(): boolean;
   /**
    * 在安全空窗期往同一条实时会话写入后台结论并触发音频回复（同一副嗓子 + 自然进上下文）。
    * 返回 `null` 表示此刻不可发（忙 / 有用户音频 / 已断线），调用方应顺延重试。

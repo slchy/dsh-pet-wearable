@@ -1963,6 +1963,7 @@ export class LiveOrchestrator implements AgentProvider {
     const lane = this.audioLane;
     if (
       lane === null
+      || lane.isLaneAvailable?.() === false
       || (typeof lane.enqueueSpeech !== 'function' && typeof lane.speakFromText !== 'function')
     ) {
       return 'fallback';
@@ -4721,7 +4722,16 @@ export class LiveOrchestrator implements AgentProvider {
         } else {
           this.abortControlSpeculation();
           controller = new AbortController();
-          const asrPartial = turn.asrCandidates?.[0]?.preCommitPartial?.trim() ?? '';
+          const rawPartial = turn.asrCandidates?.length === 1
+            ? (turn.asrCandidates[0]?.preCommitPartial?.trim() ?? '')
+            : '';
+          // 只在单句且覆盖整句主体、并与最终文本确有差异时附带实时识别片段；
+          // 多句混合轮（如「新请求。取消旧项。」）附带首句 partial 会误导控制面匹配错目标。
+          const asrPartial = rawPartial !== ''
+            && rawPartial !== trimmed
+            && rawPartial.length >= Math.floor(trimmed.length * 0.6)
+            ? rawPartial
+            : '';
           try {
             promise = Promise.resolve(router.resolve({
               utterance: trimmed,

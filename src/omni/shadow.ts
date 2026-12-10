@@ -665,6 +665,12 @@ export class OmniShadow implements RealtimeUplinkLane {
     }
   }
 
+  /** 车道连接是否仍存活（`broken`/`closed` 或 `serve=off` 为 false，用于区分永久停用与暂时正忙）。 */
+  isLaneAvailable(): boolean {
+    if ((this.opts.serve ?? 'off') === 'off') return false;
+    return this.state === 'ready' || this.state === 'busy' || this.state === 'connecting';
+  }
+
   /**
    * 现在能不能安全地插一条后台汇报。纯读、不改账。
    *
