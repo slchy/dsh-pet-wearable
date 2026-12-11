@@ -84,6 +84,8 @@ function rig(options: {
   chunkDelayMs?: number;
   /** 这一轮会不会走 omni（宿主据此不启流式 TTS） */
   willServe?: boolean;
+  /** 注入时钟（缺省用真时间）：时间敏感的用例给 `VirtualClock`，不受整套并发下的调度抖动影响 */
+  clock?: Clock;
 }): Rig & { served: Array<[string, string]> } {
   const streamed: string[] = [];
   const whole: string[] = [];
@@ -169,9 +171,10 @@ function rig(options: {
   };
   // `now` 必须给：插话当场由内核结算（`bargeIn` 里的 `atMs` 来自宿主上下文），
   // 缺了它 `atMs` 是 0，`heardMs` 会被算成 0 —— 那与真机装配的行为不同。
-  const fsm = new DialogFsm(() => {}, { now: () => clock.now() });
+  const rigClock = options.clock ?? clock;
+  const fsm = new DialogFsm(() => {}, { now: () => rigClock.now() });
   const runner = new TurnRunner({
-    clock,
+    clock: rigClock,
     agent,
     tts,
     downlink: { sendAudio: () => {}, sendControl: () => {} },
@@ -206,15 +209,25 @@ function deferred<T>(): { readonly promise: Promise<T>; readonly resolve: (value
   };
 }
 
-/** 起一轮，`atMs` 之后插话 —— 用来造「音频发完了、用户才开口」的边界 */
+/**
+ * 起一轮，**虚拟时间** `atMs` 之后插话 —— 用来造「音频发完了、用户才开口」的边界。
+ * 音频在虚拟 0 ms 已全部吐出（首块 = 0 ms），`heardMs = min(已发时长, atMs)` 只取决于 `atMs`，
+ * 不再靠真 `setTimeout(120)` 赌调度没被拖晚。
+ */
 async function runWithBargeIn(atMs: number) {
+  const vclock = new VirtualClock();
   const r = rig({
+    clock: vclock,
     deltas: Array.from({ length: 60 }, () => '念'),   // 60 块 × 10 ms = 0.6 s 音频
     reply: { text: '念'.repeat(120), speech: '念'.repeat(120) },
   });
   const running = r.run();
-  await sleep(atMs);
+  // 60 块增量逐块走宏任务（`tick`），先等它们全部进了 TTS（结构条件，不赌 ms），再推虚拟时间
+  for (let i = 0; i < 10_000 && r.streamed.length < 60; i += 1) await tick();
+  assert.equal(r.streamed.length, 60, '60 块增量应全部送到 TTS，之后才开始计虚拟时间');
+  await vclock.runUntil(atMs);
   r.fsm.bargeIn('插话');
+  await vclock.runUntil(atMs + 1_000);
   const result = await running;
   const end = r.payloads.find((p) => p.name === 'turn.end');
   return { result, end };
@@ -740,9 +753,11 @@ test('注入 CascadeVoiceEngine：插话通过 AbortSignal 取消在途请求', 
 test('speakAudioAnswer：流式下发、播放等待中 cancelCanned 立刻发 audio.stop 并留下残句', async () => {
   const sent: Buffer[] = [];
   const calls: string[] = [];
-  const fsm = new DialogFsm(() => {}, { now: () => clock.now() });
+  // 虚拟时间：播放等待 / 掐断的先后只由 `vclock` 决定，不赌真 `setTimeout` 在满载下准时
+  const vclock = new VirtualClock();
+  const fsm = new DialogFsm(() => {}, { now: () => vclock.now() });
   const runner = new TurnRunner({
-    clock,
+    clock: vclock,
     agent: unusedAgent(),
     tts: stubTts,
     downlink: {
@@ -765,20 +780,19 @@ test('speakAudioAnswer：流式下发、播放等待中 cancelCanned 立刻发 a
         said += ch;
         // 100 ms 音频。十块一共 1 s，播放等待足够在中途掐断。
         yield Buffer.alloc(4_800, 1);
-        await sleep(15);
+        await tick();
       }
     })(),
   };
 
   const pending = runner.speakAudioAnswer(answer);
-  for (let i = 0; i < 80 && sent.length < [...full].length; i += 1) {
-    await sleep(10);
+  for (let i = 0; i < 10_000 && sent.length < [...full].length; i += 1) {
+    await tick();
   }
   assert.equal(sent.length, [...full].length, '流要先下发完，后面才是播放等待');
   // 还在等播完：这时候掐断。若没有播放等待，promise 已经结束，interrupted 会是 false。
-  await sleep(40);
+  await vclock.runUntil(vclock.now() + 40);
   const before = sent.length;
-  const cancelledAt = Date.now();
   runner.cancelCanned();
   // 重复取消不发第二条 audio.stop
   runner.cancelCanned();
@@ -792,16 +806,17 @@ test('speakAudioAnswer：流式下发、播放等待中 cancelCanned 立刻发 a
     `残句应当是原文的一段，实际「${residue.text}」`,
   );
 
+  // 掐断后至多再过 399 虚拟毫秒就必须结束（整段音频 1000 ms，不该把剩下的播放等完）
+  let settled = false;
+  void pending.then(() => { settled = true; }, () => { settled = true; });
+  await vclock.runUntil(vclock.now() + 399);
+  assert.ok(settled, '掐断后 399 虚拟毫秒内还没结束（不该把剩下的播放等完）');
   const result = await pending;
 
   assert.equal(result.interrupted, true);
   assert.equal(result.spokenBytes, before * 4_800);
   assert.equal(result.transcript, full);
   assert.equal(sent.length, before, '掐断之后不能再往下发');
-  assert.ok(
-    Date.now() - cancelledAt < 400,
-    `掐断后还等了 ${Date.now() - cancelledAt} ms（不该把剩下的播放等完）`,
-  );
   assert.equal(runner.takeCannedResidue(), null, '取一次就没了，播放循环退出后不能再复活');
 });
 

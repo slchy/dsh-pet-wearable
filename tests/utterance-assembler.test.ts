@@ -9,8 +9,7 @@
  * 修法是机械的：短碎片 + 紧跟上一轮 = 再等一拍看有没有后续。
  */
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import type * as ort from 'onnxruntime-node';
 
 import { UtteranceAssembler, type UtteranceAssemblerOptions } from '../src/utterance-assembler.ts';
@@ -44,19 +43,55 @@ function makeAssembler(overrides: Partial<UtteranceAssemblerOptions> = {}): Harn
   return { assembler, utterances };
 }
 
-test('紧跟上一轮的极短碎片会再等一拍，不在当口就成轮', async () => {
+/**
+ * 虚拟时间：`setTimeout` 与 `Date` 交给 mock.timers，`advance(ms)` 逐毫秒推进并在每一步之后
+ * 排空微任务（让 async predict / evaluate 链接上下一枚计时器）。断言只依赖虚拟时间，
+ * 不再受整套并发测试下的真实调度抖动影响。
+ */
+async function settle(): Promise<void> {
+  await new Promise<void>((resolve) => { setImmediate(resolve); });
+}
+
+async function advanceVirtual(ms: number): Promise<void> {
+  await settle();
+  for (let i = 0; i < ms; i += 1) {
+    mock.timers.tick(1);
+    await settle();
+  }
+}
+
+type Advance = (ms: number) => Promise<void>;
+
+function fakeTest(
+  name: string,
+  optionsOrFn: { timeout?: number } | ((advance: Advance) => Promise<void>),
+  maybeFn?: (advance: Advance) => Promise<void>,
+): void {
+  const options = typeof optionsOrFn === 'function' ? {} : optionsOrFn;
+  const fn = typeof optionsOrFn === 'function' ? optionsOrFn : maybeFn!;
+  test(name, options, async () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_700_000_000_000 });
+    try {
+      await fn(advanceVirtual);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+}
+
+fakeTest('紧跟上一轮的极短碎片会再等一拍，不在当口就成轮', async (advance) => {
   const { assembler, utterances } = makeAssembler();
 
   assembler.addSentence('你刚刚是怎么答的');
-  await delay(50);
+  await advance(50);
   assert.equal(utterances.length, 1, '第一句正常收下');
   const firstAt = utterances[0]?.at ?? 0;
 
   assembler.addSentence('大的。');
-  await delay(10);
+  await advance(10);
   assert.equal(utterances.length, 1, '碎片该在等，而不是立刻成轮');
 
-  await delay(80);
+  await advance(80);
   assert.equal(utterances.length, 2, '等过一拍后还是要收下，不能吞掉');
   const secondAt = utterances[1]?.at ?? 0;
   assert.ok(
@@ -66,39 +101,39 @@ test('紧跟上一轮的极短碎片会再等一拍，不在当口就成轮', as
   assert.equal(utterances[1]?.text, '大的。');
 });
 
-test('距上一轮已经过去的极短句照常立刻收下', async () => {
+fakeTest('距上一轮已经过去的极短句照常立刻收下', async (advance) => {
   // window 设 0：任何碎片都不算「紧跟」，用于模拟用户真的过了一会才说「好。」
   const { assembler, utterances } = makeAssembler({ shortFragmentWindowMs: 0 });
 
   assembler.addSentence('你刚刚是怎么答的');
-  await delay(50);
+  await advance(50);
   assembler.addSentence('好。');
-  await delay(15);
+  await advance(15);
 
   assert.equal(utterances.length, 2, '独立的一句短回答不该被拖');
 });
 
-test('正常长度的句子不受影响', async () => {
+fakeTest('正常长度的句子不受影响', async (advance) => {
   const { assembler, utterances } = makeAssembler();
 
   assembler.addSentence('你刚刚是怎么答的');
-  await delay(50);
+  await advance(50);
   assembler.addSentence('我想知道具体用了哪个工具');
-  await delay(15);
+  await advance(15);
 
   assert.equal(utterances.length, 2, '长句本来就完整，不该多等');
 });
 
-test('只多等一次，不会一直拖', async () => {
+fakeTest('只多等一次，不会一直拖', async (advance) => {
   const { assembler, utterances } = makeAssembler({ maxExtensions: 1 });
 
   assembler.addSentence('第一句');
-  await delay(50);
+  await advance(50);
   const before = utterances.length;
 
   assembler.addSentence('嗯。');
   // 延一次 30 ms，之后必须收下；再等 200 ms 也不该出现第三次
-  await delay(200);
+  await advance(200);
   assert.equal(utterances.length, before + 1, '最多多等一次，之后必须收');
 });
 
@@ -110,7 +145,7 @@ test('只多等一次，不会一直拖', async () => {
 // 让它藏进静默窗，但**结果的有效性**要跟着音频走：句子换了、用户又开口了，
 // 那份结果就不能用来定稿。
 
-test('判停请求提前发起，到点复用结果而不是再请求一次', async () => {
+fakeTest('判停请求提前发起，到点复用结果而不是再请求一次', async (advance) => {
   let calls = 0;
   let firstCallAt = 0;
   const { assembler, utterances } = makeAssembler({
@@ -127,17 +162,17 @@ test('判停请求提前发起，到点复用结果而不是再请求一次', as
   const t0 = Date.now();
   assembler.addSentence('帮我看看这个');
 
-  await delay(35);
+  await advance(35);
   assert.equal(calls, 1, '窗口还没到就该把请求发出去了');
   assert.ok(firstCallAt - t0 < 60, `请求发得比窗口早（${firstCallAt - t0} ms）`);
   assert.equal(utterances.length, 0, '窗口没到不能定稿');
 
-  await delay(120);
+  await advance(120);
   assert.equal(utterances.length, 1, '到点照常收下');
   assert.equal(calls, 1, '到点复用手上那份结果，不该再请求一次');
 });
 
-test('用户接着说第二句时，上一句的预判作废并重算', async () => {
+fakeTest('用户接着说第二句时，上一句的预判作废并重算', async (advance) => {
   let calls = 0;
   const { assembler, utterances } = makeAssembler({
     quietMs: 60,
@@ -150,18 +185,18 @@ test('用户接着说第二句时，上一句的预判作废并重算', async ()
 
   assembler.addAudio(Buffer.alloc(3200));
   assembler.addSentence('你刚刚是怎么答的');
-  await delay(30); // 预判已发出，但静候窗还没关
+  await advance(30); // 预判已发出，但静候窗还没关
   assert.equal(calls, 1);
 
   assembler.addSentence('具体用了哪个工具');
-  await delay(150);
+  await advance(150);
 
   assert.equal(utterances.length, 1, '两句要并成一轮，不能被上一句的判定提前收下');
   assert.equal(utterances[0]?.text, '你刚刚是怎么答的具体用了哪个工具');
   assert.equal(calls, 2, '新的一句要重新发起一次判停');
 });
 
-test('预判之后用户又开口，那份结果作废、现算一次', async () => {
+fakeTest('预判之后用户又开口，那份结果作废、现算一次', async (advance) => {
   let calls = 0;
   const { assembler, utterances } = makeAssembler({
     quietMs: 60,
@@ -176,9 +211,9 @@ test('预判之后用户又开口，那份结果作废、现算一次', async ()
 
   assembler.addAudio(Buffer.alloc(3200));
   assembler.addSentence('我想问一下那个');
-  await delay(20);
+  await advance(20);
   assembler.notePartial('我想问一下那个然后呢');
-  await delay(70); // 窗口关掉：预判早于 lastPartialAt，不能信
+  await advance(70); // 窗口关掉：预判早于 lastPartialAt，不能信
 
   assert.equal(calls, 2, '作废之后要现算一次，而不是拿旧的凑数');
   // 现算的这份 p=0.99 说「说完了」：中间结果不参与收下判定，拦住抢话的是
@@ -186,22 +221,22 @@ test('预判之后用户又开口，那份结果作废、现算一次', async ()
   assert.equal(utterances.length, 1, '现算一次后按 p 收下');
 });
 
-test('连接收尾时，在飞的判停结果不会把话再说一遍', async () => {
+fakeTest('连接收尾时，在飞的判停结果不会把话再说一遍', async (advance) => {
   const { assembler, utterances } = makeAssembler({
     quietMs: 40,
     predictAtMs: 0,
     predict: async () => {
-      await delay(60);
+      await advance(60);
       return 0.99;
     },
   });
 
   assembler.addAudio(Buffer.alloc(3200));
   assembler.addSentence('这句还没定下来');
-  await delay(50); // evaluate 已经进入 await
+  await advance(50); // evaluate 已经进入 await
   assembler.dispose();
 
-  await delay(150);
+  await advance(150);
   assert.equal(utterances.length, 0, 'dispose 之后迟到的判停结果必须丢掉');
 });
 
@@ -212,7 +247,7 @@ test('连接收尾时，在飞的判停结果不会把话再说一遍', async ()
 // 这一轮用哪档等待预算（`waitBudgetSequenceMs` / `waitBudgetMs`）。序列句尾
 // 拿更大的预算，拍数仍由 `maxExtensions` 管。
 
-test('句尾像没说完时选序列预算，其余句尾用兜底预算', async () => {
+fakeTest('句尾像没说完时选序列预算，其余句尾用兜底预算', async (advance) => {
   const budgetFor = async (text: string): Promise<number | undefined> => {
     const facts: Array<{ budgetMs?: number }> = [];
     const { assembler } = makeAssembler({
@@ -226,7 +261,7 @@ test('句尾像没说完时选序列预算，其余句尾用兜底预算', async
     });
     try {
       assembler.addSentence(text);
-      await delay(30);
+      await advance(30);
       return facts[0]?.budgetMs;
     } finally {
       assembler.dispose();
@@ -241,7 +276,7 @@ test('句尾像没说完时选序列预算，其余句尾用兜底预算', async
   }
 });
 
-test('序列预算只换等待时长，不换拍数', async () => {
+fakeTest('序列预算只换等待时长，不换拍数', async (advance) => {
   const facts: Array<{ why?: string; waitMs: number }> = [];
   const { assembler, utterances } = makeAssembler({
     extendMs: 40,
@@ -254,7 +289,7 @@ test('序列预算只换等待时长，不换拍数', async () => {
   });
   try {
     assembler.addSentence('我的手机号是幺三八');
-    await delay(240);
+    await advance(240);
     assert.deepEqual(utterances.map((u) => u.text), ['我的手机号是幺三八']);
     const unsure = facts.filter((f) => f.why === 'unsure');
     assert.equal(unsure.length, 3, '拍数仍由 maxExtensions 管，序列形态不给更多拍');
@@ -266,7 +301,7 @@ test('序列预算只换等待时长，不换拍数', async () => {
   }
 });
 
-test('序列预算没花完时续说，仍并进同一轮', async () => {
+fakeTest('序列预算没花完时续说，仍并进同一轮', async (advance) => {
   const { assembler, utterances } = makeAssembler({
     extendMs: 40,
     maxExtensions: 5,
@@ -277,18 +312,18 @@ test('序列预算没花完时续说，仍并进同一轮', async () => {
   });
   try {
     assembler.addSentence('我的手机号是幺三八');
-    await delay(80);
+    await advance(80);
     assert.equal(utterances.length, 0, '序列预算还没花完，先别成轮');
 
     assembler.addSentence('九九九。');
-    await delay(400);
+    await advance(400);
     assert.deepEqual(utterances.map((u) => u.text), ['我的手机号是幺三八九九九。']);
   } finally {
     assembler.dispose();
   }
 });
 
-test('判停器抛错按「不可用」处理，照常收下这一轮', async () => {
+fakeTest('判停器抛错按「不可用」处理，照常收下这一轮', async (advance) => {
   const { assembler, utterances } = makeAssembler({
     quietMs: 30,
     predictAtMs: 0,
@@ -299,7 +334,7 @@ test('判停器抛错按「不可用」处理，照常收下这一轮', async ()
 
   assembler.addAudio(Buffer.alloc(3200));
   assembler.addSentence('这句话必须收下');
-  await delay(150);
+  await advance(150);
 
   assert.equal(utterances.length, 1, '判停器坏了也不能吞掉用户的话');
 });
@@ -308,18 +343,18 @@ test('判停器抛错按「不可用」处理，照常收下这一轮', async ()
 //
 // 判停之前文本就定了，快车道要靠这个通知提前起跑（省掉判停那一拍）。
 
-test('一句定稿就通知一次，文本与本轮累积一致', async () => {
+fakeTest('一句定稿就通知一次，文本与本轮累积一致', async (advance) => {
   const seen: string[] = [];
   const { assembler } = makeAssembler({ onSentence: (text) => { seen.push(text); } });
 
   assembler.addSentence('你好呀');
   assert.deepEqual(seen, ['你好呀'], '文本定稿就该通知，不等判停');
 
-  await delay(60);
+  await advance(60);
   assert.deepEqual(seen, ['你好呀'], '定稿只通知一次，收下不再重复');
 });
 
-test('并了第二段就再通知一次，带完整累积文本', async () => {
+fakeTest('并了第二段就再通知一次，带完整累积文本', async (advance) => {
   const seen: string[] = [];
   // 判停器在第二段到来前一直说「没说完」，好让两段并成一轮
   let done = false;
@@ -329,15 +364,15 @@ test('并了第二段就再通知一次，带完整累积文本', async () => {
   });
 
   assembler.addSentence('我想问');
-  await delay(60);
+  await advance(60);
   done = true;
   assembler.addSentence('一下那个事');
-  await delay(60);
+  await advance(60);
 
   assert.deepEqual(seen, ['我想问', '我想问一下那个事'], '并段后要按新文本再通知，前面那句才作废');
 });
 
-test('中间结果在**静音那一刻**交给投机，且带的是最新一版 + 已定稿的部分', async () => {
+fakeTest('中间结果在**静音那一刻**交给投机，且带的是最新一版 + 已定稿的部分', async (advance) => {
   // 为什么不是「每来一版 partial 就发」：收益在「答案赶在定稿前出来」就饱和了
   // （模型首字 ~290 ms ≪ 停嘴→定稿 731 ms），提前更多不省时间，只是多花钱。
   const seen: string[] = [];
@@ -357,7 +392,7 @@ test('中间结果在**静音那一刻**交给投机，且带的是最新一版 
 
   assembler.notePartial('你好我想');
   for (let i = 0; i < 4; i += 1) { clock += 20; assembler.addAudio(silent(20)); }
-  await delay(30);
+  await advance(30);
   assert.deepEqual(seen, ['你好我想'], '静音了才发，且要用最新那一版');
 
   // 并段的第二段：已定稿的部分要接在前面，否则问出去是半句话
@@ -365,11 +400,11 @@ test('中间结果在**静音那一刻**交给投机，且带的是最新一版 
   assembler.notePartial('再');
   for (let i = 0; i < 6; i += 1) { clock += 20; assembler.addAudio(voiced()); }
   for (let i = 0; i < 4; i += 1) { clock += 20; assembler.addAudio(silent(20)); }
-  await delay(30);
+  await advance(30);
   assert.deepEqual(seen, ['你好我想', '你好呀。再']);
 });
 
-test('投机比判停预跑**更早**触发（100 vs 200），两条线各走各的', async () => {
+fakeTest('投机比判停预跑**更早**触发（100 vs 200），两条线各走各的', async (advance) => {
   const seen: string[] = [];
   const fired: string[] = [];
   let clock = 1000;
@@ -387,7 +422,7 @@ test('投机比判停预跑**更早**触发（100 vs 200），两条线各走各
   assembler.notePartial('你好我想问问');
   // 静音 60 ms：只够投机，判停还要等
   for (let i = 0; i < 3; i += 1) { clock += 20; assembler.addAudio(silent(20)); }
-  await delay(30);
+  await advance(30);
   assert.deepEqual(seen, ['你好我想问问'], '静音 60 ms 就该投机');
   assert.ok(
     !fired.some((line) => line.includes('判停') && line.includes('先跑一遍')),
@@ -396,7 +431,7 @@ test('投机比判停预跑**更早**触发（100 vs 200），两条线各走各
 
   // 静音 120 ms：判停也到点了
   for (let i = 0; i < 3; i += 1) { clock += 20; assembler.addAudio(silent(20)); }
-  await delay(30);
+  await advance(30);
   assert.ok(
     fired.some((line) => line.includes('判停') && line.includes('先跑一遍')),
     '静音 120 ms 判停预跑要跟上',
@@ -428,7 +463,7 @@ test('投机：静音期间补来的 partial**不许顶掉**在跑的那一趟',
   assert.deepEqual(seen, ['你好我想'], '后来的 partial 只用来过定稿闸门，不该重起跑');
 });
 
-test('一句话最多投机 2 次（ASR 能给 5–14 版，别变成请求风暴）', async () => {
+fakeTest('一句话最多投机 2 次（ASR 能给 5–14 版，别变成请求风暴）', async (advance) => {
   const seen: string[] = [];
   let clock = 1000;
   const { assembler } = makeAssembler({
@@ -449,7 +484,7 @@ test('一句话最多投机 2 次（ASR 能给 5–14 版，别变成请求风�
   sayThenPause('你好');
   sayThenPause('你好我想');
   sayThenPause('你好我想问问');
-  await delay(30);
+  await advance(30);
 
   assert.equal(seen.length, 2, '第 3、4 版不该再发');
   assert.deepEqual(seen, ['你', '你好']);
@@ -490,7 +525,7 @@ test('投机：接收方说没发出去，下一版 partial 还要再问一次',
   assert.deepEqual(tried, ['你', '你好', '你好我想'], '发出去了就不再问，补充的 partial 不许重起跑');
 });
 
-test('投机：上一段语音残留的中间结果不能拿来猜这一句', async () => {
+fakeTest('投机：上一段语音残留的中间结果不能拿来猜这一句', async (advance) => {
   const tried: string[] = [];
   let clock = 1000;
   const { assembler } = makeAssembler({
@@ -512,7 +547,7 @@ test('投机：上一段语音残留的中间结果不能拿来猜这一句', as
   // 第二段：开口了，但 ASR 还没吐这一段的字
   for (let i = 0; i < 4; i += 1) { clock += 20; assembler.addAudio(voiced()); }
   for (let i = 0; i < 4; i += 1) { clock += 20; assembler.addAudio(silent(20)); }
-  await delay(30);
+  await advance(30);
   assert.deepEqual(tried, [], '「嗯」属于上一段，拿它去猜这一句等于乱猜');
 
   // 这一段的字到了才发
@@ -534,7 +569,7 @@ function voiced(ms = 20): Buffer {
 }
 const silent = (ms = 20): Buffer => Buffer.alloc(16000 * 2 * ms / 1000);
 
-test('静音一到就提前跑判停，定稿时不再问第二遍', async () => {
+fakeTest('静音一到就提前跑判停，定稿时不再问第二遍', async (advance) => {
   let calls = 0;
   let clock = 1000;
   const { assembler, utterances } = makeAssembler({
@@ -546,16 +581,16 @@ test('静音一到就提前跑判停，定稿时不再问第二遍', async () =>
 
   for (let i = 0; i < 10; i += 1) { clock += 20; assembler.addAudio(voiced()); }
   for (let i = 0; i < 4; i += 1) { clock += 20; assembler.addAudio(silent(20)); }
-  await delay(30);
+  await advance(30);
   assert.equal(calls, 1, '静音够久就该先把判停跑掉');
 
   assembler.addSentence('你好呀');
-  await delay(80);
+  await advance(80);
   assert.equal(utterances.length, 1, '照常定稿');
   assert.equal(calls, 1, '概率已经算好，不该再问一遍判停器');
 });
 
-test('预跑之后又来声音 → 那份判停作废，定稿时重算', async () => {
+fakeTest('预跑之后又来声音 → 那份判停作废，定稿时重算', async (advance) => {
   let calls = 0;
   let clock = 1000;
   const { assembler } = makeAssembler({
@@ -567,16 +602,16 @@ test('预跑之后又来声音 → 那份判停作废，定稿时重算', async 
 
   for (let i = 0; i < 10; i += 1) { clock += 20; assembler.addAudio(voiced()); }
   for (let i = 0; i < 4; i += 1) { clock += 20; assembler.addAudio(silent(20)); }
-  await delay(30);
+  await advance(30);
   assert.equal(calls, 1);
 
   for (let i = 0; i < 6; i += 1) { clock += 20; assembler.addAudio(voiced()); }   // 用户又说了
   assembler.addSentence('你好呀');
-  await delay(80);
+  await advance(80);
   assert.equal(calls, 2, '音频变了，预跑的那份不能再用');
 });
 
-test('没说过话的长时间静音不预跑（别白烧判停器）', async () => {
+fakeTest('没说过话的长时间静音不预跑（别白烧判停器）', async (advance) => {
   let calls = 0;
   let clock = 1000;
   const { assembler } = makeAssembler({
@@ -587,11 +622,11 @@ test('没说过话的长时间静音不预跑（别白烧判停器）', async ()
   });
 
   for (let i = 0; i < 20; i += 1) { clock += 20; assembler.addAudio(silent(20)); }
-  await delay(30);
+  await advance(30);
   assert.equal(calls, 0);
 });
 
-test('ASR 的中间结果比预跑晚到，也不能把预跑作废', async () => {
+fakeTest('ASR 的中间结果比预跑晚到，也不能把预跑作废', async (advance) => {
   // 实测 ASR 的 partial 比真实停嘴晚 98–140 ms：拿它当「用户还在说」的证据，
   // 会把静音时就跑好的那份判停全废掉，等于没预跑。
   let calls = 0;
@@ -605,17 +640,17 @@ test('ASR 的中间结果比预跑晚到，也不能把预跑作废', async () =
 
   for (let i = 0; i < 10; i += 1) { clock += 20; assembler.addAudio(voiced()); }
   for (let i = 0; i < 4; i += 1) { clock += 20; assembler.addAudio(silent(20)); }
-  await delay(30);
+  await advance(30);
   assert.equal(calls, 1);
 
   clock += 30;
   assembler.notePartial('你好');            // 迟到的中间结果（音频维度早已静音）
   assembler.addSentence('你好呀');
-  await delay(80);
+  await advance(80);
   assert.equal(calls, 1, '音频没再变，预跑仍然有效');
 });
 
-test('判停每次决定都报一条：p 与「还要等多久」要落进档案', async () => {
+fakeTest('判停每次决定都报一条：p 与「还要等多久」要落进档案', async (advance) => {
   // ② 定稿→开轮 在档案里一直是个黑盒：1 ms 和 2400 ms 都可能是这个数。
   // 不看 p 就分不清「判停不敢收」（连说六次没说完，每拍 400 ms）和「排队」——
   // 真机实测同一句完整问句 p 从 0.083 一路掉到 0.008，白等 2400 ms。
@@ -633,7 +668,7 @@ test('判停每次决定都报一条：p 与「还要等多久」要落进档案
   try {
     assembler.notePartial('你好');
     assembler.addSentence('你好。');
-    await delay(200);
+    await advance(200);
   } finally {
     assembler.dispose();
   }
@@ -646,7 +681,7 @@ test('判停每次决定都报一条：p 与「还要等多久」要落进档案
   assert.equal(facts.at(-1)!.waitMs, 0);
 });
 
-test('判停低分有独立预算：unsure 到上限就收下，不占文本判据的额度', async () => {
+fakeTest('判停低分有独立预算：unsure 到上限就收下，不占文本判据的额度', async (advance) => {
   // 声学判停的 p 是噪声（同一段音频两次回放，同一句 0.549 vs 0.189），低分分支
   // 又完全不看文本信号 —— 所以它必须有自己的上限：不能把总预算吃光，连带压缩
   // 短碎片与静音闸门的额度。
@@ -676,7 +711,7 @@ test('判停低分有独立预算：unsure 到上限就收下，不占文本判�
   try {
     assembler.notePartial('你好');
     assembler.addSentence('你好。');
-    await delay(300);
+    await advance(300);
   } finally {
     assembler.dispose();
   }
@@ -686,7 +721,7 @@ test('判停低分有独立预算：unsure 到上限就收下，不占文本判�
   assert.ok(facts.some((f) => f.action === 'accept'), '该有一条 accept');
 });
 
-test('开口时重置音频窗口：判停器只看到这一句', async () => {
+fakeTest('开口时重置音频窗口：判停器只看到这一句', async (advance) => {
   // 官方 smart-turn 是按句裁窗口的（"audio from previous turns does not need to
   // be included"）。原来是连续 8 s 滚动，短句子的窗口里大半是上一轮 —— 实测同一句
   // 「我问你看最近看过哪些电影？」滚动窗口 p=0.26、按句裁 p=0.95。
@@ -699,7 +734,7 @@ test('开口时重置音频窗口：判停器只看到这一句', async () => {
     // 上一轮：一大段音频（远超窗口上限），
     assembler.addAudio(Buffer.alloc(40, 7));
     assembler.addSentence('上一轮的问题');
-    await delay(50);
+    await advance(50);
     assert.equal(utterances.length, 1);
 
     // 新一轮开口：窗口只剩这段预卷
@@ -707,7 +742,7 @@ test('开口时重置音频窗口：判停器只看到这一句', async () => {
     assembler.addAudio(Buffer.alloc(8, 3));
     assembler.addSentence('这一轮');
 
-    await delay(60);
+    await advance(60);
     const last = seen.at(-1);
     assert.ok(last !== undefined, '判停器应该被调用');
     assert.equal(last.length, 24, `窗口应当只有预卷 + 这一句（实际 ${last.length} 字节）`);
@@ -717,7 +752,7 @@ test('开口时重置音频窗口：判停器只看到这一句', async () => {
   }
 });
 
-test('判停快照裁掉尾巴上的静音（训练样本切在停嘴那一点）', async () => {
+fakeTest('判停快照裁掉尾巴上的静音（训练样本切在停嘴那一点）', async (advance) => {
   const seen: Buffer[] = [];
   const assembler = new UtteranceAssembler({
     quietMs: 0,
@@ -741,7 +776,7 @@ test('判停快照裁掉尾巴上的静音（训练样本切在停嘴那一点�
     }
     for (let k = 0; k < 50; k += 1) assembler.addAudio(Buffer.alloc(640, 0));
     assembler.addSentence('嗯。');
-    await delay(60);
+    await advance(60);
   } finally {
     assembler.dispose();
   }
@@ -751,7 +786,7 @@ test('判停快照裁掉尾巴上的静音（训练样本切在停嘴那一点�
   assert.ok(ms >= 280 && ms <= 320, `快照应当只剩 200 ms 语音 + 100 ms 余量（实际 ${ms} ms）`);
 });
 
-test('判停一直说没说完时，unsure 拍数用满就收下（中间结果不再续命）', async () => {
+fakeTest('判停一直说没说完时，unsure 拍数用满就收下（中间结果不再续命）', async (advance) => {
   // 低分的 unsure 有独立上限：用满就收下，不因为又收到中间结果而续命。
   // 判停给 0.007 时它可能判对了（话确实没说完），但等待必须有界。
   const facts: Array<{ why?: string; waitMs: number }> = [];
@@ -771,9 +806,9 @@ test('判停一直说没说完时，unsure 拍数用满就收下（中间结果�
   });
   try {
     assembler.addSentence('对吗？那句。');
-    await delay(20);
+    await advance(20);
     assembler.notePartial('台词，');
-    await delay(150);
+    await advance(150);
   } finally {
     assembler.dispose();
   }
@@ -782,7 +817,7 @@ test('判停一直说没说完时，unsure 拍数用满就收下（中间结果�
   assert.ok(waited <= 40, `只该等一拍 40 ms，实际 ${waited} ms`);
 });
 
-test('统一上限：静音到顶就放行，静音闸门也不许绕过', async () => {
+fakeTest('统一上限：静音到顶就放行，静音闸门也不许绕过', async (advance) => {
   // 这是「谁都不能绕过」的那条闸。原来静音闸门在 `overBudget()` **之前** return ——
   // 它是唯一一条能绕开预算的路径，真机 2 场里 ② 被顶到 2264 ms。
   // 这里把门槛设成 600 ms（闸门会一直「还有下文」地等下去），上限设 200 ms。
@@ -801,7 +836,7 @@ test('统一上限：静音到顶就放行，静音闸门也不许绕过', async
 
   for (let i = 0; i < 10; i += 1) { clock += 20; assembler.addAudio(voiced()); }
   assembler.addSentence('我让你挂断。');
-  for (let i = 0; i < 25; i += 1) { clock += 20; assembler.addAudio(silent()); await delay(20); }
+  for (let i = 0; i < 25; i += 1) { clock += 20; assembler.addAudio(silent()); await advance(20); }
 
   assert.equal(utterances.length, 1, '静音到上限必须放行');
   assert.ok(
@@ -814,7 +849,7 @@ test('统一上限：静音到顶就放行，静音闸门也不许绕过', async
   assert.ok(waited <= 300, `上限该把等待压到 600 ms 门槛之下，实际 ${waited} ms`);
 });
 
-test('裁静音的門限要比开门門限低一截，否则会把语音尾巴当静音裁掉', async () => {
+fakeTest('裁静音的門限要比开门門限低一截，否则会把语音尾巴当静音裁掉', async (advance) => {
   // 真机（2026-11-17 22:10，v2 眼镜）：语音峰值只有 −32…−40 dBFS，而开门門限就是
   // −40。拿开门門限当「静音」判据 → 最后几个音节被裁掉，判停看到半句话，
   // 同一句 p 从 0.89 掉到 0.28，白等 800 ms。
@@ -847,7 +882,7 @@ test('裁静音的門限要比开门門限低一截，否则会把语音尾巴�
     }
     for (let k = 0; k < 30; k += 1) assembler.addAudio(Buffer.alloc(640, 0));
     assembler.addSentence('嗯，对。');
-    await new Promise((r) => setTimeout(r, 60));
+    await advance(60);
   } finally {
     assembler.dispose();
   }
@@ -865,7 +900,7 @@ function voicedChunk(): Buffer {
   return c;
 }
 
-test('音频和文本都没变时不再干等：判停说没说完也只等一拍', async () => {
+fakeTest('音频和文本都没变时不再干等：判停说没说完也只等一拍', async (advance) => {
   // 真机（2026-11-17 22:10）`judge.decide` 里出现过 0.412 → 0.280 → 0.280：
   // 最后一个 0.280 是拿**同一段音频**重算的 —— 静音期间尾巴被裁掉，快照一个字节
   // 都没多，重算必然得到同一个数。那一拍 400 ms 是纯损失。
@@ -889,7 +924,7 @@ test('音频和文本都没变时不再干等：判停说没说完也只等一�
   try {
     for (let k = 0; k < 10; k += 1) assembler.addAudio(voicedChunk());   // 200 ms 语音
     assembler.addSentence('嗯，对。');
-    await new Promise((r) => setTimeout(r, 120));
+    await advance(120);
   } finally {
     assembler.dispose();
   }
@@ -900,7 +935,7 @@ test('音频和文本都没变时不再干等：判停说没说完也只等一�
   assert.equal(calls, 2, '第二次仍然要真的问一次（才知道输入没变）');
 });
 
-test('中文用更低的阈值，英文用默认', async () => {
+fakeTest('中文用更低的阈值，英文用默认', async (advance) => {
   // 官方 benchmark 中文 85.8%（漏报 9.26% / 误报 4.95%）—— 模型偏向说「没说完」。
   // 真机上完整短句「嗯，对。」给 0.22–0.41，而门槛是 0.5 → 白等 400–800 ms。
   const run = async (text: string): Promise<string> => {
@@ -922,7 +957,7 @@ test('中文用更低的阈值，英文用默认', async () => {
     try {
       for (let k = 0; k < 5; k += 1) assembler.addAudio(voicedChunk());
       assembler.addSentence(text);
-      await new Promise((r) => setTimeout(r, 80));
+      await advance(80);
     } finally {
       assembler.dispose();
     }
@@ -1009,7 +1044,7 @@ test('极短的换气不会触发封段：静音没到点就不发', () => {
 // 提交只管切段（越早越好，解码 261 ms 是链路里最长的一段）；开轮不可逆，要保守。
 // 判据：定稿到达时「截至此刻」的连续静音够不够 —— 不够说明用户又开口了。
 
-test('定稿在换气处到达时不开轮，等静音够门槛再开', async () => {
+fakeTest('定稿在换气处到达时不开轮，等静音够门槛再开', async (advance) => {
   let clock = 1000;
   const { assembler, utterances } = makeAssembler({
     silenceDb: -40,
@@ -1022,16 +1057,16 @@ test('定稿在换气处到达时不开轮，等静音够门槛再开', async ()
   for (let i = 0; i < 6; i += 1) { clock += 20; assembler.addAudio(voiced()); }
   for (let i = 0; i < 4; i += 1) { clock += 20; assembler.addAudio(silent(20)); } // 静音 80 ms
   assembler.addSentence('对吗？');
-  await delay(5);
+  await advance(5);
   assert.equal(utterances.length, 0, '静音才 80 < 门槛 100，不能开轮');
 
   for (let i = 0; i < 2; i += 1) { clock += 20; assembler.addAudio(silent(20)); } // 120 ms
-  await delay(40);
+  await advance(40);
   assert.deepEqual(utterances.map((u) => u.text), ['对吗？'], '够门槛了才开');
   assembler.dispose();
 });
 
-test('换气后接着说的后半句会并进同一轮', async () => {
+fakeTest('换气后接着说的后半句会并进同一轮', async (advance) => {
   let clock = 1000;
   const { assembler, utterances } = makeAssembler({
     silenceDb: -40,
@@ -1044,22 +1079,22 @@ test('换气后接着说的后半句会并进同一轮', async () => {
   for (let i = 0; i < 6; i += 1) { clock += 20; assembler.addAudio(voiced()); }
   for (let i = 0; i < 4; i += 1) { clock += 20; assembler.addAudio(silent(20)); }
   assembler.addSentence('对吗？');
-  await delay(5);
+  await advance(5);
 
   // 用户又开口了（连续两帧才算），静音计时归零
   for (let i = 0; i < 3; i += 1) { clock += 20; assembler.addAudio(voiced()); }
   for (let i = 0; i < 4; i += 1) { clock += 20; assembler.addAudio(silent(20)); }
   assembler.addSentence('那句。');
-  await delay(5);
+  await advance(5);
   assert.equal(utterances.length, 0, '后半句刚到，静音不够就别急着开');
 
   for (let i = 0; i < 2; i += 1) { clock += 20; assembler.addAudio(silent(20)); }
-  await delay(40);
+  await advance(40);
   assert.deepEqual(utterances.map((u) => u.text), ['对吗？那句。'], '要并成一句');
   assembler.dispose();
 });
 
-test('服务端判句（静音已够）时门槛不花时间', async () => {
+fakeTest('服务端判句（静音已够）时门槛不花时间', async (advance) => {
   let clock = 1000;
   const { assembler, utterances } = makeAssembler({
     silenceDb: -40,
@@ -1073,7 +1108,7 @@ test('服务端判句（静音已够）时门槛不花时间', async () => {
   for (let i = 0; i < 6; i += 1) { clock += 20; assembler.addAudio(voiced()); }
   for (let i = 0; i < 22; i += 1) { clock += 20; assembler.addAudio(silent(20)); } // 静音 440 ms
   assembler.addSentence('你好。');
-  await delay(10);
+  await advance(10);
   assert.deepEqual(utterances.map((u) => u.text), ['你好。'], '静音早就够了，不该再等');
   assembler.dispose();
 });
@@ -1110,7 +1145,7 @@ test('单帧「有声」不算重新开口，连续两帧才算', () => {
 // 真机 2026-11-18：7/29 轮把分支额度吃干净，单轮白等 1.4 s；同一场里一句手机号
 // 被拆成 3–4 轮（念数字时每停顿一次 p 判「没说完」都是对的，却被额度提前掐掉）。
 
-test('QoS：总预算用完就收下，不再按分支额度等', async () => {
+fakeTest('QoS：总预算用完就收下，不再按分支额度等', async (advance) => {
   const facts: Array<{ why?: string; waitMs: number; budgetMs?: number }> = [];
   const { assembler, utterances } = makeAssembler({
     extendMs: 40,
@@ -1122,7 +1157,7 @@ test('QoS：总预算用完就收下，不再按分支额度等', async () => {
   });
 
   assembler.addSentence('我让你挂断。');
-  await delay(400);
+  await advance(400);
 
   assert.equal(utterances.length, 1, '预算到点必须收下');
   const waited = facts.reduce((sum, f) => sum + f.waitMs, 0);
@@ -1130,7 +1165,7 @@ test('QoS：总预算用完就收下，不再按分支额度等', async () => {
   assert.ok(facts.some((f) => f.budgetMs === 80), '落档要带上预算');
 });
 
-test('QoS：不在序列形态时，普通句尾仍按小预算收下', async () => {
+fakeTest('QoS：不在序列形态时，普通句尾仍按小预算收下', async (advance) => {
   const facts: Array<{ why?: string }> = [];
   const { assembler, utterances } = makeAssembler({
     extendMs: 40,
@@ -1143,7 +1178,7 @@ test('QoS：不在序列形态时，普通句尾仍按小预算收下', async ()
   });
 
   assembler.addSentence('说得好');
-  await delay(300);
+  await advance(300);
 
   assert.equal(utterances.length, 1);
   const unsure = facts.filter((f) => f.why === 'unsure').length;
@@ -1156,7 +1191,7 @@ test('QoS：不在序列形态时，普通句尾仍按小预算收下', async ()
 // 这一个洞：MORE 再等一拍，END / null / 失败 / 超时都按说完了放行。判定在定稿时
 // 就发出去，与静候窗重叠；同一段文字（或 6 字以内的前缀）只问一趟。
 
-test('语义 MORE 延长一拍后收下，同一段文字只问一趟', async () => {
+fakeTest('语义 MORE 延长一拍后收下，同一段文字只问一趟', async (advance) => {
   const asked: string[] = [];
   const facts: Array<{ why?: string; action: string }> = [];
   const { assembler, utterances } = makeAssembler({
@@ -1165,9 +1200,9 @@ test('语义 MORE 延长一拍后收下，同一段文字只问一趟', async ()
   });
   try {
     assembler.addSentence('如果你发现自己');
-    await delay(10);
+    await advance(10);
     assert.equal(utterances.length, 0, 'MORE 不该立刻成轮');
-    await delay(80);
+    await advance(80);
     assert.deepEqual(utterances.map((u) => u.text), ['如果你发现自己']);
     assert.equal(facts.filter((f) => f.why === 'meaning').length, 1, '只延长一次');
     assert.deepEqual(asked, ['如果你发现自己'], '同一段文字只问一趟');
@@ -1176,7 +1211,7 @@ test('语义 MORE 延长一拍后收下，同一段文字只问一趟', async ()
   }
 });
 
-test('语义 END / null / 失败 / 超时都按说完了放行', async () => {
+fakeTest('语义 END / null / 失败 / 超时都按说完了放行', async (advance) => {
   const flushWith = async (
     endpoint: () => Promise<'end' | 'more' | null>,
     extra: Partial<UtteranceAssemblerOptions> = {},
@@ -1188,7 +1223,7 @@ test('语义 END / null / 失败 / 超时都按说完了放行', async () => {
     });
     try {
       assembler.addSentence('把灯关掉。');
-      await delay(100);
+      await advance(100);
       assert.deepEqual(utterances.map((u) => u.text), ['把灯关掉。']);
     } finally {
       assembler.dispose();
@@ -1215,7 +1250,7 @@ test('语义 END / null / 失败 / 超时都按说完了放行', async () => {
     assembler.addAudio(voiced());
     const startedAt = Date.now();
     assembler.addSentence('因为');
-    await delay(100);
+    await advance(100);
     assert.deepEqual(utterances.map((u) => u.text), ['因为']);
     assert.ok(Date.now() - startedAt < 250, '超时按 semanticBudgetMs 走');
   } finally {
@@ -1223,18 +1258,18 @@ test('语义 END / null / 失败 / 超时都按说完了放行', async () => {
   }
 });
 
-test('没配语义端点时不发请求，定稿直接放行', async () => {
+fakeTest('没配语义端点时不发请求，定稿直接放行', async (advance) => {
   const { assembler, utterances } = makeAssembler();
   try {
     assembler.addSentence('把灯关掉。');
-    await delay(40);
+    await advance(40);
     assert.deepEqual(utterances.map((u) => u.text), ['把灯关掉。']);
   } finally {
     assembler.dispose();
   }
 });
 
-test('中间结果不触发语义请求，只有定稿问一趟', async () => {
+fakeTest('中间结果不触发语义请求，只有定稿问一趟', async (advance) => {
   const asked: string[] = [];
   const { assembler, utterances } = makeAssembler({
     semanticEndpoint: async (text) => { asked.push(text); return 'end'; },
@@ -1242,11 +1277,11 @@ test('中间结果不触发语义请求，只有定稿问一趟', async () => {
   try {
     assembler.notePartial('如果你发现自己在想');
     assembler.notePartial('如果你发现自己在想啊这件事是不是有点奇怪');
-    await delay(20);
+    await advance(20);
     assert.deepEqual(asked, [], '中间结果不花这趟钱');
 
     assembler.addSentence('如果你发现自己在想啊这件事是不是有点奇怪呢？');
-    await delay(40);
+    await advance(40);
     assert.deepEqual(
       asked,
       ['如果你发现自己在想啊这件事是不是有点奇怪呢？'],
@@ -1258,7 +1293,7 @@ test('中间结果不触发语义请求，只有定稿问一趟', async () => {
   }
 });
 
-test('并段时复用前一趟的判定，不重复请求', async () => {
+fakeTest('并段时复用前一趟的判定，不重复请求', async (advance) => {
   const asked: string[] = [];
   const { assembler, utterances } = makeAssembler({
     // 两条定稿要落进同一轮才谈得上复用：quietMs 必须长过两次 addSentence 的间隔。
@@ -1268,11 +1303,11 @@ test('并段时复用前一趟的判定，不重复请求', async () => {
   });
   try {
     assembler.addSentence('你看过莱姆写的《基础之森》');
-    await delay(20);
+    await advance(20);
     assert.deepEqual(asked, ['你看过莱姆写的《基础之森》'], '前半句定稿时问一趟');
 
     assembler.addSentence('那本书吗？');
-    await delay(400);
+    await advance(400);
     assert.equal(asked.length, 1, '延长版只多四个字，复用前一趟');
     assert.equal(utterances.length, 1, '并段后只收下一轮');
   } finally {
@@ -1294,7 +1329,7 @@ test('并段时复用前一趟的判定，不重复请求', async () => {
 //    unsureExtensions × extendMs ≥ waitBudget。静音闸门 / 短碎片吃掉的预算不豁免；
 //    maxExtensions 为 0 时 unsure 不会发生，more 立刻放行。
 
-test('半句 p≥0.80 要等在飞的语义：MORE 再等一拍，END 直接放行', async () => {
+fakeTest('半句 p≥0.80 要等在飞的语义：MORE 再等一拍，END 直接放行', async (advance) => {
   const run = async (verdict: 'more' | 'end'): Promise<void> => {
     let release: (value: 'more' | 'end') => void = () => {};
     const facts: Array<{ why?: string }> = [];
@@ -1307,14 +1342,14 @@ test('半句 p≥0.80 要等在飞的语义：MORE 再等一拍，END 直接放�
     });
     try {
       assembler.addSentence(verdict === 'more' ? '实在不甘心的话。' : '如果明天下午不下雨的话。');
-      await delay(30);
+      await advance(30);
       assert.equal(utterances.length, 0, `${verdict}: 半句不能因 p 高就跳过语义`);
       release(verdict);
-      await delay(20);
+      await advance(20);
       if (verdict === 'more') {
         assert.equal(utterances.length, 0, 'MORE 要再等一拍');
         assert.equal(facts.filter((f) => f.why === 'meaning').length, 1);
-        await delay(80);
+        await advance(80);
       }
       assert.equal(utterances.length, 1, `${verdict}: 等完必须收下`);
       assert.equal(facts.filter((f) => f.why === 'meaning').length, verdict === 'more' ? 1 : 0);
@@ -1326,7 +1361,7 @@ test('半句 p≥0.80 要等在飞的语义：MORE 再等一拍，END 直接放�
   await run('end');
 });
 
-test('完整句 p≥0.80 时不等还在飞的语义，0 额外延迟', async () => {
+fakeTest('完整句 p≥0.80 时不等还在飞的语义，0 额外延迟', async (advance) => {
   let resolved = false;
   let late: ReturnType<typeof setTimeout> | undefined;
   const facts: Array<{ why?: string }> = [];
@@ -1341,7 +1376,7 @@ test('完整句 p≥0.80 时不等还在飞的语义，0 额外延迟', async ()
   try {
     const startedAt = Date.now();
     assembler.addSentence('今天天气真不错。');
-    await delay(40);
+    await advance(40);
     const elapsed = Date.now() - startedAt;
     assert.equal(utterances.length, 1, '完整句该直接收下');
     assert.equal(resolved, false, '不该等语义那一趟回来');
@@ -1353,7 +1388,7 @@ test('完整句 p≥0.80 时不等还在飞的语义，0 额外延迟', async ()
   }
 });
 
-test('MORE 的预算豁免只给 unsure 吃光的情况', async () => {
+fakeTest('MORE 的预算豁免只给 unsure 吃光的情况', async (advance) => {
   const unsureAte = async (): Promise<void> => {
     const facts: Array<{ why?: string; waitedMs?: number }> = [];
     const { assembler, utterances } = makeAssembler({
@@ -1367,7 +1402,7 @@ test('MORE 的预算豁免只给 unsure 吃光的情况', async () => {
     });
     try {
       assembler.addSentence('我觉得这件事吧。');
-      await delay(160);
+      await advance(160);
       assert.equal(utterances.length, 1, '延长这一次之后必须收下');
       assert.equal(facts.filter((f) => f.why === 'unsure').length, 1, 'unsure 先吃掉那 40 ms');
       const meaning = facts.filter((f) => f.why === 'meaning');
@@ -1399,7 +1434,7 @@ test('MORE 的预算豁免只给 unsure 吃光的情况', async () => {
       assembler.addAudio(voiced());
       clock = 1_040;
       assembler.addSentence('把灯关掉。');
-      await delay(120);
+      await advance(120);
       assert.equal(utterances.length, 1, '静音闸门吃光预算后必须放行');
       assert.equal(facts.filter((f) => f.why === 'silence').length, 1);
       assert.equal(
@@ -1424,7 +1459,7 @@ test('MORE 的预算豁免只给 unsure 吃光的情况', async () => {
     });
     try {
       assembler.addSentence('我觉得这件事吧。');
-      await delay(30);
+      await advance(30);
       assert.equal(utterances.length, 1, '拍数是 0 时 unsure 不会发生，MORE 立刻放行');
       assert.equal(facts.filter((f) => f.why === 'meaning').length, 0);
       assert.equal(facts.filter((f) => f.why === 'unsure').length, 0);
@@ -1438,7 +1473,7 @@ test('MORE 的预算豁免只给 unsure 吃光的情况', async () => {
   await noBeats();
 });
 
-test('MORE 这一拍：没上限只到 extendMs，有上限抬到 350 再被额度与碎片夹住', async () => {
+fakeTest('MORE 这一拍：没上限只到 extendMs，有上限抬到 350 再被额度与碎片夹住', async (advance) => {
   const waitFor = async (options: {
     readonly quietMs: number;
     readonly extendMs: number;
@@ -1464,7 +1499,7 @@ test('MORE 这一拍：没上限只到 extendMs，有上限抬到 350 再被额�
       assembler.addAudio(voiced());
       clock = 5_020 + options.quietMs;
       assembler.addSentence('你帮我讲讲那本书里。');
-      await delay(30);
+      await advance(30);
       return facts.find((f) => f.why === 'meaning')?.waitMs;
     } finally {
       assembler.dispose();
@@ -1482,7 +1517,7 @@ test('MORE 这一拍：没上限只到 extendMs，有上限抬到 350 再被额�
   assert.ok(bigExtend !== undefined && bigExtend <= 400, `extendMs 大于 350 时仍受碎片默认 400 夹住（${bigExtend}）`);
 });
 
-test('等语义期间静音到顶，明确 MORE 也不再延长', async () => {
+fakeTest('等语义期间静音到顶，明确 MORE 也不再延长', async (advance) => {
   let clock = 5_000;
   let release: (verdict: 'more') => void = () => {};
   let markPredict: () => void = () => {};
@@ -1507,12 +1542,13 @@ test('等语义期间静音到顶，明确 MORE 也不再延长', async () => {
     assembler.addAudio(voiced());
     clock = 5_120; // 静音 100 ms，低于上限 300
     assembler.addSentence('实在不甘心的话。');
+    await advance(1); // 虚拟时间下先推过 0 ms 的开轮计时器，判停才会进入
     await predictEntered;
-    await delay(0); // 让 evaluate 通过开头的天花板检查，停在等语义
+    await advance(0); // 让 evaluate 通过开头的天花板检查，停在等语义
     assert.equal(utterances.length, 0, '还在等语义，不该先开轮');
     clock = 5_020 + 400; // 等的过程中静音越过上限
     release('more');
-    await delay(30);
+    await advance(30);
     assert.equal(utterances.length, 1, '到顶必须放行');
     assert.equal(facts.filter((f) => f.why === 'meaning').length, 0, '到顶后不许再延一拍');
   } finally {
@@ -1594,7 +1630,7 @@ test('addAudio 仍做两帧去抖：单帧尖峰不推进 lastVoicedAt', () => {
   }
 });
 
-test('addFrame 的四路触发与 addAudio 完全一致', async () => {
+fakeTest('addFrame 的四路触发与 addAudio 完全一致', async (advance) => {
   const run = async (kind: 'audio' | 'frame'): Promise<string[]> => {
     const events: string[] = [];
     let clock = 1_000;
@@ -1639,7 +1675,7 @@ test('addFrame 的四路触发与 addAudio 完全一致', async () => {
           assembler.addFrame(frameAt(clock, false, chunk, silenceMs));
         }
       }
-      await delay(30);
+      await advance(30);
     } finally {
       assembler.dispose();
     }
@@ -1767,7 +1803,7 @@ test('UplinkPipeline voiceDebounceFrames:2 单帧尖峰不归零，预卷带 voi
 // 两个 Map 都是「最近几句」的窗口，不是历史账本。`semanticSettled` 曾经只进不出：
 // 随会话无限长，`hasPrefixEnd` / `hasPrefixMore` 会把几小时前的前缀判定借给新句。
 
-test('语义判停缓存只留最近 8 条：陈旧的前缀判定不许复用到新句', async () => {
+fakeTest('语义判停缓存只留最近 8 条：陈旧的前缀判定不许复用到新句', async (advance) => {
   const asked: string[] = [];
   const { assembler } = makeAssembler({
     semanticEndpoint: async (text) => { asked.push(text); return 'end'; },
@@ -1775,19 +1811,19 @@ test('语义判停缓存只留最近 8 条：陈旧的前缀判定不许复用�
 
   try {
     assembler.addSentence('莱姆写的书');
-    await delay(10);
+    await advance(10);
     assert.equal(asked.length, 1);
 
     for (const filler of ['第二句啊', '第三句啊', '第四句啊', '第五句啊', '第六句啊', '第七句啊', '第八句啊', '第九句啊']) {
       assembler.addSentence(filler);
-      await delay(10);
+      await advance(10);
     }
     assert.equal(asked.length, 9, '九段文字各问一趟');
 
     // 只多一个字：没被淘汰的话 `hasPrefixEnd` 会直接复用第一句的 END，一趟都不问 ——
     // 那正是把几分钟前的判定借给新句。
     assembler.addSentence('莱姆写的书吗');
-    await delay(10);
+    await advance(10);
     assert.equal(asked.length, 10, '最老那条必须被淘汰，这里要重新问');
   } finally {
     assembler.dispose();
@@ -1804,7 +1840,7 @@ test('语义判停缓存只留最近 8 条：陈旧的前缀判定不许复用�
 // 3. 活性保证：清嗓子/空解码在静音达标后先进入 rearming，等在途解码再收口；
 //    彻底停帧也有兜底定时器；disposed 为吸收态。
 
-test('FSM 说话中不截断：预算耗尽或语义 MORE 续等都让位 speaking_more', async () => {
+fakeTest('FSM 说话中不截断：预算耗尽或语义 MORE 续等都让位 speaking_more', async (advance) => {
   const run = async (kind: 'silence' | 'meaning'): Promise<void> => {
     let clock = kind === 'silence' ? 1_000 : 2_000;
     const { assembler, utterances } = makeAssembler({
@@ -1824,7 +1860,7 @@ test('FSM 说话中不截断：预算耗尽或语义 MORE 续等都让位 speaki
       assembler.addAudio(voiced());
       clock += kind === 'silence' ? 10 : 340;
       assembler.addSentence(kind === 'silence' ? '记一下。' : '我觉得这件事吧。');
-      await delay(kind === 'silence' ? 5 : 50);
+      await advance(kind === 'silence' ? 5 : 50);
       assert.equal(assembler.phase, 'extending', `${kind}: 先进入延长`);
       assert.equal(utterances.length, 0);
 
@@ -1833,7 +1869,7 @@ test('FSM 说话中不截断：预算耗尽或语义 MORE 续等都让位 speaki
         assembler.addAudio(voiced());
       }
       assert.equal(assembler.phase, 'speaking_more', `${kind}: 用户又开口必须让位`);
-      await delay(80);
+      await advance(80);
       assert.equal(utterances.length, 0, `${kind}: 说话期间不许提交旧句`);
 
       for (let i = 0; i < 18; i += 1) {
@@ -1841,7 +1877,7 @@ test('FSM 说话中不截断：预算耗尽或语义 MORE 续等都让位 speaki
         assembler.addAudio(silent(20));
       }
       assembler.addSentence(kind === 'silence' ? '我明天下午三点要开会。' : '最后还是得靠自己。');
-      await delay(kind === 'silence' ? 80 : 220);
+      await advance(kind === 'silence' ? 80 : 220);
       assert.deepEqual(
         utterances.map((u) => u.text),
         [kind === 'silence' ? '记一下。我明天下午三点要开会。' : '我觉得这件事吧。最后还是得靠自己。'],
@@ -1856,7 +1892,7 @@ test('FSM 说话中不截断：预算耗尽或语义 MORE 续等都让位 speaki
   await run('meaning');
 });
 
-test('FSM 旧协程让位：用户重新开口或新定稿到达后，迟到的语义回执不得提交', async () => {
+fakeTest('FSM 旧协程让位：用户重新开口或新定稿到达后，迟到的语义回执不得提交', async (advance) => {
   const speakingMore = async (): Promise<void> => {
     let clock = 3_000;
     let release: (verdict: 'end') => void = () => {};
@@ -1876,7 +1912,7 @@ test('FSM 旧协程让位：用户重新开口或新定稿到达后，迟到的�
       assembler.addAudio(voiced());
       clock += 350;
       assembler.addSentence('实在不甘心的话。');
-      await delay(10);
+      await advance(10);
       assert.equal(assembler.phase, 'judging', '半句正在等语义判停');
 
       clock += 20;
@@ -1886,7 +1922,7 @@ test('FSM 旧协程让位：用户重新开口或新定稿到达后，迟到的�
       assert.equal(assembler.phase, 'speaking_more');
 
       release('end');
-      await delay(30);
+      await advance(30);
       assert.equal(utterances.length, 0, 'speaking_more 下迟到的语义回执必须让位');
 
       for (let i = 0; i < 12; i += 1) {
@@ -1894,7 +1930,7 @@ test('FSM 旧协程让位：用户重新开口或新定稿到达后，迟到的�
         assembler.addAudio(silent(20));
       }
       assembler.addSentence('可以再试一次。');
-      await delay(30);
+      await advance(30);
       assert.deepEqual(utterances.map((u) => u.text), ['实在不甘心的话可以再试一次。']);
     } finally {
       assembler.dispose();
@@ -1918,14 +1954,14 @@ test('FSM 旧协程让位：用户重新开口或新定稿到达后，迟到的�
     });
     try {
       assembler.addSentence('前半句');
-      await delay(95);
+      await advance(95);
       assert.equal(assembler.phase, 'judging');
 
       assembler.addSentence('后半句');
       assert.equal(assembler.phase, 'armed');
 
       releaseFirst('end');
-      await delay(20);
+      await advance(20);
       assert.equal(utterances.length, 0, '旧协程见到 seq 变更必须返回 false，不能误调 flush()');
       assert.equal(assembler.pending, '前半句后半句');
     } finally {
@@ -1937,7 +1973,7 @@ test('FSM 旧协程让位：用户重新开口或新定稿到达后，迟到的�
   await newSentence();
 });
 
-test('FSM 活性：speaking_more 静音达标或彻底断流都能自动收口', async () => {
+fakeTest('FSM 活性：speaking_more 静音达标或彻底断流都能自动收口', async (advance) => {
   const run = async (kind: 'silence' | 'stall'): Promise<void> => {
     let clock = kind === 'silence' ? 4_000 : 6_000;
     const { assembler, utterances } = makeAssembler({
@@ -1954,7 +1990,7 @@ test('FSM 活性：speaking_more 静音达标或彻底断流都能自动收口',
       assembler.addAudio(voiced());
       clock += kind === 'silence' ? 40 : 20;
       assembler.addSentence(kind === 'silence' ? '把灯关掉。' : '今天天气不错。');
-      await delay(5);
+      await advance(5);
 
       clock += 20;
       assembler.addAudio(voiced());
@@ -1967,10 +2003,10 @@ test('FSM 活性：speaking_more 静音达标或彻底断流都能自动收口',
           clock += 20;
           assembler.addAudio(silent(20));
         }
-        await delay(30);
+        await advance(30);
       } else {
         clock += 200;
-        await delay(420);
+        await advance(420);
       }
       assert.deepEqual(
         utterances.map((u) => u.text),
@@ -1986,7 +2022,7 @@ test('FSM 活性：speaking_more 静音达标或彻底断流都能自动收口',
   await run('stall');
 });
 
-test('FSM 活性：speaking_more 退出前先等 awaitDecode，等来新定稿时不浪费旧 predict', async () => {
+fakeTest('FSM 活性：speaking_more 退出前先等 awaitDecode，等来新定稿时不浪费旧 predict', async (advance) => {
   let clock = 5_000;
   let releaseDecode: () => void = () => {};
   let decoding = false;
@@ -2011,7 +2047,7 @@ test('FSM 活性：speaking_more 退出前先等 awaitDecode，等来新定稿�
     assembler.addAudio(voiced());
     clock += 40;
     assembler.addSentence('请检查订单号');
-    await delay(5);
+    await advance(5);
     const beforeCalls = predictCalls;
 
     clock += 20;
@@ -2025,21 +2061,21 @@ test('FSM 活性：speaking_more 退出前先等 awaitDecode，等来新定稿�
       clock += 20;
       assembler.addAudio(silent(20));
     }
-    await delay(10);
+    await advance(10);
     assert.equal(predictCalls, beforeCalls, '退出 speaking_more 应先等解码，不要先白跑旧句的 predict');
     assert.equal(utterances.length, 0);
 
     decoding = false;
     assembler.addSentence('W8665881');
     releaseDecode();
-    await delay(30);
+    await advance(30);
     assert.deepEqual(utterances.map((u) => u.text), ['请检查订单号W8665881']);
   } finally {
     assembler.dispose();
   }
 });
 
-test('FSM rearming：旧 evaluate 的迟到语义回执不得提交，解码完成后照常收口', async () => {
+fakeTest('FSM rearming：旧 evaluate 的迟到语义回执不得提交，解码完成后照常收口', async (advance) => {
   let clock = 10_000;
   let releaseSemantic: (verdict: 'end') => void = () => {};
   let releaseDecode: () => void = () => {};
@@ -2062,7 +2098,7 @@ test('FSM rearming：旧 evaluate 的迟到语义回执不得提交，解码完�
     assembler.addAudio(voiced());
     clock += 20;
     assembler.addSentence('今天天气不错。');
-    await delay(15);
+    await advance(15);
     assert.equal(assembler.phase, 'judging', '应挂在 awaitSemantics');
 
     clock += 20;
@@ -2076,19 +2112,19 @@ test('FSM rearming：旧 evaluate 的迟到语义回执不得提交，解码完�
       clock += 20;
       assembler.addAudio(silent(20));
     }
-    await delay(15);
+    await advance(15);
     assert.equal(assembler.phase, 'rearming', '退出 speaking_more 必须先进入 rearming');
 
     // 旧协程在 rearming 醒来。相位不是 speaking_more / idle / disposed，seq 也没变，
     // 只有代次能拦住它；公开可观测的结果就是不得提交。
     releaseSemantic('end');
-    await delay(20);
+    await advance(20);
     assert.equal(utterances.length, 0, '过期的 evaluate 不许在 rearming 里提交');
     assert.equal(assembler.phase, 'rearming');
 
     decoding = false;
     releaseDecode();
-    await delay(40);
+    await advance(40);
     assert.deepEqual(utterances.map((u) => u.text), ['今天天气不错。']);
     assert.equal(assembler.phase, 'idle');
   } finally {
@@ -2097,7 +2133,7 @@ test('FSM rearming：旧 evaluate 的迟到语义回执不得提交，解码完�
   }
 });
 
-test('并入新定稿时拍数从零起算，前一段耗尽的额度不带走后一段', async () => {
+fakeTest('并入新定稿时拍数从零起算，前一段耗尽的额度不带走后一段', async (advance) => {
   const { assembler, utterances } = makeAssembler({
     quietMs: 0,
     extendMs: 40,
@@ -2107,11 +2143,11 @@ test('并入新定稿时拍数从零起算，前一段耗尽的额度不带走�
   });
   try {
     assembler.addSentence('前半句');
-    await delay(10);
+    await advance(10);
     assembler.addSentence('后半句');
-    await delay(10);
+    await advance(10);
     assert.equal(utterances.length, 0, '新段的拍数已清零，低分还要再等一拍');
-    await delay(80);
+    await advance(80);
     assert.deepEqual(utterances.map((u) => u.text), ['前半句后半句']);
   } finally {
     assembler.dispose();
@@ -2309,7 +2345,7 @@ test('SileroVad.reset() 无参清零复用已 init 的 state，不退回未就�
 // 没配 TURN_JUDGE 时 `predict === undefined`。这条路径以前两处都是空转：
 // 每句都发一次没人读的语义请求，并且不管静音够不够都盲等 fallbackWindowMs。
 
-test('无判停器时不空发 semanticEndpoint', { timeout: 2_000 }, async () => {
+fakeTest('无判停器时不空发 semanticEndpoint', { timeout: 2_000 }, async (advance) => {
   let semanticCalls = 0;
   const { assembler, utterances } = makeAssembler({
     predict: undefined,
@@ -2321,7 +2357,7 @@ test('无判停器时不空发 semanticEndpoint', { timeout: 2_000 }, async () =
   });
   try {
     assembler.addSentence('你好。');
-    await delay(40);
+    await advance(40);
     assert.equal(semanticCalls, 0, '没有判停器时结果没人读，不能发远程请求');
     assert.deepEqual(utterances.map((u) => u.text), ['你好。']);
   } finally {
@@ -2329,7 +2365,7 @@ test('无判停器时不空发 semanticEndpoint', { timeout: 2_000 }, async () =
   }
 });
 
-test('无判停器 + openQuietMs：静音早已够时不盲等 fallbackWindowMs', { timeout: 2_000 }, async () => {
+fakeTest('无判停器 + openQuietMs：静音早已够时不盲等 fallbackWindowMs', { timeout: 2_000 }, async (advance) => {
   let clock = 1_000;
   const { assembler, utterances } = makeAssembler({
     predict: undefined,
@@ -2344,7 +2380,7 @@ test('无判停器 + openQuietMs：静音早已够时不盲等 fallbackWindowMs'
     for (let i = 0; i < 20; i += 1) { clock += 20; assembler.addAudio(silent(20)); } // 400 ≥ 300
     const t0 = Date.now();
     assembler.addSentence('你好。');
-    await delay(80);
+    await advance(80);
     assert.equal(utterances.length, 1, '静音已经超过 openQuietMs，不该再盲等 600 ms');
     assert.equal(utterances[0]?.text, '你好。');
     const elapsed = (utterances[0]?.at ?? t0) - t0;
@@ -2354,7 +2390,7 @@ test('无判停器 + openQuietMs：静音早已够时不盲等 fallbackWindowMs'
   }
 });
 
-test('无判停器 + openQuietMs：静音不够时守门并合并换气续句', { timeout: 2_000 }, async () => {
+fakeTest('无判停器 + openQuietMs：静音不够时守门并合并换气续句', { timeout: 2_000 }, async (advance) => {
   let clock = 1_000;
   const { assembler, utterances } = makeAssembler({
     predict: undefined,
@@ -2368,25 +2404,25 @@ test('无判停器 + openQuietMs：静音不够时守门并合并换气续句', 
     for (let i = 0; i < 6; i += 1) { clock += 20; assembler.addAudio(voiced()); }
     for (let i = 0; i < 2; i += 1) { clock += 20; assembler.addAudio(silent(20)); } // 40 < 120
     assembler.addSentence('对吗？');
-    await delay(30);
+    await advance(30);
     assert.equal(utterances.length, 0, '静音才 40 ms，不到开轮门槛，不能放行');
 
     // 换气后续上后半句。连续两帧才算重新开口，定时器随之作废。
     for (let i = 0; i < 3; i += 1) { clock += 20; assembler.addAudio(voiced()); }
     for (let i = 0; i < 2; i += 1) { clock += 20; assembler.addAudio(silent(20)); }
     assembler.addSentence('那句。');
-    await delay(30);
+    await advance(30);
     assert.equal(utterances.length, 0, '后半句刚到，静音仍不够');
 
     for (let i = 0; i < 5; i += 1) { clock += 20; assembler.addAudio(silent(20)); } // 40 + 100 ≥ 120
-    await delay(200);
+    await advance(200);
     assert.deepEqual(utterances.map((u) => u.text), ['对吗？那句。']);
   } finally {
     assembler.dispose();
   }
 });
 
-test('无判停器 + openQuietMs：假时钟不推进时受 maxOpenSilenceMs 封顶', { timeout: 2_000 }, async () => {
+fakeTest('无判停器 + openQuietMs：假时钟不推进时受 maxOpenSilenceMs 封顶', { timeout: 2_000 }, async (advance) => {
   // 时钟冻住之后静音不会再涨。若只看 openQuietMs（300）又忘了把已排上的等待
   // 记进预算，evaluate 会一拍接一拍地空转。上限 80 必须把这条路掐断。
   const clock = 5_000;
@@ -2406,7 +2442,7 @@ test('无判停器 + openQuietMs：假时钟不推进时受 maxOpenSilenceMs 封
     assembler.addAudio(voiced());
     const t0 = Date.now();
     assembler.addSentence('你好。');
-    await delay(250);
+    await advance(250);
     assert.equal(utterances.length, 1, '假时钟不走也必须放行，不能死循环');
     assert.equal(utterances[0]?.text, '你好。');
     const elapsed = (utterances[0]?.at ?? t0) - t0;
@@ -2475,6 +2511,7 @@ function makeMoreRun(overrides: Partial<UtteranceAssemblerOptions> = {}): MoreRu
 
 /** 第 1 拍 unsure 之后，把时钟拨到第 2 拍静音并等它跑完。 */
 async function moreSecondBeat(
+  advance: Advance,
   s: MoreRun,
   text: string,
   firstSilenceMs: number,
@@ -2482,15 +2519,15 @@ async function moreSecondBeat(
 ): Promise<void> {
   s.silence(firstSilenceMs);
   s.assembler.addSentence(text);
-  await delay(80);
+  await advance(80);
   s.silence(secondSilenceMs);
-  await delay(320);
+  await advance(320);
 }
 
-test('more 落定后把静音上限抬到序列预算，不在基础上限截断', { timeout: 5_000 }, async () => {
+fakeTest('more 落定后把静音上限抬到序列预算，不在基础上限截断', { timeout: 5_000 }, async (advance) => {
   const s = makeMoreRun({ semanticEndpoint: async () => 'more' });
   try {
-    await moreSecondBeat(s, '你帮我讲讲那本书里。', 552, 752);
+    await moreSecondBeat(advance, s, '你帮我讲讲那本书里。', 552, 752);
     const meaning = s.facts.filter((f) => f.why === 'meaning');
     assert.equal(meaning.length, 1, 'more 该换来一拍续等');
     assert.ok((meaning[0]?.waitMs ?? 0) > 0);
@@ -2503,7 +2540,7 @@ test('more 落定后把静音上限抬到序列预算，不在基础上限截断
   }
 });
 
-test('在途语义撞上基础上限：more 等它落定再延长，end 按 cap 放行', { timeout: 8_000 }, async () => {
+fakeTest('在途语义撞上基础上限：more 等它落定再延长，end 按 cap 放行', { timeout: 8_000 }, async (advance) => {
   const run = async (verdict: 'more' | 'end'): Promise<void> => {
     let release: (value: 'more' | 'end') => void = () => {};
     const s = makeMoreRun({
@@ -2514,14 +2551,14 @@ test('在途语义撞上基础上限：more 等它落定再延长，end 按 cap 
     try {
       s.silence(499);
       s.assembler.addSentence(verdict === 'more' ? '你帮我讲讲那本书里。' : '外面现在在下雨吗？');
-      await delay(80);
+      await advance(80);
       s.silence(795);
-      await delay(180);
+      await advance(180);
       assert.equal(s.utterances.length, 0, `${verdict}: 在途语义未回前不得按 cap 截断`);
 
       s.silence(822);
       release(verdict);
-      await delay(80);
+      await advance(80);
       if (verdict === 'more') {
         const meaning = s.facts.filter((f) => f.why === 'meaning');
         assert.equal(meaning.length, 1);
@@ -2541,11 +2578,11 @@ test('在途语义撞上基础上限：more 等它落定再延长，end 按 cap 
   await run('end');
 });
 
-test('end / 无语义 / 已延长过 / 拍数用完都回到基础上限', { timeout: 8_000 }, async () => {
+fakeTest('end / 无语义 / 已延长过 / 拍数用完都回到基础上限', { timeout: 8_000 }, async (advance) => {
   const capAt = async (overrides: Partial<UtteranceAssemblerOptions>, text: string): Promise<void> => {
     const s = makeMoreRun(overrides);
     try {
-      await moreSecondBeat(s, text, 552, 752);
+      await moreSecondBeat(advance, s, text, 552, 752);
       assert.equal(s.facts.filter((f) => f.why === 'meaning').length, 0, '不该再给语义续等');
       assert.equal(s.facts.some((f) => f.whyAccept === 'cap'), true, '基础上限必须放行');
       assert.deepEqual(s.utterances.map((u) => u.text), [text]);
@@ -2559,10 +2596,10 @@ test('end / 无语义 / 已延长过 / 拍数用完都回到基础上限', { tim
 
   const extended = makeMoreRun({ semanticEndpoint: async () => 'more' });
   try {
-    await moreSecondBeat(extended, '你帮我讲讲那本书里。', 552, 752);
+    await moreSecondBeat(advance, extended, '你帮我讲讲那本书里。', 552, 752);
     assert.equal(extended.facts.filter((f) => f.why === 'meaning').length, 1);
     extended.silence(800);
-    await delay(320);
+    await advance(320);
     assert.equal(extended.facts.filter((f) => f.why === 'meaning').length, 1, '只延长一次');
     assert.equal(extended.facts.some((f) => f.whyAccept === 'cap'), true);
     assert.deepEqual(extended.utterances.map((u) => u.text), ['你帮我讲讲那本书里。']);
@@ -2574,7 +2611,7 @@ test('end / 无语义 / 已延长过 / 拍数用完都回到基础上限', { tim
   try {
     noBeats.silence(700);
     noBeats.assembler.addSentence('你帮我讲讲那本书里。');
-    await delay(80);
+    await advance(80);
     assert.equal(noBeats.facts.filter((f) => f.why === 'meaning').length, 0);
     assert.equal(noBeats.facts.filter((f) => f.why === 'unsure').length, 0);
     assert.equal(noBeats.facts.some((f) => f.whyAccept === 'cap'), true);
@@ -2584,12 +2621,12 @@ test('end / 无语义 / 已延长过 / 拍数用完都回到基础上限', { tim
   }
 });
 
-test('more 续等期间用户开口，前后半句并成一轮', { timeout: 8_000 }, async () => {
+fakeTest('more 续等期间用户开口，前后半句并成一轮', { timeout: 8_000 }, async (advance) => {
   const s = makeMoreRun({
     semanticEndpoint: async (text) => (text.includes('离开城市') ? 'end' : 'more'),
   });
   try {
-    await moreSecondBeat(s, '你帮我讲讲那本书里。', 552, 752);
+    await moreSecondBeat(advance, s, '你帮我讲讲那本书里。', 552, 752);
     assert.equal(s.facts.filter((f) => f.why === 'meaning').length, 1);
 
     s.silence(775);
@@ -2599,7 +2636,7 @@ test('more 续等期间用户开口，前后半句并成一轮', { timeout: 8_00
     assert.equal(s.utterances.length, 0);
 
     s.assembler.addSentence('主角最后为什么离开城市啦？');
-    await delay(400);
+    await advance(400);
     assert.deepEqual(
       s.utterances.map((item) => item.text),
       ['你帮我讲讲那本书里。主角最后为什么离开城市啦？'],
@@ -2610,16 +2647,16 @@ test('more 续等期间用户开口，前后半句并成一轮', { timeout: 8_00
   }
 });
 
-test('无判停器且未设 openQuietMs：保留 fallbackWindowMs', { timeout: 2_000 }, async () => {
+fakeTest('无判停器且未设 openQuietMs：保留 fallbackWindowMs', { timeout: 2_000 }, async (advance) => {
   const { assembler, utterances } = makeAssembler({
     predict: undefined,
     fallbackWindowMs: 120,
   });
   try {
     assembler.addSentence('你好。');
-    await delay(40);
+    await advance(40);
     assert.equal(utterances.length, 0, '40 ms 还没到 fallbackWindowMs，不该提前出句');
-    await delay(140);
+    await advance(140);
     assert.deepEqual(utterances.map((u) => u.text), ['你好。']);
   } finally {
     assembler.dispose();
