@@ -705,7 +705,7 @@ def render(knobs: list[Knob], prod: dict[str, str] | None) -> str:
             clock = k.clock or "**未标注**"
             lines.append(
                 f"| `{k.name}`{mark} | {k.default} | {clock} | "
-                f"`{k.file}:{k.line}` | {shadow} | {cap} |"
+                f"`{k.file}` | {shadow} | {cap} |"
             )
         lines.append("")
 
