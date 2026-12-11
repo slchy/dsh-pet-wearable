@@ -28,7 +28,7 @@ ADR-0008 已把初次移交的绑定交给宿主事件（配对 `send_message`�
 
 ### 2.2 "本轮无话可说"不需要文本标记
 
-回调轮是 dsh 的自发轮，不经过 `DshSession.ask`。自发轮正常结束且正文为空时，本来就不产出播报。人设改为"无新增结论时不输出正文"。
+回调轮是 dsh 的自发轮，不经过 `DshSession.ask`。自发轮正常结束且正文为空时，本来就不产出播报。人设规则：结算回调轮（subagent-settled）必须输出结论摘要正文，即使与此前的 agent-message 中间进度重复也要输出；agent-message 中间进度不会播给用户，不得当作"已播报"；禁止输出"已播报""之前说过了""无新增结论"之类的占位话。
 
 不为 `DshSession.ask` 新增 `allowEmptyAnswer` 选项。三条约束落在自发轮的 settle 处，仓根 `turn-router.ts` 与 Web `in-process-agent.ts` 口径一致：
 
@@ -86,5 +86,5 @@ ADR-0008 已把初次移交的绑定交给宿主事件（配对 `send_message`�
 - 续作不再因正文不是标记而写假失败，减少重复投递。
 - Cascade 下有目标且有正文的回复会被正确收编，不再悬空或被当成同步完成。
 - 改 `mcp/profile.cordis.yml` 或 `mcp/mcp-subagent-guard.mjs` 后，要重跑 `npm run install-profile` 才会生效。
-- 已知问题 K6（v3.3，混合轮重复播报）：同一轮内部分目标已终局并已被本轮正文播出、另有目标未终局时，整次不置 `asyncConsumedInTurn`，照常非静默收编，已消耗目标的原生回退会再播一次。修法不需要新机制：扩展 S3（`439e677`）已有的持久单调标记 `speechEnqueued`（`src/background-task-ledger-v2.ts:104`），让本轮回复里已经念过的目标也写上该标记，并让按目标去重 `hasAnnouncedTerminalForTarget`（`src/background-task-bus.ts` 约 3096 行起，3112 行处目前只查 `outboxHasSourceRef`）读取它。计划作为后续切片 C1，本切片不修。现状由 T-A13 锁定。
+- 已知问题 K6（v3.3，混合轮重复播报）：切片 C1.1 只落地持久化认领原语，**本片没有前台认领调用方**（调用方在后续片 2a/2b/3，生产代码不调用 `claimAttemptSpeech`），因此已念目标仍按今天行为兜底一次（at-least-once）；这仅限 `asyncConsumedInTurn` 未置的混合轮。`asyncConsumedInTurn === true` 时整轮已在前台消耗，任务按 HEAD 静默收编、不兜底（T-A12 覆盖）。认领事实 `speechEnqueued` 只有两条写路径：`announce.enqueued` 与新事件 `attempt.speech_claimed`（payload 仅 `{atMs}`，可作用于 running，已认领时 `claimAttemptSpeech` 返回 `false` 且 0 WAL）；待播判定与压缩 INV-4 共用 `isAttemptSpeechPending`（`compact()` 必留只用缺省三参口径）；Phase B 入队按「参数校验 → 幂等键（同键同 refs 返回原公告）→ `requireUnclaimed` 硬闸」执行，已认领抛 `SpeechAlreadyClaimedError` 且零 WAL；`recordResult` 默认路径遇已认领自动降级为只写 `attempt.result`，幂等键冲突不阻止该降级；合批预检中 running 但已认领的目标仍写 Phase A `attempt.result`（仅不入队、不 report、不挂兜底）。合批被硬闸拒绝时，批内未认领兄弟保持 Phase A 形状；总线先取消原生 Phase A 的逐条回退计时器，再为整批只挂 1 个兜底计时器，到期用 `isAttemptSpeechPending` 重过滤，全部 refs 结算即清除，再次被拒即放弃（不重排、不交付）。`consumedInTurn` / `claimScope` 等旧认领机制已删除。
 - 已知问题，不在本决策内修：原生任务执行终态为 `completed`，且既无缓存进度也无可用 `detail` 时，原生回退计时器被清；若之后回调轮正文为空，任务会一直等不到正文。与本决策无关（现状下回调回 `[ASYNC]` 结果相同），无运行时复现。只记录，等线上日志或回放抓到真实样本再开票。
