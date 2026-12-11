@@ -42,7 +42,12 @@ import {
 } from '../background-task-ledger-v2.ts';
 import { readAttemptRef, sameAttemptRef, type AttemptRef } from '../task-identity.ts';
 import { TTS_CHARS_PER_SEC } from '../interrupted-tail.ts';
-import { clipTranscriptByPlayback, collectAlreadyHeard, normalizeForCoverage } from '../speech-residue.ts';
+import {
+  clipTranscriptByPlayback,
+  collectAlreadyHeard,
+  normalizeForCoverage,
+  trimHeardToSentenceBoundary,
+} from '../speech-residue.ts';
 import { pcm16DurationMs } from '../pcm.ts';
 import type { AudioFrame, EngineEvent, FastVoiceEngine, TurnInput } from '../engine-contract.ts';
 import { EVENTS } from '../events.ts';
@@ -874,6 +879,13 @@ export class LiveOrchestrator implements AgentProvider {
   private readonly unkeyedAnnouncements = new WeakMap<object, string>();
   /** 取消造成 0 字节且没有 Outbox 条目时，只允许无账补排一次。 */
   private readonly unbackedCancelRetries = new WeakMap<object, number>();
+  /**
+   * 续播提示词专用的「已听到」整句回退结果：键为 `announceId + 打断时记账的估算前缀`，
+   * 值为对完整转写切句、再按短句多退一句后的整句前缀（可为空串）。纯内存、只在拼续播
+   * 提示词时读取；Outbox / 账本里的 `spokenText` 与前台认领判定一律仍用估算前缀本身。
+   * 重启后丢失则退回估算前缀（旧行为）。
+   */
+  private readonly resumeHeardByPrefix = new Map<string, string>();
   /** 显式重试入口的状态机；账本必填，所以始终存在。 */
   private readonly retrier: BackgroundTaskRetrier;
   /** R4.3：账本已提交事件的退订句柄；`dispose()` 必须调用。 */
@@ -2019,10 +2031,23 @@ export class LiveOrchestrator implements AgentProvider {
         cancelled_by_lane: cancelledByLane,
       });
     };
-    const alreadyHeard = announcement !== undefined && !isPreSlicedRemaining(announcement, carriedRemainingText)
+    const rawAlreadyHeard = announcement !== undefined && !isPreSlicedRemaining(announcement, carriedRemainingText)
       ? collectAlreadyHeard(announcement.attempts)
       : '';
-    const resumeLeadIn = shouldUseResumeLeadIn(announcement, alreadyHeard);
+    // 只在拼续播提示词时把「已听到」退回整句边界（再按短句多退一句）；账本里的已听前缀不动。
+    const alreadyHeard = rawAlreadyHeard !== '' && announcement !== undefined
+      ? this.heardForResumePrompt(announcement)
+      : rawAlreadyHeard;
+    // 估算前缀存在、但退完一个完整句都不剩：视为一句都没听完，从头按普通播报重念，
+    // 不走「接着刚才说」，提示词里也不出现空的「已经听过」占位。
+    const noCompleteSentenceHeard = rawAlreadyHeard !== '' && alreadyHeard === '';
+    const resumeLeadIn = !noCompleteSentenceHeard && shouldUseResumeLeadIn(announcement, alreadyHeard);
+    if (rawAlreadyHeard !== '') {
+      this.writeLog(
+        `  播报    续播已听到 估算「${rawAlreadyHeard.replace(/\s+/gu, ' ').slice(-80)}」`
+        + ` → 整句「${alreadyHeard.replace(/\s+/gu, ' ').slice(-80)}」${noCompleteSentenceHeard ? '（一句未听完，从头播报）' : ''}`,
+      );
+    }
     const prompt = buildLiveReportPrompt({
       query: item.query ?? '',
       summary: textToSpeak,
@@ -2105,6 +2130,13 @@ export class LiveOrchestrator implements AgentProvider {
           })
           : '';
         const remainingText = textToSpeak;
+        if (announcement !== undefined && heardPrefix !== '') {
+          this.rememberResumeHeard(
+            announcement.announceId,
+            heardPrefix,
+            trimHeardToSentenceBoundary(res.transcript, [...heardPrefix].length),
+          );
+        }
         if (announcement !== undefined) {
           let updated = announcement;
           let recordFailed = false;
@@ -2585,6 +2617,27 @@ export class LiveOrchestrator implements AgentProvider {
       if (!hasNewerAnnouncement(candidate, allAnnouncements)) return candidate;
     }
     return mode === 'explicit' ? eligible.at(-1) : undefined;
+  }
+
+  private rememberResumeHeard(announceId: string, heardPrefix: string, resumeHeard: string): void {
+    const key = `${announceId}\u0000${heardPrefix}`;
+    this.resumeHeardByPrefix.delete(key);
+    this.resumeHeardByPrefix.set(key, resumeHeard);
+    while (this.resumeHeardByPrefix.size > 64) {
+      const oldest = this.resumeHeardByPrefix.keys().next().value;
+      if (oldest === undefined) break;
+      this.resumeHeardByPrefix.delete(oldest);
+    }
+  }
+
+  /** 续播提示词的「已听到」：逐次打断各自取整句回退结果（缺失则用原估算前缀），再按原规则累计。 */
+  private heardForResumePrompt(announcement: PersistedAnnouncement): string {
+    return collectAlreadyHeard(announcement.attempts.map((record) => {
+      const outcome = record.outcome;
+      if (outcome.kind !== 'interrupted' || typeof outcome.spokenText !== 'string') return record;
+      const adjusted = this.resumeHeardByPrefix.get(`${announcement.announceId}\u0000${outcome.spokenText}`);
+      return adjusted === undefined ? record : { ...record, outcome: { ...outcome, spokenText: adjusted } };
+    }));
   }
 
   /**

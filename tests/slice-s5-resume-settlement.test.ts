@@ -693,7 +693,8 @@ for (const [label, spokenMs, persistedResume] of [
     if (spokenMs > 0) {
       assert.ok(prompt.includes('接着刚才说'));
       assert.ok(prompt.includes(`哥要办的事：${QUERY}`));
-      assert.ok(prompt.includes(`已经听过（禁止重说）：${heardPrefix(spokenMs)}`));
+      // 续播提示词的「已听到」按整句回退：估算前缀 `北京海拔105米。仓` 退回首句 FIRST（账本里的 spokenText 仍是估算前缀）。
+      assert.ok(prompt.includes(`已经听过（禁止重说）：${FIRST}\n`));
       assert.ok(prompt.includes(`完整待汇报内容：${REPORT}`));
     } else {
       assert.equal(prompt.includes('接着刚才说'), false);
@@ -791,7 +792,7 @@ test('T6 旁白追问正常答完后自动重新入队，静音窗到点仅续�
   const prompt = rig.enqueueSpeech.mock.calls.at(-1)?.arguments[0] ?? '';
   assert.ok(prompt.includes('接着刚才说'));
   assert.ok(prompt.includes(`哥要办的事：${QUERY}`));
-  assert.ok(prompt.includes(`已经听过（禁止重说）：${heardPrefix(2_500, REPORT, 4_800)}`));
+  assert.ok(prompt.includes(`已经听过（禁止重说）：${FIRST}\n`));
   assert.ok(prompt.includes(`完整待汇报内容：${REPORT}`));
   assert.deepEqual(failures, []);
   assert.deepEqual(stored(rig, announcement).attempts.map(({ outcome }) => outcome.kind), [
@@ -1142,7 +1143,7 @@ test('T9 暂停句的 partial 抢先普通打断后，sentence 补升格为显�
   await rig.clock.runUntil(rig.clock.now() + ANNOUNCE_QUIET_MS);
   const prompt = rig.enqueueSpeech.mock.calls.at(-1)?.arguments[0] ?? '';
   assert.ok(prompt.includes('接着刚才说'));
-  assert.ok(prompt.includes(`已经听过（禁止重说）：${heardPrefix(2_300)}`));
+  assert.ok(prompt.includes(`已经听过（禁止重说）：${FIRST}\n`));
   assert.ok(prompt.includes(`完整待汇报内容：${REPORT}`));
   assert.equal(stored(rig, announcement).status, 'delivered');
   assert.equal(deliveredState(rig, ref.taskId), 'spoken');

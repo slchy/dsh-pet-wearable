@@ -162,7 +162,7 @@ test('T4 后台打断只落媒体时间裁剪的已听前缀并完整保留待�
 
 test('T5 部分投递续播提示同时包含已听前缀与完整待汇报正文', async (t) => {
   const fullText = '首行事实保留。第二句包含12月30日的精确日期。';
-  const { orchestrator, outbox, prompts } = reportPlayback(t, ['首行已播，后续尚未播。', fullText]);
+  const { orchestrator, outbox, prompts } = reportPlayback(t, ['首行内容已经播完了。余下部分内容还很长而且尚未播出。', fullText]);
   const { announceId } = outbox.enqueue({
     payload: { speech: fullText, query: '核对报告' },
     maxEarlyRetries: 2,
@@ -171,8 +171,8 @@ test('T5 部分投递续播提示同时包含已听前缀与完整待汇报正�
 
   await orchestrator.speakBackgroundReport(item, async (answer) => ({
     spokenBytes: 38_400,
-    spokenMs: 1_000,
-    totalMs: 8_000,
+    spokenMs: 2_500,
+    totalMs: 5_500,
     interrupted: true,
     explicitPause: true,
     transcript: answer.transcript(),
@@ -188,7 +188,8 @@ test('T5 部分投递续播提示同时包含已听前缀与完整待汇报正�
   }));
 
   assert.match(prompts[1] ?? '', /接着刚才说/u);
-  assert.match(prompts[1] ?? '', /已经听过（禁止重说）：/u);
+  // 「已听到」按整句回退（估算前缀 `首行内容已经播完了。余` → 首句）。
+  assert.ok(prompts[1]?.includes('已经听过（禁止重说）：首行内容已经播完了。\n'));
   assert.ok(prompts[1]?.includes('完整待汇报内容：' + fullText));
 });
 
@@ -228,8 +229,8 @@ test('T7 连续两次早段打断保队首顺序、同 announceId 去重，播�
   const firstReport = '首条报告第一句。首条报告第二句。首条报告第三句。';
   const secondReport = '第二条待播公告。';
   const { orchestrator, outbox, prompts } = reportPlayback(t, [
-    '首条报告第一句。首条报告第二句。',
-    '接着刚才说，首条报告第二句。首条报告第三句。',
+    '首条报告第一句内容。首条报告第二句内容很长很长。首条报告第三句。',
+    '接着刚才说，首条报告第二句内容。首条报告第三句内容很长很长。',
     '接着刚才说，首条报告第三句。',
     secondReport,
   ]);
@@ -254,7 +255,7 @@ test('T7 连续两次早段打断保队首顺序、同 announceId 去重，播�
         firstAttempts += 1;
         const outcome = await orchestrator.speakBackgroundReport(candidate, async (answer) => ({
           spokenBytes: 96_000,
-          spokenMs: 2_000,
+          spokenMs: 3_000,
           totalMs: 9_000,
           interrupted: true,
           transcript: answer.transcript(),

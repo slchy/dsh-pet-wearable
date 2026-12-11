@@ -22,6 +22,8 @@ import type { AlreadyHeardAttempt } from '../src/speech-residue.ts';
 
 const QUERY = '核实仓库报告';
 const FULL_REPORT = '首行保留原文。后续正文包含准确日期12月30日和编号𠮷42。';
+/** Omni 实际念出的转写：首句够长（>6 字），第二句更长，用来测整句回退。 */
+const HEARD_TRANSCRIPT = '首行内容已经播完了。余下部分内容还很长而且尚未播出。';
 
 interface PlaybackResult {
   readonly spokenBytes: number;
@@ -243,14 +245,14 @@ test('P1.4 打断时只存媒体时间裁剪的 heardPrefix，remainingText 保�
 });
 
 test('P1.4 显式暂停后部分投递续播携带已听片段与完整待汇报内容', async (t) => {
-  const { host, prompts } = createReportHarness(['首行已播，余下部分尚未播。', FULL_REPORT]);
+  const { host, prompts } = createReportHarness([HEARD_TRANSCRIPT, FULL_REPORT]);
   t.after(() => host.dispose());
   const item = enqueueReport(host);
 
   await playReport(host, item, {
     spokenBytes: 38_400,
-    spokenMs: 1_000,
-    totalMs: 8_000,
+    spokenMs: 2_500,
+    totalMs: 5_500,
     interrupted: true,
     explicitPause: true,
   });
@@ -267,12 +269,11 @@ test('P1.4 显式暂停后部分投递续播携带已听片段与完整待汇报
   });
 
   assert.match(prompts[1] ?? '', /接着刚才说/u);
-  const expectedHeard = speechResidue.clipTranscriptByPlayback({
-    transcript: '首行已播，余下部分尚未播。',
-    spokenMs: 1_000,
-    totalMs: 8_000,
-  });
-  assert.ok(prompts[1]?.includes(`已经听过（禁止重说）：${expectedHeard}`));
+  // 续播提示词的「已听到」退回整句；账本里记的仍是按时长估算的前缀。
+  const firstInterrupt = host.outbox.get(item.announceId)?.attempts.find((a) => a.outcome.kind === 'interrupted')?.outcome;
+  assert.ok(firstInterrupt?.kind === 'interrupted');
+  assert.equal(firstInterrupt.spokenText, '首行内容已经播完了。余');
+  assert.ok(prompts[1]?.includes('已经听过（禁止重说）：首行内容已经播完了。\n'));
   assert.match(prompts[1] ?? '', new RegExp(`完整待汇报内容：${FULL_REPORT}`));
 });
 
@@ -304,12 +305,12 @@ test('P1.4 零字节暂停落空已听文本，恢复时直接播报原文', asy
 });
 
 test('P1.4 pending 早段有声打断被调度器重试时使用双上下文提示', async (t) => {
-  const { host, prompts } = createReportHarness(['前缀第一段继续未说完。', FULL_REPORT]);
+  const { host, prompts } = createReportHarness([HEARD_TRANSCRIPT, FULL_REPORT]);
   t.after(() => host.dispose());
   const item = enqueueReport(host);
   const clock = new VirtualClock();
   const attempts: PlaybackResult[] = [
-    { spokenBytes: 38_400, spokenMs: 1_000, totalMs: 10_000, interrupted: true },
+    { spokenBytes: 38_400, spokenMs: 2_500, totalMs: 5_500, interrupted: true },
     { spokenBytes: 192_000, spokenMs: 4_000, totalMs: 4_000, interrupted: false },
   ];
   let playbackIndex = 0;
@@ -341,23 +342,19 @@ test('P1.4 pending 早段有声打断被调度器重试时使用双上下文提�
   assert.equal(host.outbox.get(item.announceId)?.status, 'pending');
   const firstAttempt = interruptedAttempt(host, item.announceId);
   assert.notEqual(firstAttempt.progress, 'none');
-  const expectedHeard = speechResidue.clipTranscriptByPlayback({
-    transcript: '前缀第一段继续未说完。',
-    spokenMs: 1_000,
-    totalMs: 10_000,
-  });
+  const expectedHeard = '首行内容已经播完了。';
   await clock.runUntil(ANNOUNCE_QUIET_MS);
 
   assert.equal(prompts.length, 2);
   assert.match(prompts[1] ?? '', /接着刚才说/u);
-  assert.ok(prompts[1]?.includes(`已经听过（禁止重说）：${expectedHeard}`));
+  assert.ok(prompts[1]?.includes(`已经听过（禁止重说）：${expectedHeard}\n`));
   assert.match(prompts[1] ?? '', new RegExp(`完整待汇报内容：${FULL_REPORT}`));
 });
 
 test('P1.4 连续有声打断累计双片段，并合并暂停补写的相邻重复', async (t) => {
   const { host, prompts } = createReportHarness([
-    '第一段已听内容继续扩展。',
-    '第二段已听内容继续扩展。',
+    '第一段已经听完了。后面还有很长的内容没有说完呢。',
+    '第二段已经听完了。后面还有很长的内容没有说完呢。',
     FULL_REPORT,
   ]);
   t.after(() => host.dispose());
@@ -365,8 +362,8 @@ test('P1.4 连续有声打断累计双片段，并合并暂停补写的相邻重
 
   await playReport(host, item, {
     spokenBytes: 144_000,
-    spokenMs: 3_000,
-    totalMs: 10_000,
+    spokenMs: 4_000,
+    totalMs: 9_000,
     interrupted: true,
   });
   const firstHeard = interruptedAttempt(host, item.announceId).spokenText;
@@ -386,8 +383,8 @@ test('P1.4 连续有声打断累计双片段，并合并暂停补写的相邻重
   assert.equal(host.outbox.get(item.announceId)?.attempts.at(-1)?.outcome.kind, 'resumed');
   await playReport(host, item, {
     spokenBytes: 144_000,
-    spokenMs: 3_000,
-    totalMs: 10_000,
+    spokenMs: 4_000,
+    totalMs: 9_000,
     interrupted: true,
     explicitPause: true,
   });
@@ -403,10 +400,13 @@ test('P1.4 连续有声打断累计双片段，并合并暂停补写的相邻重
     interrupted: false,
   });
 
-  const expectedHeard = `${firstHeard}\n${secondHeard}`;
+  // 账本里是估算前缀；续播提示词里每次打断各自退回整句后再累计。
+  assert.equal(firstHeard, '第一段已经听完了。后');
+  assert.equal(secondHeard, '第二段已经听完了。后');
+  const expectedHeard = '第一段已经听完了。\n第二段已经听完了。';
   const prompt = prompts[2] ?? '';
-  assert.ok(prompt.includes(`已经听过（禁止重说）：${expectedHeard}`));
-  assert.equal(prompt.split(String(firstHeard)).length - 1, 1);
+  assert.ok(prompt.includes(`已经听过（禁止重说）：${expectedHeard}\n`));
+  assert.equal(prompt.split('第一段已经听完了。').length - 1, 1);
   assert.ok(prompt.includes(`完整待汇报内容：${FULL_REPORT}`));
 });
 

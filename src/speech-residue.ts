@@ -208,3 +208,48 @@ export function clipTranscriptByPlayback(input: PlaybackClipInput): string {
   const allowed = Math.max(0, Math.min(len, ratioChars, rateChars));
   return chars.slice(0, allowed).join('');
 }
+
+/** 续播提示词「已听到」多退一句的阈值：最后一个完整句去掉标点和空白后不超过这个码点数就再退一句。 */
+export const SHORT_HEARD_SENTENCE_MAX_CHARS = 6;
+
+/**
+ * 续播提示词专用：把按时长估算出来的「已听到」切点退回到整句边界。
+ *
+ * - 对**完整转写**切句（绝不对被截断的残串切句，否则没有句末标点的半句会被当成一句），
+ *   只保留句末位置不超过估算切点 `cutChars`（码点数）的整句；
+ * - 退到句界后，若最后一个完整句去掉标点和空白后不超过 {@link SHORT_HEARD_SENTENCE_MAX_CHARS}
+ *   个码点，再弹出这一句，最多弹一次（短句多半是「好的。」「已完成。」之类，
+ *   多重说一句比漏掉被打断的那一点安全）；
+ * - 一个整句都没有（或弹完为空）返回 `''`，调用方据此按「一句都没听完，从头播报」处理。
+ *
+ * 句末只认 {@link splitSpeechSentences} 的全角 `。！？；` 与换行：小数点、编号点、
+ * 半角 `. ! ? ;` 都不是句末，不会被误切（代价是纯半角标点的文本整段算一句）。
+ *
+ * 纯函数；结果只用于拼续播提示词，**不得**写入 Outbox / 账本，也不得用于前台认领判定。
+ */
+export function trimHeardToSentenceBoundary(fullTranscript: string, cutChars: number): string {
+  if (!Number.isFinite(cutChars) || cutChars <= 0) return '';
+  const text = fullTranscript.replace(/\r\n/gu, '\n');
+  const prefix = [...fullTranscript].slice(0, Math.floor(cutChars)).join('').replace(/\r\n/gu, '\n');
+  const cut = prefix.length;
+  const ends: number[] = [];
+  const kept: string[] = [];
+  let cursor = 0;
+  for (const sentence of splitSpeechSentences(text)) {
+    const start = text.indexOf(sentence, cursor);
+    if (start < 0) break;
+    const end = start + sentence.length;
+    cursor = end;
+    if (end > cut) break;
+    kept.push(sentence);
+    ends.push(end);
+  }
+  if (kept.length === 0) return '';
+  const last = kept[kept.length - 1]!;
+  if ([...last.replace(NON_WORD, '')].length <= SHORT_HEARD_SENTENCE_MAX_CHARS) {
+    kept.pop();
+    ends.pop();
+  }
+  if (kept.length === 0) return '';
+  return text.slice(0, ends[ends.length - 1]).trim();
+}
