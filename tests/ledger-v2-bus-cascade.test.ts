@@ -630,6 +630,8 @@ test('S6.1 silent ledger-backed tasks pass enqueue:false and never leave pending
       create: (input) => ledger.create(input),
       start: (taskId, attemptId) => ledger.start(taskId, attemptId),
       bindHandoff: (taskId, attemptId, binding) => ledger.bindHandoff(taskId, attemptId, binding),
+      claimAttemptSpeech: (taskId: string, attemptId: string, atMs?: number) =>
+        ledger.claimAttemptSpeech(taskId, attemptId, atMs),
       recordResult: (taskId, attemptId, result, options) => {
         seenOptions.push(options);
         return ledger.recordResult(taskId, attemptId, result, options);

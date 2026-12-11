@@ -111,6 +111,7 @@ function ledgerPort(
     start: () => unexpected(),
     bindHandoff: () => unexpected(),
     recordResult: () => unexpected(),
+    claimAttemptSpeech: () => unexpected(),
     markRecoveredUnknown: () => unexpected(),
     markUnknown: () => unexpected(),
     get: (taskId) => tasks.get(taskId),

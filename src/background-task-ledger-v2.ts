@@ -38,6 +38,7 @@ import {
   createAnnouncement,
   sameSourceRefSet,
   selectRecentPartialNotes,
+  SpeechAlreadyClaimedError,
 } from './announcement-outbox.ts';
 export { AnnouncementIdempotencyConflictError };
 import type {
@@ -100,7 +101,11 @@ export interface PersistedAttemptV2 {
   readonly binding?: PersistedHandoffBinding;
   readonly processEpoch: string;
   readonly supersededBy?: string;
-  /** 单调消费标记：该 attempt 至少有一次播报已入 Outbox；跨同代次 `compact()` 保留以防重入队。 */
+  /**
+   * 单调认领标记：该 attempt 的结果已被认领为口播（已入 Outbox，或已由播放确认
+   * 认领）。认领写入点只有 `announce.enqueued` 与 `attempt.speech_claimed` 两个
+   * `applyEvent` case；跨同代次 `compact()` 保留以防重入队。
+   */
   readonly speechEnqueued?: true;
   readonly deferredResult?: PersistedExecutionResult;
   readonly result?: PersistedExecutionResult;
@@ -122,7 +127,11 @@ export interface LedgerV2PayloadByType {
   readonly 'task.created': { readonly task: PersistedBackgroundTaskV2 };
   readonly 'attempt.started': { readonly atMs: number };
   readonly 'attempt.handoff': { readonly binding: PersistedHandoffBinding; readonly atMs: number };
-  readonly 'attempt.result': { readonly result: PersistedExecutionResult; readonly atMs: number };
+  readonly 'attempt.result': {
+    readonly result: PersistedExecutionResult;
+    readonly atMs: number;
+  };
+  readonly 'attempt.speech_claimed': { readonly atMs: number };
   readonly 'attempt.result_deferred': { readonly result: PersistedExecutionResult; readonly reason: string; readonly atMs: number };
   readonly 'attempt.unknown': { readonly reason: string; readonly atMs: number };
   readonly 'attempt.recovered_unknown': { readonly reason: string; readonly atMs: number };
@@ -295,11 +304,47 @@ export interface BackgroundTaskLedgerV2 {
   get(taskId: string): PersistedBackgroundTaskV2 | undefined;
   list(filter?: TaskLedgerV2Filter): readonly PersistedBackgroundTaskV2[];
   canContinue(taskId: string, attemptId?: string): boolean;
+  /**
+   * 显式认领一条现存 attempt 的结果为口播：追加一条 `attempt.speech_claimed`。
+   * 已认领时返回 `false` 且零 WAL；允许 running / 非 active / 已 superseded 的现存 attempt。
+   */
+  claimAttemptSpeech(taskId: string, attemptId: string, atMs?: number): boolean;
   compact?(options?: CompactLedgerV2Options): CompactLedgerV2Result;
   close(): void;
 }
 
 // ---------------------------------------------------------------- 常量与值校验
+
+/**
+ * 单个 attempt 是否仍背负「Phase A 已落终态、正文尚未认领」的待播义务。
+ *
+ * 这是待播候选（`includeSilent=false/true`）与压缩 INV-4 必留共用的唯一实现：
+ * 活动 attempt、未取代、同代次、已委派且有宿主目标、终态结果不带 `speech`，
+ * 且尚未写 `speechEnqueued`。静默任务只在 `options.includeSilent === true` 时计入。
+ */
+export function isAttemptSpeechPending(
+  task: PersistedBackgroundTaskV2,
+  attempt: PersistedAttemptV2,
+  ledgerProcessEpoch: string,
+  options?: { readonly includeSilent?: boolean },
+): boolean {
+  if (task.activeAttemptId !== attempt.attemptId) return false;
+  if (attempt.supersededBy !== undefined) return false;
+  if (attempt.processEpoch !== ledgerProcessEpoch) return false;
+  const binding = attempt.binding;
+  if (
+    binding === undefined
+    || binding.delegated !== true
+    || binding.asyncTargetId === ''
+  ) {
+    return false;
+  }
+  if (attempt.state !== 'completed' && attempt.state !== 'failed') return false;
+  if (attempt.result === undefined || attempt.result.speech !== undefined) return false;
+  if (attempt.speechEnqueued === true) return false;
+  if (options?.includeSilent !== true && task.silent) return false;
+  return true;
+}
 
 const EVENT_TYPES: ReadonlySet<string> = new Set<LedgerV2EventType>([
   'task.created',
@@ -307,6 +352,7 @@ const EVENT_TYPES: ReadonlySet<string> = new Set<LedgerV2EventType>([
   'attempt.handoff',
   'attempt.result',
   'attempt.result_deferred',
+  'attempt.speech_claimed',
   'attempt.unknown',
   'attempt.recovered_unknown',
   'attempt.cancel_requested',
@@ -1166,7 +1212,16 @@ function validateEnvelope(value: unknown, file: string): LedgerV2Event {
     ? undefined
     : requireNonEmptyString(value['attemptId'], 'event.attemptId');
   const tx = value['tx'] === undefined ? undefined : validateTxEnvelope(value['tx']);
-  if (!isRecord(value['payload'])) fail('event.payload must be an object');
+  if (!isRecord(value['payload'])) {
+    fail(type === 'attempt.speech_claimed'
+      ? 'attempt.speech_claimed payload must be an object'
+      : 'event.payload must be an object');
+  }
+  if (type === 'attempt.speech_claimed') {
+    const payload = value['payload'] as Record<string, unknown>;
+    const atMs = requireFiniteNumber(payload['atMs'], 'attempt.speech_claimed atMs');
+    if (atMs < 0) fail('attempt.speech_claimed atMs must be non-negative');
+  }
   return {
     schema: LEDGER_SCHEMA_VERSION,
     ledgerSeq,
@@ -1288,7 +1343,27 @@ function applyEvent(view: LedgerView, event: LedgerV2Event): void {
       }
       const atMs = requireFiniteNumber(payload['atMs'], 'attempt.result atMs');
       const { cancelRequested: _cancelRequested, deferredResult: _deferredResult, ...rest } = attempt;
-      view.setTask(replaceAttempt(task, { ...rest, state: result.status, result }, atMs));
+      view.setTask(replaceAttempt(task, {
+        ...rest,
+        state: result.status,
+        result,
+      }, atMs));
+      return;
+    }
+
+    case 'attempt.speech_claimed': {
+      // 认领按「task/attempt 是否存在」查找：允许 running、非 active、已 superseded
+      // 的现存 attempt；不要求已有 result 或处于终态。
+      const taskId = requireNonEmptyString(event.taskId, 'event.taskId');
+      const attemptId = requireNonEmptyString(event.attemptId, 'event.attemptId');
+      const task = view.getTask(taskId);
+      if (task === undefined) fail(`unknown task ${taskId}`);
+      const attempt = task.attempts.find((entry) => entry.attemptId === attemptId);
+      if (attempt === undefined) fail(`unknown attempt ${taskId}:${attemptId}`);
+      const atMs = requireFiniteNumber(payload['atMs'], 'attempt.speech_claimed atMs');
+      if (atMs < 0) fail('attempt.speech_claimed atMs must be non-negative');
+      if (attempt.speechEnqueued === true) return;
+      view.setTask(replaceAttempt(task, { ...attempt, speechEnqueued: true as const }, atMs));
       return;
     }
 
@@ -2176,7 +2251,18 @@ export class InMemoryBackgroundTaskLedgerV2 implements BackgroundTaskLedgerV2 {
         sameAttemptRef(ref, { taskId: task.taskId, attemptId: attempt.attemptId })
       );
 
-    if (idempotencyKey !== undefined && existing !== undefined && !existingCoversSource) {
+    // C11-03：只有仍可降级为 Phase A 的 attempt（已认领、尚无 result、running/unknown）
+    // 才跳过公告侧（入队及其冲突）；已 settled 的重放等仍保留原冲突错误。
+    // `attempt.result` 自身的幂等重放分支（existing 覆盖本 attempt）不受影响。
+    const claimedResultCanDegrade = attempt.speechEnqueued === true
+      && attempt.result === undefined
+      && (attempt.state === 'running' || attempt.state === 'unknown');
+    if (
+      idempotencyKey !== undefined
+      && existing !== undefined
+      && !existingCoversSource
+      && !claimedResultCanDegrade
+    ) {
       throw new AnnouncementIdempotencyConflictError(idempotencyKey, existing.announceId);
     }
 
@@ -2257,6 +2343,19 @@ export class InMemoryBackgroundTaskLedgerV2 implements BackgroundTaskLedgerV2 {
       return { outcome: 'recorded' };
     }
 
+    // D6：已认领尝试的默认入队路径降级为 Phase A——只写 `attempt.result`，
+    // 不构造/写入公告，不抛错；保留 `result.speech` 原值。
+    if (attempt.speechEnqueued === true) {
+      this.appendBatch([
+        this.makeEvent(
+          'attempt.result',
+          { result: value, atMs },
+          { taskId: task.taskId, attemptId },
+        ),
+      ]);
+      return { outcome: 'recorded' };
+    }
+
     const announcement = copyAnnouncement(createAnnouncement({
       sourceRefs: [{ taskId: task.taskId, attemptId: attempt.attemptId }],
       payload: buildAnnouncementPayload(value, options?.payloadOverride),
@@ -2279,6 +2378,29 @@ export class InMemoryBackgroundTaskLedgerV2 implements BackgroundTaskLedgerV2 {
     );
     this.appendBatch([resultEvent, enqueuedEvent]);
     return { outcome: 'recorded', announcement: copyAnnouncement(announcement) };
+  }
+
+  claimAttemptSpeech(taskId: string, attemptId: string, atMs?: number): boolean {
+    this.assertWritable();
+    const id = requireNonEmptyString(taskId, 'taskId');
+    const attemptKey = requireNonEmptyString(attemptId, 'attemptId');
+    const task = this.tasks.get(id);
+    if (task === undefined) fail(`unknown task ${id}`);
+    const attempt = task.attempts.find((entry) => entry.attemptId === attemptKey);
+    if (attempt === undefined) fail(`unknown attempt ${id}:${attemptKey}`);
+    if (attempt.speechEnqueued === true) return false;
+    const at = atMs === undefined
+      ? this.clock()
+      : requireFiniteNumber(atMs, 'claimAttemptSpeech.atMs');
+    if (at < 0) fail('claimAttemptSpeech.atMs must be non-negative');
+    this.appendBatch([
+      this.makeEvent(
+        'attempt.speech_claimed',
+        { atMs: at },
+        { taskId: id, attemptId: attemptKey },
+      ),
+    ]);
+    return true;
   }
 
   markUnknown(taskId: string, attemptId: string, reason: string, atMs?: number): void {
@@ -2531,9 +2653,20 @@ export class InMemoryBackgroundTaskLedgerV2 implements BackgroundTaskLedgerV2 {
     readonly maxEarlyRetries?: number;
     readonly idempotencyKey?: string;
     readonly atMs?: number;
+    readonly requireUnclaimed?: true;
   }): PersistedAnnouncement {
     this.assertWritable();
     if (!isRecord(input)) fail('enqueue input must be an object');
+    const requireUnclaimed = input.requireUnclaimed === true;
+    // C1-08：带硬闸时先完整校验参数（atMs 有限、payload.speech 非空白、sourceRefs
+    // 规范化、maxEarlyRetries 合法），再查幂等键，最后才做已认领硬闸。
+    let prepared: PersistedAnnouncement | undefined;
+    if (requireUnclaimed) {
+      const atMs = input.atMs === undefined
+        ? this.clock()
+        : requireFiniteNumber(input.atMs, 'enqueue.atMs');
+      prepared = createAnnouncement({ ...input, atMs });
+    }
     const idempotencyKey = input.idempotencyKey;
     if (idempotencyKey !== undefined) {
       requireNonEmptyString(idempotencyKey, 'enqueue.idempotencyKey');
@@ -2553,10 +2686,24 @@ export class InMemoryBackgroundTaskLedgerV2 implements BackgroundTaskLedgerV2 {
         this.idempotencyIndex.delete(idempotencyKey);
       }
     }
+    if (requireUnclaimed) {
+      // 硬闸在幂等命中之后、写 WAL 之前。任一 sourceRef 已被认领即拒绝，
+      // 零 WAL、零内存变化；`requireUnclaimed` 本身不进公告记录。
+      for (const ref of prepared?.sourceRefs ?? []) {
+        const task = this.tasks.get(ref.taskId);
+        if (task === undefined) continue;
+        const attempt = task.attempts.find((entry) => entry.attemptId === ref.attemptId);
+        if (attempt?.speechEnqueued === true) {
+          throw new SpeechAlreadyClaimedError(ref);
+        }
+      }
+    }
     const atMs = input.atMs === undefined
       ? this.clock()
       : requireFiniteNumber(input.atMs, 'enqueue.atMs');
-    const announcement = copyAnnouncement(createAnnouncement({ ...input, atMs }));
+    const announcement = prepared === undefined
+      ? copyAnnouncement(createAnnouncement({ ...input, atMs }))
+      : copyAnnouncement(prepared);
     this.appendBatch([
       this.makeEvent(
         'announce.enqueued',
@@ -3069,7 +3216,9 @@ export class FileBackgroundTaskLedgerV2 extends InMemoryBackgroundTaskLedgerV2 {
         || attempt.state === 'running'
         || attempt.state === 'unknown'
         || attempt.cancelRequested === true
-        || attempt.deferredResult !== undefined)
+        || attempt.deferredResult !== undefined
+        // INV-4：本代次仍待播的 Phase A 不受任何限额裁剪。
+        || isAttemptSpeechPending(task, attempt, this.processEpoch))
         || referencedTaskIds.has(task.taskId);
       if (mandatory) {
         mandatoryTasks.push(task);

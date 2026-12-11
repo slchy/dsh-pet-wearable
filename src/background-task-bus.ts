@@ -11,15 +11,17 @@
  * `tool_call` 能合成一次调用，而不是打成两轮。
  */
 import { cleanForSpeech } from './agent.ts';
-import type {
-  AnnouncementOutbox,
-  PersistedAnnouncement,
+import {
+  SpeechAlreadyClaimedError,
+  type AnnouncementOutbox,
+  type PersistedAnnouncement,
 } from './announcement-outbox.ts';
 import { SystemClock, type Cancel, type Clock } from './app/clock.ts';
 import {
   BACKEND_FAILURE_SPEECH,
   classifyBackendError,
 } from './backend-error.ts';
+import { isAttemptSpeechPending } from './background-task-ledger-v2.ts';
 import type {
   BackgroundTaskLedgerV2,
   LedgerV2Event,
@@ -49,7 +51,6 @@ import {
   isAttemptAwaitingSpeech,
   isUniqueChildTargetForCancel,
   isUniqueChildTargetInLedger,
-  outboxHasSourceRef,
   recordResultWithConflictScope,
   resolveEvidenceStatus,
   settleNativeCandidateToLedger,
@@ -871,6 +872,15 @@ export class BackgroundTaskBus {
   private readonly nativeProgressSpeech = new Map<string, Spoken>();
   /** 每个执行身份至多一条一次性原生终局回退计时器。 */
   private readonly nativeSpeechFallbackTimers = new Map<string, Cancel>();
+  /**
+   * 合批硬闸拒绝后的整批兜底计时器（C11-02）：每批至多一条，到期或全部 refs
+   * 结算时摘除，`dispose()` 一并取消。
+   */
+  private readonly batchSpeechFallbackTimers = new Map<number, {
+    readonly refs: readonly AttemptRef[];
+    readonly cancel: Cancel;
+  }>();
+  private nextBatchSpeechFallbackId = 1;
   /**
    * 统一未绑定宿主事件收件箱：早于 `bindHandoff` 落盘到达的 `settled` /
    * `cancelled` / 无信封公告先收在这里，绑定成功后按到达顺序重放。
@@ -3090,8 +3100,9 @@ export class BackgroundTaskBus {
   }
 
   /**
-   * S8.1c：该目标是否已有一条未被取代的 completed/failed attempt，且正文已消费
-   * （不再等待播报）。用于在合批里跳过已由定时回退或更早 Phase B 播过的目标。
+   * S8.1c：该目标是否已有一条未被取代的 completed/failed attempt，且正文已被
+   * 认领为口播（`speechEnqueued`）。用于在合批里跳过已由定时回退、更早 Phase B
+   * 或本轮正文播过的目标；Outbox 公告是否还在不影响判定。
    */
   private hasAnnouncedTerminalForTarget(targetId: string): boolean {
     let persisted: ReturnType<BackgroundTaskLedgerV2['list']> = [];
@@ -3109,12 +3120,7 @@ export class BackgroundTaskBus {
         const binding = attempt.binding;
         if (binding === undefined || binding.delegated !== true) continue;
         if (binding.asyncTargetId !== targetId && binding.childId !== targetId) continue;
-        if (outboxHasSourceRef(
-          this.ledger.outbox,
-          { taskId: task.taskId, attemptId: attempt.attemptId },
-        )) {
-          return true;
-        }
+        if (attempt.speechEnqueued === true) return true;
       }
     }
     return false;
@@ -3141,6 +3147,8 @@ export class BackgroundTaskBus {
       return;
     }
     const matches: BatchMatch[] = [];
+    /** C11-01：running 但已认领的目标；只写 Phase A，不进公告 sourceRefs。 */
+    const claimedRunningMatches: BatchMatch[] = [];
     let silentSkipped = 0;
     let alreadyAnnouncedSkipped = 0;
     const seenTasks = new Set<string>();
@@ -3150,7 +3158,7 @@ export class BackgroundTaskBus {
       && (this.hasInFlightTurn() || this.pendingFanoutParents.size > 0);
     for (const targetId of terminal.targetIds) {
       const status = terminal.statuses.get(targetId) ?? 'completed';
-      const running = this.handedOffTasks().filter((task) => {
+      const runningCandidates = this.handedOffTasks().filter((task) => {
         const taskAttemptId = attemptIdOf(task);
         const persisted = ledger.get(task.taskId);
         const entry = persisted?.attempts.find(
@@ -3159,13 +3167,79 @@ export class BackgroundTaskBus {
         if (entry?.binding?.asyncTargetId !== targetId) return false;
         return this.isCompatibleLedgerTask(task);
       });
-      const extraRunning = this.countLedgerRunningForTarget(
-        targetId,
-        new Set(running.map((task) => task.taskId)),
-      );
+      // D9 预检：running 但已认领的目标不再进入本批，避免硬闸拒绝整批。
+      const runningTaskIds = new Set(runningCandidates.map((task) => task.taskId));
+      const claimedRunningCandidates = runningCandidates.filter((task) => {
+        const taskAttemptId = attemptIdOf(task);
+        const entry = ledger.get(task.taskId)?.attempts.find(
+          (attempt) => attempt.attemptId === taskAttemptId,
+        );
+        return entry?.speechEnqueued === true;
+      });
+      const running = runningCandidates.filter((task) => {
+        const taskAttemptId = attemptIdOf(task);
+        const entry = ledger.get(task.taskId)?.attempts.find(
+          (attempt) => attempt.attemptId === taskAttemptId,
+        );
+        return entry?.speechEnqueued !== true;
+      });
+      const extraRunning = this.countLedgerRunningForTarget(targetId, runningTaskIds);
       // 优先查非静默待播候选，避免旧静默任务在目标复用时制造伪歧义；
       // 仅当该目标既无运行中又无非静默候选时，允许跳过纯静默 Phase A 兄弟。
       const natives = findAwaitingSpeechCandidates(ledger, { targetId });
+      // C11-01：已认领的 running 目标不得拖死整批。仅当该目标除它以外没有
+      // running / 账本 running / 原生候选时，才作为已过滤目标结束预检；否则
+      // 仍按原歧义规则仅审计，绝不吞掉同目标的其它候选。
+      if (claimedRunningCandidates.length > 0) {
+        const claimedTask = claimedRunningCandidates[0];
+        if (
+          running.length > 0
+          || extraRunning > 0
+          || natives.length > 0
+          || claimedRunningCandidates.length !== 1
+          || claimedTask === undefined
+        ) {
+          this.writeLog(
+            `  后台    合批回调目标 ${targetId} 对应 ${running.length} 条运行中、${claimedRunningCandidates.length} 条已认领运行中、${extraRunning} 条账本运行中与 ${natives.length} 条原生预结算，仅审计（不猜测）`,
+          );
+          return;
+        }
+        const claimedAttemptId = attemptIdOf(claimedTask);
+        const claimedPersisted = ledger.get(claimedTask.taskId);
+        const claimedAttempt = claimedPersisted?.attempts.find(
+          (entry) => entry.attemptId === claimedAttemptId,
+        );
+        if (
+          claimedPersisted === undefined
+          || claimedAttempt === undefined
+          || claimedPersisted.activeAttemptId !== claimedAttemptId
+          || claimedAttempt.state !== 'running'
+          || claimedAttempt.cancelRequested === true
+          || claimedAttempt.deferredResult !== undefined
+          || claimedAttempt.result !== undefined
+        ) {
+          this.writeLog(`  后台    合批回调目标 ${targetId} 的已认领运行尝试不可结算，仅审计`);
+          return;
+        }
+        if (seenTasks.has(claimedTask.taskId)) {
+          this.writeLog(`  后台    合批回调多个目标指向同一个任务 ${claimedTask.taskId}，仅审计`);
+          return;
+        }
+        seenTasks.add(claimedTask.taskId);
+        claimedRunningMatches.push({
+          targetId,
+          task: claimedTask,
+          taskId: claimedTask.taskId,
+          attemptId: claimedAttemptId,
+          status,
+          native: false,
+          queryText: claimedTask.query,
+          source: claimedTask.source,
+          silent: claimedTask.silent,
+          ...(claimedTask.turnNo === undefined ? {} : { turnNo: claimedTask.turnNo }),
+        });
+        continue;
+      }
       if (extraRunning === 0 && running.length === 0 && natives.length === 0) {
         const silentNatives = findAwaitingSpeechCandidates(ledger, {
           targetId,
@@ -3213,6 +3287,11 @@ export class BackgroundTaskBus {
         ) {
           this.writeLog(`  后台    合批回调目标 ${targetId} 的尝试不可结算，仅审计`);
           return;
+        }
+        // D9 预检：running 但仍已认领的目标不再进入本批，避免硬闸拒绝整批。
+        if (attempt.speechEnqueued === true) {
+          alreadyAnnouncedSkipped += 1;
+          continue;
         }
         seenTasks.add(task.taskId);
         matches.push({
@@ -3269,11 +3348,16 @@ export class BackgroundTaskBus {
       }
       return;
     }
-    if (matches.length + silentSkipped + alreadyAnnouncedSkipped < 2) {
+    if (
+      matches.length
+      + claimedRunningMatches.length
+      + silentSkipped
+      + alreadyAnnouncedSkipped < 2
+    ) {
       this.writeLog('  后台    合批回调终局目标不足两条，仅审计');
       return;
     }
-    if (matches.length === 0) {
+    if (matches.length === 0 && claimedRunningMatches.length === 0) {
       this.writeLog('  后台    合批回调全部为静默原生结算，不播报');
       return;
     }
@@ -3293,7 +3377,6 @@ export class BackgroundTaskBus {
         status: match.status,
         summary,
         ...(spoken.verbatim ? { verbatim: spoken.clean } : {}),
-        speech: spoken.clean,
         emotion: spoken.emotion,
         ...(spoken.canonicalUser === undefined ? {} : { canonicalUser: spoken.canonicalUser }),
         query: resolvedQuery,
@@ -3301,6 +3384,32 @@ export class BackgroundTaskBus {
     };
     const recorded: BatchMatch[] = [];
     let partialBatch = false;
+    // C11-01：已认领的 running 目标也落 Phase A，避免整批被它拖住而永久停在 running。
+    for (const match of claimedRunningMatches) {
+      let outcome: RecordResultV2Outcome;
+      try {
+        outcome = ledger.recordResult(
+          match.taskId,
+          match.attemptId,
+          resultFor(match),
+          { enqueue: false },
+        );
+      } catch (err) {
+        this.writeLog(
+          `  后台    合批回调账本结算被拒 ${match.taskId}:${match.attemptId}：${errorText(err)}`,
+        );
+        partialBatch = true;
+        break;
+      }
+      if (outcome.outcome === 'deferred') {
+        this.writeLog(
+          `  后台    合批回调结果暂存 ${match.taskId}:${match.attemptId}（取消待决，不入队）`,
+        );
+        partialBatch = true;
+        continue;
+      }
+      recorded.push(match);
+    }
     for (const match of matches) {
       // 原生 settled 已在执行层原子落账，这一轮只等正文入 Outbox，绝不二次写。
       if (match.native) continue;
@@ -3331,13 +3440,19 @@ export class BackgroundTaskBus {
     const settled = matches.filter((match) =>
       !match.silent && (match.native || recorded.includes(match)));
     if (settled.length === 0) {
-      this.completeBatchLocally(recorded, 'batch_all_silent', summary);
+      this.completeBatchLocally(
+        recorded,
+        claimedRunningMatches.length > 0 ? 'batch_all_claimed' : 'batch_all_silent',
+        summary,
+      );
       return;
     }
     const combinedQuery = combineQueryTexts(settled.map((match) => match.queryText));
     // 已播目标被跳过时不能沿用完整合批幂等键：那条键对应的公告并不存在，
     // 沿用会与「上一次完整合批」冲突并吞掉本批剩余目标。
-    const enqueueKey = partialBatch || alreadyAnnouncedSkipped > 0
+    const enqueueKey = partialBatch
+      || alreadyAnnouncedSkipped > 0
+      || claimedRunningMatches.length > 0
       ? undefined
       : terminal.batchKey;
     let announcement: PersistedAnnouncement | undefined;
@@ -3357,8 +3472,45 @@ export class BackgroundTaskBus {
           ...(spoken.emotion === '' ? {} : { emotion: spoken.emotion }),
           ...(combinedQuery === '' ? {} : { query: combinedQuery }),
         },
+        requireUnclaimed: true,
       });
     } catch (err) {
+      if (err instanceof SpeechAlreadyClaimedError) {
+        // C11-02（Neon 方案 A）：入队前被并发认领。只审计、不 report、不 deliver；
+        // 取本批未认领、非静默兄弟，取消逐条回退计时器后只挂一条整批兜底。
+        this.writeLog(
+          `  后台    合批播报已认领 ${err.taskId}:${err.attemptId}（不重复入队、不交付）`,
+        );
+        const unclaimedNonSilentRefs: AttemptRef[] = [];
+        const seenRefs = new Set<string>();
+        for (const match of settled) {
+          if (match.silent) continue;
+          const key = `${match.taskId}:${match.attemptId}`;
+          if (seenRefs.has(key)) continue;
+          const persistedAttempt = ledger.get(match.taskId)?.attempts.find(
+            (entry) => entry.attemptId === match.attemptId,
+          );
+          if (persistedAttempt?.speechEnqueued === true) continue;
+          seenRefs.add(key);
+          unclaimedNonSilentRefs.push({
+            taskId: match.taskId,
+            attemptId: match.attemptId,
+          });
+        }
+        if (unclaimedNonSilentRefs.length > 0) {
+          this.scheduleBatchSpeechFallback(
+            unclaimedNonSilentRefs,
+            settled,
+            spoken,
+            summary,
+            combinedQuery,
+          );
+        } else {
+          this.writeLog('  后台    合批硬闸拒绝后无未认领非静默兄弟，不挂兜底');
+        }
+        this.completeBatchLocally(recorded, 'batch_speech_claimed', summary);
+        return;
+      }
       this.writeLog(`  后台    合批播报入队失败：${errorText(err)}`);
       this.completeBatchLocally(recorded, 'batch_enqueue_failed', summary);
       return;
@@ -3396,6 +3548,121 @@ export class BackgroundTaskBus {
       `  后台    合批回调完成 ${settled.length} 条（含原生预结算）`,
     );
     this.deliver(report);
+  }
+
+  /**
+   * C11-02：合批硬闸拒绝后的整批兜底。
+   *
+   * 先取消这些未认领兄弟在原生 Phase A 时已挂的逐条回退计时器，再只挂一条
+   * 整批计时器；到期用 `isAttemptSpeechPending`（缺省非静默口径）重过滤，
+   * 仍待播的 refs 以 `requireUnclaimed` 入队一次并走既有 Phase B 交付。
+   * 到期再次被拒只记日志后放弃，不重排；全部 refs 提前结算时由账本订阅清除。
+   */
+  private scheduleBatchSpeechFallback(
+    refs: readonly AttemptRef[],
+    matches: readonly BatchMatch[],
+    spoken: Spoken,
+    summary: string,
+    combinedQuery: string,
+  ): void {
+    // 先摘掉原生 Phase A 的逐条回退，否则旧计时器会先开口，整批变成多条公告。
+    for (const ref of refs) this.clearNativeFallback(ref.taskId, ref.attemptId);
+    const fallbackMs = this.nativeSpeechFallbackMs;
+    if (fallbackMs === undefined || this.cycle === 'disposed') return;
+    const id = this.nextBatchSpeechFallbackId;
+    this.nextBatchSpeechFallbackId += 1;
+    let fired = false;
+    let timer: Cancel | undefined;
+    timer = this.clock.after(fallbackMs, () => {
+      if (fired) return;
+      const registration = this.batchSpeechFallbackTimers.get(id);
+      if (registration !== undefined && registration.cancel !== timer) return;
+      fired = true;
+      this.batchSpeechFallbackTimers.delete(id);
+      if (this.cycle === 'disposed') return;
+      const stillUnclaimed = this.pendingBatchFallbackRefs(refs);
+      if (stillUnclaimed.length === 0) return;
+      let announcement: PersistedAnnouncement;
+      try {
+        announcement = enqueueWithConflictScope(this.ledger.outbox, {
+          sourceRefs: stillUnclaimed,
+          payload: {
+            speech: spoken.clean,
+            summary,
+            ...(spoken.verbatim ? { verbatim: spoken.clean } : {}),
+            ...(spoken.emotion === '' ? {} : { emotion: spoken.emotion }),
+            ...(combinedQuery === '' ? {} : { query: combinedQuery }),
+          },
+          requireUnclaimed: true,
+        });
+      } catch (err) {
+        if (err instanceof SpeechAlreadyClaimedError) {
+          // Rei 补充：到期入队仍被拒即放弃，不重排、不 report、不 deliver；
+          // 兄弟保持 Phase A，继续由 INV-4 必留候选承接后续轮次。
+          this.writeLog(
+            `  后台    合批兜底播报已认领 ${err.taskId}:${err.attemptId}（放弃，不重排、不交付）`,
+          );
+          return;
+        }
+        this.writeLog(`  后台    合批兜底播报入队失败：${errorText(err)}`);
+        return;
+      }
+      const pendingKeys = new Set(
+        stillUnclaimed.map((ref) => `${ref.taskId}:${ref.attemptId}`),
+      );
+      const primary = matches.find((match) =>
+        pendingKeys.has(`${match.taskId}:${match.attemptId}`));
+      if (primary === undefined) return;
+      const batchQuery = combinedQuery === '' ? primary.queryText : combinedQuery;
+      const report = this.toReport(
+        primary.taskId,
+        primary.source,
+        batchQuery,
+        spoken,
+        primary.turnNo,
+        primary.attemptId,
+        {
+          announceId: announcement.announceId,
+          sourceRefs: announcement.sourceRefs,
+        },
+      );
+      for (const ref of stillUnclaimed) {
+        this.clearNativeFallback(ref.taskId, ref.attemptId);
+        this.dropFanoutSibling(ref);
+      }
+      this.writeLog(`  后台    合批兜底播报完成 ${stillUnclaimed.length} 条`);
+      this.deliver(report);
+    });
+    if (!fired) {
+      this.batchSpeechFallbackTimers.set(id, { refs, cancel: timer });
+    }
+  }
+
+  /** 按缺省三参口径过滤合批兜底 refs；任务/attempt 消失也算不再待播。 */
+  private pendingBatchFallbackRefs(refs: readonly AttemptRef[]): AttemptRef[] {
+    const pending: AttemptRef[] = [];
+    const epoch = this.ledger.processEpoch;
+    for (const ref of refs) {
+      const task = this.ledger.get(ref.taskId);
+      const attempt = task?.attempts.find((entry) => entry.attemptId === ref.attemptId);
+      if (task === undefined || attempt === undefined) continue;
+      if (isAttemptSpeechPending(task, attempt, epoch)) pending.push(ref);
+    }
+    return pending;
+  }
+
+  /** 全部 refs 已认领或不再待播时立刻摘掉整批兜底计时器。 */
+  private pruneBatchSpeechFallbacks(): void {
+    if (this.batchSpeechFallbackTimers.size === 0) return;
+    for (const [id, registration] of [...this.batchSpeechFallbackTimers]) {
+      if (this.pendingBatchFallbackRefs(registration.refs).length > 0) continue;
+      this.batchSpeechFallbackTimers.delete(id);
+      try {
+        registration.cancel();
+      } catch (err) {
+        this.writeLog(`  后台    合批兜底计时器取消失败 ${id}：${errorText(err)}`);
+      }
+    }
   }
 
   /** 合批中途失败：已落账的 running 尝试只收本地终态，不另发公告/汇报。 */
@@ -3472,10 +3739,11 @@ export class BackgroundTaskBus {
   }
 
   /**
-   * S16.3：Phase B 正文到达时，直接由账本候选只做 Outbox 入队 + 播报。
+   * S16.3 / C1：Phase B 正文到达时，直接由账本候选只做 Outbox 入队 + 播报。
    *
-   * 这里绝不再次 `recordResult`；重复通知因 Outbox 已含该 `sourceRef` 不再产生候选。
-   * 入队抛错时 Outbox 没有该 sourceRef，账本推导仍为待播，后续可重试。
+   * 这里绝不再次 `recordResult`；重复通知因 attempt 已 `speechEnqueued` 不再产生候选。
+   * 入队带 `requireUnclaimed` 硬闸：候选读出后若被并发认领，只记审计、不交付。
+   * 入队失败时账本的 `speechEnqueued` 仍为 false，后续正文可重试。
    */
   private settleNativeAwaitingSpeech(
     entry: AwaitingSpeechCandidate,
@@ -3508,8 +3776,16 @@ export class BackgroundTaskBus {
         sourceRefs: [{ taskId: entry.taskId, attemptId: entry.attemptId }],
         payload,
         ...(noticeId === '' ? {} : { idempotencyKey: noticeId }),
+        requireUnclaimed: true,
       });
     } catch (err) {
+      if (err instanceof SpeechAlreadyClaimedError) {
+        // C1：候选读出后被并发认领（通用公告先到）。零 WAL、零交付，只记审计。
+        this.writeLog(
+          `  后台    原生结算正文已认领 ${err.taskId}:${err.attemptId}（不重复入队、不交付）`,
+        );
+        return false;
+      }
       this.writeLog(
         `  后台    原生结算播报入队失败 ${entry.taskId}:${entry.attemptId}：${errorText(err)}`,
       );
@@ -4587,6 +4863,14 @@ export class BackgroundTaskBus {
       }
     }
     this.nativeSpeechFallbackTimers.clear();
+    for (const [id, registration] of this.batchSpeechFallbackTimers) {
+      try {
+        registration.cancel();
+      } catch (err) {
+        this.writeLog(`  后台    合批兜底计时器取消失败 ${id}：${errorText(err)}`);
+      }
+    }
+    this.batchSpeechFallbackTimers.clear();
     this.nativeProgressSpeech.clear();
     this.writeLog('  后台    已释放');
   }
@@ -5661,6 +5945,8 @@ export class BackgroundTaskBus {
         );
       }
     }
+    // C11-02：认领/入队事件提交后，全部 refs 已结算的整批兜底立即摘掉。
+    this.pruneBatchSpeechFallbacks();
   }
 
   /**

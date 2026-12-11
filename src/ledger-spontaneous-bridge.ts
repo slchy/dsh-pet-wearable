@@ -6,11 +6,13 @@
  */
 import {
   AnnouncementIdempotencyConflictError,
+  SpeechAlreadyClaimedError,
   type AnnouncementOutbox,
   type EnqueueAnnouncementInput,
   type PersistedAnnouncement,
 } from './announcement-outbox.ts';
 import { classifyBackendError } from './backend-error.ts';
+import { isAttemptSpeechPending } from './background-task-ledger-v2.ts';
 import type {
   BackgroundTaskLedgerV2,
   PersistedAttemptV2,
@@ -70,59 +72,23 @@ export interface AwaitingSpeechQuery {
   readonly includeSilent?: boolean;
 }
 
-function collectOutboxSourceRefKeys(outbox: AnnouncementOutbox): ReadonlySet<string> {
-  const keys = new Set<string>();
-  for (const announcement of outbox.listAll()) {
-    for (const ref of announcement.sourceRefs) keys.add(attemptRefKey(ref));
-  }
-  return keys;
-}
-
-export function outboxHasSourceRef(
-  outbox: AnnouncementOutbox,
-  ref: AttemptRef,
-): boolean {
-  for (const announcement of outbox.listAll()) {
-    for (const source of announcement.sourceRefs) {
-      if (source.taskId === ref.taskId && source.attemptId === ref.attemptId) return true;
-    }
-  }
-  return false;
-}
-
 /**
  * 单条活动 attempt 是否满足「Phase A 已落终态、正等正文入队」的完整谓词。
  *
- * `coveredRefs` 是 Outbox 中所有 `sourceRefs` 的去重键集合；命中即表示正文已消费。
+ * 唯一判据是账本 `isAttemptSpeechPending`（与压缩 INV-4 共用）；Outbox 不参与
+ * 判断：公告被压缩丢弃后，`speechEnqueued` 仍保留并继续阻止重入队。
  */
 function toAwaitingSpeechCandidate(
   task: PersistedBackgroundTaskV2,
   attempt: PersistedAttemptV2,
   processEpoch: string,
-  coveredRefs: ReadonlySet<string>,
   includeSilent: boolean,
 ): AwaitingSpeechCandidate | null {
-  if (task.activeAttemptId !== attempt.attemptId) return null;
-  if (attempt.supersededBy !== undefined) return null;
-  if (attempt.processEpoch !== processEpoch) return null;
+  if (!isAttemptSpeechPending(task, attempt, processEpoch, { includeSilent })) {
+    return null;
+  }
   const binding = attempt.binding;
-  if (
-    binding === undefined
-    || binding.delegated !== true
-    || binding.asyncTargetId === ''
-  ) {
-    return null;
-  }
-  if (attempt.state !== 'completed' && attempt.state !== 'failed') return null;
-  if (attempt.result === undefined || attempt.result.speech !== undefined) return null;
-  if (!includeSilent && task.silent) return null;
-  if (attempt.speechEnqueued === true) return null;
-  if (coveredRefs.has(attemptRefKey({
-    taskId: task.taskId,
-    attemptId: attempt.attemptId,
-  }))) {
-    return null;
-  }
+  if (binding === undefined) return null;
   return {
     task,
     attempt,
@@ -131,7 +97,7 @@ function toAwaitingSpeechCandidate(
     targetId: binding.asyncTargetId,
     kind: binding.kind,
     ...(binding.childId === undefined ? {} : { childId: binding.childId }),
-    status: attempt.state,
+    status: attempt.state as 'completed' | 'failed',
     silent: task.silent,
     // S3-6：Phase A 若已写入精化后的查询或 handoff binding 持久化了精化查询，
     // 必须沿用该精化查询，绝不退回任务创建时的多问合并串。
@@ -149,14 +115,10 @@ export function isAttemptAwaitingSpeech(
     if (task === undefined) return false;
     const attempt = task.attempts.find((entry) => entry.attemptId === ref.attemptId);
     if (attempt === undefined) return false;
-    const coveredRefs = outboxHasSourceRef(ledger.outbox, ref)
-      ? new Set<string>([attemptRefKey(ref)])
-      : new Set<string>();
     return toAwaitingSpeechCandidate(
       task,
       attempt,
       ledger.processEpoch,
-      coveredRefs,
       options?.includeSilent === true,
     ) !== null;
   } catch {
@@ -168,7 +130,6 @@ export function findAwaitingSpeechCandidates(
   ledger: BackgroundTaskLedgerV2,
   query?: AwaitingSpeechQuery,
 ): readonly AwaitingSpeechCandidate[] {
-  const coveredRefs = collectOutboxSourceRefKeys(ledger.outbox);
   const processEpoch = ledger.processEpoch;
   const includeSilent = query?.includeSilent === true;
   const targetId = query?.targetId?.trim() ?? '';
@@ -181,7 +142,6 @@ export function findAwaitingSpeechCandidates(
       task,
       active,
       processEpoch,
-      coveredRefs,
       includeSilent,
     );
     if (candidate === null) continue;
@@ -327,30 +287,27 @@ export function settleNativeCandidateToLedger(
 
 /**
  * 原生失败结算后的幂等中文失败播报入队（S2-4）。
- * 仅对本进程代次、活跃未取代、非静默、已落 `failed` 且尚无 Outbox 公告的尝试生效。
+ * 仅对本进程代次、活跃未取代、非静默、已落 `failed` 且尚未被认领的尝试生效。
  *
- * 归属判定完全复用 {@link toAwaitingSpeechCandidate}（Phase A 已落终态、正等正文），
- * Outbox 的 `sourceRefs` 即消费标记：已有公告或 `speechEnqueued` 时幂等返回 `null`，
- * 绝不重复入队。真实失败细节只进 `rawDetail`/日志，播报正文恒为分类后的中文。
+ * 归属判定完全复用 {@link toAwaitingSpeechCandidate}（Phase A 已落终态、正等正文）；
+ * 账本的 `speechEnqueued` 是唯一消费标记：已认领时幂等返回 `null`，绝不重复入队。
+ * 真实失败细节只进 `rawDetail`/日志，播报正文恒为分类后的中文。
  */
 export function enqueueNativeFailureFallback(
   ledger: BackgroundTaskLedgerV2,
   ref: AttemptRef,
   detail?: unknown,
+  options?: { readonly log?: (line: string) => void },
 ): PersistedAnnouncement | null {
   try {
     const task = ledger.get(ref.taskId);
     if (task === undefined) return null;
     const attempt = task.attempts.find((entry) => entry.attemptId === ref.attemptId);
     if (attempt === undefined) return null;
-    const coveredRefs = outboxHasSourceRef(ledger.outbox, ref)
-      ? new Set<string>([attemptRefKey(ref)])
-      : new Set<string>();
     const candidate = toAwaitingSpeechCandidate(
       task,
       attempt,
       ledger.processEpoch,
-      coveredRefs,
       false,
     );
     if (candidate === null || candidate.status !== 'failed') return null;
@@ -363,9 +320,15 @@ export function enqueueNativeFailureFallback(
         speech: classified.userSpeech,
         ...(candidate.query === '' ? {} : { query: candidate.query }),
       },
+      requireUnclaimed: true,
     });
-  } catch {
-    // 并发冲突、账本只读或任何底层异常：失败回退永远不能反过来打断主流程。
+  } catch (error) {
+    if (error instanceof SpeechAlreadyClaimedError) {
+      options?.log?.(
+        `  自发    原生失败回退已认领 ${error.taskId}:${error.attemptId}（不重复入队）`,
+      );
+    }
+    // 并发冲突、硬闸拒绝、账本只读或任何底层异常：失败回退永远不能反过来打断主流程。
     return null;
   }
 }
@@ -731,7 +694,8 @@ export function enqueueWithConflictScope(
  *
  * 两段式：
  * - 原生 settled 先把执行终态写入共享账本（`enqueue: false`）；
- * - 自发轮正文到达时按真实 `sourceRefs` 入队 Outbox（Phase B）；Outbox 本身即消费标记。
+ * - 自发轮正文到达时按真实 `sourceRefs` 入队 Outbox（Phase B）；账本的
+ *   `speechEnqueued` 才是消费标记，入队带 `requireUnclaimed` 硬闸。
  *
  * 待播尝试完全由账本推导，离线（无播报口）与重连（有播报口）走同一套归属判据，
  * 绝不按文本重合或 FIFO 猜。
@@ -1073,9 +1037,16 @@ export class LedgerSpontaneousSettlement {
             ...(combinedQuery === '' ? {} : { query: combinedQuery }),
           },
           ...(batchKey === undefined ? {} : { idempotencyKey: batchKey }),
+          requireUnclaimed: true,
         });
         this.log(`  自发    离线合批结算 ${sourceRefs.length} 条 → 已入队`);
       } catch (error) {
+        if (error instanceof SpeechAlreadyClaimedError) {
+          this.log(
+            `  自发    离线合批已认领 ${error.taskId}:${error.attemptId}（不重复入队、不交付）`,
+          );
+          return;
+        }
         this.log(`  自发    ✗ 离线合批播报入队失败：${describeError(error)}`);
       }
       return;
@@ -1156,6 +1127,7 @@ export class LedgerSpontaneousSettlement {
             ...(effectiveQuery === '' ? {} : { query: effectiveQuery }),
           },
           ...(noticeId === '' ? {} : { idempotencyKey: noticeId }),
+          requireUnclaimed: true,
         });
         this.log(`  自发    离线信封原生预结算正文入队 ${taskId}:${attemptId}`);
         return;
@@ -1179,6 +1151,12 @@ export class LedgerSpontaneousSettlement {
         ? `  自发    离线信封结果暂存 ${taskId}:${attemptId}（取消待决）`
         : `  自发    离线信封结算 ${taskId}:${attemptId} → 已入账`);
     } catch (error) {
+      if (error instanceof SpeechAlreadyClaimedError) {
+        this.log(
+          `  自发    离线信封已认领 ${error.taskId}:${error.attemptId}（不重复入队、不交付）`,
+        );
+        return;
+      }
       this.log(
         `  自发    ✗ 离线信封结算失败 ${taskId}:${attemptId}：${describeError(error)}`,
       );
@@ -1218,10 +1196,17 @@ export class LedgerSpontaneousSettlement {
           ...(effectiveQuery === '' ? {} : { query: effectiveQuery }),
         },
         ...(noticeId === '' ? {} : { idempotencyKey: noticeId }),
+        requireUnclaimed: true,
       });
       this.log(`  自发    原生预结算正文入队 ${task.taskId}:${task.activeAttemptId}`);
     } catch (error) {
-      // 入队失败时 Outbox 尚未产生 sourceRef，账本推导仍可让后续正文重试。
+      if (error instanceof SpeechAlreadyClaimedError) {
+        this.log(
+          `  自发    原生预结算已认领 ${error.taskId}:${error.attemptId}（不重复入队、不交付）`,
+        );
+        return;
+      }
+      // 入队失败时账本的 `speechEnqueued` 仍为 false，后续正文可重试。
       this.log(`  自发    ✗ 原生预结算正文入队失败：${describeError(error)}`);
     }
   }

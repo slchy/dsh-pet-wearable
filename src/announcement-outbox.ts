@@ -79,6 +79,11 @@ export interface EnqueueAnnouncementInput {
   readonly maxEarlyRetries?: number;
   readonly idempotencyKey?: string;
   readonly atMs?: number;
+  /**
+   * C1：Phase B 入队专用；任一 `sourceRef` 的 attempt 已 `speechEnqueued` 时拒绝。
+   * 只有账本实现会执行该闸门；内存 Outbox 忽略它，也绝不写进公告记录。
+   */
+  readonly requireUnclaimed?: true;
 }
 
 export interface DismissPendingFilter {
@@ -117,6 +122,24 @@ export class AnnouncementIdempotencyConflictError extends OutboxTransitionError 
     this.name = 'AnnouncementIdempotencyConflictError';
     this.idempotencyKey = idempotencyKey;
     this.existingAnnounceId = existingAnnounceId;
+  }
+}
+
+/**
+ * C1：Phase B 入队时某个 `sourceRef` 的 attempt 已被认领为口播。
+ *
+ * 硬闸在账本 `enqueueAnnouncement` 中、幂等键检查之后与写 WAL 之前执行，
+ * 因此抛出时零 WAL、零内存变化。
+ */
+export class SpeechAlreadyClaimedError extends OutboxTransitionError {
+  readonly taskId: string;
+  readonly attemptId: string;
+
+  constructor(ref: AttemptRef) {
+    super(`speech already claimed for ${ref.taskId}:${ref.attemptId}`);
+    this.name = 'SpeechAlreadyClaimedError';
+    this.taskId = ref.taskId;
+    this.attemptId = ref.attemptId;
   }
 }
 

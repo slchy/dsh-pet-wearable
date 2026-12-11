@@ -220,6 +220,9 @@ function inMemoryLedger(
     recordResult() {
       throw new Error('unexpected task result');
     },
+    claimAttemptSpeech() {
+      throw new Error('unexpected speech claim');
+    },
     markUnknown() {},
     markRecoveredUnknown() {
       return [];

@@ -335,6 +335,7 @@ function fakeLedger(): BackgroundTaskLedgerV2 {
     get: (taskId) => tasks.get(taskId),
     list: () => [...tasks.values()],
     canContinue: () => false,
+    claimAttemptSpeech: unused,
     markRecoveredUnknown: unused,
     retry: unused,
     prune: unused,

@@ -358,6 +358,7 @@ function ledgerPort(overrides: Partial<BackgroundTaskLedgerV2>): BackgroundTaskL
     get: (taskId) => tasks.get(taskId),
     list: () => [...tasks.values()],
     canContinue: () => false,
+    claimAttemptSpeech: unused,
     markRecoveredUnknown: overrides.markRecoveredUnknown
       ?? ((_processEpoch?: string, _atMs?: number): never => unused()),
     retry: overrides.retry

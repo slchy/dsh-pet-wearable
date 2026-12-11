@@ -104,12 +104,13 @@ ADR-0005 把投递身份定义为 `deliveryId = taskId + ":" + attemptId`。这�
 
 `FileBackgroundTaskLedgerV2.compact(options?: CompactLedgerV2Options): CompactLedgerV2Result` 把 WAL 折叠成一条 `ledger.snapshot`。`CompactLedgerV2Options` 包含 `retainCompletedTasks`（默认 `0`）、`retainContinuableRefs`（默认 `16`）、`retainTerminalAnnouncements`（默认 `0`）与 `atMs`。
 
-**四条必留不变量（不可裁剪）：**
+**五条必留不变量（不可裁剪）：**
 
 1. 所有 `status === 'pending' || status === 'partially_delivered'` 的 Outbox 公告；
 2. 所有包含 `queued` / `running` / `unknown` attempt，或包含 `cancelRequested === true` / `deferredResult !== undefined` attempt 的任务；
 3. 所有被留存公告的 `sourceRefs` 引用的 `taskId` 对应任务；
-4. `retainContinuableRefs` 限额内最新的终结态 `continuable_subagent` 任务。
+4. `retainContinuableRefs` 限额内最新的终结态 `continuable_subagent` 任务；
+5. 至少一条 attempt 满足 `isAttemptSpeechPending(task, attempt, processEpoch)` 的任务（C1 INV-4：本代次仍待播的 Phase A，不受 `retainCompletedTasks` / `retainContinuableRefs` 限额裁剪）。
 
 **崩溃原子性。** 压缩先 `assertWritable()`，在账本同目录写 `${file}.compact.${process.pid}.${randomUUID()}.tmp` 并 `fsync`，再以 `renameSync` 原子替换原 WAL；全过程持有 `<file>.lock`。临时文件写入或 `renameSync` 任一步失败：原 WAL 逐字节不变、内存视图与 `ledgerSeq` 不变、异常原样抛出、账本不转 `readOnly`，并尽力删除临时文件。`LedgerV2Io` 的 `writeTempSync` / `renameSync` 钩子用于在不注入真实文件系统的情况下验证这些失败窗口。
 
@@ -117,7 +118,22 @@ ADR-0005 把投递身份定义为 `deliveryId = taskId + ":" + attemptId`。这�
 
 **自动压缩。** `open({ autoCompact })` 默认 `enabled: true`、`maxBytes: 1_048_576`（1 MiB）、`maxEvents: 2_000`；`0` 表示该维度不触发。回放并处理完尾部半行 / 未完成事务后，事件数或字节数超阈值即调用一次 `compact(...)`。自动压缩失败只记录日志，不阻断 `open()`：原 WAL 完整保留，内存保持回放态。
 
-**压缩后的消费标记 `speechEnqueued`（S3，`439e677`）。** `PersistedAttemptV2` 带可选单调标记 `readonly speechEnqueued?: true`（`src/background-task-ledger-v2.ts:104`），含义是该 attempt 的 Phase B 正文至少有一次已入 Outbox。写入点在 `applyEvent` 处理 `announce.enqueued` 时（约 1585–1594 行）：遍历公告的 `sourceRefs`，把对应 `(taskId, attemptId)` 的 attempt 置为 `speechEnqueued: true`；实时写入、WAL 回放与 `compact()` 生成的 `ledger.snapshot` 共用同一解析（`copyAttemptV2`），所以标记随快照保留。终结公告默认不留存（`retainTerminalAnnouncements: 0`），压缩后 Outbox 里可能已经查不到这条公告，标记仍在 attempt 上。`attempt.retry_started` 新建的 attempt 只带 `attemptId`、`state`、`processEpoch` 与 `binding`，不继承旧 attempt 的标记，重试后的新正文仍可入队一次。`toAwaitingSpeechCandidate`（`src/ledger-spontaneous-bridge.ts:119`）先检查 `attempt.speechEnqueued === true`，再检查 Outbox 覆盖引用；`outboxHasSourceRef` 作为补充检查保留。该标记关闭了同代次压缩后重新武装 Phase B 的 `Inv_NoDup` 缺陷，由 `tests/slice-s3-outbox-ledger-v2.test.ts` 的 S3.7 用例与 formal v7 验证（`C:\formal-audit\v7-head`，核对 `ce40d7a`）。
+**压缩后的口播认领标记 `speechEnqueued`（C1.1）。** `PersistedAttemptV2` 带可选单调标记 `readonly speechEnqueued?: true`，含义是该 attempt 的结果已被认领为口播。它是这一事实的唯一持久真相，全仓只有两条认领写路径（实时写入、WAL 回放与 `compact()` 生成的 `ledger.snapshot` 共用同一解析，所以标记随快照保留）：
+
+- `applyEvent` 处理 `announce.enqueued` 时遍历公告的 `sourceRefs`，把对应 `(taskId, attemptId)` 的 attempt 置为 `speechEnqueued: true`；
+- 新事件 `attempt.speech_claimed`（信封带 `taskId` / `attemptId` / `processEpoch`，payload 只有 `{ atMs }`）在 `applyEvent` 里把该 attempt 置为 `speechEnqueued: true`。`atMs` 必须有限非负，非法 WAL 回放即失败且错误含 `attempt.speech_claimed`；task/attempt 不存在也失败。该事件允许作用于 running、非 active 或已 superseded 的现存 attempt（裁定 10），不要求已有 `result` 或处于终态。公开写入口是 `BackgroundTaskLedgerV2.claimAttemptSpeech(taskId, attemptId, atMs?)`：首次 +1 WAL；已认领返回 `false` 且零 WAL、`ledgerSeq` 不变。
+
+**唯一判据（INV-4）。** `src/background-task-ledger-v2.ts` 导出的 `isAttemptSpeechPending(task, attempt, ledgerProcessEpoch, options?)` 是待播义务的唯一实现：活动 attempt、未取代、同代次、`binding.delegated === true` 且目标非空、`state ∈ {completed, failed}`、有 `result` 且 `result.speech === undefined`、`speechEnqueued !== true`；缺省排除静默任务，只有 `options.includeSilent === true` 才计入。`compact()` 的必留集与 `src/ledger-spontaneous-bridge.ts` 的 `toAwaitingSpeechCandidate` 只调它；导出 `isAttemptAwaitingSpeech(ledger, ref, options?)` 是保持原签名的薄包装，`findAwaitingSpeechCandidates` 的签名也不变。Outbox 不参与「已播」判断（`collectOutboxSourceRefKeys` / `outboxHasSourceRef` 已删除），公告被压缩丢弃后标记仍阻止重入队。`BackgroundTaskBus.hasAnnouncedTerminalForTarget` 同样只读 `attempt.speechEnqueued`。
+
+**Phase B 硬闸（C1-08 / C1-10）。** `EnqueueAnnouncementInput.requireUnclaimed?: true` 只在 `requireUnclaimed === true` 时由账本 `enqueueAnnouncement` 执行，顺序固定为：① 完整参数校验（`atMs` 有限、`payload.speech` 非空白、`sourceRefs` 规范化、`maxEarlyRetries` 合法）→ ② 幂等键：命中且 `sourceRefs` 相同返回原公告（不抛，即使该 ref 已认领；同键不同 refs 抛原有 `AnnouncementIdempotencyConflictError`）→ ③ 逐个 `sourceRef` 检查（task/attempt 不存在则跳过），任一 attempt 已 `speechEnqueued === true` 即抛 `SpeechAlreadyClaimedError`（`taskId` / `attemptId` 字段、`name` 与 `message` 含 `taskId:attemptId`）→ ④ 写 `announce.enqueued`。拒绝时 `ledgerSeq`、Outbox 与内存视图都不变；`requireUnclaimed` 不进入公告记录。未带闸时顺序与行为保持不变（幂等命中先于参数校验）。所有 Phase B 入队点都传该闸并只对 `SpeechAlreadyClaimedError` 写含「已认领」与 `taskId:attemptId` 的审计日志、不 report、不 deliver；通用 `outbox.enqueue` 的 1:N 补播不传；`InMemoryAnnouncementOutbox` 忽略该字段。
+
+**`recordResult` 降级（裁定 4）。** 默认入队路径（非 `enqueue:false`、非静默）在构造公告前检查该 attempt 是否已认领：命中则只写 1 条 `attempt.result`，不写 `announce.enqueued`、不入 Outbox、不抛错，并保留 `result.speech` 原值；未命中时仍 +2。Phase A（`enqueue:false`）与 Phase B 的 WAL 条数不变。
+
+**合批兄弟可恢复（C1-06 / INV-10）。** `BackgroundTaskBus.settleLedgerEvidenceBatch` 先按 `speechEnqueued` 过滤已认领目标。running 但仍未认领的兄弟先以 Phase A 形状落盘（`recordResult(..., { enqueue: false })`，`result.speech` 不写，每个 +1 WAL），再对未认领集合带 `requireUnclaimed` 入队（+1 WAL）。已认领的 running 目标不得拖死整批：仅当该目标除它以外没有其它 running / 账本 running / 原生候选时，预检把它作为已过滤目标结束并 `continue`（否则仍按原歧义规则仅审计），且它同样写 Phase A `attempt.result`（`enqueue: false`、无 `result.speech`）；全部已认领时不入队、不 report、不挂兜底，但其中 running 目标仍写 Phase A（每条 +1 WAL）。入队遇 `SpeechAlreadyClaimedError` 时只审计、不 report、不 deliver：先取消这些未认领、非静默兄弟在原生 Phase A 时已挂的逐条回退计时器，再为整批只挂 1 个兜底计时器，正文取本批合批全文（`summary` / `verbatim` / `emotion` / `query` 与原公告 payload 一致）。到期用 `isAttemptSpeechPending`（缺省非静默口径）重过滤：为空则 no-op（0 WAL、0 report、0 deliver）；非空则以 `sourceRefs = stillUnclaimed`、`requireUnclaimed: true` 入队 1 条，成功后走既有 Phase B 交付路径 report 1 次、deliver 1 次；再次被拒只记日志后放弃，不重排、不 report、不 deliver，兄弟保持 Phase A 并继续是 INV-4 必留候选。全部 refs 在到期前已结算（认领或入队）时由账本订阅立即清除该计时器；`dispose()` 也会取消。已认领目标的句子仍可能留在合批全文里被再播一次（K-1）。
+
+**本片无前台认领调用方。** 生产代码没有任何地方调用 `claimAttemptSpeech`（调用方在后续片 2a/2b/3）；收编路径也不再按 `consumedInTurn` 提前认领。因此本片已念目标仍按今天行为兜底一次（at-least-once），但只限 `asyncConsumedInTurn` 未置的混合轮；`asyncConsumedInTurn === true` 时整轮已被前台消耗，任务按 HEAD 静默收编、不兜底（T-A12 覆盖）。混合轮未认领兄弟的重复上限仍为 1 次。
+
+`attempt.retry_started` 新建的 attempt 只带 `attemptId`、`state`、`processEpoch` 与 `binding`，不继承旧 attempt 的标记，重试后的新正文仍可入队一次。该标记关闭了同代次压缩后重新武装 Phase B 的 `Inv_NoDup` 缺陷；由 `tests/slice-c1.1-ledger-claim.test.ts` 的 T1/T2/T3/T4/T7/T8/T9/T10/T12 与 `tests/slice-a-async-text-protocol-removal.test.ts` 的 T-A13 验证。
 
 ### 2.5 后续演进：Slice 5–6 收口决策
 
@@ -175,7 +191,7 @@ Slice 5–6 在不改变上述执行 / 投递分离、单一账本与宿主显�
 - **单文件。** 执行事实与投递义务同写 `background-tasks.jsonl`，不再存在 `announce.jsonl` 双写。
 - **执行 / 投递分离。** `PersistedAttemptV2` 不含投递字段；`announceId` 独立生成，不由 `taskId` / `attemptId` 派生。
 - **不丢播。** 重启只把遗留 `queued` / `running` 收敛为 `unknown`，不丢弃任何 `pending` / `partially_delivered` 公告；静默任务不产生公告。
-- **压缩安全。** 四条必留不变量优先于任何保留数量参数；压缩失败时原 WAL 逐字节不变。
+- **压缩安全。** 五条必留不变量优先于任何保留数量参数；压缩失败时原 WAL 逐字节不变。
 - **INV-A9。** `bargeIn` / 非取消用户输入不取消后台任务、不丢汇报，只推迟到安静窗；仅显式取消（`isCancelRequest → cancelAll`）才允许 `cancelled` / `clearGeneration + 1`。本决策不改变这条边界。
 
 上述边界在形式化验证与仿真中保持零违例；任何新增播报出口、回调归属分支或账本事件，都必须同时证明它不绕过 `AnnouncementOutbox`，也不破坏 `INV-A9`。

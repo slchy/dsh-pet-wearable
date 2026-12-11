@@ -10,12 +10,11 @@ import {
   FileBackgroundTaskLedgerV2,
   InMemoryBackgroundTaskLedgerV2,
 } from '../src/background-task-ledger-v2.ts';
-import type { BackgroundTaskLedgerV2 } from '../src/background-task-ledger-v2.ts';
+import type { BackgroundTaskLedgerV2, LedgerV2Event } from '../src/background-task-ledger-v2.ts';
 import {
   findAwaitingSpeechCandidates,
   isAttemptAwaitingSpeech,
   LedgerSpontaneousSettlement,
-  outboxHasSourceRef,
 } from '../src/ledger-spontaneous-bridge.ts';
 import { CascadeLedgerBridge } from '../src/pipelines/cascade-ledger-bridge.ts';
 import type { AgentAnnouncer, AgentProvider, AnnounceMeta, BackgroundTaskReport } from '../src/providers.ts';
@@ -173,18 +172,114 @@ function ledgerWithFlakyEnqueue(
   return { ledger: wrapped, attempts: () => attempts };
 }
 
-test('outbox source matching recognizes every persisted status and every ref in a batch', () => {
-  const ref = { taskId: 'task-a', attemptId: 'attempt-a' };
-  const sibling = { taskId: 'task-b', attemptId: 'attempt-b' };
-  const otherAttempt = { taskId: ref.taskId, attemptId: 'attempt-other' };
+test('T11 T-C1-12 speechEnqueued 是待播义务的唯一判据，覆盖单条与合批来源', (t) => {
+  const ledger = new InMemoryBackgroundTaskLedgerV2({ processEpoch: 'epoch-speech-claim-statuses' });
+  const writes: LedgerV2Event[] = [];
+  t.after(ledger.subscribe((events) => writes.push(...events)));
+  const settlement = new LedgerSpontaneousSettlement();
+  const unrelated = settleNativeTask(ledger, settlement, { targetId: 'target-unrelated' });
+  let announceIds = new Set<string>();
+  let expectedOutboxCount = 0;
 
-  for (const status of ['pending', 'delivered', 'partially_delivered', 'dismissed']) {
-    const outbox = fakeOutbox(status, [sibling, ref]);
-    assert.equal(outboxHasSourceRef(outbox, ref), true, `${status} matches its source`);
-    assert.equal(outboxHasSourceRef(outbox, sibling), true, `${status} matches the batch sibling`);
-    assert.equal(outboxHasSourceRef(outbox, otherAttempt), false, `${status} does not match another attempt`);
+  for (const status of ['pending', 'delivered', 'partially_delivered', 'dismissed'] as const) {
+    const source = settleNativeTask(ledger, settlement, {
+      targetId: `target-claimed-${status}`,
+    });
+    const beforeEnqueue = ledger.ledgerSeq;
+    writes.length = 0;
+    const announcement = ledger.outbox.enqueue({
+      sourceRefs: [source.ref],
+      payload: { speech: `claimed ${status}` },
+    });
+    assert.equal(ledger.ledgerSeq, beforeEnqueue + 1);
+    assert.deepEqual(writes.map((event) => event.type), ['announce.enqueued']);
+    assert.deepEqual(announcement.sourceRefs, [source.ref]);
+    assert.equal(announcement.payload.speech, `claimed ${status}`);
+    assert.equal(ledger.outbox.listAll().length, ++expectedOutboxCount);
+    announceIds.add(announcement.announceId);
+    assert.equal(announceIds.size, expectedOutboxCount);
+
+    writes.length = 0;
+    if (status === 'delivered') {
+      const beforeDelivery = ledger.ledgerSeq;
+      ledger.outbox.recordAttempt(announcement.announceId, { kind: 'spoken' });
+      assert.equal(ledger.ledgerSeq, beforeDelivery + 1);
+      assert.deepEqual(writes.map((event) => event.type), ['announce.attempted']);
+    } else if (status === 'partially_delivered') {
+      const beforePartialDelivery = ledger.ledgerSeq;
+      ledger.outbox.recordAttempt(announcement.announceId, { kind: 'interrupted', progress: 'early' });
+      ledger.outbox.recordAttempt(announcement.announceId, { kind: 'interrupted', progress: 'early' });
+      ledger.outbox.recordAttempt(announcement.announceId, { kind: 'interrupted', progress: 'early' });
+      assert.equal(ledger.ledgerSeq, beforePartialDelivery + 3);
+      assert.deepEqual(writes.map((event) => event.type), [
+        'announce.attempted', 'announce.attempted', 'announce.attempted',
+      ]);
+    } else if (status === 'dismissed') {
+      const beforeDismissal = ledger.ledgerSeq;
+      ledger.outbox.dismissPending('dismissed by contract test', { announceIds: [announcement.announceId] });
+      assert.equal(ledger.ledgerSeq, beforeDismissal + 1);
+      assert.deepEqual(writes.map((event) => event.type), ['announce.attempted']);
+    }
+
+    assert.equal(ledger.outbox.get(announcement.announceId)?.status, status);
+    const attempt = ledger.get(source.ref.taskId)?.attempts.find(
+      (entry) => entry.attemptId === source.ref.attemptId,
+    );
+    assert.equal(attempt?.speechEnqueued, true, `${status} source remains claimed`);
+    assert.equal(isAttemptAwaitingSpeech(ledger, source.ref), false, `${status} source is not awaiting speech`);
+    assert.equal(ledger.get(unrelated.ref.taskId)?.attempts[0]?.speechEnqueued, undefined);
+    assert.equal(isAttemptAwaitingSpeech(ledger, unrelated.ref), true, 'another attempt remains independently eligible');
   }
-  assert.equal(outboxHasSourceRef(fakeOutbox('pending', [sibling]), ref), false);
+
+  const sibling = settleNativeTask(ledger, settlement, { targetId: 'target-batch-sibling' });
+  const batchMember = settleNativeTask(ledger, settlement, { targetId: 'target-batch-member' });
+  const beforeBatch = ledger.ledgerSeq;
+  writes.length = 0;
+  const batch = ledger.outbox.enqueue({
+    sourceRefs: [sibling.ref, batchMember.ref],
+    payload: { speech: 'batch result' },
+  });
+  assert.equal(ledger.ledgerSeq, beforeBatch + 1);
+  assert.deepEqual(writes.map((event) => event.type), ['announce.enqueued']);
+  assert.deepEqual(batch.sourceRefs, [sibling.ref, batchMember.ref]);
+  assert.equal(batch.payload.speech, 'batch result');
+  expectedOutboxCount += 1;
+  announceIds.add(batch.announceId);
+  assert.equal(ledger.outbox.listAll().length, expectedOutboxCount);
+  assert.equal(announceIds.size, expectedOutboxCount);
+  for (const source of [sibling, batchMember]) {
+    assert.equal(ledger.get(source.ref.taskId)?.attempts[0]?.speechEnqueued, true);
+    assert.equal(isAttemptAwaitingSpeech(ledger, source.ref), false);
+  }
+  assert.equal(ledger.get(unrelated.ref.taskId)?.attempts[0]?.speechEnqueued, undefined);
+  assert.equal(isAttemptAwaitingSpeech(ledger, unrelated.ref), true);
+  // 该测试只直接驱动账本，不构造 report 或 delivery 通道。
+});
+
+test('T11 claimAttemptSpeech 后候选消失，同代次未认领对照仍可见且不改变 Outbox', (t) => {
+  const ledger = new InMemoryBackgroundTaskLedgerV2({ processEpoch: 'epoch-explicit-speech-claim' });
+  const settlement = new LedgerSpontaneousSettlement();
+  const source = settleNativeTask(ledger, settlement, { targetId: 'target-explicit-claim' });
+  const control = settleNativeTask(ledger, settlement, { targetId: 'target-unclaimed-control' });
+  assert.equal(isAttemptAwaitingSpeech(ledger, source.ref), true);
+  assert.equal(isAttemptAwaitingSpeech(ledger, control.ref), true);
+  assert.deepEqual(findAwaitingSpeechCandidates(ledger).map((entry) => entry.taskId), [
+    source.ref.taskId, control.ref.taskId,
+  ]);
+  const beforeAttempt = ledger.get(source.ref.taskId)?.attempts[0];
+  const beforeOutbox = ledger.outbox.listAll();
+  const before = ledger.ledgerSeq;
+  const writes: LedgerV2Event[] = [];
+  t.after(ledger.subscribe((events) => writes.push(...events)));
+  assert.equal(ledger.claimAttemptSpeech(source.ref.taskId, source.ref.attemptId, 200), true);
+  assert.equal(ledger.ledgerSeq - before, 1);
+  assert.deepEqual(writes.map((event) => event.type), ['attempt.speech_claimed']);
+  assert.deepEqual(ledger.get(source.ref.taskId)?.attempts[0], { ...beforeAttempt, speechEnqueued: true });
+  assert.equal(isAttemptAwaitingSpeech(ledger, source.ref), false);
+  assert.equal(isAttemptAwaitingSpeech(ledger, source.ref, { includeSilent: true }), false);
+  assert.equal(isAttemptAwaitingSpeech(ledger, control.ref), true);
+  assert.deepEqual(findAwaitingSpeechCandidates(ledger).map((entry) => entry.taskId), [control.ref.taskId]);
+  assert.deepEqual(ledger.outbox.listAll(), beforeOutbox);
 });
 
 test('Phase A candidates are derived with exact identity and query filters', () => {
