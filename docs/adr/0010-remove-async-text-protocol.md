@@ -30,7 +30,7 @@ ADR-0008 已把初次移交的绑定交给宿主事件（配对 `send_message`�
 
 回调轮是 dsh 的自发轮，不经过 `DshSession.ask`。自发轮正常结束且正文为空时，本来就不产出播报。人设规则：结算回调轮（subagent-settled）必须输出结论摘要正文，即使与此前的 agent-message 中间进度重复也要输出；agent-message 中间进度不会播给用户，不得当作"已播报"；禁止输出"已播报""之前说过了""无新增结论"之类的占位话。
 
-不为 `DshSession.ask` 新增 `allowEmptyAnswer` 选项。三条约束落在自发轮的 settle 处，仓根 `turn-router.ts` 与 Web `in-process-agent.ts` 口径一致：
+不为 `DshSession.ask` 新增 `allowEmptyAnswer` 选项。三条约束落在自发轮的 settle 处，`src/session/turn-router.ts` 与 Web `in-process-agent.ts` 口径一致：
 
 1. 只有本轮正常结束（无 `turnError`，非取消、非断线）时，清洗后无可播内容的自发轮才算 noop，记一行 `callback_turn_empty_noop`。带错误结束的自发轮不记 noop，沿用现有错误日志。
 2. 空回调不产出播报，不写账、不建 announcement、不清除原生回退计时器、不改变任何投递状态。

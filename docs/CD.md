@@ -28,6 +28,8 @@ git push origin v1.2.3
 └─────────────────────────────────────────────────────────────────┘
 ```
 
+Release gate 里的 `test:all` 覆盖根 TS + `bench/eval` + `bench/replay` + web 四套；Python 的 `bench/jio/test_jio_bench.py`（J1 漂移 / `assert_installed_profile_synced` 守卫）不在其中，单独 `python -m unittest bench.jio.test_jio_bench`。
+
 Release 附件是六项：`dsh-voice-web-<ver>.tgz`、`dsh-pet-wearable-server-<ver>.tar.gz`、
 `SHA256SUMS.txt`、`silero_vad.onnx`、`smart-turn-v3.2-cpu.onnx`、
 `THIRD-PARTY-NOTICES.md`。两个 ONNX 附件由 `scripts/fetch-onnx-models.mjs` 下载并校验

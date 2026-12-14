@@ -160,11 +160,12 @@ VOICE_PIPELINE=cascade node src/main.ts --listen 8766 --stt qwen-realtime --tts 
 npm test                                          # 云端运行时与契约测试（tests/*.test.ts + tests/contracts/*.test.ts）
 npm run test:bench                                # bench/eval 与 bench/replay
 npm run test:web                                  # packages/dsh-voice-web
-npm run test:all                                  # 根 + bench + web 全跑
+npm run test:all                                  # 根 TS + bench/eval + bench/replay + web 全跑
+python -m unittest bench.jio.test_jio_bench       # Python 离线 jio-bench（bench/jio/test_jio_bench.py）不在 test:all 里，须单独跑
 npm run typecheck                                 # TypeScript 严格检查
 npm run sim                                       # 虚拟时间仿真
 node --experimental-strip-types tests/fsm-verify.ts  # DialogFsm 穷尽状态验证
-npm run verify:formal                             # 形式验证入口：DialogFsm + 回话词穷尽检查
+npm run verify:formal                             # 形式验证入口：DialogFsm + 回话词穷尽检查 + tests/announce-fsm-verify.ts
 npm run verify:secrets                            # 公开仓防泄漏扫描（禁入路径 + 高置信度密钥/公网 IPv4）
 npm run verify:pack                               # 两个包的 npm pack --dry-run（发包内容体检）
 npm run verify:release                            # 真实双包构建 + 清单校验 + 净室 npm install 冒烟

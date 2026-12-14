@@ -162,7 +162,14 @@ ssh -i $k user@host "echo $b64 | base64 -d | bash -s"
   重连由 `agent.lastLedgerLane()` 播种 `initialKernelState`；`kernel.ts` 的 `step()`
   已按区域拆为 `stepInput` / `stepPlayback` / `stepDialog`。
 
-改判定先看 [ADR-0003](docs/adr/0003-deterministic-kernel.md) 与 `state-machines.md` §5.9。
+改判定先看 [ADR-0003](docs/adr/0003-deterministic-kernel.md) 与 `state-machines.md` §5.9。治理与投递相关判定再按主题查：
+
+- [ADR-0006](docs/adr/0006-ledger-v2-outbox-correlation-compaction.md)：后台任务账本 v2 —— 执行与投递分离、单一账本 + `AnnouncementOutbox`；
+- [ADR-0007](docs/adr/0007-three-plane-task-control.md)：三平面解耦 —— `TaskControlRouter` 统一任务控制面；
+- [ADR-0008](docs/adr/0008-cordis-async-dispatch-ssot.md)：主会话 Cordis 收口 —— 异步移交只认宿主目标，`voice_report` 是汇报的权威正文；
+- [ADR-0009](docs/adr/0009-dual-context-resume.md)：双上下文续播 —— `spokenText` / `remainingText` 不再按转写逆向裁切；
+- [ADR-0010](docs/adr/0010-remove-async-text-protocol.md)：移除 `[ASYNC]` 文本协议 —— 派发后直接结束本轮，残留标记只在播报前清洗；
+- [ADR-0011](docs/adr/0011-unified-outbox-playback-settlement.md)：统一 Outbox 播放结算 —— **核心不变量：投递状态只能由具有明确投递身份的播放结算事件或明确的用户控制事件推进，自然语言不得直接改变投递状态**；落地在 `src/announcement-outbox.ts` / `src/playback-delivery-binder.ts`。
 
 ## 示例不要用真实地址
 
@@ -293,6 +300,8 @@ CLI（`src/main.ts`）、Web 插件（`packages/dsh-voice-web/src/driver.ts`）�
 - `sync_omni_snapshot` → `updateDynamicContext`。快照字符串没变就不发。控制面只留最新一份，发出去的是整份 `session.update`。
 - `send_tool_output` → `sendFunctionCallOutput`。
 - `delete_omni_items` → `deleteItems`，清掉未核实的助手项。
+- `deliver_report` → `commitReport`（新汇报交给前台 / 播报队列），随后 `syncPartialNotes()` 按 Outbox 事实降级旧注记并刷新单槽。
+- `emit_ui_asr_replace` → 纠偏字幕已随 `deliver_report` 交给 `taskReporter`，解释器不再单发。
 
 真车道实现了 `updateDynamicContext` 时，后台结论只进这一槽。`injectAnswer` 只留给没有这个方法的旧假车道。真车道上再把同一结论旁注进下一轮，Omni 会同时看到两份事实。
 

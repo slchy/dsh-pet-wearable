@@ -635,6 +635,8 @@ TTS」说的是另开一条朗读连接去念 dsh 正文，不是这条空窗汇
 | 车道已断，或既没有 `enqueueSpeech` 也没有 `speakFromText` | `'fallback'`。`pipelineMode === 'live'` 时 `allowTtsFallback` 为 false：只把文字交给界面，不调用 `speakCanned`。`onFallbackAnnounceSpoken(item, true)` 把投递记成 `interrupted` |
 | 播报出口结算 | `noteFallbackAnnounceSpoken` 把结局写成 `spoken` 或 `interrupted`。编排器不调用 `injectAnswer` |
 
+空窗路径旁的三条统一机制（[ADR-0011](adr/0011-unified-outbox-playback-settlement.md) §4.5–4.6）：U1 `PlaybackSettlement`（含 `generationComplete`）由内核播放事实生成，经 `settlePlaybackToDeliveryOutcome` 映射后写 `recordAttempt`；U2 `PlaybackDeliveryBinder` 把前台 `ticket` 与 Outbox `announceId` 显式绑定，`reconcileTurnOutcome` 用同一份结算；U4 结构化 `voice_report.entries[].source_ids` 经宿主校验成 `reportItems[].targetIds` 后逐条入 Outbox，部分投递的续播条目以 `resumeFront: true` 排回普通待播之前。
+
 `dispose()` 之后 `speakBackgroundReport` 直接 `'defer'`，在途的 `finishLive` 也不再补派。
 
 #### 6.2.1 播报结算：`dropped` 只算「从未开始」，失败不是结算

@@ -1,8 +1,8 @@
 # ADR-0009 续播双上下文：剩余正文不再按转写逆向裁切
 
-- 状态：已落地（2026-12-10 按代码核对）
+- 状态：已落地（2026-12-10 按代码核对）；§2.4 基于 2-gram 的 `foregroundCoveredRemaining` / `mark_source_covered` 前台覆盖判据已由 [ADR-0011](0011-unified-outbox-playback-settlement.md)（U1/U2）停用并从 `src/pipelines/live-session-store.ts` 移除，其余双上下文续播、停顿边界与打断续话机制继续生效。
 - 关系：补 [ADR-0004](0004-flattened-pipelines.md) 的播报空窗：打断之后「接着说什么」由本决策定义。不改 [ADR-0006](0006-ledger-v2-outbox-correlation-compaction.md) 的 `early` / `substantial` 分级，也不改 `announceId` 与 `remainingText` 的字段身份。`remainingText` 的**内容**不再被跨文本对齐切短。
-- 实现：`src/speech-residue.ts`、`src/persona.ts` 的 `buildLiveReportPrompt`、`src/pipelines/live-orchestrator.ts`、`src/pipelines/live-session-store.ts` 的 `foregroundCoveredRemaining`
+- 实现：`src/speech-residue.ts`、`src/persona.ts` 的 `buildLiveReportPrompt`、`src/pipelines/live-orchestrator.ts`；`src/pipelines/live-session-store.ts` 的 `foregroundCoveredRemaining` 已由 ADR-0011（U1/U2）移除（见 §2.4）。
 
 ## 1 背景
 
@@ -48,11 +48,13 @@
 
 普通首播（`resumeLeadIn` 不为真）不说「接着刚才说」，并禁止复读其它问题的答案或替未出现的问题补「没查到」。
 
-### 2.4 前台是否已经讲完，仍是覆盖判定，不切正文
+### 2.4 前台是否已经讲完，曾是覆盖判定，不切正文
 
-`foregroundCoveredRemaining` 用归一化后的整段 2-gram 判断前台这轮是否已经把剩余正文讲完，用来决定还要不要再播。它不写回 `remainingText`。门槛是代码里的这些数：归一化后前台不足 8 个码点则否；命中不足 3 或不足剩余 bigram 的 `0.50` 则否；剩余正文里有至少两句实质句（归一化后至少 4 个码点）时，两句必须都达到 `0.35`，更多句则至少 `ceil(句数 * 0.60)` 句达到 `0.35`。短回答只覆盖其中一句不算整段讲完。
+> 注（[ADR-0011](0011-unified-outbox-playback-settlement.md) U1/U2）：本节基于 2-gram 的 `foregroundCoveredRemaining` / `mark_source_covered` 前台覆盖判据已停用，并已从 `src/pipelines/live-session-store.ts` 移除；投递状态只由带明确身份的播放结算或显式用户控制推进。以下保留为历史描述，其余双上下文续播、停顿边界与打断续话机制继续生效。
 
-`LiveOrchestrator` 在此之外还有一条补充：非预裁公告上，已听前缀单独没盖住全文，但「已听前缀 + 本轮前台」（前台至少 8 个归一化码点）盖住了，也视为补播完毕。
+`foregroundCoveredRemaining` 曾用归一化后的整段 2-gram 判断前台这轮是否已经把剩余正文讲完，用来决定还要不要再播。它不写回 `remainingText`。门槛曾是代码里的这些数：归一化后前台不足 8 个码点则否；命中不足 3 或不足剩余 bigram 的 `0.50` 则否；剩余正文里有至少两句实质句（归一化后至少 4 个码点）时，两句必须都达到 `0.35`，更多句则至少 `ceil(句数 * 0.60)` 句达到 `0.35`。短回答只覆盖其中一句不算整段讲完。
+
+`LiveOrchestrator` 当时在此之外还有一条补充（已随 ADR-0011 §6.2 的纯文本核销清理一并删除）：非预裁公告上，已听前缀单独没盖住全文，但「已听前缀 + 本轮前台」（前台至少 8 个归一化码点）盖住了，也视为补播完毕。
 
 ## 3 不选的做法
 
@@ -60,7 +62,7 @@
 |:--|:--|
 | 继续用转写把 dsh 原文切成「未播尾巴」再交给 omni | 两份文本不是同一份字。切点一错，WAL 里的 `remainingText` 就永久缺段 |
 | 0 字节打断也记一段已听、并加「接着刚才说」 | 一个音都没出去。导语会让模型以为前文已经讲过 |
-| 删掉一切 2-gram | 续播提示不再靠它切正文。前台代播是否覆盖整段剩余，现行仍用 `foregroundCoveredRemaining` 的 2-gram，避免短回答被当成整段已播 |
+| 删掉一切 2-gram | 续播提示本来就不靠它切正文。前台代播是否覆盖整段剩余的 2-gram 判据已由 ADR-0011（U1/U2）停用并移除；投递只认播放结算，不再用短回答近似整段已播 |
 
 ## 4 后果
 
@@ -68,4 +70,4 @@
 - omni 续播看到的是「禁止重说的已听转写」加「完整待播」，不是本地切好的半句。
 - 旧 WAL 里已经被预裁过的 `remainingText` 不会被当成新的双上下文前缀。
 - 计划里「`alreadyHeard` 为空就不加『接着刚才说』」与现行提示不一致：导语由 `resumeLeadIn` 决定；空的已听段只是少了「已经听过」那一栏。
-- `speech-residue.ts` 不再包含 `computeSpeechResidue` 一类逆向切分。覆盖判定的 2-gram 留在 `live-session-store.ts`。
+- `speech-residue.ts` 不再包含 `computeSpeechResidue` 一类逆向切分。覆盖判定的 2-gram 已由 ADR-0011（U1/U2）从 `live-session-store.ts` 移除。

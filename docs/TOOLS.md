@@ -57,7 +57,7 @@
 | 这条链有没有一处不符合设计 | `scripts/fsm-trace-check.ts <档案>` | 违规列表（退出码 0/1；用法/读文件错误 2） |
 | **这条会话跑的是哪条管道、为什么快车道没接上** | 启动日志第一行（`pipeline-mode` 打出 mode 与理由）+ [`src/pipeline-mode.ts`](../src/pipeline-mode.ts) | `VOICE_PIPELINE` 是否显式、`live` 缺 key 会直接抛错；`live` 下 `FastLlmClient` 根本不建 |
 | **判定逻辑改了以后历史档案还认不认**（听到多少 / 少听没少听 / 该不该回注） | `scripts/kernel-replay.ts <events.jsonl>` | 逐轮 kernel 裁决 vs 档案里 `turn.end` 记的；有分歧退出码 1 |
-| **状态机还有没有走不到 / 走错的边** | `npm run verify:formal`（`tests/fsm-verify.ts` + `tests/backchannel-verify.ts`） | 36 配置 / 330 转移的穷尽探索（INV1–INV10 + P1–P5）+ 22 条 `isBackchannelOnly` 用例（退出码 0/1） |
+| **状态机还有没有走不到 / 走错的边** | `npm run verify:formal`（`tests/fsm-verify.ts` + `tests/backchannel-verify.ts` + `tests/announce-fsm-verify.ts`） | 36 配置 / 330 转移的穷尽探索（INV1–INV10 + P1–P5）+ 22 条 `isBackchannelOnly` 用例 + `AnnounceFsm` / 决策函数穷举（INV-A1..A9 + INV-S1-5 + INV-S7-1..3）；退出码 0/1 |
 | `dsh` 内部那几秒花在哪 | `scripts/dsh-timeline.ts <会话目录>` | Miai 档案与 dsh session log 同轴 |
 | 「开跑→首块」是模型的锅还是 TTS 的锅 | `bench/tau2/reply_breakdown.py` | `dsh_ms` vs `tts_first_ms` |
 | 改了一行代码，端到端快了没有 | `bench/replay/run.py`（同一份真机音频） | 同口径前后对比。比对器单测是 `bench/replay/baseline.test.ts`，进 `npm run test:bench`，不进 `npm test` |
@@ -273,10 +273,12 @@ P90 用**线性插值**（`percentile()`），不是最近秩 —— 两者在 6
 | `bench/eval/server.ts` | 隔离沙盒：生产装配 + stub dsh，不碰生产端口、生产 MEMORY、生产档案 |
 | `bench/eval/runner.ts` | 按 `manifest.json` 原速推 eval-v1 的 11 场 55 轮 PCM，写出 `run-artifact.json` |
 | `bench/eval/score.ts` | 离线准确率 + 延迟护栏。`node bench/eval/score.ts --compare <基线> <候选>`。延迟复用 `latency-report.ts` |
-| `bench/eval/score.test.ts` | 打分口径。与 `bench/replay/baseline.test.ts` 一起由 `npm run test:bench` 跑；三套一起是 `npm run test:all` |
+| `bench/eval/score.test.ts` | 打分口径。与 `bench/replay/baseline.test.ts` 一起由 `npm run test:bench` 跑；`npm run test:all` 覆盖根 TS + `bench/eval` + `bench/replay` + web 四套 |
 | `bench/e2e/run.py` | 真机全自动：**不接眼镜**，手机当喇叭和话筒 |
 | `bench/e2e/synth.mjs` | 在服务器上用线上同一条 TTS 合成「用户会说的话」 |
 | `bench/e2e/mictap/build.py` | 打 MicTap APK（手机录 PCM 用；`app_process` 那条路会被 audioserver 静音） |
+
+`bench/jio/test_jio_bench.py`（含 J1 漂移场景与 `assert_installed_profile_synced` 守卫）是 Python 离线单测，不属 `npm run test:all`，单独跑 `python -m unittest bench.jio.test_jio_bench`。
 
 **为什么优先 `replay` 而不是 `e2e`**：`replay` 输入是同一份音频，跨次可比；
 `e2e` 每轮内容不同，只能看"通不通"。
@@ -488,12 +490,16 @@ inline 回退时同一位置写 `主线程 inline`。
   `名字（简介）`，简介压成单行，超过 48 个码点就留前 47 个再加 `…`。
   目录写明这些工具已从主对话隐藏，外部查询要调 `subagent`，多项独立查询同轮并发。
   子代理不注册这份目录，也不 `restrict`。
-- **`voice_report`。** 只在根会话注册。参数 `items`（至少一条非空字符串）必填；
-  可选 `emotion`（八个标签，与 `src/emotion.ts` 的 `EMOTION_LABELS` 同值：
-  开心 / 得意 / 惊讶 / 平静 / 担心 / 委屈 / 生气 / 厌恶）、`canonical_user`、
-  `needs_confirm`。成功时 `concludeTurn()`，`presentationMeta` 带
+- **`voice_report`。** 只在根会话注册。`parameters.required` 为 `[]`：汇报后台结果
+  优先用 `entries: [{ speech, source_ids? }]`，`source_ids` 照抄完成通知首行
+  `Background subagent <UUID> finished` 或派发返回的真实 ID，严禁编造；仍兼容旧版
+  `items`（至少一条非空字符串）。可选 `emotion`（八个标签，与 `src/emotion.ts` 的
+  `EMOTION_LABELS` 同值：开心 / 得意 / 惊讶 / 平静 / 担心 / 委屈 / 生气 / 厌恶）、
+  `canonical_user`、`needs_confirm`。成功时 `concludeTurn()`，`presentationMeta` 带
   `kind: 'voice_report'`。`src/session/turn-router.ts` 的 `parseVoiceReport`
-  只接受 `ok === true` 且条目非空的载荷；`meta.kind` 不是 `voice_report` 时直接拒绝，
+  只接受 `ok === true` 且条目非空的载荷，同步解析 `entries` 与旧 `items` 生成
+  初始 `reportItems`；宿主再按 `observedHostTargets` / 本轮终局证据过滤
+  `targetIds`（为空则省略）；`meta.kind` 不是 `voice_report` 时直接拒绝，
   不回退自由文本。情绪不在枚举里整份作废。
 - **子代理人设与 effort。** `mcp/profile.cordis.yml` 里 `llm-deepseek` 是 `off`，
   `tool-subagent.agentOptions` 的是 `max`（2026-12-10 用户决定）。注释保留历史顾虑：
@@ -505,8 +511,8 @@ inline 回退时同一位置写 `主线程 inline`。
   以及 profile 的 `personaSuffix`）要求外部 `mcp__*` 交给 `subagent`，同轮多项查询并发
   派发，派发后主对话直接结束本轮、不再输出正文。宿主侧目标以 `asyncDispatches` 为准
   （`src/session/types.ts` 的 `AsyncDispatchTarget`：`targetId` + `kind`，可选
-  `label`）。`label` 来自 `subagent/catalog.label` / `job/registered.label`，
-  经 `normalizeDispatchLabel`：空白折叠、`trim`、按码点截到 60。扇出（至少两个目标）
+  `childId`、`parentSessionId`、`label`）。`label` 来自 `subagent/catalog.label` /
+  `job/registered.label`，经 `normalizeDispatchLabel`：空白折叠、`trim`、按码点截到 60。扇出（至少两个目标）
   且任务仍在 `handed_off`、非静默时，主任务查询可被这条标签换成更短的宿主标签
   （`src/background-task-bus.ts` 的 `fanoutRefinedLabel`）；对不上或为空就保持原查询。
 
@@ -539,12 +545,13 @@ inline 回退时同一位置写 `主线程 inline`。
 | `tools/fake-v2-device.ts` | 假 v2 设备：`CaptureImage` / 电量上报。`--host <服务器地址> --port <端口> --tls --token <hex>` |
 | `scripts/watch-tune.sh` | 两端日志同时抓、按时间对齐（本机或能 ssh 到 `<服务器地址>`） |
 | `scripts/env-dump.py` | 见 §7 |
-| `npm run verify:formal` | 形式验证入口：`tests/fsm-verify.ts`（`DialogFsm` 穷尽状态空间：36 配置 / 330 转移 + INV1–INV10 + P1–P5）+ `tests/backchannel-verify.ts`（22 条 `isBackchannelOnly` 用例）。**不在 `npm test`**（那份 glob 只收 `.test.ts`，含 `tests/contracts/`），改状态机或回话词后单跑 |
+| `npm run verify:formal` | 形式验证入口：`tests/fsm-verify.ts`（`DialogFsm` 穷尽状态空间：36 配置 / 330 转移 + INV1–INV10 + P1–P5）+ `tests/backchannel-verify.ts`（22 条 `isBackchannelOnly` 用例）+ `tests/announce-fsm-verify.ts`（`AnnounceFsm` / 决策函数穷举：INV-A1..A9 + INV-S1-5 + INV-S7-1..3）。**不在 `npm test`**（那份 glob 只收 `.test.ts`，含 `tests/contracts/`），改状态机或回话词后单跑 |
 
 `npm run` 入口：`start` / `pair` / `sim` / `typecheck` / `test` / `test:bench` / `test:web` / `test:all` / `mutate` / `verify:formal` / `verify:secrets` / `verify:pack` / `verify:release` / `version:bump` / `install-profile`
 （`prepublishOnly` 是生命周期钩子，不算入口）。`npm test` 只跑 `tests/*.test.ts` 与 `tests/contracts/*.test.ts`。
 `bench/replay/baseline.test.ts` 与 `bench/eval/*.test.ts` 在 `npm run test:bench`；
-连根测试、bench、web 用 `npm run test:all`。
+`npm run test:all` 覆盖根 TS + `bench/eval` + `bench/replay` + web 四套。
+`bench/jio/test_jio_bench.py`（Python 离线单测）不属 `test:all`，单独 `python -m unittest bench.jio.test_jio_bench`。
 其余一律直接 `node <路径>`。`.ts` / `.mts` 在 Node ≥ 22.18 上直接跑（类型擦除已默认开，
 `package.json` 的 `engines.node` 也是 `>=22.18.0`）；老版本要加 `--experimental-strip-types`，
 几个 .ts 脚本的头部注释里带着它，加上也无害。

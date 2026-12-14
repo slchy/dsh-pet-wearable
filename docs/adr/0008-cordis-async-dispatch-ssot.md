@@ -31,9 +31,11 @@ dsh 的 Cordis 插件可以在 `agent/created` 时改工具可见性并注册工
 
 工具参数：`items`（非空字符串数组）、可选 `emotion`（与插件内八个情绪字面量一致）、可选 `canonical_user`、可选 `needs_confirm`。`execute` 校验后调用 `exec.concludeTurn()`，并用 `presentationMeta` 写出 `kind: 'voice_report'`。
 
+> 注（U4 + `c5b6c01` 修订）：`parameters.required` 现为 `[]`，不再强制 `items`。汇报后台结果优先使用 `entries: [{ speech, source_ids? }]`：`source_ids` 直接照抄完成通知首行 `Background subagent <UUID> finished` 或派发返回的真实 ID，严禁编造；旧版 `items` 仍兼容。工具结果经 `reportItems` 原样透传至 `TurnRouter`。
+
 `TurnRouter` 只消费本轮登记过的 `voice_report` 调用。`tool/result` 有 `meta` 时必须 `kind === 'voice_report'`，非法则拒绝，不退回自由文本。缺省 `meta` 才解析同一 `callId` 的 JSON。通过后 `speech` 由 `items` 按行拼接，并置 `foregroundStructuredReport`，避免后续空白或纯 `[ASYNC]` 把这份正文冲掉。
 
-没调用该工具的短回复仍可以是普通文本。`NO_OP_META_REMARK` 与 `isRedundantSpontaneousRecap` 已不在 `src/turn-router.ts`。
+没调用该工具的短回复仍可以是普通文本。`NO_OP_META_REMARK` 与 `isRedundantSpontaneousRecap` 已不在 `src/session/turn-router.ts`。
 
 ### 2.3 初次移交以宿主目标为准
 
@@ -55,7 +57,7 @@ dsh 的 Cordis 插件可以在 `agent/created` 时改工具可见性并注册工
 | 有宿主目标，剥掉控制头后没有可朗读正文 | 同样视为异步移交，不因「没有可朗读的内容」抛错 |
 | 合法任务结果信封 | 按同步结果处理，即使正文里出现 `[ASYNC]` |
 
-`[ASYNC]` / `【ASYNC】`、`[原意: …]` 与情绪头的剥法只有 `src/control-tags.ts` 这一份。`isAsyncDispatchTag` 先剥开头最多两轮原意头和情绪头，再看剩下是不是整行标记。
+`[原意: …]` 与情绪头的剥法只有 `src/control-tags.ts` 这一份。`src/control-tags.ts` 已无 `isAsyncDispatchTag`，遗留 `[ASYNC]` / `【ASYNC】` / `［ASYNC］` 的清洗统一收口在 `src/emotion.ts` 的 `cleanForSpeech`（[ADR-0010](0010-remove-async-text-protocol.md) §2.4）。
 
 `BackgroundTaskBus` 归一化目标时优先用 `asyncDispatches` 里 `targetId` 非空且 `kind` 合法的项。列表缺失或没有任何合法项时，才回退旧的单目标字段。两条都没有则拒绝收养，理由是缺少宿主目标证据。扇出（两个及以上目标）时，兄弟任务的 `query` 优先用该目标的 `label`。
 

@@ -1,12 +1,12 @@
 # ADR-0011 统一 Outbox 投递与播放结算：自然语言不再推进投递状态
 
-- 状态：已落地（U1、U2、U3、U4 已落地；设备级播放游标仍为后续独立切片）
+- 状态：已落地（U1、U2、U3、U4 已落地；U4 落地 `63f1779`，S1/S2/S3 修复 `c5b6c01`；设备级播放游标仍为后续独立切片）
 - 关系：延续并贯彻 [ADR-0006](0006-ledger-v2-outbox-correlation-compaction.md) 的执行与投递分离；修订 [ADR-0010](0010-remove-async-text-protocol.md) 中 K6 关于混合轮重复播报、后续走向 Neon C1 片 2–4 的路线；正式暂停 / 替代 Neon C1 片 2–4 的前台认领状态机方案（`pendingForegroundClaims`、`claimToken`、`hold/confirm/release`、2-gram 逐目标认领、合批句级拆分去重）。[ADR-0009](0009-dual-context-resume.md) §2.4 的「前台 2-gram 覆盖剩余正文」只保留为历史描述，其核销语义由本文 §6 停用；ADR-0009 的续播双上下文（`spokenText` / `remainingText`）不变。
 - 实现（U1）：`src/engine-contract.ts`、`src/kernel.ts`、`src/kernel-runtime.ts`、`src/turn-runner.ts`、`src/engines/live-voice-engine.ts`、`src/engines/cascade-voice-engine.ts`、`src/pipelines/cascade-agent.ts`、`src/providers.ts`、`src/app/dialog.ts`、`src/announcement-outbox.ts`、`src/pipelines/live-session-store.ts`、`src/pipelines/live-orchestrator.ts`；契约测试 `tests/slice-u1-playback-settlement-and-no-text-writeoff.test.ts`。
 - 实现（U2）：`src/playback-delivery-binder.ts`（无状态机共享薄模块）、`src/pipelines/live-orchestrator.ts`、`src/pipelines/cascade-ledger-bridge.ts`、`src/session.ts`、`src/session/types.ts`、`src/pipelines/live-session-store.ts`（删除孤儿 `mark_source_covered` effect）、`src/providers.ts`（U2 暂留 `@deprecated` 字段，U3 已删除）；契约测试 `tests/slice-u2-unified-foreground-outbox-binding.test.ts`。
 - 实现（U3）：`packages/dsh-voice-web/src/in-process-agent.ts`、`src/providers.ts`；契约测试 `packages/dsh-voice-web/tests/slice-u3-web-multitarget-alignment.test.ts`。
-- 实现（U4）：`src/background-task-bus.ts`（按结构化条目逐项入队与零漏播兜底）、`src/playback-delivery-binder.ts`（多条连续音频保守结算）、`src/pipelines/live-orchestrator.ts` / `src/pipelines/cascade-ledger-bridge.ts`（前台 Path A 结构化绑定）、`src/app/announce-scheduler.ts` / `src/voice/connection.ts`（`resumeFront` 续播）；宿主校验与透传在 `mcp/mcp-subagent-guard.mjs`、`src/session/turn-router.ts`、`src/session.ts`、`src/providers.ts`；契约测试 `tests/slice-u4-structured-voice-report-and-playback-batching.test.ts`。
-- U2 事实：根管线已拔除 `asyncConsumedInTurn` 静默裁决 —— `DshSession.ask` 不再产出该字段，`LiveOrchestrator` 与 `CascadeLedgerBridge` 不再据此置 `silent: true`；`src/providers.ts` 的 `AgentReplyView.asyncConsumedInTurn` 当时仅作 `@deprecated` 兼容字段保留，U3 已将其与 Web 侧同步彻底删除。前台显式绑定公告经 `PlaybackDeliveryBinder` 接入 `reconcileTurnOutcome` 的 U1 播放结算，并在当前连接投影给 `AnnounceScheduler` 空窗补播；孤儿 `mark_source_covered` effect 与 `coverSources` 解释器已删除（Outbox 的 `markSourceCovered` / `coveredRefs` 接口保留给 U4）。
+- 实现（U4）：`src/background-task-bus.ts`（按结构化条目逐项入队与零漏播兜底）、`src/playback-delivery-binder.ts`（多条连续音频保守结算）、`src/pipelines/live-orchestrator.ts` / `src/pipelines/cascade-ledger-bridge.ts`（前台 Path A 结构化绑定）、`src/app/announce-scheduler.ts` / `src/voice/connection.ts`（`resumeFront` 续播）；宿主校验与透传在 `mcp/mcp-subagent-guard.mjs`、`src/session/turn-router.ts`、`src/session.ts`、`src/providers.ts`；契约测试 `tests/slice-u4-structured-voice-report-and-playback-batching.test.ts`。落地 `63f1779`，后续 S1/S2/S3 修复 `c5b6c01`。
+- U2 事实：根管线已拔除 `asyncConsumedInTurn` 静默裁决 —— `DshSession.ask` 不再产出该字段，`LiveOrchestrator` 与 `CascadeLedgerBridge` 不再据此置 `silent: true`；`src/providers.ts` 的 `AgentReplyView.asyncConsumedInTurn` 当时仅作 `@deprecated` 兼容字段保留，U3 已将其与 Web 侧同步彻底删除。前台显式绑定公告经 `PlaybackDeliveryBinder` 接入 `reconcileTurnOutcome` 的 U1 播放结算，并在当前连接投影给 `AnnounceScheduler` 空窗补播；孤儿 `mark_source_covered` effect 与 `coverSources` 解释器已删除（Outbox 的 `markSourceCovered` / `coveredRefs` 接口保留；U4 实际走 `PlaybackDeliveryBinder` + `recordAttempt`，该接口至今无生产调用方）。
 - U3 事实：Web `InProcessDshAgent.toView()` / `TurnState.legalAsyncTargets()` 已按**首次出现顺序**输出完整、去重的 `asyncDispatches`（含 `childId` / `parentSessionId` / `label`），并保留既有单目标兼容字段（`asyncTargetId` / `asyncKind` / `asyncChildId` / `asyncParentSessionId`），根治原 C1-03 的多目标丢失；混合轮（A 本轮终局、B 仍在运行）也同时输出两个目标，不再被压成单目标。`asyncConsumedInTurn` 已从仓根 `src/providers.ts` 与 Web `in-process-agent.ts` **彻底下线**（Web 的 `consumedInTurn` / `allLegalTargetsConsumedInTurn` 一并删除），任何视图都不再产出该键。
 - U4 事实：`voice_report` 的结构化 `entries` 由宿主校验后才转成 `reportItems[].targetIds`（模型自报的 `taskId` / `attemptId` 与未登记目标一律剥离）；总线按条目拆分入 Outbox（见 §4.6），前台 Path A 复用已有 `pending` 或按 Phase A 入队后绑定当前票据，多条连续音频未播完时逐条保守按 `early` 结算，续播条目以 `resumeFront: true` 排回普通待播之前。设备级播放游标仍是后续独立硬件 / 协议切片。
 
@@ -79,7 +79,7 @@ flowchart TD
 三条硬边界：
 
 1. **账本不携带投递字段。** `PersistedAttemptV2` 只有执行事实；`speechEnqueued` 是入队防重标记，不是「已听」标记。
-2. **Outbox 不接受文本作为写入口。** `recordAttempt` 只接受播放结算映射出的 `DeliveryAttemptOutcome` 或显式用户控制结果；`markSourceCovered` 只接受显式结构化来源（U1 起无生产调用方，U2 起对应 effect 与 `coverSources` 解释器已删除，接口留给 U4 的结构化 `sourceRefs`）。
+2. **Outbox 不接受文本作为写入口。** `recordAttempt` 只接受播放结算映射出的 `DeliveryAttemptOutcome` 或显式用户控制结果；`markSourceCovered` 只接受显式结构化来源（U1 起无生产调用方，U2 起对应 effect 与 `coverSources` 解释器已删除）。U4 实际通过 `PlaybackDeliveryBinder` + `recordAttempt` 闭环，`markSourceCovered` / `coveredRefs` 目前仅保留接口与单元测试、无生产调用方。
 3. **内核不依赖 `announceId`。** 它只产出带票据的结算事实；把结算落到哪条公告是编排层按显式绑定执行的，不是内核从文本里找的。
 
 ## 4 结算事实链（U1 播放结算 + U2 显式绑定）
@@ -187,17 +187,17 @@ U2 补上「明确投递身份」的可执行部分：**只**把播放前已经�
 
 端到端结果：前台完整播放 → `delivered`，`shouldSkipBackgroundReport` / `shouldSkipAnnounce` 为真，`AnnounceScheduler` 零重复播报；零音频或首帧前打断 → 保持 `pending`，当前连接在空窗直接补播；实质打断（如 `6s/10s` 或 `explicitPause`）→ `partially_delivered` 并暴露 `partialNotes` 供续播。**空窗调度本身仍走既有无票据 `recordAttempt`**，不伪造 `PlaybackSettlement`；Web 多目标 `asyncDispatches` 已由 U3 对齐仓根口径（见 §8），结构化 `voice_report` 与 Path A 绑定已由 U4 落地（见 §4.6）。
 
-U2 同时清理了 U1 的遗留死代码：`live-session-store.ts` 的 `LiveSessionEffect` 删除已无生产产生方的 `mark_source_covered` 成员，`live-orchestrator.ts` 删除孤儿的 `coverSources` 解释器分支；`AnnouncementOutbox.markSourceCovered` / `coveredRefs` 接口本身保留给 U4。
+U2 同时清理了 U1 的遗留死代码：`live-session-store.ts` 的 `LiveSessionEffect` 删除已无生产产生方的 `mark_source_covered` 成员，`live-orchestrator.ts` 删除孤儿的 `coverSources` 解释器分支；`AnnouncementOutbox.markSourceCovered` / `coveredRefs` 接口本身保留，但 U4 实际通过 `PlaybackDeliveryBinder` + `recordAttempt` 闭环，`markSourceCovered` 目前仅保留接口与单元测试、无生产调用方。
 
 ### 4.6 U4 结构化 `voice_report` 与按项投递
 
 U4 把「来源身份」从自然语言反推改成宿主结构化校验，并把多目标播报拆成条目级投递：
 
 1. **宿主校验**：`voice_report` 支持 `entries: Array<{ speech, source_ids? }>`，`TurnRouter` 只保留属于本轮终局证据（自发轮）或 `observedHostTargets`（前台轮 / 放手租约轮）的目标，输出 `reportItems[].targetIds`；模型编造的 `taskId` / `attemptId` / 未登记目标一律剥离。无 `targetIds` 的自由文本保留为无源条目，不得据此猜归属。
-2. **总线按项拆分**（`BackgroundTaskBus.settleLedgerEvidenceBatch`）：本批 `settled` 构建后，只要至少一条结构化条目命中本批实际结算的宿主目标，就按条目独立入 Outbox。每条用自身清洗后的 `speech`、`nonSilentMatches` 反查出的 `sourceRefs`、合并去重 `query` 与确定性幂等键 `${batchKey}::${sortedRefs}`（无 `batchKey` 时省略）以 `requireUnclaimed: true` 入队，并独立 `deliver(report)`；成功项同步清除对应目标的 native fallback 与 fanout sibling。单条撞 `SpeechAlreadyClaimedError` 只跳过已认领目标，不中止循环、不阻塞同轮其余未认领条目。没有任何条目命中时 100% 保持既有 N:1 单条合批。对本批未被成功条目覆盖的非静默目标，用无源条目文本（缺失时回落整段清洗文本）兜底入队，确保零漏播。单目标自发轮 `ingestCompatibleLedgerAnnouncement` 优先采用命中该目标的条目正文；无命中或无 `reportItems` 时原 `body` 一字不改。
+2. **总线按项拆分**（`BackgroundTaskBus.settleLedgerEvidenceBatch`）：本批 `settled` 构建后，只要至少一条结构化条目命中本批实际结算的宿主目标，就按条目独立入 Outbox。每条用自身清洗后的 `speech`、`nonSilentMatches` 反查出的 `sourceRefs`、合并去重 `query` 与确定性幂等键 `${batchKey}::${sortedRefs}`（无 `batchKey` 时省略）以 `requireUnclaimed: true` 入队，并独立 `deliver(report)`；成功项同步清除对应目标的 native fallback 与 fanout sibling。单条撞 `SpeechAlreadyClaimedError` 只跳过已认领目标，不中止循环、不阻塞同轮其余未认领条目。没有任何条目命中时 100% 保持既有 N:1 单条合批。对本批未被成功条目覆盖的非静默目标，用无源条目文本（缺失时回落整段清洗文本）兜底入队，确保零漏播。`c5b6c01` S2 修订：结构化批结算中，若存在未归属条目正文（`unattributedSpeeches.length > 0`），则用其覆盖全部未覆盖目标；若所有条目均已显式归属其他目标且无未归属正文（`unattributedSpeeches.length === 0`），被遗漏的原生 Phase A 兄弟保留 `speechEnqueued === false` 与既有 Phase A 回退计时器（不用其他目标正文认领），仅非原生 running 目标回落整段清洗文本兜底。单目标自发轮 `ingestCompatibleLedgerAnnouncement` 优先采用命中该目标的条目正文；无命中或无 `reportItems` 时原 `body` 一字不改。
 3. **前台 Path A 结构化绑定**：`LiveOrchestrator.fallbackDsh` 与 `CascadeLedgerBridge.bindStructuredForegroundReport` 对 `reply.reportItems` 逐项按 `targetIds` 反查账本中非静默、当前 active attempt 的 `binding.asyncTargetId` / `binding.childId`。已有独占 `pending` 公告只复用、重新投影并绑定 `PlaybackDeliveryBinder`，绝不重复入队；处于 Phase A（`isAttemptSpeechPending`）的条目以 `requireUnclaimed: true` 入队后绑定，硬闸拒绝再回退查已有 `pending`；仍在 `queued` / `running` / `unknown`、静默或已 `delivered` / `dismissed` 的任务零绑定、零入队。无 `targetIds` 的自由文本和委派话术同样零绑定。
 4. **多条连续音频保守结算**（`PlaybackDeliveryBinder.settle`）：同票绑定 `>= 2` 条公告且 `PlaybackSettlement` 未完整播完时，连续音频无法切分条目边界，逐条一律按 `{ kind: 'interrupted', progress: 'early', remainingText: 本条完整剩余正文 }` 结算，绝不把整轮合并的 `spokenText` 传给单条，也绝不按整轮字数把后项误判为 `substantial` / `delivered`；零音频 / 非法时长仍返回 `null` 保持 `pending`。完整播完（`generationComplete && !truncated && totalAudioMs > 0 && heardMs >= totalAudioMs`）时全部绑定条目正常结算为 `delivered`。
-5. **播放层续播**：`LiveOrchestrator.buildResumedReport()` 设置 `resumeFront: true`，`VoiceConnection.onTaskReport()` 透传到 `AnnounceScheduler.enqueue()`。续播条目跳过队首已有续播项后插入：有未过期 `pinnedPriority` 时只排在该优先目标同任务条目之后，否则排到全部普通待播之前。`AnnounceFsm` 迁移表零改动。
+5. **播放层续播**：`LiveOrchestrator.buildResumedReport()` 设置 `resumeFront: true`，`VoiceConnection.onTaskReport()` 透传到 `AnnounceScheduler.enqueue()`。`resumeFront: true` 在无未过期 `pinnedPriority` 时直接插至队首 `index 0`（有未过期 `pinnedPriority` 前缀时紧随其后），并替换同 `announceId` 的旧排队副本；普通重复入队仍严格忽略。`AnnounceFsm` 迁移表零改动。
 
 三条独立公告 `[A, B, C]` 的端到端顺序因此固定为：A 完整播完 `delivered`；B 中途打断 `partially_delivered`，只保留 B 自身 `remainingText`；C 未开播保持 `pending`。续播时 B 以 `resumeFront: true` 排回 C 之前，先播完 B 再顺延 C，A 不重播、B 不丢内容、C 不抢跑。
 
@@ -240,7 +240,7 @@ C1.1 的持久化认领原语不删除，但语义收窄为「回放入口兼容
 
 `LiveOrchestrator` 收到 `turn.recorded` 时（含 Omni 自由复述、逐字复述、续播尾段复述、DSH 兜底轮），Outbox 中 `pending` / `partially_delivered` 条目（无论有源或 0 源）全部保持原状态，绝不写入 `covered_foreground`。
 
-U2 进一步删除 `LiveOrchestrator` 中已无生产产生方的 `coverSources` 解释器与 `runEffect` 的 `mark_source_covered` 分支。`AnnouncementOutbox.markSourceCovered` / `coveredRefs` 接口本身不删，留给 U4 的结构化来源场景；U1 起无生产调用方，U2 起连对应 effect 与解释器也不再存在。
+U2 进一步删除 `LiveOrchestrator` 中已无生产产生方的 `coverSources` 解释器与 `runEffect` 的 `mark_source_covered` 分支。`AnnouncementOutbox.markSourceCovered` / `coveredRefs` 接口本身不删；U1 起无生产调用方，U2 起连对应 effect 与解释器也不再存在。U4 实际通过 `PlaybackDeliveryBinder` + `recordAttempt` 闭环，`markSourceCovered` 至今仅保留接口与单元测试、无生产调用方。
 
 ### 6.3 零例外矩阵
 
@@ -261,7 +261,7 @@ U2 进一步删除 `LiveOrchestrator` 中已无生产产生方的 `coverSources`
 
 保留的接口：
 
-- `AnnouncementOutbox.markSourceCovered` 与 `coveredRefs` 完整保留，供 U4 的结构化来源场景使用；U1 不新增生产调用方，U2 删除 `mark_source_covered` effect 与 `coverSources` 解释器，二者都绝不由文本匹配触发。
+- `AnnouncementOutbox.markSourceCovered` 与 `coveredRefs` 完整保留（接口与单元测试）；U1 不新增生产调用方，U2 删除 `mark_source_covered` effect 与 `coverSources` 解释器，U4 实际通过 `PlaybackDeliveryBinder` + `recordAttempt` 闭环，`markSourceCovered` 至今无生产调用方；二者都绝不由文本匹配触发。
 - `classifyInterruptProgress` 保留，只用于真实的播放打断分级。
 - `recordAttempt`、暂停 / 续播 / 显式取消路径全部保留；它们的输入来自播放结算或用户控制，不是前台正文。
 
