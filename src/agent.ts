@@ -24,6 +24,7 @@ import type {
   HostProgressEvent,
   HostSettledEvent,
   ImageAttachment,
+  StructuredReportItem,
 } from './session.ts';
 import { DshSession } from './session.ts';
 import { isLegalHostAsyncTarget } from './session/types.ts';
@@ -288,6 +289,7 @@ export class VoiceAgent implements AgentProvider {
       text: string,
       evidence?: AnnounceEvidence,
       evidences?: readonly AnnounceEvidence[],
+      reportItems?: readonly StructuredReportItem[],
     ) => {
       // S24.3：关闭之后到达的回调不再进入任何出口或离线队列；只记身份。
       if (this.disposed) {
@@ -328,9 +330,14 @@ export class VoiceAgent implements AgentProvider {
         ...(evidence?.isProgress === undefined ? {} : { isProgress: evidence.isProgress }),
         ...(evidence?.status === undefined ? {} : { status: evidence.status }),
         ...(evidences === undefined ? {} : { evidences }),
+        ...(reportItems === undefined || reportItems.length === 0 ? {} : { reportItems }),
       };
       const meta: AnnounceMeta | undefined = envelope === null
-        ? (evidence === undefined && evidences === undefined ? undefined : hostMeta)
+        ? (evidence === undefined
+            && evidences === undefined
+            && reportItems === undefined
+          ? undefined
+          : hostMeta)
         : {
             taskId: envelope.taskId,
             attemptId: envelope.attemptId,
@@ -524,6 +531,10 @@ export class VoiceAgent implements AgentProvider {
     const context = note === undefined ? '' : `（系统注记：${note}）\n`;
     const prompt = `${context}哥刚才说：\n${asrText}`;
     const r = await this.session.ask(prompt, image, turn);
+    // U4：`reportItems` 是「本轮结构化汇报已交付」的凭据。正文被拆信封/清洗后分叉
+    // 或为空时不能再带出去，否则 Path A 会把已移除的条目误结为 delivered。
+    // 先剥掉，只有未改写正文的最终分支才按原样放回。
+    const { reportItems, ...base } = r;
     // S2：同步回复也可能是顶层或尾随的任务结果信封（带 UUID 头）。必须先拆信封再清洗，
     // 否则 `taskId=` / `attemptId=` 会被当正文念出去、污染 summary 与账本。
     // 标记在但形状不合法 → fail-closed，绝不把畸形头泄漏到 speech / text。
@@ -551,7 +562,7 @@ export class VoiceAgent implements AgentProvider {
     if (observedTarget && speech === '') {
       this.log(`  dsh     宿主已观测到异步目标，本轮无播报正文  ${toolsSummary}`);
       return {
-        ...r,
+        ...base,
         text: '',
         speech: '',
         emotion,
@@ -568,7 +579,7 @@ export class VoiceAgent implements AgentProvider {
       if (r.detached === true) {
         this.log('  dsh     已放手（用户走了），答案之后从播报口出');
         return {
-          ...r,
+          ...base,
           ...(textRewritten ? { text: content } : {}),
           speech: '',
           emotion,
@@ -594,9 +605,12 @@ export class VoiceAgent implements AgentProvider {
       this.log('  dsh     ⚠ 空工具口头承诺（toolCalls=0，回复含待查/已办表述）');
     }
     return {
-      ...r,
+      ...base,
       // 信封只用于路由：对外 `text` 也不得带 UUID 头，否则上游会把它当正文。
       ...(textRewritten ? { text: content } : {}),
+      // U4 fail-closed：正文在播报前被拆过信封/尾随块时，`speech` 已与原始
+      // `voice_report` 分叉，不能再把条目透传给 Path A 结算。
+      ...(!textRewritten && reportItems !== undefined ? { reportItems } : {}),
       speech: out,
       emotion,
       path: 'dsh',

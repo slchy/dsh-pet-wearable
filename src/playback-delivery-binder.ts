@@ -1,4 +1,5 @@
 import {
+  isPlaybackDeliveryComplete,
   settlePlaybackToDeliveryOutcome,
   type AnnouncementOutbox,
   type DeliveryAttemptOutcome,
@@ -103,6 +104,11 @@ export class PlaybackDeliveryBinder {
       endedAtMs: reconciliation.endedAtMs,
     };
     const results: PlaybackDeliverySettleResult[] = [];
+    // U4-S4：同票绑定 >= 2 条连续音频时无法切分条目边界。未完整播完的结算
+    // 里既有「整轮合并转写」又有逐条 remainingText，任何按整轮字数/时长做
+    // substantial 判定都会把后项提前核销；这里统一保守按 early 打断逐条保留。
+    const isMultiItem = entries.length >= 2;
+    const playbackComplete = isPlaybackDeliveryComplete(settlement);
     for (const entry of entries) {
       const current = outbox.get(entry.announceId);
       if (
@@ -112,13 +118,29 @@ export class PlaybackDeliveryBinder {
       ) {
         continue;
       }
-      const outcome = settlePlaybackToDeliveryOutcome(settlement, {
-        remainingText: entry.remainingText !== ''
-          ? entry.remainingText
-          : (current.remainingText ?? current.payload.speech),
-        ...(entry.spokenText === undefined ? {} : { spokenText: entry.spokenText }),
-        ...(entry.explicitPause === undefined ? {} : { explicitPause: entry.explicitPause }),
-      });
+      const fullRemaining = entry.remainingText !== ''
+        ? entry.remainingText
+        : (current.remainingText ?? current.payload.speech);
+      let outcome: DeliveryAttemptOutcome | null;
+      if (isMultiItem && !playbackComplete) {
+        // 零音频 / 非法时长保持 pending，不消耗早段重试计数。
+        const invalidDuration = !Number.isFinite(settlement.totalAudioMs)
+          || !Number.isFinite(settlement.heardMs);
+        outcome = invalidDuration || settlement.totalAudioMs <= 0 || settlement.heardMs <= 0
+          ? null
+          : {
+              kind: 'interrupted',
+              progress: 'early',
+              remainingText: fullRemaining,
+              ...(entry.explicitPause === true ? { explicitPause: true } : {}),
+            };
+      } else {
+        outcome = settlePlaybackToDeliveryOutcome(settlement, {
+          remainingText: fullRemaining,
+          ...(entry.spokenText === undefined ? {} : { spokenText: entry.spokenText }),
+          ...(entry.explicitPause === undefined ? {} : { explicitPause: entry.explicitPause }),
+        });
+      }
       // 零音频 / 非法时长：不消耗早段重试计数，公告保持 pending。
       if (outcome === null) continue;
       try {

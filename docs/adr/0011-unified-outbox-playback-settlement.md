@@ -1,13 +1,14 @@
 # ADR-0011 统一 Outbox 投递与播放结算：自然语言不再推进投递状态
 
-- 状态：已部分落地（U1、U2、U3 已落地；U4 规划中）
+- 状态：已落地（U1、U2、U3、U4 已落地；设备级播放游标仍为后续独立切片）
 - 关系：延续并贯彻 [ADR-0006](0006-ledger-v2-outbox-correlation-compaction.md) 的执行与投递分离；修订 [ADR-0010](0010-remove-async-text-protocol.md) 中 K6 关于混合轮重复播报、后续走向 Neon C1 片 2–4 的路线；正式暂停 / 替代 Neon C1 片 2–4 的前台认领状态机方案（`pendingForegroundClaims`、`claimToken`、`hold/confirm/release`、2-gram 逐目标认领、合批句级拆分去重）。[ADR-0009](0009-dual-context-resume.md) §2.4 的「前台 2-gram 覆盖剩余正文」只保留为历史描述，其核销语义由本文 §6 停用；ADR-0009 的续播双上下文（`spokenText` / `remainingText`）不变。
 - 实现（U1）：`src/engine-contract.ts`、`src/kernel.ts`、`src/kernel-runtime.ts`、`src/turn-runner.ts`、`src/engines/live-voice-engine.ts`、`src/engines/cascade-voice-engine.ts`、`src/pipelines/cascade-agent.ts`、`src/providers.ts`、`src/app/dialog.ts`、`src/announcement-outbox.ts`、`src/pipelines/live-session-store.ts`、`src/pipelines/live-orchestrator.ts`；契约测试 `tests/slice-u1-playback-settlement-and-no-text-writeoff.test.ts`。
 - 实现（U2）：`src/playback-delivery-binder.ts`（无状态机共享薄模块）、`src/pipelines/live-orchestrator.ts`、`src/pipelines/cascade-ledger-bridge.ts`、`src/session.ts`、`src/session/types.ts`、`src/pipelines/live-session-store.ts`（删除孤儿 `mark_source_covered` effect）、`src/providers.ts`（U2 暂留 `@deprecated` 字段，U3 已删除）；契约测试 `tests/slice-u2-unified-foreground-outbox-binding.test.ts`。
 - 实现（U3）：`packages/dsh-voice-web/src/in-process-agent.ts`、`src/providers.ts`；契约测试 `packages/dsh-voice-web/tests/slice-u3-web-multitarget-alignment.test.ts`。
+- 实现（U4）：`src/background-task-bus.ts`（按结构化条目逐项入队与零漏播兜底）、`src/playback-delivery-binder.ts`（多条连续音频保守结算）、`src/pipelines/live-orchestrator.ts` / `src/pipelines/cascade-ledger-bridge.ts`（前台 Path A 结构化绑定）、`src/app/announce-scheduler.ts` / `src/voice/connection.ts`（`resumeFront` 续播）；宿主校验与透传在 `mcp/mcp-subagent-guard.mjs`、`src/session/turn-router.ts`、`src/session.ts`、`src/providers.ts`；契约测试 `tests/slice-u4-structured-voice-report-and-playback-batching.test.ts`。
 - U2 事实：根管线已拔除 `asyncConsumedInTurn` 静默裁决 —— `DshSession.ask` 不再产出该字段，`LiveOrchestrator` 与 `CascadeLedgerBridge` 不再据此置 `silent: true`；`src/providers.ts` 的 `AgentReplyView.asyncConsumedInTurn` 当时仅作 `@deprecated` 兼容字段保留，U3 已将其与 Web 侧同步彻底删除。前台显式绑定公告经 `PlaybackDeliveryBinder` 接入 `reconcileTurnOutcome` 的 U1 播放结算，并在当前连接投影给 `AnnounceScheduler` 空窗补播；孤儿 `mark_source_covered` effect 与 `coverSources` 解释器已删除（Outbox 的 `markSourceCovered` / `coveredRefs` 接口保留给 U4）。
 - U3 事实：Web `InProcessDshAgent.toView()` / `TurnState.legalAsyncTargets()` 已按**首次出现顺序**输出完整、去重的 `asyncDispatches`（含 `childId` / `parentSessionId` / `label`），并保留既有单目标兼容字段（`asyncTargetId` / `asyncKind` / `asyncChildId` / `asyncParentSessionId`），根治原 C1-03 的多目标丢失；混合轮（A 本轮终局、B 仍在运行）也同时输出两个目标，不再被压成单目标。`asyncConsumedInTurn` 已从仓根 `src/providers.ts` 与 Web `in-process-agent.ts` **彻底下线**（Web 的 `consumedInTurn` / `allLegalTargetsConsumedInTurn` 一并删除），任何视图都不再产出该键。
-- U4（规划中）：`voice_report` 结构化 `sourceRefs` 尚未落地；设备级播放游标仍是后续独立硬件 / 协议切片。本文只冻结方向，不把规划写成已实现。
+- U4 事实：`voice_report` 的结构化 `entries` 由宿主校验后才转成 `reportItems[].targetIds`（模型自报的 `taskId` / `attemptId` 与未登记目标一律剥离）；总线按条目拆分入 Outbox（见 §4.6），前台 Path A 复用已有 `pending` 或按 Phase A 入队后绑定当前票据，多条连续音频未播完时逐条保守按 `early` 结算，续播条目以 `resumeFront: true` 排回普通待播之前。设备级播放游标仍是后续独立硬件 / 协议切片。
 
 ## 1 核心不变量
 
@@ -184,9 +185,21 @@ U2 补上「明确投递身份」的可执行部分：**只**把播放前已经�
 - `LiveOrchestrator.enqueueAndBindForegroundAnnouncement(ticket, input, opts?)`：先 `announcementOutbox.enqueue(input)`（同 `idempotencyKey` + 同 `sourceRefs` 幂等返回原公告），公告仍 `pending` 时经既有播报出口投影给当前连接的 `AnnounceScheduler`，再绑定 `{ announceId, remainingText, spokenText?, explicitPause? }`。`bindForegroundAnnouncements()` 只登记显式来源给出的条目。`reconcileTurnOutcome(info)` 保留 `turn.reconciled` 的普通对话结算，同时调 `deliveryBinder.settle(...)`，把 `delivered → spoken`、`partially_delivered → interrupted`、`pending` 保持待播投影回 `LiveSessionState` 并刷新 `syncPartialNotes()`。`dispose()` 只清绑定，未结算公告保持 `pending`。
 - `CascadeLedgerBridge.enqueueAndBindForegroundAnnouncement(...)` 写 `this.ledger.outbox.enqueue`，`pending` 时经 `emitToAnnouncer` 投影；`reconcileTurnOutcome(info)` 用同一个 binder 结算并返回 `PlaybackDeliverySettleResult[]`；`wrapCascadeWithLedger(inner, bridge)` 的 `reconcileTurnOutcome` **同时**调用 `inner.reconcileTurnOutcome?.(info)` 与 `bridge.reconcileTurnOutcome(info)`。`dispose()` 清空绑定，0 WAL 写入。
 
-端到端结果：前台完整播放 → `delivered`，`shouldSkipBackgroundReport` / `shouldSkipAnnounce` 为真，`AnnounceScheduler` 零重复播报；零音频或首帧前打断 → 保持 `pending`，当前连接在空窗直接补播；实质打断（如 `6s/10s` 或 `explicitPause`）→ `partially_delivered` 并暴露 `partialNotes` 供续播。**空窗调度本身仍走既有无票据 `recordAttempt`**，不伪造 `PlaybackSettlement`；Web 多目标 `asyncDispatches` 已由 U3 对齐仓根口径（见 §8），U4 的结构化 `voice_report` 仍为规划。
+端到端结果：前台完整播放 → `delivered`，`shouldSkipBackgroundReport` / `shouldSkipAnnounce` 为真，`AnnounceScheduler` 零重复播报；零音频或首帧前打断 → 保持 `pending`，当前连接在空窗直接补播；实质打断（如 `6s/10s` 或 `explicitPause`）→ `partially_delivered` 并暴露 `partialNotes` 供续播。**空窗调度本身仍走既有无票据 `recordAttempt`**，不伪造 `PlaybackSettlement`；Web 多目标 `asyncDispatches` 已由 U3 对齐仓根口径（见 §8），结构化 `voice_report` 与 Path A 绑定已由 U4 落地（见 §4.6）。
 
 U2 同时清理了 U1 的遗留死代码：`live-session-store.ts` 的 `LiveSessionEffect` 删除已无生产产生方的 `mark_source_covered` 成员，`live-orchestrator.ts` 删除孤儿的 `coverSources` 解释器分支；`AnnouncementOutbox.markSourceCovered` / `coveredRefs` 接口本身保留给 U4。
+
+### 4.6 U4 结构化 `voice_report` 与按项投递
+
+U4 把「来源身份」从自然语言反推改成宿主结构化校验，并把多目标播报拆成条目级投递：
+
+1. **宿主校验**：`voice_report` 支持 `entries: Array<{ speech, source_ids? }>`，`TurnRouter` 只保留属于本轮终局证据（自发轮）或 `observedHostTargets`（前台轮 / 放手租约轮）的目标，输出 `reportItems[].targetIds`；模型编造的 `taskId` / `attemptId` / 未登记目标一律剥离。无 `targetIds` 的自由文本保留为无源条目，不得据此猜归属。
+2. **总线按项拆分**（`BackgroundTaskBus.settleLedgerEvidenceBatch`）：本批 `settled` 构建后，只要至少一条结构化条目命中本批实际结算的宿主目标，就按条目独立入 Outbox。每条用自身清洗后的 `speech`、`nonSilentMatches` 反查出的 `sourceRefs`、合并去重 `query` 与确定性幂等键 `${batchKey}::${sortedRefs}`（无 `batchKey` 时省略）以 `requireUnclaimed: true` 入队，并独立 `deliver(report)`；成功项同步清除对应目标的 native fallback 与 fanout sibling。单条撞 `SpeechAlreadyClaimedError` 只跳过已认领目标，不中止循环、不阻塞同轮其余未认领条目。没有任何条目命中时 100% 保持既有 N:1 单条合批。对本批未被成功条目覆盖的非静默目标，用无源条目文本（缺失时回落整段清洗文本）兜底入队，确保零漏播。单目标自发轮 `ingestCompatibleLedgerAnnouncement` 优先采用命中该目标的条目正文；无命中或无 `reportItems` 时原 `body` 一字不改。
+3. **前台 Path A 结构化绑定**：`LiveOrchestrator.fallbackDsh` 与 `CascadeLedgerBridge.bindStructuredForegroundReport` 对 `reply.reportItems` 逐项按 `targetIds` 反查账本中非静默、当前 active attempt 的 `binding.asyncTargetId` / `binding.childId`。已有独占 `pending` 公告只复用、重新投影并绑定 `PlaybackDeliveryBinder`，绝不重复入队；处于 Phase A（`isAttemptSpeechPending`）的条目以 `requireUnclaimed: true` 入队后绑定，硬闸拒绝再回退查已有 `pending`；仍在 `queued` / `running` / `unknown`、静默或已 `delivered` / `dismissed` 的任务零绑定、零入队。无 `targetIds` 的自由文本和委派话术同样零绑定。
+4. **多条连续音频保守结算**（`PlaybackDeliveryBinder.settle`）：同票绑定 `>= 2` 条公告且 `PlaybackSettlement` 未完整播完时，连续音频无法切分条目边界，逐条一律按 `{ kind: 'interrupted', progress: 'early', remainingText: 本条完整剩余正文 }` 结算，绝不把整轮合并的 `spokenText` 传给单条，也绝不按整轮字数把后项误判为 `substantial` / `delivered`；零音频 / 非法时长仍返回 `null` 保持 `pending`。完整播完（`generationComplete && !truncated && totalAudioMs > 0 && heardMs >= totalAudioMs`）时全部绑定条目正常结算为 `delivered`。
+5. **播放层续播**：`LiveOrchestrator.buildResumedReport()` 设置 `resumeFront: true`，`VoiceConnection.onTaskReport()` 透传到 `AnnounceScheduler.enqueue()`。续播条目跳过队首已有续播项后插入：有未过期 `pinnedPriority` 时只排在该优先目标同任务条目之后，否则排到全部普通待播之前。`AnnounceFsm` 迁移表零改动。
+
+三条独立公告 `[A, B, C]` 的端到端顺序因此固定为：A 完整播完 `delivered`；B 中途打断 `partially_delivered`，只保留 B 自身 `remainingText`；C 未开播保持 `pending`。续播时 B 以 `resumeFront: true` 排回 C 之前，先播完 B 再顺延 C，A 不重播、B 不丢内容、C 不抢跑。
 
 ## 5 C1.1（`d8c4944`）兼容性裁定
 
@@ -254,7 +267,7 @@ U2 进一步删除 `LiveOrchestrator` 中已无生产产生方的 `coverSources`
 
 ## 7 工程取舍与当前边界
 
-**允许证据不足时适度重复播报。** 在 U4 的结构化 `voice_report` 落地前，若 Omni 在自由对话中顺口复述了某条待播公告，或快任务在没有结构化绑定下随口答出，后台仍会按 Outbox 再播一次。上限由 `speechEnqueued` 入队防重、Outbox 幂等键与既有队列策略收敛；**宁可重复，不可漏播**。这比用 2-gram 猜「已经说过」安全：猜错一次就是永久漏播，重复一次只是多听一句。
+**允许证据不足时适度重复播报。** U4 的结构化 `voice_report` 已落地，但没有 `targetIds` 的自由文本仍不绑定来源；若 Omni 在自由对话中顺口复述了某条待播公告，或快任务在没有结构化绑定下随口答出，后台仍会按 Outbox 再播一次。上限由 `speechEnqueued` 入队防重、Outbox 幂等键与既有队列策略收敛；**宁可重复，不可漏播**。这比用 2-gram 猜「已经说过」安全：猜错一次就是永久漏播，重复一次只是多听一句。
 
 **当前没有设备播放游标。** 设备协议尚未提供 `playback_progress`，播放进度继续依赖内核媒体时间估算（`sentMediaMs` / `playedAtMs` / `heardMs`），`devicePlayed` 只能证明「设备报告播过」，不能证明「尾音真的到了耳朵」。U1 用 `generationComplete + heardMs >= totalAudioMs + !truncated` 堵住 `160ms/10ms` 与流式 `1000/1000` 两个漏洞；真正的设备游标留作 U4 之后的独立硬件 / 协议切片，不阻塞本轮。
 
@@ -262,17 +275,17 @@ U2 进一步删除 `LiveOrchestrator` 中已无生产产生方的 `coverSources`
 
 **C1.1 冻结而不是删除。** 旧 WAL 仍可回放，`claimAttemptSpeech` 仍可被测试与离线工具调用；但生产代码不新增调用方。这样既避免升级即失败，也避免第二套「已认领」真相继续扩散。
 
-## 8 U3–U4 的落点（U3 已落地；U4 与设备游标规划中）
+## 8 U3–U4 的落点（U3、U4 均已落地；设备游标规划中）
 
-U2 已按原方向落地（见 §4.5）：拔除 `asyncConsumedInTurn → silent: true` 的提前投递裁决，建立 `Outbox.enqueue → announceId ↔ ticket 显式绑定 → 前台播放 → PlaybackSettlement → Outbox.recordAttempt` 统一通道，并让 `pending` 公告在当前连接 `AnnounceScheduler` 空窗补播。U3 也已落地：Web `InProcessDshAgent.toView()` / `legalAsyncTargets()` 与仓根 `AgentReplyView` 同口径输出完整、有序、去重的 `asyncDispatches`，两处 `asyncConsumedInTurn` 均已彻底删除。
+U2 已按原方向落地（见 §4.5）：拔除 `asyncConsumedInTurn → silent: true` 的提前投递裁决，建立 `Outbox.enqueue → announceId ↔ ticket 显式绑定 → 前台播放 → PlaybackSettlement → Outbox.recordAttempt` 统一通道，并让 `pending` 公告在当前连接 `AnnounceScheduler` 空窗补播。U3 也已落地：Web `InProcessDshAgent.toView()` / `legalAsyncTargets()` 与仓根 `AgentReplyView` 同口径输出完整、有序、去重的 `asyncDispatches`，两处 `asyncConsumedInTurn` 均已彻底删除。U4 见 §4.6。
 
 | 切片 | 状态 | 目标 | 与本文不变量的关系 |
 |---|---|---|---|
 | **U3** | 已落地 | Web `InProcessDshAgent.toView()` 输出完整 `asyncDispatches`，`legalAsyncTargets()` 保留 `childId` / `parentSessionId` / `label` 元数据，与仓根 `AgentReplyView` 同口径；单目标兼容字段保留 | 多目标不能再被压成单目标；投递身份来自宿主结构化目标 |
-| **U4** | 规划中 | `voice_report` 结构化 `sourceRefs`（宿主校验，禁止模型编造）、播放层按项合批与按项结算、`pending` / `partially_delivered` / `delivered` 的条目级推进 | 从源头消除「先揉成自然语言再反猜边界」；仍不引入 80% / 90% 阈值 |
+| **U4** | 已落地 | `voice_report` 结构化 `sourceRefs`（宿主校验，禁止模型编造）、播放层按项合批与按项结算、`pending` / `partially_delivered` / `delivered` 的条目级推进、`resumeFront` 续播 | 从源头消除「先揉成自然语言再反猜边界」；仍不引入 80% / 90% 阈值 |
 | **U4 之后** | 规划中 | 设备级 `playback_progress` 游标协议 | 用真实设备游标替换媒体时间估算；不改变「文本不推进投递状态」 |
 
-U2、U3 已落地，不再列为规划；U4 与设备级播放游标在代码与测试落地前仍只记为方向。
+U2、U3、U4 已落地，不再列为规划；只有设备级播放游标在代码与协议落地前仍只记为方向。
 
 ## 9 验收与后果
 
@@ -291,6 +304,10 @@ U3 的针对性验收覆盖：
 
 - `packages/dsh-voice-web/tests/slice-u3-web-multitarget-alignment.test.ts`：job / 子代理混合登记保留首次出现顺序、重复登记补齐缺失 `label` 且不产生重复项、单目标兼容字段完整、混合轮（A 本轮终局 + B 运行中）完整输出两个目标、全部目标同轮终局仍保留两项派发、Web Cascade 同轮收编两个非静默目标且运行中的目标经原生回退独立播报、普通同步轮与空白目标不产出异步字段。
 - `packages/dsh-voice-web/src/in-process-agent.ts` 与 `src/providers.ts` 均不再出现 `asyncConsumedInTurn`；Web 侧 `consumedInTurn` / `allLegalTargetsConsumedInTurn` 同步删除。
+
+U4 的针对性验收覆盖：
+
+- `tests/slice-u4-structured-voice-report-and-playback-batching.test.ts`：`voice_report` 结构化 `entries` 严格校验与旧 `items` 兼容、`TurnRouter` 只保留宿主登记的 `targetIds`、结构化条目经 session / agent 全程透传；两个已结算目标拆成两条独立 Outbox 公告且重放同批不增播、单条已认领不阻塞未认领兄弟、无源条目正文兜底未覆盖目标、无任何命中时仍保持 N:1 合批、单目标命中覆盖 legacy 正文且无命中时原正文不变；Live / Cascade 前台 Path A 仅绑定 Phase A 或已有 `pending` 的目标（运行中与无源条目零绑定、已有公告不重复创建）、零音频保持 `pending` / 完整播放转 `delivered`；同票多条连续音频未播完时逐条按 `early` 保守保持 `pending` 与完整 `remainingText`、完整播完全部 `delivered`；`resumeFront` 越过普通待播但不越过未过期优先门控，三条公告 A 送达 / B 部分送达 / C 待播后 B 续播先于 C 且 A 不重播。`AnnounceFsm` 迁移表零扩张。
 
 后果：
 

@@ -16,6 +16,10 @@ export const VOICE_REPORT_TOOL_NAME = 'voice_report';
 export const VOICE_REPORT_EMOTIONS = Object.freeze([
   '开心', '得意', '惊讶', '平静', '担心', '委屈', '生气', '厌恶',
 ]);
+const VOICE_REPORT_ARG_KEYS = new Set([
+  'items', 'entries', 'emotion', 'canonical_user', 'needs_confirm',
+]);
+const VOICE_REPORT_ENTRY_KEYS = new Set(['speech', 'source_ids']);
 
 /**
  * 独立 `spawn` 子代理的精简人设。
@@ -318,12 +322,29 @@ export function createVoiceReportTool() {
     parameters: {
       type: 'object',
       additionalProperties: false,
-      required: ['items'],
+      required: [],
       properties: {
         items: {
           type: 'array',
           description: '要播报的事实条目，至少一条；每条应可直接朗读。',
           items: { type: 'string' },
+        },
+        entries: {
+          type: 'array',
+          description: '可选结构化播报条目；汇报关联后台 subagent/job 结果时优先使用，每条给 speech 与宿主返回的 source_ids。',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['speech'],
+            properties: {
+              speech: { type: 'string', description: '可直接朗读的单条事实结论。' },
+              source_ids: {
+                type: 'array',
+                description: '可选：本条对应的宿主异步目标 ID（subagent childId 或 jobId），不得编造。',
+                items: { type: 'string' },
+              },
+            },
+          },
         },
         emotion: {
           type: 'string',
@@ -348,6 +369,18 @@ export function createVoiceReportTool() {
         properties: {
           ok: { type: 'boolean' },
           items: { type: 'array', items: { type: 'string' } },
+          entries: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['speech'],
+              properties: {
+                speech: { type: 'string' },
+                source_ids: { type: 'array', items: { type: 'string' } },
+              },
+            },
+          },
           emotion: { type: 'string', enum: emotionEnum },
           canonical_user: { type: 'string' },
           needs_confirm: { type: 'string' },
@@ -364,23 +397,83 @@ export function createVoiceReportTool() {
       if (!isPlainObject(args)) {
         throw new TypeError('voice_report 参数必须是对象');
       }
-
-      if (!Array.isArray(args.items)) {
-        throw new TypeError('voice_report.items 必须是字符串数组');
+      if (Object.keys(args).some((key) => !VOICE_REPORT_ARG_KEYS.has(key))) {
+        throw new TypeError('voice_report 包含未知参数');
       }
 
-      const items = [];
-      for (const item of args.items) {
-        if (typeof item !== 'string') {
-          throw new TypeError('voice_report.items 的每一项都必须是字符串');
+      const rawEntries = args.entries;
+      const hasEntries = rawEntries !== undefined;
+      let normalizedEntries;
+      if (hasEntries) {
+        // entries 优先：显式 null 也走这里 fail-closed，不能被旧 items 兜底成非结构化汇报。
+        if (!Array.isArray(rawEntries)) {
+          throw new TypeError('voice_report.entries 必须是数组');
         }
-        const trimmed = item.trim();
-        if (trimmed.length > 0) {
-          items.push(trimmed);
+        // 旧 items 若同时出现也必须是全字符串数组，不能靠它蒙混过关。
+        if (
+          args.items !== undefined
+          && !(Array.isArray(args.items) && args.items.every((item) => typeof item === 'string'))
+        ) {
+          throw new TypeError('voice_report.items 必须是字符串数组');
+        }
+        normalizedEntries = [];
+        for (const rawEntry of rawEntries) {
+          if (!isPlainObject(rawEntry)) {
+            throw new TypeError('voice_report.entries 的每一项都必须是对象');
+          }
+          if (Object.keys(rawEntry).some((key) => !VOICE_REPORT_ENTRY_KEYS.has(key))) {
+            throw new TypeError('voice_report.entries 的每一项只允许 speech 与 source_ids');
+          }
+          if (typeof rawEntry.speech !== 'string') {
+            throw new TypeError('voice_report.entries 的 speech 必须是字符串');
+          }
+          const speech = rawEntry.speech.trim();
+          let sourceIds;
+          if (rawEntry.source_ids !== undefined) {
+            if (
+              !Array.isArray(rawEntry.source_ids)
+              || rawEntry.source_ids.some((id) => typeof id !== 'string')
+            ) {
+              throw new TypeError('voice_report.entries 的 source_ids 必须是字符串数组');
+            }
+            sourceIds = [];
+            for (const rawId of rawEntry.source_ids) {
+              const id = rawId.trim();
+              if (id.length > 0 && !sourceIds.includes(id)) sourceIds.push(id);
+            }
+          }
+          if (speech.length === 0) continue;
+          normalizedEntries.push({
+            speech,
+            ...(sourceIds !== undefined && sourceIds.length > 0 ? { source_ids: sourceIds } : {}),
+          });
+        }
+        if (normalizedEntries.length === 0) {
+          throw new TypeError('voice_report.entries 至少需要一条非空 speech');
         }
       }
-      if (items.length === 0) {
-        throw new TypeError('voice_report.items 至少需要一条非空内容');
+
+      let items;
+      if (normalizedEntries !== undefined) {
+        items = normalizedEntries.map((entry) => entry.speech);
+      } else {
+        if (!Array.isArray(args.items)) {
+          throw new TypeError('voice_report.items 必须是字符串数组');
+        }
+
+        items = [];
+        for (const item of args.items) {
+          if (typeof item !== 'string') {
+            throw new TypeError('voice_report.items 的每一项都必须是字符串');
+          }
+          const trimmed = item.trim();
+          if (trimmed.length > 0) {
+            items.push(trimmed);
+          }
+        }
+        if (items.length === 0) {
+          throw new TypeError('voice_report.items 至少需要一条非空内容');
+        }
       }
 
       let emotion;
@@ -412,6 +505,7 @@ export function createVoiceReportTool() {
       return {
         ok: true,
         items,
+        ...(normalizedEntries === undefined ? {} : { entries: normalizedEntries }),
         ...(emotion ? { emotion } : {}),
         ...(canonicalUser ? { canonical_user: canonicalUser } : {}),
         ...(needsConfirm ? { needs_confirm: needsConfirm } : {}),

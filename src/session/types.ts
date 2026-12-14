@@ -100,6 +100,13 @@ export interface HostAsyncTarget {
 /** 自发播报轮带的宿主证据：这条结果对应哪个 child / job。 */
 export type AnnounceEvidence = HostAsyncTarget;
 
+/** `voice_report` 经宿主解析与校验后的单条结构化汇报项。 */
+export interface StructuredReportItem {
+  readonly speech: string;
+  /** 宿主校验通过的原始异步目标 ID 列表（`childId` / `jobId`），未命中宿主登记表的模型伪造 ID 一律剥离。 */
+  readonly targetIds?: readonly string[];
+}
+
 /** 单条宿主侧异步派发目标（来自本轮可核验的 subagent / job 宿主事件）。 */
 export interface AsyncDispatchTarget {
   readonly targetId: string;
@@ -169,6 +176,8 @@ export interface AskResult {
   asyncKind?: 'job' | 'continuable_subagent';
   /** 本轮观测到的全部宿主侧异步派发目标（含单轮多 subagent 并发扇出）。 */
   readonly asyncDispatches?: readonly AsyncDispatchTarget[];
+  /** 本轮经宿主校验的 `voice_report` 结构化汇报条目（缺省表示非结构化汇报）。 */
+  readonly reportItems?: readonly StructuredReportItem[];
 }
 
 /**
@@ -317,6 +326,7 @@ export type TurnEffect =
     readonly text: string;
     readonly evidence?: AnnounceEvidence;
     readonly evidences?: readonly AnnounceEvidence[];
+    readonly reportItems?: readonly StructuredReportItem[];
   };
 
 /** `cancelTurn` 的决定。RPC 与宽限定时由门面执行。 */

@@ -84,6 +84,7 @@ import type {
   BackgroundRetryOutcome,
   BackgroundTaskReport,
   BackgroundTaskSource,
+  StructuredReportItem,
 } from './providers.ts';
 
 export { parseCanonicalUserTag };
@@ -663,6 +664,17 @@ interface BatchMatch {
   readonly turnNo?: number;
 }
 
+/**
+ * U4-S3：结构化条目按命中目标归组后的待播事实。
+ *
+ * `matches` 是该组独占的非静默目标；`facts` 保留引用同一目标的多条独立正文
+ * （`seq` 为首次出现顺序），入队时按序用 `\n` 拼接，绝不丢后到的事实。
+ */
+interface StructuredSpeechGroup {
+  readonly matches: BatchMatch[];
+  readonly facts: { readonly seq: number; readonly speech: string }[];
+}
+
 /** 收集终局 evidence；全都有非空 noticeId 时按排序去重拼稳定幂等键。 */
 function collectTerminalEvidences(meta: AnnounceMeta | undefined): TerminalEvidences {
   const targetIds: string[] = [];
@@ -848,6 +860,37 @@ function speakable(
   const clean = cleanForSpeech(stripped.text);
   if (canonicalUser === undefined) return { clean, emotion, verbatim };
   return { clean, emotion, verbatim, canonicalUser };
+}
+
+/**
+ * U4-S3：单目标自发轮取命中该目标的结构化正文。
+ *
+ * 只认宿主已校验的 `reportItems[].targetIds`；无命中、空白目标或无结构化条目时
+ * 返回 `undefined`，调用方必须 100% 沿用原 `body`。同目标多条命中去空白后按
+ * 首次出现顺序换行拼接，绝不让无源条目的自由文本冒充该目标结论。
+ */
+function structuredSpeechForTarget(
+  meta: AnnounceMeta | undefined,
+  targetId: string | undefined,
+): string | undefined {
+  const target = (targetId ?? '').trim();
+  const items = meta?.reportItems;
+  if (target === '' || items === undefined || items.length === 0) return undefined;
+  const matched: string[] = [];
+  for (const candidate of items) {
+    const item = candidate as unknown;
+    if (item === null || typeof item !== 'object') continue;
+    const entry = item as StructuredReportItem;
+    const targetIds = entry.targetIds;
+    if (!Array.isArray(targetIds)
+      || !targetIds.some((id) => typeof id === 'string' && id.trim() === target)) {
+      continue;
+    }
+    const speech = typeof entry.speech === 'string' ? entry.speech.trim() : '';
+    if (speech !== '') matched.push(speech);
+  }
+  if (matched.length === 0) return undefined;
+  return matched.join('\n');
 }
 
 export class BackgroundTaskBus {
@@ -2887,7 +2930,27 @@ export class BackgroundTaskBus {
       this.writeLog('  后台    中间进度回调不结算任何账本尝试，仅审计');
       return;
     }
-    const spoken = speakable(body, undefined, emotion, (line) => this.writeLog(line));
+    // U4-S3：单目标自发轮优先采用命中该目标的结构化条目正文；无命中时 body 一字不改。
+    const structuredBody = structuredSpeechForTarget(meta, targetId);
+    // [Med #11] 结构化条目可能只剩 `[VERBATIM]` / 原意等标签（清洗后为空）；只有清洗后
+    // 仍有正文才采用它，否则必须回退 body，绝不能因结构化条目为空连 body 一起跳过。
+    const structuredSpoken = structuredBody === undefined
+      ? undefined
+      : speakable(structuredBody, undefined, emotion, (line) => this.writeLog(line));
+    const bodySpoken = speakable(body, undefined, emotion, (line) => this.writeLog(line));
+    const normalizedTargetForReport = (targetId ?? '').trim();
+    const allReportItemsForThisTarget = meta?.reportItems !== undefined
+      && meta.reportItems.length > 0
+      && meta.reportItems.every((entry) =>
+        Array.isArray(entry.targetIds)
+        && entry.targetIds.some((id) => id.trim() === normalizedTargetForReport));
+    // 若整轮结构化条目都归属当前单目标，且渲染后的 body 以其正文开头并带了后续确认句
+    //（`renderVoiceReport` 追加的 `needs_confirm` / `[原意]` 头），保留完整 bodySpoken。
+    const spoken = structuredSpoken !== undefined && structuredSpoken.clean.trim() !== ''
+      ? (allReportItemsForThisTarget && bodySpoken.clean.startsWith(`${structuredSpoken.clean}\n`)
+        ? bodySpoken
+        : structuredSpoken)
+      : bodySpoken;
     if (spoken.clean.trim() === '') {
       this.writeLog('  后台    外部播报为空，忽略');
       return;
@@ -3447,6 +3510,39 @@ export class BackgroundTaskBus {
       );
       return;
     }
+    // U4-S3：结构化 `voice_report` 至少有一条命中本批实际结算目标时，按条目拆成
+    // 独立公告逐项入队/交付；没有任何条目命中时 100% 保持既有 N:1 合批语义。
+    const structuredItems = meta?.reportItems;
+    if (structuredItems !== undefined && structuredItems.length > 0) {
+      const settledTargets = new Set(
+        settled.map((match) => match.targetId.trim()).filter((targetId) => targetId !== ''),
+      );
+      const hitsSettledTarget = structuredItems.some((candidate) => {
+        const item = candidate as unknown;
+        if (item === null || typeof item !== 'object') return false;
+        const targetIds = (item as StructuredReportItem).targetIds;
+        return Array.isArray(targetIds)
+          && targetIds.some((targetId) =>
+            typeof targetId === 'string' && settledTargets.has(targetId.trim()));
+      });
+      if (hitsSettledTarget) {
+        // [Med #13] 幂等键只看本组是否含已认领的运行目标，取代笼统的整批计数。
+        const claimedKeys = new Set(
+          claimedRunningMatches.map((match) => `${match.taskId}:${match.attemptId}`),
+        );
+        this.settleStructuredBatchItems({
+          settled,
+          recorded,
+          reportItems: structuredItems,
+          emotion,
+          spoken,
+          summary,
+          batchKey: terminal.batchKey,
+          claimedKeys,
+        });
+        return;
+      }
+    }
     const combinedQuery = combineQueryTexts(settled.map((match) => match.queryText));
     // 已播目标被跳过时不能沿用完整合批幂等键：那条键对应的公告并不存在，
     // 沿用会与「上一次完整合批」冲突并吞掉本批剩余目标。
@@ -3548,6 +3644,392 @@ export class BackgroundTaskBus {
       `  后台    合批回调完成 ${settled.length} 条（含原生预结算）`,
     );
     this.deliver(report);
+  }
+
+  /**
+   * U4-S3：按结构化条目归组入 Outbox、逐组交付。
+   *
+   * 先按命中目标（含目标集重叠的连通分量）归组：引用同一目标的多条独立事实合并
+   * 成同一条公告，绝不因已覆盖而静默丢弃。每条只认宿主 `targetIds` 反查到的本批
+   * `settled` 目标（绝不认模型文本自报的 `taskId` / `attemptId`），独立幂等键来自
+   * 本批 `batchKey` + 本组 `sourceRefs`，且本组不含已认领运行目标。
+   * 单组撞 `SpeechAlreadyClaimedError` 只跳过已认领目标，同轮其余未认领条目照常
+   * 入队并交付；最后对本批未被任何已成功条目覆盖的非静默目标用未归属条目文本
+   * 兜底，确保零漏播。
+   */
+  private settleStructuredBatchItems(input: {
+    readonly settled: readonly BatchMatch[];
+    readonly recorded: readonly BatchMatch[];
+    readonly reportItems: readonly StructuredReportItem[];
+    readonly emotion: string | undefined;
+    readonly spoken: Spoken;
+    readonly summary: string;
+    readonly batchKey: string | undefined;
+    readonly claimedKeys: ReadonlySet<string>;
+  }): void {
+    const ledger = this.ledger;
+    const byTarget = new Map<string, BatchMatch[]>();
+    for (const match of input.settled) {
+      if (match.silent) continue;
+      const targetId = match.targetId.trim();
+      if (targetId === '') continue;
+      const bucket = byTarget.get(targetId);
+      if (bucket === undefined) {
+        byTarget.set(targetId, [match]);
+        continue;
+      }
+      if (!bucket.some((entry) =>
+        entry.taskId === match.taskId && entry.attemptId === match.attemptId)) {
+        bucket.push(match);
+      }
+    }
+    const matchKey = (match: BatchMatch): string => `${match.taskId}:${match.attemptId}`;
+    const coveredKeys = new Set<string>();
+    const finalizedKeys = new Set<string>();
+    const unattributedSpeeches: string[] = [];
+    const finishRecorded = (
+      matches: readonly BatchMatch[],
+      primary: BatchMatch,
+      report: BackgroundTaskReport,
+      queryText: string,
+    ): void => {
+      // 原生预结算条目已在执行层收口，这里只推进本批真正写账的 running 匹配。
+      for (const match of matches) {
+        if (!input.recorded.includes(match)) continue;
+        const key = matchKey(match);
+        if (finalizedKeys.has(key)) continue;
+        finalizedKeys.add(key);
+        this.finishRunningBatchMatch(
+          match,
+          match === primary ? queryText : undefined,
+          match === primary ? report : undefined,
+          input.summary,
+        );
+      }
+    };
+    // [High #5] 先把结构化条目按命中目标归组：引用同一目标（或目标集有重叠）的
+    // 多条独立事实必须合并进同一条公告。绝不能因 `coveredKeys` 已覆盖就静默丢掉
+    // 后一条事实，也不能把同组目标拆成多条公告重复补播。
+    const groups: StructuredSpeechGroup[] = [];
+    let factSeq = 0;
+    for (const candidate of input.reportItems) {
+      const item = candidate as unknown;
+      if (item === null || typeof item !== 'object') continue;
+      const entry = item as StructuredReportItem;
+      const itemSpeech = typeof entry.speech === 'string' ? entry.speech : '';
+      const targets = Array.isArray(entry.targetIds)
+        ? entry.targetIds
+          .map((targetId) => (typeof targetId === 'string' ? targetId.trim() : ''))
+          .filter((targetId) => targetId !== '')
+        : [];
+      if (targets.length === 0) {
+        // 无宿主目标的自由文本只作为未覆盖目标的兜底素材，绝不据此拆目标。
+        const cleaned = speakable(itemSpeech, undefined, input.emotion, (line) => this.writeLog(line));
+        if (cleaned.clean.trim() !== '') unattributedSpeeches.push(cleaned.clean);
+        continue;
+      }
+      const matched: BatchMatch[] = [];
+      const seenMatches = new Set<string>();
+      for (const targetId of targets) {
+        for (const match of byTarget.get(targetId) ?? []) {
+          const key = matchKey(match);
+          if (seenMatches.has(key)) continue;
+          seenMatches.add(key);
+          matched.push(match);
+        }
+      }
+      if (matched.length === 0) continue;
+      for (const match of matched) {
+        if (!match.silent) continue;
+        // 纯静默命中：只标记已覆盖并摘掉回退计时器，零入队、零播报。
+        coveredKeys.add(matchKey(match));
+        this.clearNativeFallback(match.taskId, match.attemptId);
+        this.dropFanoutSibling({ taskId: match.taskId, attemptId: match.attemptId });
+      }
+      const nonSilent = matched.filter((match) => !match.silent);
+      if (nonSilent.length === 0) continue;
+      const seq = factSeq;
+      factSeq += 1;
+      // 与先前的某一组有重叠（同一可续作目标被复用）时，把这条正文并入**第一组**，
+      // 并补齐该组尚未包含的新 `ref`；再把被这条事实连通的其它组按连通分量合并，
+      // 保证合并后的每组两两不相交。
+      let groupIndex = -1;
+      for (let index = 0; index < groups.length; index += 1) {
+        const group = groups[index];
+        if (group === undefined) continue;
+        if (group.matches.some((existing) =>
+          nonSilent.some((match) => matchKey(existing) === matchKey(match)))) {
+          groupIndex = index;
+          break;
+        }
+      }
+      if (groupIndex < 0) {
+        groups.push({ matches: [...nonSilent], facts: [{ seq, speech: itemSpeech }] });
+        continue;
+      }
+      const group = groups[groupIndex];
+      if (group === undefined) continue;
+      for (const match of nonSilent) {
+        if (group.matches.some((existing) => matchKey(existing) === matchKey(match))) continue;
+        group.matches.push(match);
+      }
+      group.facts.push({ seq, speech: itemSpeech });
+      for (let index = groups.length - 1; index > groupIndex; index -= 1) {
+        const other = groups[index];
+        if (other === undefined) continue;
+        if (!other.matches.some((existing) =>
+          group.matches.some((match) => matchKey(existing) === matchKey(match)))) continue;
+        for (const match of other.matches) {
+          if (group.matches.some((existing) => matchKey(existing) === matchKey(match))) continue;
+          group.matches.push(match);
+        }
+        group.facts.push(...other.facts);
+        groups.splice(index, 1);
+      }
+    }
+    for (const group of groups) {
+      const nonSilentMatches = group.matches;
+      if (nonSilentMatches.length === 0) continue;
+      const joinedSpeech = group.facts
+        .slice()
+        .sort((left, right) => left.seq - right.seq)
+        .map((fact) => fact.speech)
+        .join('\n');
+      const itemSpoken = speakable(
+        joinedSpeech,
+        undefined,
+        input.emotion,
+        (line) => this.writeLog(line),
+      );
+      // 清洗后为空：不标记覆盖，交未覆盖兜底接住这些目标。
+      if (itemSpoken.clean.trim() === '') continue;
+      const sourceRefs: AttemptRef[] = nonSilentMatches.map((match) => ({
+        taskId: match.taskId,
+        attemptId: match.attemptId,
+      }));
+      const itemQuery = combineQueryTexts(nonSilentMatches.map((match) => match.queryText));
+      // [Med #13] 只在本组不含已认领运行目标时才使用整批幂等键。
+      const itemKey = input.batchKey !== undefined
+        && !nonSilentMatches.some((match) => input.claimedKeys.has(matchKey(match)))
+        ? `${input.batchKey}::${sourceRefs
+          .map((ref) => `${ref.taskId}:${ref.attemptId}`)
+          .sort()
+          .join(',')}`
+        : undefined;
+      let announcement: PersistedAnnouncement;
+      try {
+        announcement = enqueueWithConflictScope(ledger.outbox, {
+          sourceRefs,
+          ...(itemKey === undefined ? {} : { idempotencyKey: itemKey }),
+          payload: {
+            speech: itemSpoken.clean,
+            summary: itemSpoken.verbatim
+              ? clipSummary(itemSpoken.clean, SUMMARY_LIMIT)
+              : itemSpoken.clean,
+            ...(itemSpoken.verbatim ? { verbatim: itemSpoken.clean } : {}),
+            ...(itemSpoken.emotion === '' ? {} : { emotion: itemSpoken.emotion }),
+            ...(itemQuery === '' ? {} : { query: itemQuery }),
+          },
+          requireUnclaimed: true,
+        });
+      } catch (err) {
+        if (err instanceof SpeechAlreadyClaimedError) {
+          // 单组硬闸拒绝只跳过已认领目标；同组内仍未认领的兄弟留给兜底，绝不中止循环。
+          this.writeLog(
+            `  后台    结构化条目播报已认领 ${err.taskId}:${err.attemptId}（跳过该组，不阻塞同轮其余条目）`,
+          );
+          coveredKeys.add(`${err.taskId}:${err.attemptId}`);
+          continue;
+        }
+        this.writeLog(`  后台    结构化条目播报入队失败：${errorText(err)}`);
+        continue;
+      }
+      for (const match of nonSilentMatches) {
+        coveredKeys.add(matchKey(match));
+        this.clearNativeFallback(match.taskId, match.attemptId);
+        this.dropFanoutSibling({ taskId: match.taskId, attemptId: match.attemptId });
+      }
+      const primary = nonSilentMatches[0];
+      if (primary === undefined) continue;
+      const reportQuery = itemQuery === '' ? primary.queryText : itemQuery;
+      const report = this.toReport(
+        primary.taskId,
+        primary.source,
+        reportQuery,
+        itemSpoken,
+        primary.turnNo,
+        primary.attemptId,
+        {
+          announceId: announcement.announceId,
+          sourceRefs: announcement.sourceRefs,
+        },
+      );
+      finishRecorded(nonSilentMatches, primary, report, reportQuery);
+      this.writeLog(
+        `  后台    结构化条目播报完成 ${primary.taskId}:${primary.attemptId}`,
+      );
+      // 幂等命中已核销公告时只收口本地任务，绝不重复 deliver 同一份汇报。
+      if (announcement.status === 'pending') this.deliver(report);
+    }
+    // 未覆盖非静默目标零漏播兜底：优先未归属条目正文，缺失时回落整段清洗文本。
+    const uncovered = input.settled.filter((match) =>
+      !match.silent && !coveredKeys.has(matchKey(match)));
+    if (uncovered.length > 0) {
+      const fallbackSpoken = unattributedSpeeches.length > 0
+        ? speakable(
+          unattributedSpeeches.join('\n'),
+          undefined,
+          input.emotion,
+          (line) => this.writeLog(line),
+        )
+        : input.spoken;
+      if (fallbackSpoken.clean.trim() !== '') {
+        const fallbackSummary = fallbackSpoken.verbatim
+          ? clipSummary(fallbackSpoken.clean, SUMMARY_LIMIT)
+          : fallbackSpoken.clean;
+        const deliverFallback = (
+          targets: readonly BatchMatch[],
+          announcement: PersistedAnnouncement,
+          spoken: Spoken,
+          queryText: string,
+        ): void => {
+          const primary = targets[0];
+          if (primary === undefined) return;
+          for (const match of targets) {
+            coveredKeys.add(matchKey(match));
+            this.clearNativeFallback(match.taskId, match.attemptId);
+            this.dropFanoutSibling({ taskId: match.taskId, attemptId: match.attemptId });
+          }
+          const reportQuery = queryText === '' ? primary.queryText : queryText;
+          const report = this.toReport(
+            primary.taskId,
+            primary.source,
+            reportQuery,
+            spoken,
+            primary.turnNo,
+            primary.attemptId,
+            {
+              announceId: announcement.announceId,
+              sourceRefs: announcement.sourceRefs,
+            },
+          );
+          finishRecorded(targets, primary, report, reportQuery);
+          if (announcement.status === 'pending') this.deliver(report);
+        };
+        const sourceRefs: AttemptRef[] = uncovered.map((match) => ({
+          taskId: match.taskId,
+          attemptId: match.attemptId,
+        }));
+        const fallbackQuery = combineQueryTexts(uncovered.map((match) => match.queryText));
+        // [Med #13] 只在本组不含已认领运行目标时才使用整批幂等键。
+        const fallbackKey = input.batchKey !== undefined
+          && !uncovered.some((match) => input.claimedKeys.has(matchKey(match)))
+          ? `${input.batchKey}::${sourceRefs
+            .map((ref) => `${ref.taskId}:${ref.attemptId}`)
+            .sort()
+            .join(',')}`
+          : undefined;
+        let announcement: PersistedAnnouncement | undefined;
+        let enqueueError: unknown = undefined;
+        try {
+          announcement = enqueueWithConflictScope(ledger.outbox, {
+            sourceRefs,
+            ...(fallbackKey === undefined ? {} : { idempotencyKey: fallbackKey }),
+            payload: {
+              speech: fallbackSpoken.clean,
+              summary: fallbackSummary,
+              ...(fallbackSpoken.verbatim ? { verbatim: fallbackSpoken.clean } : {}),
+              ...(fallbackSpoken.emotion === '' ? {} : { emotion: fallbackSpoken.emotion }),
+              ...(fallbackQuery === '' ? {} : { query: fallbackQuery }),
+            },
+            requireUnclaimed: true,
+          });
+        } catch (err) {
+          enqueueError = err;
+        }
+        if (announcement !== undefined) {
+          deliverFallback(uncovered, announcement, fallbackSpoken, fallbackQuery);
+          this.writeLog(
+            `  后台    结构化条目兜底完成 ${uncovered.length} 条未覆盖目标`,
+          );
+        } else if (enqueueError instanceof SpeechAlreadyClaimedError) {
+          this.writeLog(
+            `  后台    结构化条目兜底已认领 ${enqueueError.taskId}:${enqueueError.attemptId}（保留剩余未认领目标）`,
+          );
+          // [High #6] 硬闸只拒绝已认领的那一个，不能把同组其余未认领目标一起丢掉：
+          // 按账本 `speechEnqueued` 过滤出仍待播的兄弟，立即再合入一条公告重试。
+          const remainingUncovered = uncovered.filter((match) => {
+            const persistedAttempt = ledger.get(match.taskId)?.attempts.find(
+              (entry) => entry.attemptId === match.attemptId,
+            );
+            return persistedAttempt?.speechEnqueued !== true;
+          });
+          if (remainingUncovered.length > 0) {
+            const remainingRefs: AttemptRef[] = remainingUncovered.map((match) => ({
+              taskId: match.taskId,
+              attemptId: match.attemptId,
+            }));
+            const remainingQuery = combineQueryTexts(
+              remainingUncovered.map((match) => match.queryText),
+            );
+            const remainingKey = input.batchKey !== undefined
+              && !remainingUncovered.some((match) => input.claimedKeys.has(matchKey(match)))
+              ? `${input.batchKey}::${remainingRefs
+                .map((ref) => `${ref.taskId}:${ref.attemptId}`)
+                .sort()
+                .join(',')}`
+              : undefined;
+            let retried: PersistedAnnouncement | undefined;
+            let retryError: unknown = undefined;
+            try {
+              retried = enqueueWithConflictScope(ledger.outbox, {
+                sourceRefs: remainingRefs,
+                ...(remainingKey === undefined ? {} : { idempotencyKey: remainingKey }),
+                payload: {
+                  speech: fallbackSpoken.clean,
+                  summary: fallbackSummary,
+                  ...(fallbackSpoken.verbatim ? { verbatim: fallbackSpoken.clean } : {}),
+                  ...(fallbackSpoken.emotion === '' ? {} : { emotion: fallbackSpoken.emotion }),
+                  ...(remainingQuery === '' ? {} : { query: remainingQuery }),
+                },
+                requireUnclaimed: true,
+              });
+            } catch (err) {
+              retryError = err;
+            }
+            if (retried !== undefined) {
+              deliverFallback(remainingUncovered, retried, fallbackSpoken, remainingQuery);
+              this.writeLog(
+                `  后台    结构化条目兜底二次入队完成 ${remainingUncovered.length} 条未覆盖目标`,
+              );
+            } else if (retryError instanceof SpeechAlreadyClaimedError) {
+              this.writeLog(
+                `  后台    结构化条目兜底二次入队已认领 ${retryError.taskId}:${retryError.attemptId}（挂整批兜底）`,
+              );
+              this.scheduleBatchSpeechFallback(
+                remainingRefs,
+                remainingUncovered,
+                fallbackSpoken,
+                fallbackSummary,
+                fallbackQuery,
+              );
+            } else {
+              this.writeLog(
+                `  后台    结构化条目兜底二次入队失败：${errorText(retryError)}`,
+              );
+            }
+          }
+        } else {
+          this.writeLog(`  后台    结构化条目兜底入队失败：${errorText(enqueueError)}`);
+        }
+      }
+    }
+    for (const match of input.recorded) {
+      const key = matchKey(match);
+      if (finalizedKeys.has(key)) continue;
+      finalizedKeys.add(key);
+      this.finishRunningBatchMatch(match, undefined, undefined, input.summary);
+    }
   }
 
   /**

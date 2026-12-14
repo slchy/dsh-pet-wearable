@@ -997,6 +997,7 @@ export class VoiceConnection {
       query: report.query,
       verbatim: report.verbatim !== undefined,
       needsConfirm: report.needsConfirm,
+      ...(report.resumeFront === true ? { resumeFront: true } : {}),
     });
   }
 

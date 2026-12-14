@@ -97,6 +97,8 @@ export interface AnnounceItem {
   readonly verbatim?: boolean;
   /** 后台任务需要用户确认的问题 */
   readonly needsConfirm?: string;
+  /** 为真时表示这是部分投递续播条目，排在普通待播条目之前（仅次于未过期优先门控目标）。 */
+  readonly resumeFront?: boolean;
 }
 
 /** 播报时怎么开麦。设备没有 `listen.start` 就不给这个。 */
@@ -526,10 +528,18 @@ export class AnnounceScheduler {
     // S4.3：投递身份按 `announceId` 去重；同一 task/attempt 的不同播报是 1:N，
     // 必须都允许入队。无 `announceId` 的 legacy 条目不做去重（无法安全判定重复）。
     if (item.announceId !== undefined && item.announceId !== '') {
-      // S3.1 第一步：队列里已有同一身份 —— 严格去重，绝不因在途续播槽而重复入队。
-      if (this.queue.some((entry) => entry.announceId === item.announceId)) {
-        this.options.log(`  播报    重复 announceId 已在播或排队，忽略 ${item.announceId}`);
-        return;
+      // S3.1 第一步：队列里已有同一身份。续播条目允许用最新剩余正文覆盖旧队内
+      // 条目并前移；普通重复入队仍严格忽略，绝不重复入队。
+      const existingIndex = this.queue.findIndex(
+        (entry) => entry.announceId === item.announceId,
+      );
+      if (existingIndex >= 0) {
+        if (item.resumeFront === true) {
+          this.queue.splice(existingIndex, 1);
+        } else {
+          this.options.log(`  播报    重复 announceId 已在播或排队，忽略 ${item.announceId}`);
+          return;
+        }
       }
       // S3.1 第二步：在途同身份。Outbox 把部分投递迁回 `pending` 后会同步重入，
       // 接入了 `shouldSkipAnnounce` 的调用方允许单槽暂存，等本条正常结算后回灌；
@@ -563,6 +573,20 @@ export class AnnounceScheduler {
         && this.itemMatchesTaskId(this.queue[insertAt]!, pinnedTaskId)
       ) {
         insertAt += 1;
+      }
+      this.queue.splice(insertAt, 0, item);
+    } else if (item.resumeFront === true) {
+      // U4-S5：部分投递续播条目排在全部普通待播条目之前。有未过期优先门控时
+      // 只让到优先目标前缀之后；否则严格插到 index 0（后到的续播项居首）。
+      let insertAt = 0;
+      if (priorityRemaining > 0 && this.pinnedPriority !== null) {
+        const pinnedTaskId = this.pinnedPriority.taskId;
+        while (
+          insertAt < this.queue.length
+          && this.itemMatchesTaskId(this.queue[insertAt]!, pinnedTaskId)
+        ) {
+          insertAt += 1;
+        }
       }
       this.queue.splice(insertAt, 0, item);
     } else {
@@ -1331,20 +1355,35 @@ export class AnnounceScheduler {
 
   /**
    * 队列有界：断连 / 长时间未佩戴 / 退避回插时都不能超过 `maxQueue`。
-   * 超限时淘汰队首最旧条目，并按「尚未开始」结算（`taskId` 恰好一次 dropped）。
+   * 超限时优先淘汰最旧的普通条目，绝不先动当前优先目标或 `resumeFront` 续播项；
+   * 全队皆受保护时淘汰最旧的非优先目标续播项，最后才兜底淘汰队尾。
+   * 淘汰按「尚未开始」结算（`taskId` 恰好一次 dropped）。
    */
   private trimQueueToLimit(): void {
     while (this.queue.length > this.maxQueue) {
       const protectedTaskId = this.activePriorityRemainingMs(this.options.clock.now()) > 0
         ? (this.pinnedPriority?.taskId ?? null)
         : this.lastPromotedTaskId;
-      // 溢出淘汰只保护当前优先目标，历史旧提升不阻挡淘汰最旧普通项。
-      const candidate = protectedTaskId === null
-        ? 0
-        : this.queue.findIndex((entry) => !this.itemMatchesTaskId(entry, protectedTaskId));
-      const evicted = candidate >= 0
-        ? this.queue.splice(candidate, 1)[0]
-        : this.queue.shift();
+      // 溢出淘汰只保护当前优先目标与续播条目，历史旧提升不阻挡淘汰最旧普通项。
+      const isProtected = (entry: AnnounceItem): boolean =>
+        (protectedTaskId !== null && this.itemMatchesTaskId(entry, protectedTaskId))
+        || entry.resumeFront === true;
+      let candidate = this.queue.findIndex((entry) => !isProtected(entry));
+      if (candidate < 0) {
+        // 全队皆受保护：优先淘汰最旧的非优先目标续播项，保住刚插在最前的续播条
+        // 与优先目标（ES2022 lib 没有 `findLastIndex`，从尾部手写）。
+        for (let index = this.queue.length - 1; index >= 0; index -= 1) {
+          const entry = this.queue[index];
+          if (entry === undefined || entry.resumeFront !== true) continue;
+          if (protectedTaskId !== null && this.itemMatchesTaskId(entry, protectedTaskId)) {
+            continue;
+          }
+          candidate = index;
+          break;
+        }
+      }
+      if (candidate < 0) candidate = this.queue.length - 1;
+      const evicted = this.queue.splice(candidate, 1)[0];
       if (evicted === undefined) {
         break;
       }

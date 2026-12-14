@@ -70,6 +70,7 @@ import {
   type JsonRpcNotice,
   type SessionFrame,
   type SessionOptions,
+  type StructuredReportItem,
   type TurnEffect,
 } from './session/types.ts';
 import type { TokenUsage } from './session/usage.ts';
@@ -83,6 +84,7 @@ export type {
   HostProgressEvent,
   HostSettledEvent,
   HostSettledStatus,
+  StructuredReportItem,
   ImageAttachment,
   SessionOptions,
 } from './session/types.ts';
@@ -309,6 +311,7 @@ export class DshSession {
     text: string,
     evidence?: AnnounceEvidence,
     evidences?: readonly AnnounceEvidence[],
+    reportItems?: readonly StructuredReportItem[],
   ) => void) | null = null;
   /** 宿主原生终局事件（`job/settled` / `subagent.finished`）的即时回调（S16.1）。 */
   onNativeSettled: ((event: HostSettledEvent) => void) | null = null;
@@ -1043,6 +1046,7 @@ export class DshSession {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let detachedThisAsk = false;
     let cancelledThisAsk = false;
+    let reportItems: readonly StructuredReportItem[] | undefined = undefined;
     try {
       const idle = this.router.armForeground(ticket ?? null, text);
       // 票据已经写上；同一同步段里移出排队表，之后的取消归 `TurnRouter`。
@@ -1119,6 +1123,8 @@ export class DshSession {
       // S21.8：先取走取消标记（`take_cancel`），再让前台归位（`finish`）。
       // 顺序反了的话 `finish` 已经把前台清空，取消信息就丢了。
       cancelledThisAsk = this.router.takeCancelled();
+      // 结构化条目必须在 `finishForeground` 清理之前取走，否则 AskResult 永远为空。
+      reportItems = this.router.readReportItems();
       detachedThisAsk = this.router.finishForeground();
     }
 
@@ -1182,6 +1188,7 @@ export class DshSession {
       durationMs: Math.round(performance.now() - started),
       resumed,
       toolReceipts,
+      ...(reportItems === undefined || reportItems.length === 0 ? {} : { reportItems }),
       ...(firstTokenMs === null ? {} : { firstTokenMs }),
       ...(detached ? { detached: true } : {}),
       ...(asyncDispatches.length >= 1 ? { asyncDispatches } : {}),
@@ -1542,7 +1549,7 @@ export class DshSession {
         continue;
       }
       // 主证据与同轮全部证据一起交出去：后一条宿主通知不能覆盖前一条。
-      this.onAnnounce?.(effect.text, effect.evidence, effect.evidences);
+      this.onAnnounce?.(effect.text, effect.evidence, effect.evidences, effect.reportItems);
     }
   }
 

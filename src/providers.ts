@@ -22,7 +22,9 @@ import type {
   HostProgressEvent,
   HostSettledEvent,
   HostSettledStatus,
+  StructuredReportItem,
 } from './session/types.ts';
+export type { StructuredReportItem } from './session/types.ts';
 import type { AsrCommitRecord } from './voice/asr-commit-history.ts';
 import type {
   ContinuationInput,
@@ -259,6 +261,8 @@ export interface AnnounceMeta {
   readonly isProgress?: boolean;
   readonly status?: HostSettledStatus;
   readonly evidences?: readonly AnnounceEvidence[];
+  /** 本轮经宿主校验的 `voice_report` 结构化汇报条目。 */
+  readonly reportItems?: readonly StructuredReportItem[];
 }
 
 /**
@@ -342,6 +346,8 @@ export interface AgentReplyView {
   readonly asyncDispatches?: readonly AsyncDispatchTarget[];
   /** 本轮 dsh 实际执行过的结构化工具回执（用于日志与档案观测）。 */
   readonly toolReceipts?: readonly SessionToolReceipt[];
+  /** 本轮经宿主校验的 `voice_report` 结构化汇报条目。 */
+  readonly reportItems?: readonly StructuredReportItem[];
 }
 
 export type BackgroundTaskSource =
@@ -379,6 +385,8 @@ export interface BackgroundTaskReport {
   readonly canonicalUser?: string;
   /** 上一轮用户原话 */
   readonly previousUserText?: string;
+  /** 为真时表示这是部分投递续播条目，调度器应将其排在普通待播条目之前。 */
+  readonly resumeFront?: boolean;
 }
 
 /**

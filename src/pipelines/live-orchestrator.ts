@@ -48,7 +48,7 @@ import {
   type PersistedAttemptV2,
   type PersistedBackgroundTaskV2,
 } from '../background-task-ledger-v2.ts';
-import { readAttemptRef, sameAttemptRef, type AttemptRef } from '../task-identity.ts';
+import { attemptRefKey, readAttemptRef, sameAttemptRef, type AttemptRef } from '../task-identity.ts';
 import { TTS_CHARS_PER_SEC } from '../interrupted-tail.ts';
 import {
   clipTranscriptByPlayback,
@@ -88,6 +88,7 @@ import type {
   TtsProvider,
   TurnContext,
   TurnOutcomeReconciliation,
+  StructuredReportItem,
 } from '../providers.ts';
 import type { AsrRefiner } from '../runtime/asr-refine.ts';
 import {
@@ -756,6 +757,39 @@ function dropReason(why: string): 'barge_in' | 'delegated' | 'superseded' | null
   if (why === 'delegated' || why.endsWith('delegated)')) return 'delegated';
   if (why === 'superseded' || why.endsWith('superseded)')) return 'superseded';
   return null;
+}
+
+/** 一条结构化前台绑定解析出的账本目标（`existing` 非空表示复用待播公告）。 */
+interface StructuredForegroundMatch {
+  readonly ref: AttemptRef;
+  readonly query: string;
+  readonly existing?: PersistedAnnouncement;
+}
+
+/** 同一条结构化 item 内多目标的查询去重合并（顺序保留，`；` 连接）。 */
+function combineStructuredQueries(queries: readonly string[]): string {
+  const seen = new Set<string>();
+  const parts: string[] = [];
+  for (const raw of queries) {
+    const query = raw.trim();
+    if (query === '' || seen.has(query)) continue;
+    seen.add(query);
+    parts.push(query);
+  }
+  return parts.join('；');
+}
+
+/** 按账本快照复查 ref 是否仍背负 Phase A 待播义务（并发认领降级用）。 */
+function isStructuredForegroundPending(
+  taskById: ReadonlyMap<string, PersistedBackgroundTaskV2>,
+  ref: AttemptRef,
+  processEpoch: string,
+): boolean {
+  const task = taskById.get(ref.taskId);
+  if (task === undefined) return false;
+  const attempt = task.attempts.find((entry) => entry.attemptId === ref.attemptId);
+  if (attempt === undefined) return false;
+  return isAttemptSpeechPending(task, attempt, processEpoch);
 }
 
 /**
@@ -1945,6 +1979,243 @@ export class LiveOrchestrator implements AgentProvider {
     this.deliveryBinder.bind(ticket, entries);
   }
 
+  /**
+   * U4-S4：前台结构化汇报按宿主账本反查来源，绑定当前票据。
+   *
+   * 只认 `reportItems[].targetIds` 与账本当前活动 attempt 的
+   * `binding.asyncTargetId` / `childId` 精确匹配；执行未终局（queued / running /
+   * unknown / cancelled）、静默或已无待播义务的任务一律零绑定、零入队。
+   * 同一 `targetId` 命中多条不同任务时歧义 fail-closed；同一条目的多个 Phase A
+   * 目标合入一条公告，已有独占 `pending` 公告只复用并重新投影，绝不重复创建。
+   */
+  private bindStructuredForegroundReport(
+    ticket: TicketCoordinate,
+    reply: Pick<AgentReplyView, 'reportItems' | 'emotion'>,
+  ): readonly PersistedAnnouncement[] {
+    if (this.state.disposed) return [];
+    const items = reply.reportItems;
+    if (items === undefined || items.length === 0) return [];
+    let tasks: readonly PersistedBackgroundTaskV2[] = [];
+    try {
+      tasks = this.ledger.list();
+    } catch (error) {
+      this.writeLog(`  播报    结构化前台绑定读取账本失败（${describeError(error)}）`);
+      return [];
+    }
+    const bound: PersistedAnnouncement[] = [];
+    const seenAnnounceIds = new Set<string>();
+    let taskById = new Map(tasks.map((task) => [task.taskId, task] as const));
+    for (const candidate of items) {
+      const item = candidate as unknown;
+      if (item === null || typeof item !== 'object') continue;
+      const entry = item as StructuredReportItem;
+      const speech = typeof entry.speech === 'string' ? entry.speech.trim() : '';
+      if (speech === '') continue;
+      const targetIds = entry.targetIds;
+      if (!Array.isArray(targetIds) || targetIds.length === 0) continue;
+      // 本条 item 唯一解析出的目标（按 `ref` 去重保序）。同一 item 的多个 Phase A
+      // 目标必须合入一条公告，否则零音频重播时会按目标各补一遍。
+      const resolved: StructuredForegroundMatch[] = [];
+      const seenRefs = new Set<string>();
+      for (const rawTargetId of targetIds) {
+        const targetId = typeof rawTargetId === 'string' ? rawTargetId.trim() : '';
+        if (targetId === '') continue;
+        const candidates: StructuredForegroundMatch[] = [];
+        for (const task of tasks) {
+          if (task.silent || task.source === 'memory_silent') continue;
+          const attempt = task.attempts.find(
+            (attemptEntry) => attemptEntry.attemptId === task.activeAttemptId,
+          );
+          if (attempt === undefined) continue;
+          const binding = attempt.binding;
+          if (binding === undefined) continue;
+          if (binding.asyncTargetId !== targetId && binding.childId !== targetId) continue;
+          // [High #4] 先校验终局态：queued / running / unknown / cancelled 即使
+          // Outbox 里碰巧有旧 `pending` 公告也绝不匹配，更不复用。
+          if (attempt.state !== 'completed' && attempt.state !== 'failed') continue;
+          const ref: AttemptRef = { taskId: task.taskId, attemptId: attempt.attemptId };
+          const existing = this.findExclusivePendingForegroundAnnouncement(ref);
+          if (existing === undefined
+            && !isAttemptSpeechPending(task, attempt, this.ledger.processEpoch)) continue;
+          candidates.push({
+            ref,
+            query: this.structuredForegroundQuery(task, attempt),
+            ...(existing === undefined ? {} : { existing }),
+          });
+        }
+        // [High #3] 同一 targetId 命中多条不同任务（同一可续作子代理被多个待播
+        // 任务复用）时歧义 fail-closed：整条目标零绑定，绝不把别的任务的公告核销。
+        if (candidates.length > 1) {
+          this.writeLog(
+            `  播报    结构化前台绑定目标 ${targetId} 命中 ${candidates.length} 条候选尝试，歧义跳过`,
+          );
+          continue;
+        }
+        const only = candidates[0];
+        if (only === undefined) continue;
+        const key = attemptRefKey(only.ref);
+        if (seenRefs.has(key)) continue;
+        seenRefs.add(key);
+        resolved.push(only);
+      }
+      if (resolved.length === 0) continue;
+      const phaseAMatches: StructuredForegroundMatch[] = [];
+      for (const match of resolved) {
+        if (match.existing !== undefined) {
+          if (!seenAnnounceIds.has(match.existing.announceId)) {
+            seenAnnounceIds.add(match.existing.announceId);
+            this.bindExistingForegroundAnnouncement(ticket, match.existing);
+            bound.push(match.existing);
+          }
+          continue;
+        }
+        phaseAMatches.push(match);
+      }
+      if (phaseAMatches.length === 0) continue;
+      // [Med #8] 同一条 item 的多个 Phase A 目标共用一条公告：`sourceRefs` 全带，
+      // `query` 去重后以 `；` 连接，入队后只播一次。
+      const payloadFor = (matches: readonly StructuredForegroundMatch[]): EnqueueAnnouncementInput['payload'] => {
+        const query = combineStructuredQueries(matches.map((match) => match.query));
+        return {
+          speech,
+          summary: speech,
+          ...(reply.emotion === undefined || reply.emotion === ''
+            ? {}
+            : { emotion: reply.emotion }),
+          ...(query === '' ? {} : { query }),
+        };
+      };
+      try {
+        const announcement = this.enqueueAndBindForegroundAnnouncement(ticket, {
+          sourceRefs: phaseAMatches.map((match) => match.ref),
+          payload: payloadFor(phaseAMatches),
+          requireUnclaimed: true,
+        });
+        if (!seenAnnounceIds.has(announcement.announceId)) {
+          seenAnnounceIds.add(announcement.announceId);
+          bound.push(announcement);
+        }
+        continue;
+      } catch (error) {
+        if (!(error instanceof SpeechAlreadyClaimedError)) {
+          this.writeLog(
+            `  播报    结构化前台绑定入队失败 ${phaseAMatches
+              .map((match) => `${match.ref.taskId}:${match.ref.attemptId}`)
+              .join(',')}（${describeError(error)}）`,
+          );
+          continue;
+        }
+        this.writeLog(
+          `  播报    结构化前台绑定已认领 ${error.taskId}:${error.attemptId}（降级核查剩余目标）`,
+        );
+      }
+      // [Med #8] 并发认领降级：已被并发入队且仍为独占 `pending` 的 ref 走复用绑定；
+      // 仍未认领的剩余 refs 再合入一条公告重试一次，二次失败只记日志跳过。
+      // 先刷新一次账本快照：硬闸失败期间可能已有并发认领，旧快照会把已认领目标
+      // 重新塞进重试公告，连累同组仍未认领的兄弟一起被拒。
+      try {
+        taskById = new Map(this.ledger.list().map((task) => [task.taskId, task] as const));
+      } catch (error) {
+        this.writeLog(`  播报    结构化前台绑定降级读取账本失败（${describeError(error)}）`);
+      }
+      const remaining: StructuredForegroundMatch[] = [];
+      for (const match of phaseAMatches) {
+        const claimed = this.findExclusivePendingForegroundAnnouncement(match.ref);
+        if (claimed !== undefined) {
+          if (!seenAnnounceIds.has(claimed.announceId)) {
+            seenAnnounceIds.add(claimed.announceId);
+            this.bindExistingForegroundAnnouncement(ticket, claimed);
+            bound.push(claimed);
+          }
+          continue;
+        }
+        if (!isStructuredForegroundPending(taskById, match.ref, this.ledger.processEpoch)) {
+          continue;
+        }
+        remaining.push(match);
+      }
+      if (remaining.length === 0) continue;
+      try {
+        const announcement = this.enqueueAndBindForegroundAnnouncement(ticket, {
+          sourceRefs: remaining.map((match) => match.ref),
+          payload: payloadFor(remaining),
+          requireUnclaimed: true,
+        });
+        if (!seenAnnounceIds.has(announcement.announceId)) {
+          seenAnnounceIds.add(announcement.announceId);
+          bound.push(announcement);
+        }
+      } catch (error) {
+        this.writeLog(
+          `  播报    结构化前台绑定降级入队失败 ${remaining
+            .map((match) => `${match.ref.taskId}:${match.ref.attemptId}`)
+            .join(',')}（${describeError(error)}）`,
+        );
+      }
+    }
+    return bound;
+  }
+
+  /** 只认 `sourceRefs` 全部属于同一执行尝试的独占 `pending` 公告。 */
+  private findExclusivePendingForegroundAnnouncement(
+    ref: AttemptRef,
+  ): PersistedAnnouncement | undefined {
+    let pending: readonly PersistedAnnouncement[] = [];
+    try {
+      pending = this.announcementOutbox.listPending();
+    } catch (error) {
+      this.writeLog(`  播报    读取待播公告失败（${describeError(error)}）`);
+      return undefined;
+    }
+    return pending.find((announcement) =>
+      announcement.sourceRefs.length > 0
+      && announcement.sourceRefs.every((source) => sameAttemptRef(source, ref)));
+  }
+
+  private structuredForegroundQuery(
+    task: PersistedBackgroundTaskV2,
+    attempt: PersistedAttemptV2,
+  ): string {
+    const refined = attempt.binding?.refinedQuery?.trim() ?? '';
+    if (refined !== '') return refined;
+    const resultQuery = attempt.result?.query?.trim() ?? '';
+    if (resultQuery !== '') return resultQuery;
+    return task.query.trim();
+  }
+
+  /** 复用已有 pending 公告：先投影给调度器，再绑定本轮票据，绝不重复入队。 */
+  private bindExistingForegroundAnnouncement(
+    ticket: TicketCoordinate,
+    announcement: PersistedAnnouncement,
+  ): void {
+    const first = announcement.sourceRefs[0];
+    const verbatim = announcement.payload.verbatim
+      ?? (announcement.payload.verbatimRequired === true
+        ? announcement.payload.speech
+        : undefined);
+    const report: BackgroundTaskReport = {
+      taskId: first?.taskId ?? '',
+      ...(first === undefined ? {} : { attemptId: first.attemptId }),
+      announceId: announcement.announceId,
+      sourceRefs: announcement.sourceRefs,
+      source: 'tool_call',
+      query: announcement.payload.query ?? '',
+      summary: announcement.payload.speech,
+      ...(verbatim === undefined ? {} : { verbatim }),
+      ...(announcement.payload.emotion === undefined
+        ? {}
+        : { emotion: announcement.payload.emotion }),
+      ...(announcement.payload.needsConfirm === undefined
+        ? {}
+        : { needsConfirm: announcement.payload.needsConfirm }),
+    };
+    this.commitReport(report);
+    this.deliveryBinder.bind(ticket, [{
+      announceId: announcement.announceId,
+      remainingText: announcement.remainingText ?? announcement.payload.speech,
+    }]);
+  }
+
   enqueueAndBindForegroundAnnouncement(
     ticket: TicketCoordinate,
     input: EnqueueAnnouncementInput,
@@ -2901,6 +3172,8 @@ export class LiveOrchestrator implements AgentProvider {
       source: task?.source ?? 'dsh_background',
       query: resumed.payload.query ?? task?.query ?? '',
       summary: remaining,
+      // U4-S5：续播条目必须排到普通待播之前（但让位于未过期优先门控）。
+      resumeFront: true,
       ...(resumed.payload.verbatimRequired === true ? { verbatim: remaining } : {}),
       ...(resumed.payload.emotion === undefined ? {} : { emotion: resumed.payload.emotion }),
       ...(resumed.payload.needsConfirm === undefined
@@ -3916,6 +4189,12 @@ export class LiveOrchestrator implements AgentProvider {
       }
     } finally {
       this.bus.endExternalHandoff(handoffToken);
+    }
+    if (signal.aborted) return;
+    // U4-S4：有有效前景票据时，先按宿主账本反查结构化来源并入队/复用 + 绑定；
+    // 本轮是否真的送达只由后续 `reconcileTurnOutcome(settlement)` 的播放事实决定。
+    if (turn.ticket !== undefined) {
+      this.bindStructuredForegroundReport(turn.ticket, reply);
     }
     // dsh 也是文本 LLM：首 token 延迟是真的，照实透出（`llm.first` / `turn.report`）。
     // omni 直出那条没有这个相位，所以只在这一条兜底路径上补。

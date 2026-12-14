@@ -413,7 +413,7 @@ test('P2.2 createVoiceReportTool 提供严格 schema、规范化参数并 conclu
   assert.equal(properties.items?.type, 'array');
   assert.equal(properties.items?.items && (properties.items.items as Record<string, unknown>).type, 'string');
   assert.deepEqual(properties.emotion?.enum, [...guard.VOICE_REPORT_EMOTIONS]);
-  assert.deepEqual(tool.parameters.required, ['items']);
+  assert.equal((tool.parameters.required as readonly string[] | undefined)?.includes('items') ?? false, false);
 
   assert.equal(tool.output.schema.type, 'object');
 
