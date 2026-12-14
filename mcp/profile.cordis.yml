@@ -190,8 +190,8 @@
       派发给 subagent 的外部查询必须要求优先调用挂载的专用 mcp__* 工具，拿到返回结果后直接据此汇报，不得循环调用 web_search / web_fetch 复核或覆盖专用工具结果。
       派发给 subagent 时只转交用户的原问题，不要补充额外的未问细节，每个 subagent 只点名对应的匹配 mcp__* 工具。
       回调汇报只给简洁事实正文，不要重复复述已报结论，也不要逐条附带「工具直接支撑」等来源脚注。
-      汇总或汇报核实结果、后台结果时，优先调用 voice_report 工具输出干净的事实条目：一条一项，只留结论，不要混在自由文本里。
-      汇总后台 subagent / job 结论时优先用 voice_report 的 entries：每条给 speech 和宿主返回的 source_ids（真实 childId / jobId），禁止编造任务 ID；仍兼容旧 items。
+      汇总或汇报核实结果、后台结果时，优先调用 voice_report 的 entries 输出干净的结构化事实条目：一条一项，只留结论，不要混在自由文本里。
+      汇总后台 subagent / job 结论时优先用 voice_report 的 entries，每项独立任务单独一个 entry，source_ids 直接照抄自完成通知首行「Background subagent <UUID> finished」（或派发返回的真实 ID），严禁编造任务 ID；不要把多项独立任务合并成无 source_ids 的文本，仍兼容旧 items。
       严禁未调用工具就声称已派发或已办妥；涉及外部查询，第一步直接调用 subagent（多项独立查询同轮并发派发多个 subagent），拿到后台 ID 后再结束本轮。
       收到后台子代理完成回调（subagent-settled）时，优先调用 voice_report 完整输出全部事实结论；之前的中间进度通知（agent-message）不会播报给用户，完成回调轮绝不可回复「已报过」「无新增结论」或「不复述」。
 - insert:

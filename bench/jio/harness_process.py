@@ -51,6 +51,45 @@ def write_patch(path: Path, *, node: str, mcp_script: Path) -> Path:
     return path
 
 
+def assert_installed_profile_synced(
+    *, repo_root: Path = REPO_ROOT, dsh_home: Optional[Path] = None,
+) -> None:
+    """确认装到 dsh 的 Cordis profile 与仓库里的源文件逐字节一致。
+
+    jio-bench 实际加载的是 ``~/.dsh/profiles/sdk/`` 下已安装的那份 profile；
+    仓库里改了 ``mcp/profile.cordis.yml`` 或 ``mcp/mcp-subagent-guard.mjs`` 却
+    忘了 ``npm run install-profile``，跑出来的就是旧人设 / 旧守卫，结论会静默漂移。
+    这里在拉起子进程前按原始字节比对（CRLF 与 LF 的差异也算漂移），不一致就拒绝启动。
+    """
+    if dsh_home is None:
+        env_home = os.environ.get("DSH_HOME", "").strip()
+        resolved_home = Path(env_home) if env_home else Path.home() / ".dsh"
+    else:
+        resolved_home = dsh_home
+
+    sdk_dir = resolved_home / "profiles" / "sdk"
+    pairs = (
+        (repo_root / "mcp" / "profile.cordis.yml", sdk_dir / "cordis.patch.yml"),
+        (repo_root / "mcp" / "mcp-subagent-guard.mjs", sdk_dir / "mcp-subagent-guard.mjs"),
+    )
+    for source, installed in pairs:
+        if not source.is_file():
+            raise RuntimeError(
+                f"仓库源文件缺失：{source}（对应安装文件 {installed.name}）；"
+                "请恢复源文件后执行 `npm run install-profile`。"
+            )
+        if not installed.is_file():
+            raise RuntimeError(
+                f"安装文件缺失：{installed}（对应源文件 {source.name}）；"
+                "请执行 `npm run install-profile`。"
+            )
+        if source.read_bytes() != installed.read_bytes():
+            raise RuntimeError(
+                f"{installed.name} 与仓库源文件 {source.name} 字节不一致（profile 漂移）；"
+                "请执行 `npm run install-profile` 重新安装。"
+            )
+
+
 def write_memory(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -97,6 +136,8 @@ class HarnessProcess:
     # ---------------------------------------------------------------- 启动
 
     def start(self) -> int:
+        if os.environ.get("JIO_ALLOW_STALE_PROFILE") != "1":
+            assert_installed_profile_synced()
         self.case_dir.mkdir(parents=True, exist_ok=True)
         (self.case_dir / "work").mkdir(exist_ok=True)
         patch = write_patch(self.case_dir / "patch.yml", node=self.node, mcp_script=UPSTREAM_MCP)

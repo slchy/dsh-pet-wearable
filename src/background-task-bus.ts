@@ -3654,8 +3654,9 @@ export class BackgroundTaskBus {
    * `settled` 目标（绝不认模型文本自报的 `taskId` / `attemptId`），独立幂等键来自
    * 本批 `batchKey` + 本组 `sourceRefs`，且本组不含已认领运行目标。
    * 单组撞 `SpeechAlreadyClaimedError` 只跳过已认领目标，同轮其余未认领条目照常
-   * 入队并交付；最后对本批未被任何已成功条目覆盖的非静默目标用未归属条目文本
-   * 兜底，确保零漏播。
+   * 入队并交付；最后对本批未被任何已成功条目覆盖的非静默目标兜底，确保零漏播：
+   * 有未归属条目正文时用它覆盖全部未覆盖目标；没有未归属正文（正文已被显式条目
+   * 占用）时只兜底非原生 running 目标，被遗漏的原生 Phase A 兄弟保留自身回退。
    */
   private settleStructuredBatchItems(input: {
     readonly settled: readonly BatchMatch[];
@@ -3871,10 +3872,27 @@ export class BackgroundTaskBus {
       // 幂等命中已核销公告时只收口本地任务，绝不重复 deliver 同一份汇报。
       if (announcement.status === 'pending') this.deliver(report);
     }
-    // 未覆盖非静默目标零漏播兜底：优先未归属条目正文，缺失时回落整段清洗文本。
+    // 未覆盖非静默目标零漏播兜底：优先未归属条目正文；本轮没有未归属正文时
+    // 只兜底没有原生回退可等的非原生 running 目标。
     const uncovered = input.settled.filter((match) =>
       !match.silent && !coveredKeys.has(matchKey(match)));
-    if (uncovered.length > 0) {
+    // S2：本轮所有结构化条目都已显式归属其它目标时，`input.spoken` 已被那些条目
+    // 占用。用它认领被遗漏的原生 Phase A 兄弟，等于把别的正文错记到它名下，还会
+    // 顺手清掉它自己的回退计时器，让缓存进度 / 原生 detail 永远没有机会交付。
+    // 原生兄弟必须保持 `speechEnqueued === false` 与既有 Phase A 计时器，等回退
+    // 到期或独立 Phase B 到达时自行交付；只有非原生 running 目标没有原生兜底。
+    const preservedNatives = unattributedSpeeches.length === 0
+      ? uncovered.filter((match) => match.native)
+      : [];
+    const fallbackTargets = unattributedSpeeches.length > 0
+      ? uncovered
+      : uncovered.filter((match) => !match.native);
+    if (preservedNatives.length > 0) {
+      this.writeLog(
+        `  后台    结构化条目保留原生 Phase A 兜底 ${preservedNatives.length} 条（不并入本批正文，待回退到期或独立 Phase B 交付）`,
+      );
+    }
+    if (fallbackTargets.length > 0) {
       const fallbackSpoken = unattributedSpeeches.length > 0
         ? speakable(
           unattributedSpeeches.join('\n'),
@@ -3916,14 +3934,14 @@ export class BackgroundTaskBus {
           finishRecorded(targets, primary, report, reportQuery);
           if (announcement.status === 'pending') this.deliver(report);
         };
-        const sourceRefs: AttemptRef[] = uncovered.map((match) => ({
+        const sourceRefs: AttemptRef[] = fallbackTargets.map((match) => ({
           taskId: match.taskId,
           attemptId: match.attemptId,
         }));
-        const fallbackQuery = combineQueryTexts(uncovered.map((match) => match.queryText));
+        const fallbackQuery = combineQueryTexts(fallbackTargets.map((match) => match.queryText));
         // [Med #13] 只在本组不含已认领运行目标时才使用整批幂等键。
         const fallbackKey = input.batchKey !== undefined
-          && !uncovered.some((match) => input.claimedKeys.has(matchKey(match)))
+          && !fallbackTargets.some((match) => input.claimedKeys.has(matchKey(match)))
           ? `${input.batchKey}::${sourceRefs
             .map((ref) => `${ref.taskId}:${ref.attemptId}`)
             .sort()
@@ -3948,9 +3966,9 @@ export class BackgroundTaskBus {
           enqueueError = err;
         }
         if (announcement !== undefined) {
-          deliverFallback(uncovered, announcement, fallbackSpoken, fallbackQuery);
+          deliverFallback(fallbackTargets, announcement, fallbackSpoken, fallbackQuery);
           this.writeLog(
-            `  后台    结构化条目兜底完成 ${uncovered.length} 条未覆盖目标`,
+            `  后台    结构化条目兜底完成 ${fallbackTargets.length} 条未覆盖目标`,
           );
         } else if (enqueueError instanceof SpeechAlreadyClaimedError) {
           this.writeLog(
@@ -3958,7 +3976,7 @@ export class BackgroundTaskBus {
           );
           // [High #6] 硬闸只拒绝已认领的那一个，不能把同组其余未认领目标一起丢掉：
           // 按账本 `speechEnqueued` 过滤出仍待播的兄弟，立即再合入一条公告重试。
-          const remainingUncovered = uncovered.filter((match) => {
+          const remainingUncovered = fallbackTargets.filter((match) => {
             const persistedAttempt = ledger.get(match.taskId)?.attempts.find(
               (entry) => entry.attemptId === match.attemptId,
             );

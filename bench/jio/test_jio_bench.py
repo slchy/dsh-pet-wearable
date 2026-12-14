@@ -2194,6 +2194,115 @@ class HarnessProcessTest(unittest.TestCase):
         self.assertEqual(mocked.call_count, 2)
         slept.assert_called_once()
 
+    def _profile_paths(self, repo_root, dsh_home):
+        sdk_dir = dsh_home / "profiles" / "sdk"
+        return (
+            (repo_root / "mcp" / "profile.cordis.yml", sdk_dir / "cordis.patch.yml"),
+            (repo_root / "mcp" / "mcp-subagent-guard.mjs", sdk_dir / "mcp-subagent-guard.mjs"),
+        )
+
+    def _write_matching_profiles(self, repo_root, dsh_home):
+        pairs = self._profile_paths(repo_root, dsh_home)
+        for (source, installed), contents in zip(pairs, (b"- insert: []\n", b"export {};\n")):
+            for path in (source, installed):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(contents)
+        return pairs
+
+    def test_profile_guard_accepts_byte_identical_files(self):
+        from bench.jio import harness_process as harness_mod
+
+        check = harness_mod.assert_installed_profile_synced
+        parameters = inspect.signature(check).parameters
+        self.assertEqual(list(parameters), ["repo_root", "dsh_home"])
+        self.assertTrue(all(p.kind == inspect.Parameter.KEYWORD_ONLY for p in parameters.values()))
+        self.assertEqual(parameters["repo_root"].default, harness_mod.REPO_ROOT)
+        self.assertIsNone(parameters["dsh_home"].default)
+        with tempfile.TemporaryDirectory() as td:
+            repo_root, dsh_home = Path(td) / "repo", Path(td) / "dsh"
+            self._write_matching_profiles(repo_root, dsh_home)
+            self.assertIsNone(check(repo_root=repo_root, dsh_home=dsh_home))
+
+    def test_profile_guard_rejects_missing_or_byte_different_files(self):
+        from bench.jio.harness_process import assert_installed_profile_synced
+
+        for file_index in range(2):
+            for drift in ("missing source", "missing installation", "different line endings"):
+                with self.subTest(file_index=file_index, drift=drift), tempfile.TemporaryDirectory() as td:
+                    repo_root, dsh_home = Path(td) / "repo", Path(td) / "dsh"
+                    source, installed = self._write_matching_profiles(repo_root, dsh_home)[file_index]
+                    if drift == "missing source":
+                        source.unlink()
+                    elif drift == "missing installation":
+                        installed.unlink()
+                    else:
+                        installed.write_bytes(source.read_bytes().replace(b"\n", b"\r\n"))
+
+                    with self.assertRaises(RuntimeError) as raised:
+                        assert_installed_profile_synced(repo_root=repo_root, dsh_home=dsh_home)
+                    message = str(raised.exception)
+                    self.assertTrue(source.name in message or installed.name in message, message)
+                    self.assertIn("npm run install-profile", message)
+
+    def test_profile_guard_resolves_dsh_home_from_environment_then_user_home(self):
+        from bench.jio.harness_process import assert_installed_profile_synced
+
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ):
+            repo_root, user_home = Path(td) / "repo", Path(td) / "user"
+            env_home = Path(td) / "dsh-from-env"
+            self._write_matching_profiles(repo_root, env_home)
+            with patch.object(Path, "home", return_value=user_home):
+                os.environ["DSH_HOME"] = str(env_home)
+                self.assertIsNone(assert_installed_profile_synced(repo_root=repo_root))
+                del os.environ["DSH_HOME"]
+                self._write_matching_profiles(repo_root, user_home / ".dsh")
+                self.assertIsNone(assert_installed_profile_synced(repo_root=repo_root))
+
+    def test_start_rejects_profile_drift_before_popen(self):
+        from bench.jio import harness_process as harness_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dsh_home = root / "dsh"
+            for source, installed in self._profile_paths(harness_mod.REPO_ROOT, dsh_home):
+                installed.parent.mkdir(parents=True, exist_ok=True)
+                contents = source.read_bytes()
+                if installed.name == "cordis.patch.yml":
+                    contents += b"\n# drift\n"
+                installed.write_bytes(contents)
+            harness = HarnessProcess(root / "case", mock_port=0)
+            try:
+                with (patch.dict(os.environ, {"DSH_HOME": str(dsh_home), "JIO_ALLOW_STALE_PROFILE": "0"}),
+                      patch.object(harness_mod, "free_port", return_value=54321),
+                      patch.object(harness, "_wait_listening"),
+                      patch.object(subprocess, "Popen") as popen):
+                    with self.assertRaises(RuntimeError) as raised:
+                        harness.start()
+                    popen.assert_not_called()
+                message = str(raised.exception)
+                self.assertTrue("cordis.patch.yml" in message or "profile.cordis.yml" in message, message)
+                self.assertIn("npm run install-profile", message)
+            finally:
+                harness.stop(grace_s=0)
+
+    def test_start_skips_profile_guard_when_stale_profile_is_explicitly_allowed(self):
+        from bench.jio import harness_process as harness_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            harness = HarnessProcess(Path(td), mock_port=0)
+            try:
+                with (patch.dict(os.environ, {"JIO_ALLOW_STALE_PROFILE": "1"}),
+                      patch.object(harness_mod, "assert_installed_profile_synced",
+                                   side_effect=RuntimeError("profile drift")) as check,
+                      patch.object(harness_mod, "free_port", return_value=54321),
+                      patch.object(harness, "_wait_listening"),
+                      patch.object(subprocess, "Popen") as popen):
+                    self.assertEqual(harness.start(), 54321)
+                    check.assert_not_called()
+                    popen.assert_called_once()
+            finally:
+                harness.stop(grace_s=0)
+
 
 class SliceS6JudgeAndScoreTest(unittest.TestCase):
     def _withdrawal_artifact(self, ledger_path=None):

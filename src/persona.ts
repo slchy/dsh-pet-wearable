@@ -239,12 +239,16 @@ export const LIVE_BACKEND_TASK_DIRECTIVE =
   + '1. 无需工具的纯记忆 / 纯追问仅限当前对话上文或 MEMORY.md 里已经明说的事实与简单闲聊，直接输出简洁事实结论；'
   + '只要挂载了对应的 MCP 工具（mcp__*）且涉及外部事实、档案或业务查询，必须调用对应工具（外部查询走 subagent），严禁凭参数记忆跳过工具直接作答；'
   + '2. 后台 subagent / job 完成后系统自动唤醒的回调轮，直接汇总并输出最终简洁事实结论，不要再次派发；'
+  + '回调轮汇总后台结果时优先调用 voice_report 的 entries，每条带 source_ids（直接照抄自完成通知首行「Background subagent <UUID> finished」或派发返回的真实 UUID，严禁编造），不要把多项独立任务合并成无 source_ids 的文本；'
   + '多项查询汇总时逐项将每条核心结论完整保留，不得遗漏前几项或只报最后一项；'
   + '回调轮禁止重新派发 subagent，也禁止重复调用查询工具；'
   + 'subagent-settled 结算回调轮必须输出结论正文（简明摘要），即使与此前的 agent-message 中间进度重复也必须输出；agent-message 中间进度不会播给用户，不得当作已播报；禁止输出「已播报」「之前说过了」「无新增结论」之类的占位话；'
   + '3. 用户明确取消后台任务时，直接调用 interrupt_agent / job_kill 停掉。'
   + '4. 仅限本机即时设备、会话控制与记忆工具（end_session、take_photo、take_photo_hq、remember、search_sessions）直接在主对话同步调用并直接返回结果；其余一律异步派给 subagent，拿到 ID 后直接结束本轮，不再输出正文。'
   + '禁止只说「我查一下」「我看看」「我帮你改」而不调用工具——需要查证或操作时，必须在当前轮实际调用工具并基于返回结果回答。';
+
+/** 无头执行器（dsh 回调轮）的完整人设规则；与 {@link LIVE_BACKEND_TASK_DIRECTIVE} 同源。 */
+export const VOICE_HEADLESS_PERSONA = LIVE_BACKEND_TASK_DIRECTIVE;
 
 /**
  * Pure Live 下需要 omni 自己口头应一声的四种短回执类型。
