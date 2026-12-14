@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto';
 import {
   appendFileSync,
   closeSync,
+  constants,
   existsSync,
   fstatSync,
   fsyncSync,
@@ -20,6 +21,8 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -28,6 +31,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import type { BigIntStats } from 'node:fs';
 import { hostname } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
@@ -247,6 +251,7 @@ export interface LedgerV2Io {
   readonly statSync?: (path: string) => { readonly size: number };
   readonly writeTempSync?: (tempPath: string, data: string) => void;
   readonly renameSync?: typeof renameSync;
+  readonly isPidAlive?: (pid: number) => boolean;
 }
 
 export interface LedgerV2OpenOptions {
@@ -1944,33 +1949,568 @@ interface LockOwner {
   readonly ino: bigint;
 }
 
-function acquireLock(file: string, processEpoch: string): LockOwner {
-  const lock = `${file}.lock`;
-  const temp = `${lock}.tmp-${process.pid}-${randomUUID()}`;
-  const record: LockRecord = { processEpoch, pid: process.pid, hostname: hostname() };
-  let owner: LockOwner;
+interface AcquireLockOptions {
+  readonly log?: (line: string) => void;
+  readonly isPidAlive?: (pid: number) => boolean;
+}
+
+export type StaleLockInspection =
+  | { readonly status: 'missing' }
+  | { readonly status: 'live_or_invalid' }
+  | {
+    readonly status: 'stale';
+    readonly dev: bigint;
+    readonly ino: bigint;
+    readonly record: LockRecord;
+  };
+
+/** 锁文件最大字节数；超过此长度的锁一律视为损坏并 fail-closed。 */
+export const MAX_LOCK_BYTES = 4096;
+
+const LOCK_READ_FLAGS = constants.O_RDONLY
+  | (constants.O_NOFOLLOW ?? 0)
+  | (constants.O_NONBLOCK ?? 0);
+
+/**
+ * 默认进程存活探测：仅 `ESRCH` 判死，其余错误（`EPERM` / `EINVAL` 等）一律保守判活。
+ */
+export function defaultIsPidAlive(pid: number): boolean {
   try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | undefined)?.code !== 'ESRCH';
+  }
+}
+
+function isAlreadyExists(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | undefined)?.code === 'EEXIST';
+}
+
+/** 有界读取锁文件：最多 `maxBytes + 1` 字节，超出即判损坏（防并发追加膨胀）。 */
+function readBoundedLockText(fd: number, maxBytes: number): string | undefined {
+  const buffer = Buffer.allocUnsafe(maxBytes + 1);
+  let total = 0;
+  try {
+    while (total < buffer.length) {
+      const bytesRead = readSync(fd, buffer, total, buffer.length - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+  } catch {
+    return undefined;
+  }
+  if (total > maxBytes) return undefined;
+  try {
+    return UTF8_DECODER.decode(buffer.subarray(0, total));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 严格校验锁文件是否属于同主机已死亡进程。
+ *
+ * 先以 `lstatSync` 拒绝符号链接、非常规文件与超大文件（不打开、不解链），再以
+ * `O_NOFOLLOW` 打开并核对 `(dev, ino)`，最后校验记录字段与进程存活状态。任何
+ * 不确定情况都返回 `live_or_invalid`，绝不把活进程或损坏锁误判为陈旧。
+ */
+export function inspectStaleLock(
+  path: string,
+  isPidAlive: (pid: number) => boolean = defaultIsPidAlive,
+): StaleLockInspection {
+  let initialStat: BigIntStats;
+  try {
+    initialStat = lstatSync(path, { bigint: true });
+  } catch (error) {
+    return isMissingPath(error) ? { status: 'missing' } : { status: 'live_or_invalid' };
+  }
+  if (
+    initialStat.isSymbolicLink()
+    || !initialStat.isFile()
+    || initialStat.size > BigInt(MAX_LOCK_BYTES)
+  ) {
+    return { status: 'live_or_invalid' };
+  }
+
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, LOCK_READ_FLAGS);
+    const fdStat = fstatSync(fd, { bigint: true });
+    if (
+      fdStat.dev !== initialStat.dev
+      || fdStat.ino !== initialStat.ino
+      || !fdStat.isFile()
+      || fdStat.size > BigInt(MAX_LOCK_BYTES)
+    ) {
+      return { status: 'live_or_invalid' };
+    }
+    const text = readBoundedLockText(fd, MAX_LOCK_BYTES);
+    if (text === undefined) return { status: 'live_or_invalid' };
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return { status: 'live_or_invalid' };
+    }
+    if (!isRecord(parsed)) return { status: 'live_or_invalid' };
+
+    const processEpoch = parsed['processEpoch'];
+    const lockPid = parsed['pid'];
+    const lockHostname = parsed['hostname'];
+    if (typeof processEpoch !== 'string' || processEpoch.trim() === '') {
+      return { status: 'live_or_invalid' };
+    }
+    // 跨主机锁无法用本机 PID 语义判断存活，一律交给原持有者，绝不回收。
+    if (typeof lockHostname !== 'string' || lockHostname !== hostname()) {
+      return { status: 'live_or_invalid' };
+    }
+    // 同一进程内重复打开必须 fail-closed：即使自定义探测谎报死亡也不得摘锁。
+    if (
+      typeof lockPid !== 'number'
+      || !Number.isSafeInteger(lockPid)
+      || lockPid <= 0
+      || lockPid === process.pid
+    ) {
+      return { status: 'live_or_invalid' };
+    }
+
+    let alive: boolean;
+    try {
+      alive = isPidAlive(lockPid);
+    } catch {
+      return { status: 'live_or_invalid' };
+    }
+    // 严格只认 `false`：探针返回 undefined / truthy 等异常值同样 fail-closed。
+    if (alive !== false) return { status: 'live_or_invalid' };
+
+    return {
+      status: 'stale',
+      dev: fdStat.dev,
+      ino: fdStat.ino,
+      record: { processEpoch, pid: lockPid, hostname: lockHostname },
+    };
+  } catch (error) {
+    return isMissingPath(error) ? { status: 'missing' } : { status: 'live_or_invalid' };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+    }
+  }
+}
+
+/**
+ * 核对 `(dev, ino)` 与记录内容后摘除陈旧锁/回收标记。
+ *
+ * POSIX 在持有 `fd` 期间解链，避免 inode 复用；Windows 关闭 `fd` 后立即重新核对
+ * 身份再解链。任何不一致都返回 `false` 且不删除路径。
+ */
+function unlinkVerifiedStaleLock(
+  path: string,
+  expected: {
+    readonly dev: bigint;
+    readonly ino: bigint;
+    readonly processEpoch: string;
+    readonly pid: number;
+  },
+): boolean {
+  let initialStat: BigIntStats;
+  try {
+    initialStat = lstatSync(path, { bigint: true });
+  } catch {
+    return false;
+  }
+  if (
+    initialStat.isSymbolicLink()
+    || !initialStat.isFile()
+    || initialStat.dev !== expected.dev
+    || initialStat.ino !== expected.ino
+    || initialStat.size > BigInt(MAX_LOCK_BYTES)
+  ) {
+    return false;
+  }
+
+  let fd: number | undefined;
+  let verified = false;
+  try {
+    fd = openSync(path, LOCK_READ_FLAGS);
+    const fdStat = fstatSync(fd, { bigint: true });
+    if (
+      fdStat.dev !== expected.dev
+      || fdStat.ino !== expected.ino
+      || !fdStat.isFile()
+      || fdStat.size > BigInt(MAX_LOCK_BYTES)
+    ) {
+      return false;
+    }
+    const text = readBoundedLockText(fd, MAX_LOCK_BYTES);
+    if (text === undefined) return false;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return false;
+    }
+    verified = isRecord(parsed)
+      && parsed['processEpoch'] === expected.processEpoch
+      && parsed['pid'] === expected.pid;
+    if (verified && process.platform !== 'win32') {
+      // 解链前最后一次核对路径仍指向同一个 inode，尽量缩小
+      // “另一回收者已摘除旧锁并发布新锁”的 check-then-unlink 窗口。
+      const latestStat = lstatSync(path, { bigint: true });
+      if (
+        latestStat.isSymbolicLink()
+        || !latestStat.isFile()
+        || latestStat.dev !== expected.dev
+        || latestStat.ino !== expected.ino
+      ) {
+        return false;
+      }
+      unlinkSync(path);
+      return true;
+    }
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+    }
+  }
+  if (!verified) return false;
+  try {
+    const afterStat = lstatSync(path, { bigint: true });
+    if (
+      afterStat.isSymbolicLink()
+      || !afterStat.isFile()
+      || afterStat.dev !== expected.dev
+      || afterStat.ino !== expected.ino
+    ) {
+      return false;
+    }
+    unlinkSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 校验路径仍是本进程持有的锁 / 回收标记（只读，不解链）。
+ *
+ * 回收锁前用它确认 `reclaimMarker` 没有被别的回收者当作死标记清掉并替换，
+ * 避免已失去标记的进程继续摘除锁。
+ */
+function isOwnedLockFileIntact(path: string, owner: LockOwner): boolean {
+  let initialStat: BigIntStats;
+  try {
+    initialStat = lstatSync(path, { bigint: true });
+  } catch {
+    return false;
+  }
+  if (
+    initialStat.isSymbolicLink()
+    || !initialStat.isFile()
+    || initialStat.dev !== owner.dev
+    || initialStat.ino !== owner.ino
+  ) {
+    return false;
+  }
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, LOCK_READ_FLAGS);
+    const fdStat = fstatSync(fd, { bigint: true });
+    if (fdStat.dev !== owner.dev || fdStat.ino !== owner.ino) return false;
+    const text = readBoundedLockText(fd, MAX_LOCK_BYTES);
+    if (text === undefined) return false;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return false;
+    }
+    return isRecord(parsed)
+      && parsed['processEpoch'] === owner.processEpoch
+      && parsed['pid'] === process.pid;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close failure
+      }
+    }
+  }
+}
+
+/** 单条陈旧主锁允许穿越的最大连续死亡回收者链长度（防循环/磁盘污染）。 */
+const MAX_RECLAIM_CHAIN = 8;
+
+interface ReclaimDeadLink {
+  readonly path: string;
+  readonly expected: {
+    readonly dev: bigint;
+    readonly ino: bigint;
+    readonly processEpoch: string;
+    readonly pid: number;
+  };
+}
+
+/**
+ * 仅匹配账本锁协议本身产生的临时文件与回收标记名，绝不误伤同目录里的无关文件。
+ */
+function isProtocolLockArtifactName(lockBase: string, name: string): boolean {
+  const prefix = `${lockBase}.`;
+  if (!name.startsWith(prefix)) return false;
+  const suffix = name.slice(prefix.length);
+  return /^(?:tmp-\d+-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|tmp-[a-z0-9]+-[a-z0-9-]+|reclaim-\d+-\d+(?:\.clear-\d+-\d+)?(?:\.tmp-[a-z0-9]+-[a-z0-9-]+)?)$/iu
+    .test(suffix);
+}
+
+/**
+ * 以 `${lock}.reclaim-${dev}-${ino}` 为起点的单调内核硬链接链竞争陈旧锁回收权。
+ *
+ * 关键不变量：在旧主锁被替换为本进程新主锁之前，绝不解链链上任何既有死回收标记。
+ * 这样较早槽位始终被死标记占住，后到进程只能沿同一条链推进并在链尾撞上唯一活
+ * 回收者的 `EEXIST` 后立即让出；只有唯一胜者在持有链尾标记期间完成旧锁摘除与
+ * 新锁发布，发布成功后再在 `finally` 中清理整条死标记链并释放自身尾标记。
+ */
+function reclaimAndAcquireStaleLock(
+  lock: string,
+  temp: string,
+  stale: Extract<StaleLockInspection, { status: 'stale' }>,
+  record: LockRecord,
+  isPidAlive: (pid: number) => boolean,
+  log: ((line: string) => void) | undefined,
+): boolean {
+  const baseMarker = `${lock}.reclaim-${stale.dev}-${stale.ino}`;
+  const serialized = JSON.stringify(record);
+  const deadChain: ReclaimDeadLink[] = [];
+  const visitedPaths = new Set<string>();
+  const createdTemps: string[] = [];
+  let ownedPath: string | undefined;
+  let ownedLock: LockOwner | undefined;
+  let published = false;
+  try {
+    let candidate = baseMarker;
+    for (let depth = 0; depth < MAX_RECLAIM_CHAIN; depth += 1) {
+      if (visitedPaths.has(candidate)) return false;
+      visitedPaths.add(candidate);
+      const candidateTemp = `${candidate}.tmp-${process.pid}-${randomUUID()}`;
+      createdTemps.push(candidateTemp);
+      writeFileSync(candidateTemp, serialized, { encoding: 'utf8', flush: true });
+      const candidateStat = statSync(candidateTemp, { bigint: true });
+      const candidateOwner: LockOwner = {
+        processEpoch: record.processEpoch,
+        dev: candidateStat.dev,
+        ino: candidateStat.ino,
+      };
+      try {
+        linkSync(candidateTemp, candidate);
+        ownedPath = candidate;
+        ownedLock = candidateOwner;
+        break;
+      } catch (error) {
+        try {
+          rmSync(candidateTemp, { force: true });
+        } catch {
+          // 临时文件清不掉不影响互斥；后续清扫会按死进程规则兜底。
+        }
+        if (!isAlreadyExists(error)) return false;
+        const existing = inspectStaleLock(candidate, isPidAlive);
+        // 缺失（刚被释出）或活进程/非法标记：立即让出，绝不抢发锁。
+        if (existing.status !== 'stale') return false;
+        deadChain.push({
+          path: candidate,
+          expected: {
+            dev: existing.dev,
+            ino: existing.ino,
+            processEpoch: existing.record.processEpoch,
+            pid: existing.record.pid,
+          },
+        });
+        // 按最新死标记的 (dev, ino) 进入下一个原子槽位，文件名长度有界且零解链竞态。
+        candidate = `${baseMarker}.clear-${existing.dev}-${existing.ino}`;
+      }
+    }
+
+    if (ownedPath === undefined || ownedLock === undefined) return false;
+    if (!isOwnedLockFileIntact(ownedPath, ownedLock)) return false;
+
+    // 持有链尾互斥标记后，重新打开并核对主锁仍是首次观测的同一死进程 inode。
+    const current = inspectStaleLock(lock, isPidAlive);
+    if (
+      current.status !== 'stale'
+      || current.dev !== stale.dev
+      || current.ino !== stale.ino
+      || current.record.processEpoch !== stale.record.processEpoch
+      || current.record.pid !== stale.record.pid
+    ) {
+      return false;
+    }
+    const reclaimed = unlinkVerifiedStaleLock(lock, {
+      dev: current.dev,
+      ino: current.ino,
+      processEpoch: current.record.processEpoch,
+      pid: current.record.pid,
+    });
+    if (!reclaimed) return false;
+    if (!isOwnedLockFileIntact(ownedPath, ownedLock)) return false;
+
+    // 仍在持有整条互斥链时由唯一胜者发布本进程主锁；发布成功后才清理死标记链。
+    try {
+      linkSync(temp, lock);
+    } catch {
+      return false;
+    }
+    published = true;
+    try {
+      log?.(`[ledger-v2] reclaimed stale lock ${lock} (dead pid=${stale.record.pid}, epoch=${stale.record.processEpoch})`);
+    } catch {
+      // 日志回调自身失败不得阻断回收。
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    for (const candidateTemp of createdTemps) {
+      try {
+        rmSync(candidateTemp, { force: true });
+      } catch {
+        // 临时文件清不掉不影响主流程；标记归属仍按 inode 校验。
+      }
+    }
+    if (published) {
+      for (const link of deadChain) {
+        try {
+          unlinkVerifiedStaleLock(link.path, link.expected);
+        } catch {
+          // 单个前驱死标记清理失败不影响已发布的新锁；后续清扫会兜底。
+        }
+      }
+    }
+    if (ownedPath !== undefined && ownedLock !== undefined) {
+      releaseLockAt(ownedPath, ownedLock);
+    }
+  }
+}
+
+/**
+ * 清扫同一账本锁旁由同主机已死进程遗留的协议 `.tmp-*` / `.reclaim-*` 文件。
+ *
+ * 仅匹配协议命名且 `inspectStaleLock` 明确判为 stale 的常规文件；活进程、同 PID、
+ * 跨主机、符号链接、目录、损坏记录与非协议文件名一律原样保留。整段尽力而为。
+ */
+function sweepStaleLockArtifacts(
+  lock: string,
+  isPidAlive: (pid: number) => boolean,
+): void {
+  try {
+    const directory = dirname(lock);
+    const lockBase = basename(lock);
+    // 本进程刚创建的 temp 记录 pid === process.pid，会被 inspectStaleLock
+    // 硬保护为 live_or_invalid；这里只清同主机已死进程留下的协议残留。
+    let entries: string[] = [];
+    try {
+      entries = readdirSync(directory);
+    } catch {
+      return;
+    }
+    for (const name of entries) {
+      if (!isProtocolLockArtifactName(lockBase, name)) continue;
+      const candidate = join(directory, name);
+      try {
+        const inspected = inspectStaleLock(candidate, isPidAlive);
+        if (inspected.status !== 'stale') continue;
+        unlinkVerifiedStaleLock(candidate, {
+          dev: inspected.dev,
+          ino: inspected.ino,
+          processEpoch: inspected.record.processEpoch,
+          pid: inspected.record.pid,
+        });
+      } catch {
+        // 单个候选失败不阻断其余清扫。
+      }
+    }
+  } catch {
+    // 清扫是尽力而为；锁已经拿到时任何清扫异常都不得向上冒泡。
+  }
+}
+
+function acquireLock(
+  file: string,
+  processEpoch: string,
+  options: AcquireLockOptions = {},
+): LockOwner {
+  const lock = `${file}.lock`;
+  const record: LockRecord = { processEpoch, pid: process.pid, hostname: hostname() };
+  const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
+  const temp = `${lock}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    // 发布前校验：纯空白 epoch 与超过锁上限的记录都在写 temp / 建 .lock 之前拒绝。
+    if (processEpoch.trim() === '') {
+      throw new Error('processEpoch must not be blank');
+    }
+    const serialized = JSON.stringify(record);
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_LOCK_BYTES) {
+      throw new Error(`lock record exceeds ${MAX_LOCK_BYTES} bytes`);
+    }
     // 先把完整内容写进同目录临时文件并 fsync，再用硬链接原子发布。这样不存在
     // “锁已出现但内容还没写完”的窗口，也不会覆盖任何既有锁。
-    writeFileSync(temp, JSON.stringify(record), { encoding: 'utf8', flush: true });
+    writeFileSync(temp, serialized, { encoding: 'utf8', flush: true });
     const tempStat = statSync(temp, { bigint: true });
-    owner = { processEpoch, dev: tempStat.dev, ino: tempStat.ino };
-    linkSync(temp, lock);
+    const owner: LockOwner = { processEpoch, dev: tempStat.dev, ino: tempStat.ino };
+
+    let linked = false;
+    try {
+      linkSync(temp, lock);
+      linked = true;
+    } catch (error) {
+      if (!isAlreadyExists(error)) throw error;
+    }
+    if (linked) {
+      sweepStaleLockArtifacts(lock, isPidAlive);
+      return owner;
+    }
+
+    const stale = inspectStaleLock(lock, isPidAlive);
+    if (stale.status === 'missing') {
+      // 原持锁者恰在此刻释放；只重试一次，避免与真正的活锁混淆。
+      linkSync(temp, lock);
+      sweepStaleLockArtifacts(lock, isPidAlive);
+      return owner;
+    }
+    if (stale.status !== 'stale') {
+      throw new Error(`lock ${lock} is held by a live or invalid owner; refusing to reclaim`);
+    }
+
+    if (!reclaimAndAcquireStaleLock(lock, temp, stale, record, isPidAlive, options.log)) {
+      // 竞争败北、标记属于活进程、takeover EEXIST 或主锁已变时严格让出：
+      // 绝不在这里再 linkSync 抢发自己的 temp。
+      throw new Error(`lock ${lock} was reclaimed concurrently; refusing to publish without reclaim ownership`);
+    }
+    sweepStaleLockArtifacts(lock, isPidAlive);
+    return owner;
   } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`background task ledger v2: cannot acquire ${lock}: ${detail}`);
+  } finally {
     try {
       rmSync(temp, { force: true });
     } catch {
       // 临时文件清不掉不影响主文件；锁本身没有被替换。
     }
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`background task ledger v2: cannot acquire ${lock}: ${detail}`);
   }
-  try {
-    rmSync(temp, { force: true });
-  } catch {
-    // 硬链接已经发布；残留临时文件只占一个同 inode 的名字。
-  }
-  return owner;
 }
 
 function canonicalizeLedgerPath(rawPath: string): string {
@@ -2009,31 +2549,43 @@ function canonicalizeLedgerPath(rawPath: string): string {
 }
 
 /**
- * 释放本 epoch 持有的锁。
+ * 释放指定路径上本 epoch 持有的锁 / 回收标记。
  *
  * 先 `lstatSync` 拒绝符号链接并核对 `(dev, ino)`，再通过单个打开的 `fd` 同时完成
  * `fstatSync` 与 `processEpoch` 校验；POSIX 上保持 `fd` 打开期间直接 `unlinkSync`
- * 防止关闭后 inode 复用，Windows 上关闭 `fd` 后立即 `unlinkSync`（避免 NTFS 打开句柄拒绝解链）。
+ * 防止关闭后 inode 复用，Windows 上关闭 `fd` 后立即重新核对身份再 `unlinkSync`
+ * （避免 NTFS 打开句柄拒绝解链）。
  */
-function releaseLock(file: string, owner: LockOwner): void {
-  const lock = `${file}.lock`;
-  let initialStat: ReturnType<typeof lstatSync>;
+function releaseLockAt(lock: string, owner: LockOwner): void {
+  let initialStat: BigIntStats;
   try {
     initialStat = lstatSync(lock, { bigint: true });
   } catch {
     return;
   }
-  if (initialStat.isSymbolicLink() || initialStat.dev !== owner.dev || initialStat.ino !== owner.ino) {
+  if (
+    initialStat.isSymbolicLink()
+    || !initialStat.isFile()
+    || initialStat.dev !== owner.dev
+    || initialStat.ino !== owner.ino
+  ) {
     return;
   }
   let fd: number | undefined;
   let verified = false;
   try {
-    fd = openSync(lock, 'r');
+    fd = openSync(lock, LOCK_READ_FLAGS);
     const fdStat = fstatSync(fd, { bigint: true });
     if (fdStat.dev === owner.dev && fdStat.ino === owner.ino) {
-      const parsed: unknown = JSON.parse(readFileSync(fd, 'utf8'));
-      verified = isRecord(parsed) && parsed['processEpoch'] === owner.processEpoch;
+      const text = readBoundedLockText(fd, MAX_LOCK_BYTES);
+      if (text !== undefined) {
+        try {
+          const parsed: unknown = JSON.parse(text);
+          verified = isRecord(parsed) && parsed['processEpoch'] === owner.processEpoch;
+        } catch {
+          verified = false;
+        }
+      }
     }
     if (verified && process.platform !== 'win32') {
       unlinkSync(lock);
@@ -2051,10 +2603,23 @@ function releaseLock(file: string, owner: LockOwner): void {
   }
   if (!verified || process.platform !== 'win32') return;
   try {
+    const afterStat = lstatSync(lock, { bigint: true });
+    if (
+      afterStat.isSymbolicLink()
+      || !afterStat.isFile()
+      || afterStat.dev !== owner.dev
+      || afterStat.ino !== owner.ino
+    ) {
+      return;
+    }
     unlinkSync(lock);
   } catch {
     // 锁已不存在或无法删除；失败关闭，不触碰其他路径。
   }
+}
+
+function releaseLock(file: string, owner: LockOwner): void {
+  releaseLockAt(`${file}.lock`, owner);
 }
 
 // ---------------------------------------------------------------- 账本
@@ -2996,7 +3561,10 @@ export class FileBackgroundTaskLedgerV2 extends InMemoryBackgroundTaskLedgerV2 {
       }),
       renameSync: options.io?.renameSync ?? renameSync,
     };
-    const lockOwner = acquireLock(file, processEpoch);
+    const lockOwner = acquireLock(file, processEpoch, {
+      log: options.log,
+      isPidAlive: options.io?.isPidAlive,
+    });
     try {
       // 显式阈值在锁内校验：非法值同样走 catch 释放锁，而不是把锁泄漏给调用方。
       const configured = options.autoCompact;

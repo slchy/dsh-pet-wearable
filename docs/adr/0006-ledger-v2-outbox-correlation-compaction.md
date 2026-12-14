@@ -17,6 +17,8 @@
 
 > 注（2026-12-14）：C1.1 的兼容裁定与后续路线以 [ADR-0011](0011-unified-outbox-playback-settlement.md) 为准。`attempt.speech_claimed` / `claimAttemptSpeech` 冻结为历史 WAL 回放兼容，生产唯一入队写路径是 `announce.enqueued`；Neon C1 片 2–4 已正式暂停 / 替代。前台按 2-gram 文本覆盖写 `covered_foreground` / `mark_source_covered` 的核销已取消（零例外）。本文其余执行 / 投递分离结论不变。
 
+> 注（2026-12-14，单写者锁）：`<file>.lock` 现支持同主机已死亡进程陈旧锁的安全回收——按 `(dev, ino)` 竞争短期回收标记，并在摘除前双重核对 inode 与 `{ processEpoch, pid }`；活进程、同 PID、跨主机、符号链接及损坏 / 超大锁仍一律 fail-closed（保留原路径）。CLI 进程在 `SIGTERM` / `SIGINT` 下先优雅释放账本锁再以 `0` 退出。
+
 本 ADR 保留 ADR-0005 关于跨进程事实、attempt 级身份、`unknown` 状态、单写者锁和显式取消的结论；改变的是执行与投递的建模、真相源数量、回调归属协议以及 WAL 的生命周期。
 
 ## 1. 问题背景
@@ -189,7 +191,7 @@ Slice 5–6 在不改变上述执行 / 投递分离、单一账本与宿主显�
 
 ### 3.2 必须保持的不变量
 
-- **单写者。** 同一账本同一时刻只有一个进程持锁；既有锁不自动接管，正常关闭按 `processEpoch` 释放。
+- **单写者。** 同一账本同一时刻只有一个进程持锁；活进程、同 PID、跨主机、符号链接与损坏锁绝不自动接管，仅同主机已死亡进程陈旧锁经 `(dev, ino)` 互斥标记与双重核对后安全回收，正常关闭及 `SIGTERM`/`SIGINT` 按 `processEpoch` 释放。
 - **单文件。** 执行事实与投递义务同写 `background-tasks.jsonl`，不再存在 `announce.jsonl` 双写。
 - **执行 / 投递分离。** `PersistedAttemptV2` 不含投递字段；`announceId` 独立生成，不由 `taskId` / `attemptId` 派生。
 - **不丢播。** 重启只把遗留 `queued` / `running` 收敛为 `unknown`，不丢弃任何 `pending` / `partially_delivered` 公告；静默任务不产生公告。

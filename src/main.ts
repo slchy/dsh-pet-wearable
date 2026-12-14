@@ -312,6 +312,13 @@ async function main(): Promise<void> {
     readonly speculate: boolean; readonly memorySummary?: () => string; readonly asrCorpusText?: string; readonly asrLanguage?: string;
   } | null = null;
   let disposeStreaming: () => void = () => {}; let corpusText: string | undefined; let language: string | undefined;
+  /**
+   * 退出清理引用提前声明：信号处理器在账本拿到锁之后**立刻**注册，而保活与
+   * 声学判停要等装配阶段才创建。初始化前保持 no-op / null，装配后闭包自然
+   * 看到新值；这样初始化 / 等待监听期间收到 SIGTERM 也不会漏掉释锁。
+   */
+  let stopKeepalive: () => void = () => {};
+  let turnJudgeClient: Awaited<ReturnType<typeof loadSharedTurnJudge>> = null;
 
   // `--listen 0` 仍然点名了这条装配。非法 `VOICE_PIPELINE` 必须在用法横幅之前失败，
   // 否则 `node src/main.ts --agent dsh --stt qwen-realtime --listen 0` 只会打印用法。
@@ -376,14 +383,45 @@ async function main(): Promise<void> {
    * 锁冲突直接退出，绝不退化成第二个写者。
    */
   let taskLedger: BackgroundTaskLedgerV2;
+  let closingLedger: FileBackgroundTaskLedgerV2 | null = null;
+  let shutdownCleaned = false;
+  let uninstallShutdownSignals: () => void = () => {};
+  /**
+   * SIGTERM / SIGINT 与 `exit` 共用的一次性清理。
+   *
+   * **必须同步跑完再 `process.exit(0)`**：`process.exit` 触发 `exit` 事件时，
+   * `systemd` 与 CLI 测试都会检查 `<ledger>.lock` 是否已经删除。每一步独立
+   * `try/catch`，前一步失败不能挡住后面的释锁。
+   */
+  const shutdownRuntime = (): void => {
+    if (shutdownCleaned) return;
+    shutdownCleaned = true;
+    try { stopKeepalive(); } catch { /* 退出路径不抛 */ }
+    try { disposeStreaming(); } catch { /* 退出路径不抛 */ }
+    try { dshSession?.stop(); } catch { /* 退出路径不抛 */ }
+    try { turnJudgeClient?.stop(); } catch { /* 退出路径不抛 */ }
+    try { closingLedger?.close(); } catch { /* 锁已被人工处理时不覆盖原错误 */ }
+  };
+  const armShutdownSignals = (): void => {
+    uninstallShutdownSignals = installShutdownSignalHandlers({
+      onShutdown: () => { shutdownRuntime(); },
+    });
+    // 兜底：正常路径也走 `process.exit`，信号处理器摘除后这里仍能收尾释锁。
+    process.on('exit', shutdownRuntime);
+  };
   const ledgerFile = process.env['MIAI_TASK_LEDGER_FILE'];
   if (ledgerFile !== '') {
     let opened: FileBackgroundTaskLedgerV2 | null = null;
     try {
+      // 在 open() 发布锁之前先注册信号处理器：若回放/自动压缩期间收到 SIGTERM，
+      // 信号会排进 JS 队列并在 open() 返回后由 shutdownRuntime() 释放账本锁，
+      // 不会在拿锁瞬间被默认信号直接杀掉留锁。
+      armShutdownSignals();
       opened = FileBackgroundTaskLedgerV2.open({
         file: ledgerFile ?? join(homedir(), '.voice-agent', 'background-tasks.jsonl'),
         log,
       });
+      closingLedger = opened;
       const recovered = opened.markRecoveredUnknown(opened.processEpoch);
       log(
         `账本      ${opened.file}（epoch=${opened.processEpoch}，seq=${opened.ledgerSeq}，`
@@ -399,15 +437,9 @@ async function main(): Promise<void> {
       // 仅用于让类型检查看到 catch 路径终止；`process.exit` 已经同步结束进程。
       throw error;
     }
-    const closingLedger = taskLedger;
-    // 退出时先让编排器收掉在途任务（可能还要写账），最后只释放本 epoch 的锁。
-    // 这条 exit 监听注册在装配之前，闭包里的 `disposeStreaming` 会在装配后生效。
-    process.on('exit', () => {
-      try { disposeStreaming(); } catch { /* 退出路径不抛 */ }
-      try { closingLedger.close(); } catch { /* 锁已被人工处理时不覆盖原错误 */ }
-    });
   } else {
     taskLedger = new InMemoryBackgroundTaskLedgerV2();
+    armShutdownSignals();
     log(`账本      内存模式（MIAI_TASK_LEDGER_FILE=""，不写盘、不拿锁，epoch=${taskLedger.processEpoch}）`);
   }
 
@@ -451,7 +483,6 @@ async function main(): Promise<void> {
    * 只在真的用 dsh 时才有意义：别的 provider 没有「前缀缓存」这回事。
    * `KEEPALIVE_MINUTES=0` 关掉。
    */
-  let stopKeepalive: () => void = () => {};
   if (dshSession && agent) {
     /**
      * 保活专线：内层纯 `VoiceAgent` 单独留着。
@@ -622,10 +653,6 @@ async function main(): Promise<void> {
       },
       log,
     });
-    process.on('exit', () => {
-      stopKeepalive();
-      disposeStreaming();
-    });
   }
 
   const assemblePending = (ttsForPipeline: TtsProvider, log: (line: string) => void): AssembledStreamingPipeline => {
@@ -682,7 +709,8 @@ async function main(): Promise<void> {
     });
     log(`dsh     ${((systemClock.now() - t0) / 1000).toFixed(2)} s`);
     log(`回答    ${JSON.stringify(r.text)}`);
-    dshSession?.stop();
+    shutdownRuntime();
+    uninstallShutdownSignals();
     process.exit(0);
   }
 
@@ -722,11 +750,8 @@ async function main(): Promise<void> {
      * 而配置要在这一步决定 `turnJudge` 是否存在（模型缺失 / `TURN_JUDGE=0` 时退回
      * 固定合并窗口）。
      */
-    const turnJudgeClient = await loadSharedTurnJudge(process.env, log);
+    turnJudgeClient = await loadSharedTurnJudge(process.env, log);
     const turnJudgeEnabled = turnJudgeClient !== null;
-    if (turnJudgeClient !== null) {
-      process.on('exit', () => { turnJudgeClient.stop(); });
-    }
     const semanticKey = (process.env['FAST_LANE_API_KEY'] ?? process.env['DEEPSEEK_API_KEY'] ?? '').trim();
     // Pure Live 默认关语义判停，只有显式 SEMANTIC_END_TAG=1 才开。
     // Cascade / 非 live 仍默认开，SEMANTIC_END_TAG=0 退回纯声学判停。
@@ -1017,8 +1042,11 @@ async function main(): Promise<void> {
         : null,
     });
     } finally {
-      dshSession?.stop();
       await sharedVad?.dispose?.();
+      // 先同步跑完整清理（按序停保活/流式/dsh/判停并释放账本锁），再摘信号：
+      // `dispose` 是异步的，提前摘会留下「SIGTERM 直接杀进程」的窗口，也不再在清理前重复 stop dsh。
+      shutdownRuntime();
+      uninstallShutdownSignals();
     }
     process.exit(code);
   }
@@ -1038,9 +1066,70 @@ async function main(): Promise<void> {
     ? await runReplay(replay, pipe, gapMs)
     : await runListen(listen, pipe);
 
-  // 常驻进程要显式关，否则 node 会因为子进程 stdin 仍打开而不退出
-  dshSession?.stop();
+  // 常驻进程要显式关，否则 node 会因为子进程 stdin 仍打开而不退出。
+  // 正常退出与信号退出同一条清理路径：先释放账本锁，再摘信号，最后才退出。
+  shutdownRuntime();
+  uninstallShutdownSignals();
   process.exit(code);
+}
+
+export interface ShutdownSignalTarget {
+  on(signal: 'SIGTERM' | 'SIGINT', listener: () => void): unknown;
+  off?(signal: 'SIGTERM' | 'SIGINT', listener: () => void): unknown;
+}
+
+/**
+ * 为 `SIGTERM` / `SIGINT` 安装幂等退出处理器。
+ *
+ * 首次触发时置位守卫、同步执行 `onShutdown(signal)`（异常吞掉，绝不阻断退出），
+ * 随后调用 `exit(0)`；同一信号或另一信号的后续触发都直接返回，不再重复清理与
+ * 退出。返回的 `uninstall()` 只摘除本次注册的两个监听器。
+ */
+export function installShutdownSignalHandlers(options: {
+  readonly target?: ShutdownSignalTarget;
+  readonly onShutdown: (signal: 'SIGTERM' | 'SIGINT') => void;
+  readonly exit?: (code: number) => void;
+}): () => void {
+  const target: ShutdownSignalTarget = options.target ?? process;
+  const exit = options.exit ?? ((code: number) => { process.exit(code); });
+  let handled = false;
+
+  const handle = (signal: 'SIGTERM' | 'SIGINT'): void => {
+    if (handled) return;
+    handled = true;
+    try {
+      options.onShutdown(signal);
+    } catch {
+      // 退出路径不抛：清理失败也必须继续退出，否则 systemd 只能等到 SIGKILL 留锁。
+    } finally {
+      exit(0);
+    }
+  };
+  const onTerm = (): void => { handle('SIGTERM'); };
+  const onInt = (): void => { handle('SIGINT'); };
+
+  target.on('SIGTERM', onTerm);
+  target.on('SIGINT', onInt);
+
+  return () => {
+    const detach = (signal: 'SIGTERM' | 'SIGINT', listener: () => void): void => {
+      try {
+        if (typeof target.off === 'function') {
+          target.off(signal, listener);
+          return;
+        }
+        // 旧 EventEmitter 目标没有 `off()` 时退回 `removeListener()`。
+        const legacy = target as ShutdownSignalTarget & {
+          removeListener?: (signal: 'SIGTERM' | 'SIGINT', listener: () => void) => unknown;
+        };
+        legacy.removeListener?.(signal, listener);
+      } catch {
+        // 摘除监听失败不阻断收尾；进程即将退出。
+      }
+    };
+    detach('SIGTERM', onTerm);
+    detach('SIGINT', onInt);
+  };
 }
 
 // `node src/main.ts`（含 `npm start`）仍然原样进 `main()`：无参运行时打印用法并以
