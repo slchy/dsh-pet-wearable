@@ -122,7 +122,7 @@ function assertWarnings(logs: readonly string[], where: string, count: number): 
   for (const warning of warnings) assert.match(warning, new RegExp(`⚠ legacy_async_marker_stripped where=${where}(?:\\s|$)`));
 }
 
-test('T-A12 Web Cascade 使用审计帧序列，本轮已消耗目标静默收编', OPTIONS, async (t) => {
+test('T-A12 Web Cascade 使用审计帧序列，U2 不再因正文静默收编，2500ms 正常回退', OPTIONS, async (t) => {
   enableFakeTimers(t);
   const ledger = new InMemoryBackgroundTaskLedgerV2();
   const agent = cascadingAgent(t, cascadeFrames('北京今天晴'));
@@ -141,13 +141,14 @@ test('T-A12 Web Cascade 使用审计帧序列，本轮已消耗目标静默收�
   await flush();
   assert.deepEqual(openings, ['北京今天晴']);
   assert.deepEqual(reports, []);
-  assertWebSilentTerminal(ledger);
+  assert.equal(ledger.list()[0]?.silent, false);
 
   t.mock.timers.tick(2_501);
   await flush();
-  assert.deepEqual(openings, ['北京今天晴']);
-  assert.deepEqual(reports, []);
-  assertWebSilentTerminal(ledger);
+  assert.deepEqual(openings, ['北京今天晴', '北京今天晴']);
+  assert.deepEqual(reports, ['北京今天晴']);
+  assert.equal(ledger.list()[0]?.silent, false);
+  assert.equal(ledger.outbox.listPending().length, 1);
 });
 
 test('T-A12 Web Cascade 空 speech 不标已消耗，仍走原生回退', OPTIONS, async (t) => {

@@ -494,7 +494,8 @@ test('S6.2 foreground recitation emits no mark_source_covered effect; structured
   });
 
   // ADR-0011：逐字复述不是投递结算事件，不得产出核销意图，也不得改投影。
-  assert.deepEqual(reduced.effects.filter((effect) => effect.type === 'mark_source_covered'), []);
+  // U2 已删除该 effect 类型；运行时仍用字符串比较守住「绝不产生」。
+  assert.deepEqual(reduced.effects.filter((effect) => String(effect.type) === 'mark_source_covered'), []);
   assert.equal(reduced.state.tasks['task-1']?.delivered, 'pending');
 
   // Structured Outbox coverage semantics for 1:1 vs N:1 batch remain intact.

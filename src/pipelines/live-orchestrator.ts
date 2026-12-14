@@ -32,8 +32,13 @@ import {
   type AnnouncementPayload,
   type DeliveryAttemptOutcome,
   type DeliveryInterruptProgress,
+  type EnqueueAnnouncementInput,
   type PersistedAnnouncement,
 } from '../announcement-outbox.ts';
+import {
+  PlaybackDeliveryBinder,
+  type BoundForegroundAnnouncement,
+} from '../playback-delivery-binder.ts';
 import {
   InMemoryBackgroundTaskLedgerV2,
   type BackgroundTaskLedgerV2,
@@ -79,6 +84,7 @@ import type {
   FastLaneAudioLane,
   TtsProvider,
   TurnContext,
+  TurnOutcomeReconciliation,
 } from '../providers.ts';
 import type { AsrRefiner } from '../runtime/asr-refine.ts';
 import {
@@ -852,6 +858,8 @@ export class LiveOrchestrator implements AgentProvider {
   private readonly ledger: BackgroundTaskLedgerV2;
   /** 统一播报投递域；Live 的所有播报结算唯一真相源。 */
   private readonly announcementOutbox: AnnouncementOutbox;
+  /** 本轮前台播放与 Outbox 公告的临时绑定；结算或释放即清空。 */
+  private readonly deliveryBinder = new PlaybackDeliveryBinder();
   /** 无 ID/任务 ID/来源引用的汇报：按条目对象记住已创建的 Outbox 条目。 */
   private readonly unkeyedAnnouncements = new WeakMap<object, string>();
   /** 取消造成 0 字节且没有 Outbox 条目时，只允许无账补排一次。 */
@@ -1017,7 +1025,6 @@ export class LiveOrchestrator implements AgentProvider {
             speech: reply.speech,
             emotion: reply.emotion,
             ...(asyncTargetObserved ? { asyncDispatched: true } : {}),
-            ...(reply.asyncConsumedInTurn === true ? { asyncConsumedInTurn: true as const } : {}),
             ...(reply.asyncDispatches === undefined || reply.asyncDispatches.length === 0
               ? {}
               : { asyncDispatches: reply.asyncDispatches }),
@@ -1374,8 +1381,14 @@ export class LiveOrchestrator implements AgentProvider {
     if (this.state.disposed) return;
     if (expected !== undefined && this.audioLane !== expected) return;
     const next = lane as LiveAudioLane | null;
-    const replaced = next !== null && next !== this.audioLane;
+    const changed = next !== this.audioLane;
+    const replaced = next !== null && changed;
     this.audioLane = next;
+    // 连接摘除或切换后，旧连接上的 `{no, gen}` 票据绑定全部失效：
+    // 新连接的首轮会从 `{no: 1, gen: 0}` 重新计数，绝不能误结旧连接的公告。
+    if (changed) {
+      this.deliveryBinder.clearAll();
+    }
     if (!replaced) return;
     this.bus.resetSession();
     const prevEpoch = this.state.epoch;
@@ -1797,17 +1810,90 @@ export class LiveOrchestrator implements AgentProvider {
     return projectLastAnsweredLane(this.state);
   }
 
-  reconcileTurnOutcome(info: {
-    readonly ticket: TicketCoordinate;
-    readonly truncated: boolean;
-    readonly endedAtMs: number;
-  }): void {
+  bindForegroundAnnouncements(
+    ticket: TicketCoordinate,
+    entries: readonly BoundForegroundAnnouncement[],
+  ): void {
+    if (this.state.disposed) return;
+    this.deliveryBinder.bind(ticket, entries);
+  }
+
+  enqueueAndBindForegroundAnnouncement(
+    ticket: TicketCoordinate,
+    input: EnqueueAnnouncementInput,
+    opts?: { readonly spokenText?: string; readonly explicitPause?: boolean },
+  ): PersistedAnnouncement {
+    if (this.state.disposed) {
+      throw new Error('LiveOrchestrator is disposed; cannot enqueue foreground announcement');
+    }
+    const announcement = this.announcementOutbox.enqueue(input);
+    if (announcement.status === 'delivered' || announcement.status === 'dismissed') {
+      return announcement;
+    }
+    if (announcement.status === 'pending') {
+      const first = announcement.sourceRefs[0];
+      const verbatim = announcement.payload.verbatim
+        ?? (announcement.payload.verbatimRequired === true ? announcement.payload.speech : undefined);
+      const report: BackgroundTaskReport = {
+        taskId: first?.taskId ?? '',
+        ...(first === undefined ? {} : { attemptId: first.attemptId }),
+        announceId: announcement.announceId,
+        sourceRefs: announcement.sourceRefs,
+        source: 'tool_call',
+        query: announcement.payload.query ?? '',
+        summary: announcement.payload.speech,
+        ...(verbatim === undefined ? {} : { verbatim }),
+        ...(announcement.payload.needsConfirm === undefined
+          ? {}
+          : { needsConfirm: announcement.payload.needsConfirm }),
+        ...(announcement.payload.emotion === undefined ? {} : { emotion: announcement.payload.emotion }),
+      };
+      // 复用既有汇报投影与失败补投链路，确保 `taskReporter` 与 `announcer` 均能收到完整元信息。
+      this.commitReport(report);
+    }
+    this.deliveryBinder.bind(ticket, [{
+      announceId: announcement.announceId,
+      remainingText: announcement.remainingText ?? announcement.payload.speech,
+      ...(opts?.spokenText === undefined ? {} : { spokenText: opts.spokenText }),
+      ...(opts?.explicitPause === undefined ? {} : { explicitPause: opts.explicitPause }),
+    }]);
+    return announcement;
+  }
+
+  reconcileTurnOutcome(info: TurnOutcomeReconciliation): void {
     this.apply({
       type: 'turn.reconciled',
       ticket: info.ticket,
       truncated: info.truncated,
       endedAtMs: info.endedAtMs,
     });
+    if (this.state.disposed) return;
+    const settled = this.deliveryBinder.settle(
+      info,
+      this.announcementOutbox,
+      (announceId, error) => {
+        this.writeLog(`  播报    前台播放结算失败 ${announceId}（${describeError(error)}）`);
+      },
+    );
+    for (const item of settled) {
+      const outcome: 'spoken' | 'interrupted' | null = item.announcement.status === 'delivered'
+        ? 'spoken'
+        : item.announcement.status === 'partially_delivered'
+          ? 'interrupted'
+          : null;
+      if (outcome === null) continue;
+      const query = queryOfAnnouncement(item.announcement);
+      this.projectAnnouncementSettlement(
+        {
+          announceId: item.announceId,
+          sourceRefs: item.announcement.sourceRefs,
+          ...(query === undefined ? {} : { query }),
+        },
+        item.announcement,
+        outcome,
+      );
+    }
+    this.syncPartialNotes();
   }
 
   /** 唯一出话泵。内核只认 {@link FastVoiceEngine}，不知道后面是不是 omni。 */
@@ -2723,6 +2809,7 @@ export class LiveOrchestrator implements AgentProvider {
     this.inner.setNativeCancelledHandler?.(null);
     this.inner.setNativeProgressHandler?.(null);
     this.unsubscribeLedger();
+    this.deliveryBinder.clearAll();
     this.bus.dispose();
     this.pendingReports.clear();
   }
@@ -2775,96 +2862,11 @@ export class LiveOrchestrator implements AgentProvider {
         // 新汇报已交给前台/播报队列：按 Outbox 事实降级旧注记并刷新单槽。
         this.syncPartialNotes();
         return;
-      case 'mark_source_covered':
-        this.coverSources(
-          effect.refs,
-          effect.reason,
-          effect.legacyCovered,
-          effect.coveredAnnounceIds,
-        );
-        return;
       default: {
         const neverEffect: never = effect;
         return neverEffect;
       }
     }
-  }
-
-  /**
-   * 结构化来源覆盖：只认 `AttemptRef` / `announceId` 两类投递身份，**绝不**看前台
-   * 说了什么文本。
-   *
-   * `mark_source_covered` 的自然语言核销入口（`turn.recorded` 文本匹配）已废除；
-   * 这里保留给后续结构化来源场景 —— Outbox 的 `markSourceCovered` / `coveredRefs`
-   * 接口本身不删。文本匹配判据不再出现在本文件里。
-   */
-  private coverSources(
-    refs: readonly AttemptRef[],
-    reason: string,
-    legacyCovered?: readonly { readonly taskId: string; readonly announceId?: string }[],
-    coveredAnnounceIds?: readonly string[],
-  ): void {
-    for (const ref of refs) {
-      let changed: readonly PersistedAnnouncement[] = [];
-      try {
-        changed = this.announcementOutbox.markSourceCovered(ref, reason);
-      } catch (error) {
-        this.writeLog(`  播报    来源覆盖失败 ${ref.taskId}（${describeError(error)}）`);
-        continue;
-      }
-      for (const announcement of changed) {
-        if (announcement.status !== 'delivered') continue;
-        this.projectAnnouncementSettlement(
-          {
-            announceId: announcement.announceId,
-            sourceRefs: announcement.sourceRefs,
-            ...(queryOfAnnouncement(announcement) === undefined
-              ? {}
-              : { query: queryOfAnnouncement(announcement) }),
-          },
-          announcement,
-          'spoken',
-        );
-      }
-    }
-    for (const legacy of legacyCovered ?? []) {
-      const existing = legacy.announceId !== undefined
-        ? this.announcementOutbox.get(legacy.announceId)
-        : this.findAnnouncementFor({ taskId: legacy.taskId });
-      if (existing === undefined || existing.status !== 'pending') continue;
-      try {
-        this.announcementOutbox.recordAttempt(existing.announceId, { kind: 'spoken' });
-      } catch (error) {
-        this.writeLog(`  播报    来源覆盖旧条目失败 ${legacy.taskId}（${describeError(error)}）`);
-      }
-    }
-    // 0 源公告没有 AttemptRef 可标：按显式 announceId 结算，再走同一条投影结算。
-    for (const announceId of coveredAnnounceIds ?? []) {
-      try {
-        const current = this.announcementOutbox.get(announceId);
-        if (current === undefined) continue;
-        if (current.status !== 'pending' && current.status !== 'partially_delivered') continue;
-        const updated = this.announcementOutbox.recordAttempt(announceId, {
-          kind: 'covered_foreground',
-          reason,
-        });
-        if (updated.status !== 'delivered') continue;
-        this.projectAnnouncementSettlement(
-          {
-            announceId: updated.announceId,
-            sourceRefs: updated.sourceRefs,
-            ...(queryOfAnnouncement(updated) === undefined
-              ? {}
-              : { query: queryOfAnnouncement(updated) }),
-          },
-          updated,
-          'spoken',
-        );
-      } catch (error) {
-        this.writeLog(`  播报    来源覆盖公告失败 ${announceId}（${describeError(error)}）`);
-      }
-    }
-    this.syncPartialNotes();
   }
 
   /**
@@ -3705,8 +3707,6 @@ export class LiveOrchestrator implements AgentProvider {
             source: 'tool_call',
             query: refined.query,
             ...(refined.note === undefined ? {} : { note: refined.note }),
-            // A-S2.8：目标结果已经在本轮正文里播出，收编必须静默，不再挂原生回退。
-            ...(reply.asyncConsumedInTurn === true ? { silent: true } : {}),
           },
           {
             handoffToken,

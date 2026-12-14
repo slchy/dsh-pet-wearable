@@ -46,13 +46,6 @@ import { dirname, join } from 'node:path';
 import type { Epoch } from './causal.ts';
 import type { TurnTicket } from './dialog-fsm.ts';
 import { LIVE_TOKEN_THRESHOLD, type LiveEvent, type LiveMessage } from './live-text.ts';
-import { hasSubstantivePrefix } from './control-tags.ts';
-import {
-  hasBareTaskEnvelopeHeader,
-  parseTaskResultEnvelope,
-  splitTrailingTaskResultBlock,
-  stripBareTaskEnvelopeForSpeech,
-} from './task-envelope.ts';
 import type { CancelTargetsInput, RollbackOutcome } from './providers.ts';
 import { TaskBoard } from './task-board.ts';
 import { HeadlessRunner } from './session/headless.ts';
@@ -65,7 +58,6 @@ import type { ContinuationAskResult } from './subagent-continuation.ts';
 import {
   classifySessionFrame,
   DshError,
-  isLegalHostAsyncTarget,
   stageFromSubagentEvent,
   type AnnounceEvidence,
   type AskResult,
@@ -230,34 +222,6 @@ function firstStringArrayField(
 function rollbackFailureIsDefinite(error: unknown): boolean {
   return error instanceof DshError
     && (error.kind === 'rpc' || error.kind === 'not_ready');
-}
-
-/**
- * 本轮正文经信封解析与控制头剥离后是否仍有可播内容（A-S2.8）。
- *
- * `VoiceAgent.reply` 会先拆 `【TASK_RESULT】` 信封再清洗；这里只复现“有没有
- * 可播正文”的判定，避免把仅含空信封 body 的轮次误标成本轮已消耗。
- */
-function hasSpeakableAnswerText(raw: string): boolean {
-  const options = { allowEmptyChildId: true } as const;
-  const top = parseTaskResultEnvelope(raw, options);
-  if (top !== null) return hasSubstantivePrefix(top.body);
-  if (raw.trimStart().startsWith('【TASK_RESULT】')) return false;
-  const trailing = splitTrailingTaskResultBlock(raw);
-  if (trailing !== null) {
-    const bareBefore = stripBareTaskEnvelopeForSpeech(trailing.before);
-    if (!bareBefore.matched && hasBareTaskEnvelopeHeader(trailing.before)) return false;
-    const cleanBefore = bareBefore.matched ? bareBefore.body : trailing.before;
-    if (hasSubstantivePrefix(cleanBefore)) return true;
-    const tail = parseTaskResultEnvelope(trailing.tail, options);
-    if (tail === null) return false;
-    const prefix = cleanBefore.trim();
-    return hasSubstantivePrefix(prefix === '' ? tail.body : `${prefix}\n${tail.body}`);
-  }
-  const bare = stripBareTaskEnvelopeForSpeech(raw);
-  if (bare.matched) return hasSubstantivePrefix(bare.body);
-  if (hasBareTaskEnvelopeHeader(raw)) return false;
-  return hasSubstantivePrefix(raw);
 }
 
 export class DshSession {
@@ -1211,14 +1175,6 @@ export class DshSession {
     // 只有唯一目标才继续填旧单目标字段：多目标扇出时旧调用方不能拿到一条
     // 冒充全部身份的单一目标。
     const asyncDispatch = asyncDispatches.length === 1 ? asyncDispatches[0] : undefined;
-    // A-S2.8：本轮每个合法目标的终局都在到达窗口内被观测到，且清洗后正文非空
-    // 才把「已消耗」事实交给上层；任一条件不满足就省略键（不写 false）。
-    const asyncConsumedInTurn = hasSpeakableAnswerText(answer)
-      && asyncDispatches.length > 0
-      && asyncDispatches.every((dispatch) => (
-        isLegalHostAsyncTarget(dispatch)
-        && this.router.wasAsyncTargetSettledInTurn(dispatch.targetId)
-      ));
     return {
       text: answer,
       sessionId,
@@ -1229,7 +1185,6 @@ export class DshSession {
       ...(firstTokenMs === null ? {} : { firstTokenMs }),
       ...(detached ? { detached: true } : {}),
       ...(asyncDispatches.length >= 1 ? { asyncDispatches } : {}),
-      ...(asyncConsumedInTurn ? { asyncConsumedInTurn: true as const } : {}),
       ...(asyncDispatch === undefined
         ? {}
         : {

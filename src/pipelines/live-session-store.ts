@@ -269,13 +269,6 @@ export type LiveSessionEffect =
     readonly previousUserText?: string;
     readonly canonicalUser?: string;
     readonly turnNo?: number;
-  }
-  | {
-    readonly type: 'mark_source_covered';
-    readonly refs: readonly AttemptRef[];
-    readonly legacyCovered?: readonly { readonly taskId: string; readonly announceId?: string }[];
-    readonly coveredAnnounceIds?: readonly string[];
-    readonly reason: string;
   };
 
 interface Reduced {
@@ -632,7 +625,7 @@ function applyRecorded(
   // **只记事实，不改投递状态**：`turn.recorded` 的 `assistantSpoken` 是自然语言内容，
   // 它可能逐字复述了后台结论，也可能只是语义相近。投递状态只能由有明确投递身份的
   // 播放结算或显式用户控制事件推进（ADR-0011），所以这里绝不产生
-  // `mark_source_covered`，也绝不把 `state.tasks` 的 `pending` 改成 `spoken`。
+  // 来源覆盖意图，也绝不把 `state.tasks` 的 `pending` 改成 `spoken`。
   const turnChanged = current === undefined || !sameTurn(current, turn);
   if (!turnChanged && lastAnsweredLane === state.lastAnsweredLane) {
     return null;
@@ -2108,8 +2101,7 @@ function acceptedToolOutput(taskId: string): string {
 }
 
 function insertSync(effects: readonly LiveSessionEffect[], sync: LiveSessionEffect): readonly LiveSessionEffect[] {
-  const index = effects.findIndex((effect) =>
-    effect.type === 'deliver_report' || effect.type === 'mark_source_covered');
+  const index = effects.findIndex((effect) => effect.type === 'deliver_report');
   if (index === -1) return [...effects, sync];
   return [...effects.slice(0, index), sync, ...effects.slice(index)];
 }

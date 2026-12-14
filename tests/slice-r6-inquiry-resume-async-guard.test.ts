@@ -79,7 +79,7 @@ test('S6.1b/c reducer 保留早段待播任务与部分播报注记，单项追�
   assert.equal(state.turns.at(-1)?.assistantSpoken, LOTGH_ANSWER);
   assert.equal(state.tasks[REF.taskId]?.delivered, 'pending');
   assert.deepEqual(state.partialNotes, [KEYED_NOTE, UNKEYED_NOTE]);
-  assert.deepEqual(effects.filter(({ type }) => type === 'mark_source_covered'), []);
+  assert.deepEqual(effects.filter(({ type }) => String(type) === 'mark_source_covered'), []);
 });
 
 test('S6.1b/c reducer 高重合完整复述也不发核销意图', () => {
@@ -87,7 +87,7 @@ test('S6.1b/c reducer 高重合完整复述也不发核销意图', () => {
   const { state, effects } = recordForeground(before, LOTGH_REMAINING);
   assert.equal(state.tasks[REF.taskId]?.delivered, 'interrupted');
   assert.deepEqual(state.partialNotes, [KEYED_NOTE, UNKEYED_NOTE]);
-  assert.deepEqual(effects.filter(({ type }) => type === 'mark_source_covered'), []);
+  assert.deepEqual(effects.filter(({ type }) => String(type) === 'mark_source_covered'), []);
 });
 
 test('S6.1b/c reducer 低重合单项回答不误判为覆盖', () => {
@@ -96,7 +96,7 @@ test('S6.1b/c reducer 低重合单项回答不误判为覆盖', () => {
     const { state, effects } = recordForeground(prior, LOTGH_SECOND);
     assert.equal(state.tasks[REF.taskId]?.delivered, delivered);
     assert.deepEqual(state.partialNotes, [KEYED_NOTE, UNKEYED_NOTE]);
-    assert.deepEqual(effects.filter(({ type }) => type === 'mark_source_covered'), []);
+    assert.deepEqual(effects.filter(({ type }) => String(type) === 'mark_source_covered'), []);
   }
 });
 
@@ -105,7 +105,7 @@ test('S6.1b/c reducer 短文本不误判为覆盖', () => {
   const { state, effects } = recordForeground(prior, '费沙');
   assert.equal(state.tasks[REF.taskId]?.delivered, 'interrupted');
   assert.deepEqual(state.partialNotes, [KEYED_NOTE, UNKEYED_NOTE]);
-  assert.deepEqual(effects.filter(({ type }) => type === 'mark_source_covered'), []);
+  assert.deepEqual(effects.filter(({ type }) => String(type) === 'mark_source_covered'), []);
 });
 
 function audioAnswer(transcript: string): AgentAudioAnswer {

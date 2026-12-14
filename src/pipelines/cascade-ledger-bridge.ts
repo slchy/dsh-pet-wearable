@@ -4,7 +4,17 @@
  */
 import { randomUUID } from 'node:crypto';
 
-import type { DeliveryAttemptOutcome, PersistedAnnouncement } from '../announcement-outbox.ts';
+import type {
+  DeliveryAttemptOutcome,
+  EnqueueAnnouncementInput,
+  PersistedAnnouncement,
+} from '../announcement-outbox.ts';
+import type { TicketCoordinate } from '../causal.ts';
+import {
+  PlaybackDeliveryBinder,
+  type BoundForegroundAnnouncement,
+  type PlaybackDeliverySettleResult,
+} from '../playback-delivery-binder.ts';
 import {
   BackgroundTaskBus, BackgroundTaskRetrier, formatTaskResultEnvelopeNote,
   type AdoptedAsyncHandoff, type BackgroundRetryDispatchInput,
@@ -14,7 +24,7 @@ import { isLegalHostAsyncTarget, normalizeDispatchLabel, type AsyncDispatchTarge
 import { attemptRefKey, type AttemptRef } from '../task-identity.ts';
 import type {
   AgentAnnouncer, AgentImage, AgentProvider, AgentReplyView, AnnounceMeta,
-  BackgroundRetryOutcome, BackgroundTaskReport, TurnContext,
+  BackgroundRetryOutcome, BackgroundTaskReport, TurnContext, TurnOutcomeReconciliation,
 } from '../providers.ts';
 
 /** 本轮交给 dsh 之前预生成的账本身份。 */
@@ -42,6 +52,8 @@ export class CascadeLedgerBridge {
   private readonly log: (line: string) => void;
   private readonly bus: BackgroundTaskBus; private readonly retrier: BackgroundTaskRetrier;
   private readonly turnTokens = new Map<string, number>();
+  /** 本轮前台播放与 Outbox 公告的临时绑定；结算或释放即清空。 */
+  private readonly deliveryBinder = new PlaybackDeliveryBinder();
   /** R5 G5：已 start、但 `dispatchRetry` 还停在 `inner.reply()` 上的重试。 */
   private readonly inFlightRetries = new Map<string, AttemptRef>();
   private announcer: AgentAnnouncer | null = null; private disposed = false;
@@ -101,8 +113,8 @@ export class CascadeLedgerBridge {
       }
       this.bus.adoptDispatched({
         source: 'early_rule', query,
-        // A-S2.8：本轮正文已消耗目标结果时走既有静默收编，不启动原生回退播报。
-        silent: value.asyncConsumedInTurn === true,
+        // U2：前台正文是否提过结论不再裁决投递责任；收编恒非静默。
+        silent: false,
       }, adoptedHandoff(turn, token, evidence));
       if (token !== undefined) this.bus.endExternalHandoff(token);
     }, () => {
@@ -138,6 +150,56 @@ export class CascadeLedgerBridge {
     this.log(`  后台    播报失败 ${key ?? ''}：${describeError(error)}（保持待播）`);
   }
 
+  bindForegroundAnnouncements(
+    ticket: TicketCoordinate,
+    entries: readonly BoundForegroundAnnouncement[],
+  ): void {
+    if (this.disposed) return;
+    this.deliveryBinder.bind(ticket, entries);
+  }
+
+  enqueueAndBindForegroundAnnouncement(
+    ticket: TicketCoordinate,
+    input: EnqueueAnnouncementInput,
+    opts?: { readonly spokenText?: string; readonly explicitPause?: boolean },
+  ): PersistedAnnouncement {
+    if (this.disposed) {
+      throw new Error('CascadeLedgerBridge is disposed; cannot enqueue foreground announcement');
+    }
+    const announcement = this.ledger.outbox.enqueue(input);
+    if (announcement.status === 'delivered' || announcement.status === 'dismissed') {
+      return announcement;
+    }
+    if (announcement.status === 'pending') {
+      const first = announcement.sourceRefs[0];
+      // 同一 `announceId` 重复投影是安全的：调度器按 announceId 去重。
+      this.emitToAnnouncer(
+        announcement.payload.speech,
+        announcement.payload.emotion,
+        first?.taskId,
+        first?.attemptId,
+        announcement.announceId,
+        announcement.sourceRefs,
+      );
+    }
+    this.deliveryBinder.bind(ticket, [{
+      announceId: announcement.announceId,
+      remainingText: announcement.remainingText ?? announcement.payload.speech,
+      ...(opts?.spokenText === undefined ? {} : { spokenText: opts.spokenText }),
+      ...(opts?.explicitPause === undefined ? {} : { explicitPause: opts.explicitPause }),
+    }]);
+    return announcement;
+  }
+
+  reconcileTurnOutcome(
+    info: TurnOutcomeReconciliation,
+  ): readonly PlaybackDeliverySettleResult[] {
+    if (this.disposed) return [];
+    return this.deliveryBinder.settle(info, this.ledger.outbox, (announceId, error) => {
+      this.log(`  后台    播报结算失败 ${announceId}：${describeError(error)}`);
+    });
+  }
+
   /** 释放不是取消：只断开回调与播报出口；在途重试立即收成 `unknown`。 */
   dispose(): void {
     if (this.disposed) return;
@@ -145,7 +207,8 @@ export class CascadeLedgerBridge {
     this.inner.setAnnouncer?.(null); this.inner.setNativeSettledHandler?.(null);
     this.inner.setNativeCancelledHandler?.(null);
     for (const ref of this.inFlightRetries.values()) this.markUnknownQuiet(ref, 'disposed_during_retry');
-    this.inFlightRetries.clear(); this.bus.dispose(); this.turnTokens.clear();
+    this.inFlightRetries.clear(); this.deliveryBinder.clearAll();
+    this.bus.dispose(); this.turnTokens.clear();
   }
 
   /** 重试的新执行分支：原 query + 新 attempt 信封直接交给 dsh，绝不入总线队列。 */
@@ -166,8 +229,8 @@ export class CascadeLedgerBridge {
       const outcome = this.bus.adoptRetryHandoff({
         taskId: input.taskId, attemptId: input.attemptId, query: input.query,
         source: input.source,
-        // A-S2.8：重试回复若已在本轮正文消耗目标，同样静默收编。
-        silent: input.silent || reply.asyncConsumedInTurn === true,
+        // U2：重试是否静默只认调用方给的事实，绝不读回复正文里的旧裁决。
+        silent: input.silent,
         ...(input.handoff ? { previousHandoff: input.handoff } : {}),
       }, adoptedHandoff(ref, token, evidence));
       this.bus.endExternalHandoff(token);
@@ -284,7 +347,7 @@ function adoptedHandoff(ref: AttemptRef, handoffToken: number | undefined, evide
 function unknownOutcome(ref: AttemptRef, reason: string): BackgroundRetryOutcome { return { outcome: 'unknown', taskId: ref.taskId, attemptId: ref.attemptId, reason }; }
 function dispatchedOutcome(ref: AttemptRef): BackgroundRetryOutcome { return { outcome: 'dispatched', taskId: ref.taskId, attemptId: ref.attemptId }; }
 
-/** 直连 dsh 的 cascade 装配也要预生成身份；Proxy 只覆盖四个口，其余原样转发。 */
+/** 直连 dsh 的 cascade 装配也要预生成身份；Proxy 只覆盖五个口，其余原样转发。 */
 export function wrapCascadeWithLedger(inner: AgentProvider, bridge: CascadeLedgerBridge): AgentProvider {
   const reply = async (userText: string, image?: AgentImage, note?: string, turn?: TurnContext): Promise<AgentReplyView> => {
     if (turn?.ticket !== undefined && turn.ticket.no < 0) return inner.reply(userText, image, note, turn);
@@ -296,10 +359,18 @@ export function wrapCascadeWithLedger(inner: AgentProvider, bridge: CascadeLedge
     return await promise;
   };
   const setAnnouncer = (cb: AgentAnnouncer | null): void => { bridge.setAnnouncer(cb); };
+  const reconcileTurnOutcome = (info: TurnOutcomeReconciliation): void => {
+    try {
+      inner.reconcileTurnOutcome?.(info);
+    } finally {
+      bridge.reconcileTurnOutcome(info);
+    }
+  };
   return new Proxy(inner, {
     get(target, prop) {
       if (prop === 'reply') return reply;
       if (prop === 'setAnnouncer') return setAnnouncer;
+      if (prop === 'reconcileTurnOutcome') return reconcileTurnOutcome;
       if (prop === 'retryBackgroundTask') return (taskId: string, reason?: string) => bridge.retry(taskId, reason);
       if (prop === 'constructor') return Reflect.get(target, prop, target);
       const value = Reflect.get(target, prop, target);

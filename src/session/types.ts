@@ -169,14 +169,6 @@ export interface AskResult {
   asyncKind?: 'job' | 'continuable_subagent';
   /** 本轮观测到的全部宿主侧异步派发目标（含单轮多 subagent 并发扇出）。 */
   readonly asyncDispatches?: readonly AsyncDispatchTarget[];
-  /**
-   * 本轮已把**每一个**合法目标的结果消耗在当轮正文里（A-S2.8）。
-   *
-   * 仅当所有合法目标的终局事件都落在本轮窗口内、且清洗后的正文非空时才置
-   * `true`；其余情况省略该键（不写 `false`）。下游据此把收编走静默路径，
-   * 防止同一结论先由正文播出、再被原生回退播一遍。
-   */
-  readonly asyncConsumedInTurn?: true;
 }
 
 /**

@@ -1,8 +1,8 @@
 # ADR-0010 剔除 `[ASYNC]` 文本协议：异步移交只认宿主目标
 
-- 状态：已落地（切片 A）。v3.3：新增 §2.7（本轮已消耗静默收编、合法宿主目标单一判据、自发轮纯控制头合并）与 K6。v3：§2.6 的 `hasSubstantiveText()` 改为先剥控制头再清洗。v2 吸收 Neon 2026-12-10 对 Q1–Q3 的裁定：不加 `allowEmptyAnswer`；尾步覆盖取通用「清洗后可播」判据；K1 只记已知问题。
+- 状态：已落地（切片 A）。v3.4：U2（[ADR-0011](0011-unified-outbox-playback-settlement.md)）已拔除 `asyncConsumedInTurn` 的投递静默裁决，§2.7 与 §4 已同步；该字段仅在本仓 `AgentReplyView` 上以 `@deprecated` 兼容保留，待 U3 与 Web 侧同步移除。v3.3：新增 §2.7（本轮已消耗静默收编、合法宿主目标单一判据、自发轮纯控制头合并）与 K6。v3：§2.6 的 `hasSubstantiveText()` 改为先剥控制头再清洗。v2 吸收 Neon 2026-12-10 对 Q1–Q3 的裁定：不加 `allowEmptyAnswer`；尾步覆盖取通用「清洗后可播」判据；K1 只记已知问题。
 - 关系：取代 [ADR-0008](0008-cordis-async-dispatch-ssot.md) §2.3 中"正文 `[ASYNC]` 仍是结束本轮的指令"的部分（含该节表格前三行）与 §2.4 全节；取代 [ADR-0005](0005-persistent-background-task-ledger.md) 中续作接受需要 `[ASYNC]` 的条款（§6.2 第 4 条、§10 第 9 条）。ADR-0008 的 §2.1、§2.2 与 `readAsyncDispatches` 的目标顺序不变。不改 [ADR-0006](0006-ledger-v2-outbox-correlation-compaction.md) 的账本与 Outbox；C1.1 的后续路线（K6）由 [ADR-0011](0011-unified-outbox-playback-settlement.md) 修订。
-- 实现：`src/control-tags.ts`、`src/emotion.ts`、`src/agent.ts`、`src/session.ts`、`src/session/types.ts`、`src/session/turn-router.ts`、`src/subagent-continuation.ts`、`src/background-task-bus.ts`、`src/persona.ts`、`src/providers.ts`、`src/pipelines/live-orchestrator.ts`、`src/pipelines/cascade-ledger-bridge.ts`、`packages/dsh-voice-web/src/in-process-agent.ts`、`mcp/profile.cordis.yml`、`mcp/mcp-subagent-guard.mjs`。`src/providers.ts` 的 `AgentReplyView`：`asyncDispatched` 的注释写明由本轮宿主结构化目标推导；新增 `asyncConsumedInTurn?: true`（A-S2.8），仅当每个合法目标的终局事件都在本轮窗口内到达且清洗后正文非空时置位，否则省略该键。
+- 实现：`src/control-tags.ts`、`src/emotion.ts`、`src/agent.ts`、`src/session.ts`、`src/session/types.ts`、`src/session/turn-router.ts`、`src/subagent-continuation.ts`、`src/background-task-bus.ts`、`src/persona.ts`、`src/providers.ts`、`src/pipelines/live-orchestrator.ts`、`src/pipelines/cascade-ledger-bridge.ts`、`packages/dsh-voice-web/src/in-process-agent.ts`、`mcp/profile.cordis.yml`、`mcp/mcp-subagent-guard.mjs`。`src/providers.ts` 的 `AgentReplyView`：`asyncDispatched` 的注释写明由本轮宿主结构化目标推导；A-S2.8 曾新增 `asyncConsumedInTurn?: true`，U2 已从 `AskResult`（`src/session/types.ts`）与 `DshSession.ask`（`src/session.ts`）移除该字段，`AgentReplyView` 上只保留 `@deprecated` 兼容字段，待 U3 与 Web `in-process-agent.ts` 一并删除。
 
 ## 1 背景
 
@@ -63,9 +63,9 @@ ADR-0008 已把初次移交的绑定交给宿主事件（配对 `send_message`�
 
 合法 `【TASK_RESULT】` 信封步清洗后仍非空，不得被判成非实质。Web 的尾步保护与 watcher 多步封存用同一判据（先剥控制头，再清洗）。
 
-### 2.7 v3.3 增补：本轮已消耗与目标判据
+### 2.7 v3.3 增补（v3.4 已由 U2 收口）：本轮已消耗与目标判据
 
-- 本轮已消耗（A-S2.8）：仓根 `AgentReplyView`、仓根 `AskResult`（管道字段）与 Web 视图新增可选字段 `asyncConsumedInTurn?: true`，为假时省略该键，不写 `false`。仅当本轮每一个合法宿主目标的终局事件都在本轮到达窗口内被观测到，且本轮清洗后正文非空时才置该字段；`src/session.ts` 负责计算这一事实。置该字段的回复仍报告 `asyncDispatched: true` 与目标；Live、Cascade、Web 三条流水线的收编点对该回复一律走现有 `silent: true` 收编路径：不启动原生回退计时器，不产生外部播报，不新增账本状态。任一目标未在本轮终局，或正文为空，则不置字段，照常非静默收编并保留回退。
+- 本轮已消耗（A-S2.8；U2 已拔除投递静默裁决）：A-S2.8 曾在仓根 `AgentReplyView`、仓根 `AskResult`（管道字段）与 Web 视图引入可选字段 `asyncConsumedInTurn?: true`，并让 Live、Cascade、Web 三条流水线据此走 `silent: true` 静默收编。U2（[ADR-0011](0011-unified-outbox-playback-settlement.md)）已拔除该投递静默裁决：`DshSession.ask` 与 `AskResult`（`src/session.ts`、`src/session/types.ts`）不再产出该字段；`LiveOrchestrator` 与 `CascadeLedgerBridge` 不再据此给后台任务置 `silent: true`，`fallbackDsh` 在 Omni 零音频或早段打断时仍必须非静默收编，并保留 2500 ms 兜底 / Phase B 播报，绝不静默漏播。仓根 `AgentReplyView.asyncConsumedInTurn` 仅作 `@deprecated` 兼容字段保留，根管线任何收编路径**严禁**再读取；Web `in-process-agent.ts` 的残留判定待 U3 清理。
 - 合法宿主目标单一判据（A-S2.9）：`src/session/types.ts` 新增导出 `isLegalHostAsyncTarget(target)`：`targetId` 去空白后非空，且 `kind` ∈ `{'job', 'continuable_subagent'}`。`src/agent.ts`、Live 与 Cascade 的目标判定一律改用它，不再各自抄一份条件。
 - 自发轮纯控制头合并（A-S3.7）：自发轮多步合并时，情绪头与原意头同等对待。某步只有控制头、没有正文时，该步并入下一步，不得被下一步整条覆盖。例：`'[开心]'` → `'天气晴'` ⇒ 播报情绪为开心、正文“天气晴”。Web watcher 多步封存同一语义。
 
@@ -86,5 +86,5 @@ ADR-0008 已把初次移交的绑定交给宿主事件（配对 `send_message`�
 - 续作不再因正文不是标记而写假失败，减少重复投递。
 - Cascade 下有目标且有正文的回复会被正确收编，不再悬空或被当成同步完成。
 - 改 `mcp/profile.cordis.yml` 或 `mcp/mcp-subagent-guard.mjs` 后，要重跑 `npm run install-profile` 才会生效。
-- 已知取舍 K6（v3.3，混合轮可能重复播报）：切片 C1.1 只落地持久化认领原语，**本片没有前台认领调用方**；Neon C1 片 2–4 已由 [ADR-0011](0011-unified-outbox-playback-settlement.md) 正式暂停 / 替代，`claimAttemptSpeech` / `attempt.speech_claimed` 冻结为历史 WAL 回放兼容，**不再有「后续片 2a/2b/3 调用」的路线**。生产唯一入队写路径是 `announce.enqueued`；`speechEnqueued` 只表示结果已进入投递系统（入队防重），绝不解释为「用户已听到」。因此已念目标在混合轮仍可能兜底一次（at-least-once，允许适度重复）；`asyncConsumedInTurn === true` 时整轮按 HEAD 静默收编、不兜底（T-A12 覆盖），该静默裁决留待 U2 拔除。待播判定与压缩 INV-4 共用 `isAttemptSpeechPending`（`compact()` 必留只用缺省三参口径）；Phase B 入队按「参数校验 → 幂等键（同键同 refs 返回原公告）→ `requireUnclaimed` 硬闸」执行，已认领抛 `SpeechAlreadyClaimedError` 且零 WAL；`recordResult` 默认路径遇已认领自动降级为只写 `attempt.result`，幂等键冲突不阻止该降级；合批预检、未认领兄弟的 Phase A 形状与整批单兜底计时器行为不变。前台复述或逐字相同文本自 U1 起**不再核销** Outbox / 任务投递态，投递只由带明确身份的播放结算或显式用户控制推进。`consumedInTurn` / `claimScope` 等旧认领机制已删除。
+- 已知取舍 K6（v3.3，混合轮可能重复播报）：切片 C1.1 只落地持久化认领原语，**本片没有前台认领调用方**；Neon C1 片 2–4 已由 [ADR-0011](0011-unified-outbox-playback-settlement.md) 正式暂停 / 替代，`claimAttemptSpeech` / `attempt.speech_claimed` 冻结为历史 WAL 回放兼容，**不再有「后续片 2a/2b/3 调用」的路线**。生产唯一入队写路径是 `announce.enqueued`；`speechEnqueued` 只表示结果已进入投递系统（入队防重），绝不解释为「用户已听到」。因此已念目标在混合轮仍可能兜底一次（at-least-once，允许适度重复）；U2（[ADR-0011](0011-unified-outbox-playback-settlement.md)）已拔除 `asyncConsumedInTurn` 的静默裁决：`DshSession.ask` 不再产出该字段，`LiveOrchestrator` 与 `CascadeLedgerBridge` 不再据此置 `silent: true`，混合轮一律按非静默收编（允许重复、绝不漏播）；Web 侧残留待 U3 清理。待播判定与压缩 INV-4 共用 `isAttemptSpeechPending`（`compact()` 必留只用缺省三参口径）；Phase B 入队按「参数校验 → 幂等键（同键同 refs 返回原公告）→ `requireUnclaimed` 硬闸」执行，已认领抛 `SpeechAlreadyClaimedError` 且零 WAL；`recordResult` 默认路径遇已认领自动降级为只写 `attempt.result`，幂等键冲突不阻止该降级；合批预检、未认领兄弟的 Phase A 形状与整批单兜底计时器行为不变。前台复述或逐字相同文本自 U1 起**不再核销** Outbox / 任务投递态，投递只由带明确身份的播放结算或显式用户控制推进。`consumedInTurn` / `claimScope` 等旧认领机制已删除。
 - 已知问题，不在本决策内修：原生任务执行终态为 `completed`，且既无缓存进度也无可用 `detail` 时，原生回退计时器被清；若之后回调轮正文为空，任务会一直等不到正文。与本决策无关（现状下回调回 `[ASYNC]` 结果相同），无运行时复现。只记录，等线上日志或回放抓到真实样本再开票。

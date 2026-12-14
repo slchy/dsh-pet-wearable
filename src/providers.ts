@@ -251,6 +251,8 @@ export interface AnnounceMeta {
   readonly attemptId?: string;
   readonly announceId?: string;
   readonly sourceRefs?: readonly AttemptRef[];
+  /** 触发这条公告的用户原话/意图；前台绑定补播时随公告一起投影。 */
+  readonly query?: string;
   readonly childId?: string;
   readonly sourceKind?: AnnounceSourceKind;
   readonly noticeId?: string;
@@ -339,10 +341,9 @@ export interface AgentReplyView {
   /** 本轮观测到的全部宿主侧异步派发目标（含单轮多 subagent 并发扇出）。 */
   readonly asyncDispatches?: readonly AsyncDispatchTarget[];
   /**
-   * 本轮已把全部合法目标的结果消耗在当轮正文里（A-S2.8）。
-   *
-   * 仅当每个合法目标的终局事件都在本轮窗口内到达、且清洗后正文非空时为
-   * `true`；否则省略该键。收编方据此走现有静默路径，不再启动原生回退播报。
+   * @deprecated U2 已拔除这条静默裁决：根管线任何收编路径都不再读取它。
+   * 字段仅为 U3 与 Web `in-process-agent.ts` 的同批删除保留（避免破坏
+   * `typecheck-web`）；新代码不得写入或依赖。
    */
   readonly asyncConsumedInTurn?: true;
   /** 本轮 dsh 实际执行过的结构化工具回执（用于日志与档案观测）。 */

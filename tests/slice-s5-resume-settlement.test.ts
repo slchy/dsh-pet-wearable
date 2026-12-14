@@ -998,7 +998,7 @@ for (const withRefs of [true, false]) {
     } as const;
     for (const assistantSpoken of [FIRST, ANSWER, '', TAIL]) {
       const { state: next, effects } = reduceLiveSession(state, { ...recorded, assistantSpoken });
-      assert.deepEqual(effects.filter(({ type }) => type === 'mark_source_covered'), []);
+      assert.deepEqual(effects.filter(({ type }) => String(type) === 'mark_source_covered'), []);
       assert.equal(next.tasks[REF.taskId]?.delivered, withRefs ? 'interrupted' : undefined);
     }
   });
@@ -1187,7 +1187,7 @@ test('T9 DSH 兜底轮念完剩余内容不核销部分播报，且续播提示�
   const { effects } = reduceLiveSession(state, {
     type: 'turn.recorded', turnNo: 2, lane: 'dsh', rawAsr: '剩下的呢', assistantSpoken: TAIL, endedAtMs: 200,
   });
-  assert.deepEqual(effects.filter((effect) => effect.type === 'mark_source_covered'), []);
+  assert.deepEqual(effects.filter((effect) => String(effect.type) === 'mark_source_covered'), []);
 
   const confirm = '备份文件已安全转存到归档目录。';
   const promptWithDup = buildLiveReportPrompt({

@@ -28,8 +28,8 @@
 | 委派回执 | `TurnRunner.receipt`（+ `receiptPlaying` / `firstAudioSeen`） | 出声前锁存票据，`receiptStarted(ticket)` / `receiptEnded(ticket)` 由内核按 `{no, gen}` 核对。自然播完先在 `this.receipt === current` 时把引用清掉，再 `receiptEnded`。过期票是空操作 |
 | 宠物状态 | `PetSession.state`（`PetState`） | 纯函数 `brain.step` 产出；执行器无判断 |
 | 后台汇报什么时候开口 | `AnnounceScheduler`（[`src/app/announce-scheduler.ts`](../src/app/announce-scheduler.ts)）的队列 + `AnnounceFsm.phase`（`empty` / `queued` / `opening_mic` / `speaking` / `deferred`）+ 四道闸；持久化唯一真相在 `AnnouncementOutbox`（`FileBackgroundTaskLedgerV2.outbox` / `InMemoryAnnouncementOutbox`，见 [ADR-0006](adr/0006-ledger-v2-outbox-correlation-compaction.md)）；Pure Live 的开口结果在 `speakAnnounce`。**播报状态机与调度已从 `src/app/dialog.ts` 独立抽取**（`AnnounceFsm` + `AnnounceScheduler`），`DialogRuntime` 只作对外门面委托 | `queue.length > 0` → 宠物闸门 `floorFree` 不通过（`announcePending`），宠物自己不说话；`announce` 抢不动 `reply`。开口三态见 §5.7：`spoken` / `defer`（排回队首）/ `fallback`（`allowTtsFallback !== false` 时逐字 TTS，再静默回注；Pure Live 只展示文字）；清空时尚未开始的条目另结算 `dropped`，`speakAnnounce` 抛错只记失败并保持 `pending`，所有播报出口统一经 `outbox.recordAttempt` 回写。`AnnounceFsm`、纯决策函数与耦合不变量由 [`tests/announce-fsm-verify.ts`](../tests/announce-fsm-verify.ts) 和 [`tests/fsm-verify.ts`](../tests/fsm-verify.ts) 纳入 `npm run verify:formal` 穷举验证（可达状态空间 + **INV-A1..A9**）。见 §5.5 |
-| 后台任务跑到哪 | 持久化唯一真相在 `FileBackgroundTaskLedgerV2`（[ADR-0006](adr/0006-ledger-v2-outbox-correlation-compaction.md)），内存投影在 `BackgroundTaskBus`，由 `ledger.subscribe` 在批提交后驱动（单一六态 `TaskExecutionState`：`src/task-identity.ts`） | `queued → running → completed \| failed \| cancelled \| unknown`。同一 `turnNo` 上 `early_rule` 与 `tool_call` 去重，还在排队时 `tool_call` 升级查询；`fallbackDsh` 异步移交经 `adoptDispatched` 收编；宿主原生 `job/settled` / `subagent.finished` 的完成或失败按策略 A1 立即落执行终态（`enqueue: false`），`aborted` / `cancelled` / `canceled` 与 `job/settled` 的 `kill` / `killed` 走 `onNativeCancelled`，不进 A1；自发轮正文 Phase B 入 Outbox；结果入队由单一持久标记 `speechEnqueued` 表示，生产唯一写路径是 `announce.enqueued`；`attempt.speech_claimed` / `claimAttemptSpeech` 冻结为历史 WAL 回放兼容（[ADR-0011](adr/0011-unified-outbox-playback-settlement.md)），已念目标仍可能兜底一次；`memory_silent` 不进去重表也不播报。插话不取消，显式取消才停，迟到结果不再汇报。见 §5.7 |
-| 后台播报投递到哪 | `AnnouncementOutbox`（`pending` / `partially_delivered` / `delivered` / `dismissed`） | 目标口径为只由带明确投递身份的播放结算事件或显式用户控制事件推进；U1 已落地 `PlaybackSettlement`（含 `generationComplete`）与 `settlePlaybackToDeliveryOutcome` 纯函数并彻底移除全部纯文本永久核销（前台正文、2-gram 覆盖、逐字复述均不改投递态）。当前空窗调度仍沿用既有无票据 `recordAttempt` 结算（见 §5.5、§5.7），新映射器待 U2 接入前台绑定；结构化 `markSourceCovered` 仅留给显式来源（U1 起无生产调用方）。见 [ADR-0011](adr/0011-unified-outbox-playback-settlement.md) |
+| 后台任务跑到哪 | 持久化唯一真相在 `FileBackgroundTaskLedgerV2`（[ADR-0006](adr/0006-ledger-v2-outbox-correlation-compaction.md)），内存投影在 `BackgroundTaskBus`，由 `ledger.subscribe` 在批提交后驱动（单一六态 `TaskExecutionState`：`src/task-identity.ts`） | `queued → running → completed \| failed \| cancelled \| unknown`。同一 `turnNo` 上 `early_rule` 与 `tool_call` 去重，还在排队时 `tool_call` 升级查询；`fallbackDsh` 异步移交经 `adoptDispatched` 收编；宿主原生 `job/settled` / `subagent.finished` 的完成或失败按策略 A1 立即落执行终态（`enqueue: false`），`aborted` / `cancelled` / `canceled` 与 `job/settled` 的 `kill` / `killed` 走 `onNativeCancelled`，不进 A1；自发轮正文 Phase B 入 Outbox；结果入队由单一持久标记 `speechEnqueued` 表示，生产唯一写路径是 `announce.enqueued`；`attempt.speech_claimed` / `claimAttemptSpeech` 冻结为历史 WAL 回放兼容（[ADR-0011](adr/0011-unified-outbox-playback-settlement.md)），已念目标仍可能兜底一次（U2 起不再读 `asyncConsumedInTurn`，按非静默收编）；`memory_silent` 不进去重表也不播报。插话不取消，显式取消才停，迟到结果不再汇报。见 §5.7 |
+| 后台播报投递到哪 | `AnnouncementOutbox`（`pending` / `partially_delivered` / `delivered` / `dismissed`） | 目标口径为只由带明确投递身份的播放结算事件或显式用户控制事件推进；U1 已落地 `PlaybackSettlement`（含 `generationComplete`）与 `settlePlaybackToDeliveryOutcome` 纯函数并彻底移除全部纯文本永久核销（前台正文、2-gram 覆盖、逐字复述均不改投递态）。U2 已落地前台显式绑定：`PlaybackDeliveryBinder` 按 `{no, gen}` 把 `announceId` 绑定到本轮，`reconcileTurnOutcome` 用同一份 `PlaybackSettlement` 结算，`pending` 公告同时投影到当前连接 `AnnounceScheduler` 空窗补播；根管线拔除 `asyncConsumedInTurn` 静默裁决，并删除孤儿 `mark_source_covered` effect 与 `coverSources` 解释器。空窗调度本身仍沿用既有无票据 `recordAttempt` 结算（见 §5.5、§5.7）；结构化 `markSourceCovered` 接口留给显式来源（U1 起无生产调用方，U4 规划）。见 [ADR-0011](adr/0011-unified-outbox-playback-settlement.md) |
 | 这一轮的出话泵 | `TurnRunner` 持有的那一个 `FastVoiceEngine` | `run()` 只 `for await` `respond()`。`VOICE_PIPELINE=live\|cascade` 启动时二选一，会话内不换泵。见 §5.9 与 [ADR-0004](adr/0004-flattened-pipelines.md) |
 | omni 车道状态 | `VoiceConnection.omni`（`OmniShadow.state`：`idle`/`connecting`/`ready`/`busy`/`broken`） | `FrontedAgent.audioLane.willServe()` / `explain()`；宿主只经这两个入口读，不复制状态 |
 | omni 那一份音频归谁 | `OmniShadow.claimedResp`（认领时绑定） | `AgentAudioAnswer.chunks` / `transcript()` 的闭包；**不许事后去 `resp` 里找**（见 §5.6） |
@@ -1099,6 +1099,27 @@ Live 决策与 `guard_intercept` 形状没有 `why`，Cascade 快照的 `why` �
 总线上「排队中的 `early_rule` 可被后到的 `tool_call` 升级」仍然有效
 （`clock_override` 就是进 omni 之前就派了 `early_rule`）。守卫轮自己不会在同一同步回合里先派粗查询。
 
+### 前台显式绑定与播放结算（U2）
+
+`PlaybackDeliveryBinder`（[`src/playback-delivery-binder.ts`](../src/playback-delivery-binder.ts)）**不是一台新状态机**，只保存「本轮 `ticket → announceId[]`」临时播放元数据：
+
+| 操作 | 行为 |
+|---|---|
+| `bind(ticket, entries)` | 按 `${no}:${gen}` 登记；按 `announceId` 去重、忽略空白 id；同票多次绑定合并；超过 `maxTrackedTickets`（缺省 64）按 FIFO 淘汰最旧票据 |
+| `settle(reconciliation, outbox, onError?)` | 消费即删除该票绑定（重复调用返回 `[]`、0 写入）；缺 `inject` / `heardMs` / `totalAudioMs` / `generationComplete` 任一项时 fail-closed；公告不存在或已终态跳过；`settlePlaybackToDeliveryOutcome` 返回 `null`（零音频 / 非法时长）时**不** `recordAttempt`、公告保持 `pending`；否则 `recordAttempt(announceId, outcome, endedAtMs)`；单条异常只经 `onError` 上报；本轮中途打断时同票公告全部保守按 `interrupted` 结算 |
+| `clear(ticket)` / `clearAll()` | 只清内存映射，0 Outbox / WAL 写入 |
+
+Live 的公开路径：`enqueueAndBindForegroundAnnouncement(ticket, input, opts?)` 先做幂等 `outbox.enqueue`，公告仍 `pending` 时经既有播报出口投影给**当前连接**的 `AnnounceScheduler`，再绑定 `{ announceId, remainingText, spokenText?, explicitPause? }`；`reconcileTurnOutcome(info)` 保留 `turn.reconciled` 的普通对话结算，同时用同一份 `PlaybackSettlement` 结算 binder，并把 `delivered → spoken`、`partially_delivered → interrupted`、`pending` 保持待播投影回 `LiveSessionState`。Cascade 同口径（写 `ledger.outbox`、经 `emitToAnnouncer` 投影），`wrapCascadeWithLedger` 同时调用 `inner.reconcileTurnOutcome?.(info)` 与 `bridge.reconcileTurnOutcome(info)`。`dispose()` 只清绑定，未结算公告保持 `pending`。
+
+| 前台播放事实 | Outbox | 调度器 |
+|---|---|---|
+| 完整生成且 `heardMs >= totalAudioMs`、`truncated: false` | `delivered` | `shouldSkipBackgroundReport` / `shouldSkipAnnounce` 为真，零重复播报 |
+| 零音频 / 首帧前打断 | 保持 `pending`，不写 attempt | 当前连接空窗补播 |
+| 实质打断（如 `6s/10s`）或 `explicitPause` | `partially_delivered`，保留 `remainingText` | 露出 `partialNotes`，由续播接管 |
+| `generationComplete: false` / 早段 `10/160ms` | 保守 `interrupted`，按 Outbox 规则保持 `pending` 或转部分投递 | 补播 / 续播接管 |
+
+空窗调度本身仍走既有无票据 `recordAttempt`，不伪造 `PlaybackSettlement`；U3 的 Web 多目标与 U4 的结构化 `voice_report` 仍是规划。**无明确结构化来源**的委派话术（如「哥，我已经让他们去查了」）绝不绑定 `announceId`，也不领走任务结果的投递责任。
+
 ### effect 的执行：desired 与车道调用分开
 
 `reduceLiveSession` 给出的只是 **desired**。`LiveOrchestrator.runEffect` 当场执行，
@@ -1110,7 +1131,6 @@ Live 决策与 `guard_intercept` 形状没有 `why`，Cascade 快照的 `why` �
 | `send_tool_output` | `sendFunctionCallOutput(callId, output)` | 只记日志。`callId` 为空、车道 `broken` 或 socket 未开时，控制面直接返回，不入队 |
 | `delete_omni_items` | 滤掉空 id 后 `deleteItems` | 只记日志 |
 | `deliver_report` | `commitReport` | 按汇报键留在 `pendingReports`；`flushPendingReports()` 在下一次 `respond()` 开头和后台生命周期里再试 |
-| `mark_source_covered` | 仅结构化来源的显式覆盖；U1 起 `turn.recorded` 不再产生，也没有生产调用方 | 单条失败记日志，继续其余引用；不得由前台文本匹配触发 |
 | `emit_ui_asr_replace` | 不单发 | 纠偏字幕附在 `deliver_report` 上 |
 
 - 一条 effect 抛错**不挡同批其它 effect**（`sendSnapshot` 把同步异常吞进日志）。
@@ -1118,6 +1138,8 @@ Live 决策与 `guard_intercept` 形状没有 `why`，Cascade 快照的 `why` �
   快照若没变、但 `epoch >= 1` 或本地已有非空快照，再 `syncDesiredSnapshot()` 一次。
 - 车道方法缺失时可选调用直接跳过。这里的「发出去」只是本进程调用没抛，
   不是服务端确认。
+
+> U2 起 `LiveSessionEffect` 已无 `mark_source_covered` 成员，`runEffect` 的 `coverSources` 分支一并删除；`AnnouncementOutbox.markSourceCovered` / `coveredRefs` 接口保留给 U4 的结构化来源，U1 起无生产调用方。
 
 ### 每条后台任务
 
@@ -1356,7 +1378,7 @@ node --experimental-strip-types scripts/fsm-trace-check.ts <档案目录 | event
 （`tts.first` / `turn.end` 的 `dsh_ms` / `audio_s`）仍在 `TurnRunner`：引擎只报事实。
 见 [ADR-0004](adr/0004-flattened-pipelines.md)。
 
-**U1 起的播放完整性（`generationComplete`）。** 内核 `playback` 区域新增 `generationComplete`：`EMPTY_PLAYBACK` 与每次 `startTurn` / `bargeInTransition` / `turnEnded` 清区后均为 `false`；`{ type: 'audioComplete', ticket }` 只在播放区仍归这张票且票未过期时置 `true`，不进 `PHASE_EVENTS`、不改 `dialog.phase`，过期票或空播放区是纯空操作。`settleTurn` 把该值带给 `DialogRuntime`，`reconcileTurnOutcome` 必须完整转交 `{ ticket, inject, heardMs, totalAudioMs, truncated, generationComplete, endedAtMs }`；迟到且 `!ownsPlayback` 的 `turnEnded` 临时空播放区必为 `false`。`bargeIn` 在 `audioComplete` 之前发生时为 `false`（即便 `heardMs === totalAudioMs`），之后发生时为 `true`。业务投递完成判据只用它加 `heardMs >= totalAudioMs && !truncated`（[ADR-0011](adr/0011-unified-outbox-playback-settlement.md) §4），与普通对话的 `TRUNCATED_EPSILON_MS = 300` 分开。
+**U1 起的播放完整性（`generationComplete`）。** 内核 `playback` 区域新增 `generationComplete`：`EMPTY_PLAYBACK` 与每次 `startTurn` / `bargeInTransition` / `turnEnded` 清区后均为 `false`；`{ type: 'audioComplete', ticket }` 只在播放区仍归这张票且票未过期时置 `true`，不进 `PHASE_EVENTS`、不改 `dialog.phase`，过期票或空播放区是纯空操作。`settleTurn` 把该值带给 `DialogRuntime`，`reconcileTurnOutcome` 必须完整转交 `{ ticket, inject, heardMs, totalAudioMs, truncated, generationComplete, endedAtMs }`；迟到且 `!ownsPlayback` 的 `turnEnded` 临时空播放区必为 `false`。`bargeIn` 在 `audioComplete` 之前发生时为 `false`（即便 `heardMs === totalAudioMs`），之后发生时为 `true`。业务投递完成判据只用它加 `heardMs >= totalAudioMs && !truncated`（[ADR-0011](adr/0011-unified-outbox-playback-settlement.md) §4），与普通对话的 `TRUNCATED_EPSILON_MS = 300` 分开。U2 起 `LiveOrchestrator` / `CascadeLedgerBridge` 把同一份七字段结算交给 `PlaybackDeliveryBinder`，只对 `{no, gen}` 绑定过的 `announceId` 写 Outbox；内核仍不持有 `announceId`，也不从正文反推。
 
 **已知的一次真实事故**：打断那一刻内核就结算了那一轮（用户听到多少是后验事实，
 清了播放区就没了），而那条 `async` 协程还会跑到尾巴再报一次 `turnEnded`。
@@ -1392,7 +1414,7 @@ node --experimental-strip-types scripts/fsm-trace-check.ts <档案目录 | event
 同一 attempt 一旦 Phase B 入队，回退计时器摘掉，不二次开口。`failed` 不读缓存，
 口播走 `classifyBackendError`。
 
-待播判定与压缩 INV-4 必留共用 `isAttemptSpeechPending(task, attempt, ledgerProcessEpoch, options?)`（`compact()` 必留只用缺省三参口径；`includeSilent: true` 只出现在 bridge 显式查询静默候选的调用点）。`speechEnqueued` 现在只表示「结果已进入投递系统（入队防重）」，生产唯一写路径是 `announce.enqueued`；`attempt.speech_claimed` 与 `claimAttemptSpeech` 冻结为历史 WAL 回放兼容，U1 起禁止新增生产调用方（[ADR-0011](adr/0011-unified-outbox-playback-settlement.md)）。前台复述、逐字复述、续播尾段复述都不再核销 Outbox；混合轮已念目标仍按上面的 `2500` ms 回退一次（at-least-once，允许适度重复），`asyncConsumedInTurn === true` 的整轮静默收编仍按 HEAD 执行，待 U2 拔除。Phase B 入队按「参数校验 → 幂等键（同键同 refs 返回原公告）→ `requireUnclaimed` 硬闸」执行：任一 `sourceRef` 已认领即抛 `SpeechAlreadyClaimedError`，零 WAL、不产生第二条公告；`recordResult` 默认路径遇已认领自动降级为只写 `attempt.result`（保留 `result.speech`），幂等键冲突不阻止该降级。合批预检中 running 但已认领的目标仍写 Phase A `attempt.result`（仅不入队、不 report、不挂兜底；全部已认领时亦然）。合批被硬闸拒绝时，批内未认领兄弟保持 Phase A 形状；总线先取消原生 Phase A 的逐条回退计时器，再为整批只挂 1 个兜底计时器，到期用 `isAttemptSpeechPending` 重过滤并仅以仍待播 refs 入队一次，全部 refs 结算即清除，再次被拒即放弃（不重排、不交付）。
+待播判定与压缩 INV-4 必留共用 `isAttemptSpeechPending(task, attempt, ledgerProcessEpoch, options?)`（`compact()` 必留只用缺省三参口径；`includeSilent: true` 只出现在 bridge 显式查询静默候选的调用点）。`speechEnqueued` 现在只表示「结果已进入投递系统（入队防重）」，生产唯一写路径是 `announce.enqueued`；`attempt.speech_claimed` 与 `claimAttemptSpeech` 冻结为历史 WAL 回放兼容，U1 起禁止新增生产调用方（[ADR-0011](adr/0011-unified-outbox-playback-settlement.md)）。前台复述、逐字复述、续播尾段复述都不再核销 Outbox；混合轮已念目标仍按上面的 `2500` ms 回退一次（at-least-once，允许适度重复）。U2 已拔除 `asyncConsumedInTurn` 的静默裁决：`DshSession.ask` 不再产出该字段，`LiveOrchestrator` 与 `CascadeLedgerBridge` 不再据此置 `silent: true`，混合轮一律按非静默收编（[ADR-0011](adr/0011-unified-outbox-playback-settlement.md)）。Phase B 入队按「参数校验 → 幂等键（同键同 refs 返回原公告）→ `requireUnclaimed` 硬闸」执行：任一 `sourceRef` 已认领即抛 `SpeechAlreadyClaimedError`，零 WAL、不产生第二条公告；`recordResult` 默认路径遇已认领自动降级为只写 `attempt.result`（保留 `result.speech`），幂等键冲突不阻止该降级。合批预检中 running 但已认领的目标仍写 Phase A `attempt.result`（仅不入队、不 report、不挂兜底；全部已认领时亦然）。合批被硬闸拒绝时，批内未认领兄弟保持 Phase A 形状；总线先取消原生 Phase A 的逐条回退计时器，再为整批只挂 1 个兜底计时器，到期用 `isAttemptSpeechPending` 重过滤并仅以仍待播 refs 入队一次，全部 refs 结算即清除，再次被拒即放弃（不重排、不交付）。
 
 **等待上限与释放。** 总线缺省不挂 `asyncTimeoutMs`。生产装配传入
 `VOICE_ASYNC_TIMEOUT_MS`（缺省 `180000`），只在相位已是 `handed_off` 时挂一次性计时器；

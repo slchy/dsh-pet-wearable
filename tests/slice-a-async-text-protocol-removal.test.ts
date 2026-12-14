@@ -146,18 +146,6 @@ function settledChild(detail: string, targetId = 'child-a'): HostSettledEvent {
   return { targetId, kind: 'continuable_subagent', status: 'completed', detail };
 }
 
-function assertSilentTerminal(
-  ledger: InMemoryBackgroundTaskLedgerV2,
-  targetId: string,
-): void {
-  const tasks = ledger.list();
-  assert.equal(tasks.length, 1);
-  assert.equal(tasks[0]?.silent, true);
-  assert.equal(tasks[0]?.attempts[0]?.state, 'completed');
-  assert.equal(tasks[0]?.attempts[0]?.binding?.asyncTargetId, targetId);
-  assert.deepEqual(ledger.outbox.listAll(), []);
-}
-
 for (const metadata of [
   { asyncTargetId: 'job-a', asyncKind: 'job' as const },
   { asyncChildId: 'child-a' },
@@ -346,7 +334,7 @@ for (const text of EMPTY_BODIES) {
 
 const CHILD_TARGETS = [{ targetId: 'child-a', kind: 'continuable_subagent' as const, childId: 'child-a' }];
 
-test('T-A12 仓根 Cascade 本轮已消耗目标静默收编，不发生双播', async (t) => {
+test('U2 仓根 Cascade 不再因正文已消耗静默收编，宿主终局照常入 Outbox 播报', async (t) => {
   enableFakeTimers(t);
   const ledger = new InMemoryBackgroundTaskLedgerV2();
   const speech = '北京今天晴';
@@ -355,25 +343,24 @@ test('T-A12 仓根 Cascade 本轮已消耗目标静默收编，不发生双播',
   const bridge = new CascadeLedgerBridge({ ledger, inner: provider, log: () => {} });
   const cascade = wrapCascadeWithLedger(provider, bridge);
   t.after(() => bridge.dispose());
-  const openings: string[] = [];
   const reports: string[] = [];
-  cascade.setAnnouncer?.((text) => { reports.push(text); openings.push(text); });
+  cascade.setAnnouncer?.((text) => { reports.push(text); });
 
   const actual = await cascade.reply('查一下北京天气');
-  openings.push(actual.speech);
+  await flush();
   assert.equal(actual.asyncDispatched, true);
   assert.equal(actual.asyncTargetId, 'child-a');
+  // 回复本身仍带着旧字段，但桥的收编路径绝不读取它；收编前早到的宿主终局照常经暂存箱重放。
   assert.equal((actual as { asyncConsumedInTurn?: true }).asyncConsumedInTurn, true);
-  await flush();
-  assert.deepEqual(openings, [speech]);
-  assert.deepEqual(reports, []);
-  assertSilentTerminal(ledger, 'child-a');
+  assert.equal(ledger.list()[0]?.silent, false);
 
   t.mock.timers.tick(DEFAULT_NATIVE_SPEECH_FALLBACK_MS + 1);
   await flush();
-  assert.deepEqual(openings, [speech]);
-  assert.deepEqual(reports, []);
-  assertSilentTerminal(ledger, 'child-a');
+  const pending = ledger.outbox.listPending();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0]?.payload.speech, speech);
+  assert.deepEqual(reports, [speech]);
+  assert.equal(ledger.list()[0]?.silent, false);
 });
 
 test('T-A12 仓根 Cascade 空 speech 不标已消耗，仍走原生回退', async (t) => {
@@ -406,7 +393,7 @@ test('T-A12 仓根 Cascade 空 speech 不标已消耗，仍走原生回退', asy
   assert.equal(ledger.list()[0]?.silent, false);
 });
 
-test('T-A12 Live 本轮已消耗目标静默收编，不发生双播', async (t) => {
+test('U2 仓根 Live 不再因正文已消耗静默收编，宿主终局照常入 Outbox 播报', async (t) => {
   const clock = new VirtualClock();
   const ledger = new InMemoryBackgroundTaskLedgerV2({ now: () => clock.now() });
   const speech = '北京今天晴';
@@ -432,18 +419,20 @@ test('T-A12 Live 本轮已消耗目标静默收编，不发生双播', async (t)
 
   assert.equal(reply.asyncDispatched, true);
   assert.equal(reply.asyncTargetId, 'child-a');
+  // 回复本身仍带着旧字段，但编排器收编时已不再读取它；收编前早到的宿主终局照常重放。
   assert.equal((reply as { asyncConsumedInTurn?: true }).asyncConsumedInTurn, true);
   assert.equal(events.filter((event) => event.type === 'audio').length, 1);
   assert.equal(events.some((event) => event.type === 'done' && event.speech === speech), true);
   assert.equal(prompts.length, 1);
-  assert.deepEqual(reports, []);
-  assertSilentTerminal(ledger, 'child-a');
+  assert.equal(ledger.list()[0]?.silent, false);
+  assert.equal(reports.length, 0);
 
-  await clock.runUntil(DEFAULT_NATIVE_SPEECH_FALLBACK_MS + 1);
-  assert.equal(events.filter((event) => event.type === 'audio').length, 1);
-  assert.equal(prompts.length, 1);
-  assert.deepEqual(reports, []);
-  assertSilentTerminal(ledger, 'child-a');
+  await clock.runUntil(DEFAULT_NATIVE_SPEECH_FALLBACK_MS);
+  const pending = ledger.outbox.listPending();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0]?.payload.speech, speech);
+  assert.deepEqual(reports.map((report) => report.summary), [speech]);
+  assert.equal(ledger.list()[0]?.silent, false);
 });
 
 test('T-A12 Live 空 speech 不标已消耗，仍走原生回退', async (t) => {
@@ -806,31 +795,31 @@ for (const scenario of [
   {
     name: '单个 continuable_subagent 同轮终局且有正文',
     kind: 'continuable_subagent', targets: ['child-a'], settled: ['child-a'],
-    text: '已核实的结论。', speech: '已核实的结论。', consumed: true,
+    text: '已核实的结论。', speech: '已核实的结论。',
   },
   {
     name: '单个 job 同轮终局且有正文',
     kind: 'job', targets: ['job-a'], settled: ['job-a'],
-    text: '已核实的结论。', speech: '已核实的结论。', consumed: true,
+    text: '已核实的结论。', speech: '已核实的结论。',
   },
   {
-    name: '目标本轮未终局且有正文时省略消耗字段',
+    name: '目标本轮未终局且有正文',
     kind: 'continuable_subagent', targets: ['child-a'], settled: [],
-    text: '已收到查询。', speech: '已收到查询。', consumed: false,
+    text: '已收到查询。', speech: '已收到查询。',
   },
   {
-    name: 'A-S2.2 目标同轮终局但清洗后正文为空时静默移交并省略消耗字段',
+    name: '目标同轮终局但清洗后正文为空',
     kind: 'continuable_subagent', targets: ['child-a'], settled: ['child-a'],
-    text: '[开心]', speech: '', consumed: false,
+    text: '[开心]', speech: '',
   },
   {
-    name: 'K6 两个目标仅一个同轮终局时省略消耗字段',
+    name: '两个目标仅一个同轮终局',
     kind: 'continuable_subagent', targets: ['child-a', 'child-b'], settled: ['child-a'],
-    text: '已核实第一项。', speech: '已核实第一项。', consumed: false,
+    text: '已核实第一项。', speech: '已核实第一项。',
   },
 ] as const) {
-  test(`A-S2.8 仓根宿主帧 → AskResult → VoiceAgent.reply ${scenario.name}`, async (t) => {
-    const { kind, targets, settled, text, speech, consumed } = scenario;
+  test(`U2 仓根宿主帧 → AskResult → VoiceAgent.reply 不产生静默裁决 ${scenario.name}`, async (t) => {
+    const { kind, targets, settled, text, speech } = scenario;
     const turn = 1;
     const { session } = createFakeSdkHarness(t, {
       prefix: 'slice-a-consumed-sdk-',
@@ -921,16 +910,9 @@ for (const scenario of [
     assert.equal(reply.speech, speech);
     if (speech === '') assert.equal(reply.text, '');
 
-    if (consumed) {
-      // v3.3 正式签名落地前，用反射检查运行时字段。
-      assert.deepEqual({
-        ask: Reflect.get(askResult, 'asyncConsumedInTurn'),
-        reply: Reflect.get(reply, 'asyncConsumedInTurn'),
-      }, { ask: true, reply: true });
-    } else {
-      assert.equal(Object.hasOwn(askResult, 'asyncConsumedInTurn'), false);
-      assert.equal(Object.hasOwn(reply, 'asyncConsumedInTurn'), false);
-    }
+    // U2：宿主帧/正文无论是否同轮终局，都不再产生这条静默裁决字段。
+    assert.equal(Object.hasOwn(askResult, 'asyncConsumedInTurn'), false);
+    assert.equal(Object.hasOwn(reply, 'asyncConsumedInTurn'), false);
   });
 }
 
