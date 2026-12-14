@@ -155,6 +155,14 @@ export class CascadeVoiceEngine implements FastVoiceEngine {
     let firstSynthAtMs = 0;
     /** 流式真的吐出过音频，且没有退回整段。只有这时 `done.speech` 才用全文增量 */
     let streamOk = false;
+    /** 实际交给设备的音频字节数：零字节不能自报完整生成 */
+    let audioBytes = 0;
+    /** 文本与 TTS 音频循环是否**无异常**自然结束。catch 兜底发 done 时必须保持 false */
+    let synthesisOk = false;
+    /** 任一合成循环抛过错（即使随后整段兜底成功）：本轮不得自报完整生成 */
+    let synthesisFailed = false;
+    /** 模型请求抛过错：正文没有完整生成，同样不许自报完整 */
+    let askFailed = false;
 
     const onAbort = (): void => {
       // 关掉两个队列：`respond()` 立刻能退出，TTS 那边也不会再等文本
@@ -182,6 +190,7 @@ export class CascadeVoiceEngine implements FastVoiceEngine {
         }, signal);
       } catch (error) {
         // 引擎没有错误事件：这一轮按「零文本」收尾，内核照常结算
+        askFailed = true;
         if (!signal.aborted) this.logError('模型请求', error);
       } finally {
         textIn.close();
@@ -189,6 +198,7 @@ export class CascadeVoiceEngine implements FastVoiceEngine {
     })();
 
     const pushAudio = (pcm: Buffer): void => {
+      audioBytes += pcm.byteLength;
       queue.push({ type: 'audio', pcm, sampleRate: tts.sampleRate });
     };
 
@@ -215,6 +225,7 @@ export class CascadeVoiceEngine implements FastVoiceEngine {
         }
         pushAudio(pcm);
       }
+      synthesisOk = true;
     };
 
     const audioRun = (async (): Promise<void> => {
@@ -239,6 +250,7 @@ export class CascadeVoiceEngine implements FastVoiceEngine {
             if (signal.aborted) {
               return;
             }
+            synthesisFailed = true;
             // 最常见：一个字都没收到，服务端拒空文本。退回整段，宁可慢也不能哑。
             await fallbackWhole((error as Error).message);
             return;
@@ -257,6 +269,8 @@ export class CascadeVoiceEngine implements FastVoiceEngine {
             return;
           }
           streamOk = true;
+          // 音频块全部自然到达（零块时由上面的整段兜底判定）
+          synthesisOk = true;
           return;
         }
         // 回落：等整段回来再合成（首包晚一个生成周期，但实现简单）
@@ -280,8 +294,11 @@ export class CascadeVoiceEngine implements FastVoiceEngine {
           }
           pushAudio(pcm);
         }
+        synthesisOk = true;
       } catch (error) {
-        // 合成失败不能让内核永远等：收尾时按已有文本交出 done
+        // 合成失败不能让内核永远等：收尾时按已有文本交出 done。
+        // `synthesisOk` 保持 false —— 半途抛错（即使已经出过音频）绝不冒充完整生成。
+        synthesisFailed = true;
         if (!signal.aborted) this.logError('语音合成', error);
       }
     })();
@@ -321,7 +338,14 @@ export class CascadeVoiceEngine implements FastVoiceEngine {
             ? { delegate: 'delegate' }
             : {}),
       });
-      queue.push({ type: 'done', fullText: done?.text ?? '', speech });
+      queue.push({
+        type: 'done',
+        fullText: done?.text ?? '',
+        speech,
+        ...(synthesisOk && !synthesisFailed && !askFailed && audioBytes > 0 && !signal.aborted
+          ? { audioComplete: true }
+          : {}),
+      });
       queue.close();
     })();
     // 没人 await 它：不接住拒绝会变成未处理的 rejection

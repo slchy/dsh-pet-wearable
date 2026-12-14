@@ -171,6 +171,8 @@ export interface PlaybackRegion {
   readonly sentMediaMs: number;
   /** 设备回执「播完了」的墙钟时刻；`null` = 没回执 / 不支持 */
   readonly playedAtMs: number | null;
+  /** 本轮上游音频与正文是否已完整生成且未被中止/取消 */
+  readonly generationComplete: boolean;
 }
 
 /**
@@ -208,6 +210,8 @@ export interface LedgerRegion {
     readonly lane: Lane | null;
     /** 结算时刻（宿主时钟）。与 `outcome` 同源，重述时不许换一个时刻 */
     readonly endedAtMs: number;
+    /** 上游音频与正文是否已完整生成 */
+    readonly generationComplete: boolean;
   } | null;
   /**
    * 最近一轮的**结构化结算快照**（`turn-report.ts`）。
@@ -248,6 +252,7 @@ export type KernelEvent =
   | { readonly type: 'turnStarted'; readonly ticket: TurnTicket; readonly atMs: number }
   | { readonly type: 'fsmPhase'; readonly phase: DialogRegion['phase'] }
   | { readonly type: 'audioSent'; readonly mediaMs: number; readonly atMs: number }
+  | { readonly type: 'audioComplete'; readonly ticket: TurnTicket }
   | { readonly type: 'devicePlayed'; readonly atMs: number }
   | { readonly type: 'turnEnded'; readonly ticket: TurnTicket; readonly atMs: number }
   /**
@@ -339,6 +344,8 @@ export type Effect =
     readonly lane: Lane | null;
     /** 结算时刻（宿主时钟）；重述时照抄，不拿新时刻重算 */
     readonly endedAtMs: number;
+    /** 上游音频与正文是否已完整生成 */
+    readonly generationComplete: boolean;
   };
 
 const EMPTY_PLAYBACK: PlaybackRegion = {
@@ -346,6 +353,7 @@ const EMPTY_PLAYBACK: PlaybackRegion = {
   firstAudioAtMs: null,
   sentMediaMs: 0,
   playedAtMs: null,
+  generationComplete: false,
 };
 
 /** 会动 `dialog.phase` 的事件：`closed` 之后一律吸收（`turnEnded` 只结算，不动相位） */
@@ -378,7 +386,7 @@ type InputKernelEvent = Extract<
 >;
 type PlaybackKernelEvent = Extract<
   KernelEvent,
-  { type: 'audioSent' | 'devicePlayed' | 'turnAnswered' | 'turnEnded' | 'turnReport' }
+  { type: 'audioSent' | 'audioComplete' | 'devicePlayed' | 'turnAnswered' | 'turnEnded' | 'turnReport' }
 >;
 type DialogKernelEvent = Exclude<KernelEvent, InputKernelEvent | PlaybackKernelEvent>;
 
@@ -480,7 +488,16 @@ function settle(
   // 那不是"少听"，是"没播"，所以要区分成 `unspoken` 而不是 `spoken`。
   const reflect = outcome.totalAudioMs > 0 && !outcome.truncated;
   const inject: SettlementInject = outcome.truncated ? 'none' : reflect ? 'spoken' : 'unspoken';
-  return { type: 'settleTurn', ticket, outcome, reflect, inject, lane, endedAtMs: atMs };
+  return {
+    type: 'settleTurn',
+    ticket,
+    outcome,
+    reflect,
+    inject,
+    lane,
+    endedAtMs: atMs,
+    generationComplete: playback.generationComplete,
+  };
 }
 
 /** 把一次结算写进账本（`lastOutcome` + `lastSettled` 必须同源） */
@@ -498,6 +515,7 @@ function recordSettle(
       inject: effect.inject,
       lane: effect.lane,
       endedAtMs: effect.endedAtMs,
+      generationComplete: effect.generationComplete,
     },
   };
 }
@@ -578,7 +596,7 @@ function startTurn(
         ticket,
         lastWhy: why,
       },
-      playback: { ticket, firstAudioAtMs: null, sentMediaMs: 0, playedAtMs: null },
+      playback: { ticket, firstAudioAtMs: null, sentMediaMs: 0, playedAtMs: null, generationComplete: false },
       ledger,
     },
     effects,
@@ -678,6 +696,7 @@ export function step(state: KernelState, event: KernelEvent): [KernelState, Effe
     case 'userSpeech':
       return stepInput(state, event);
     case 'audioSent':
+    case 'audioComplete':
     case 'devicePlayed':
     case 'turnAnswered':
     case 'turnEnded':
@@ -750,6 +769,21 @@ function stepPlayback(state: KernelState, event: PlaybackKernelEvent): [KernelSt
       ];
     }
 
+    case 'audioComplete': {
+      // 只认当前播放区主人的「完整生成」自报：空播放区或过期票是纯空操作。
+      // 这条事件绝不改相位（不在 `PHASE_EVENTS` 里），只改播放区事实。
+      if (
+        state.playback.ticket === null
+        || isStaleTicket(state.playback.ticket, event.ticket)
+      ) {
+        return [state, []];
+      }
+      return [
+        { ...state, playback: { ...state.playback, generationComplete: true } },
+        [],
+      ];
+    }
+
     case 'devicePlayed':
       return [{ ...state, playback: { ...state.playback, playedAtMs: event.atMs } }, []];
 
@@ -787,6 +821,7 @@ function stepPlayback(state: KernelState, event: PlaybackKernelEvent): [KernelSt
             inject: settled.inject,
             lane: settled.lane,
             endedAtMs: settled.endedAtMs,
+            generationComplete: settled.generationComplete,
           }],
         ];
       }
@@ -807,7 +842,14 @@ function stepPlayback(state: KernelState, event: PlaybackKernelEvent): [KernelSt
       }
       const playback = ownsPlayback
         ? state.playback
-        : { ...state.playback, ticket: event.ticket, sentMediaMs: 0, firstAudioAtMs: null };
+        : {
+          ...state.playback,
+          ticket: event.ticket,
+          sentMediaMs: 0,
+          firstAudioAtMs: null,
+          // 迟到轮次没有自己的播放区 → 不可能有「完整生成」事实，必须显式清零。
+          generationComplete: false,
+        };
       const effect = settle(playback, event.ticket, event.atMs, stale, state.ledger.lastLane);
       // 只结算播放区与账本。相位的出口是 `audioDone`：在这里把 `dialog.phase`
       // 写成 `listening` 会盖掉 `endAfterSpeech` 通往 `ending` 的路，或在回执
@@ -824,6 +866,8 @@ function stepPlayback(state: KernelState, event: PlaybackKernelEvent): [KernelSt
               // 上一轮的回执时刻不能残留在空播放区里：`turn-end` 之后读它的人
               // 会以为「这一轮播完了」，而实际只是账清空了。
               playedAtMs: null,
+              // 清区即重置完整性：下一轮必须重新收到 `audioComplete` 才能置位。
+              generationComplete: false,
             }
             : state.playback,
           ledger: olderThanSettled

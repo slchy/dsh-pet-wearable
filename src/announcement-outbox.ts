@@ -14,6 +14,7 @@ import {
   readAttemptRef,
   sameAttemptRef,
 } from './task-identity.ts';
+import type { PlaybackSettlement } from './engine-contract.ts';
 import type { AttemptRef } from './task-identity.ts';
 
 export const DEFAULT_MAX_EARLY_RETRIES = 2;
@@ -89,6 +90,84 @@ export interface EnqueueAnnouncementInput {
 export interface DismissPendingFilter {
   readonly announceIds?: readonly string[];
   readonly taskId?: string;
+}
+
+export interface PlaybackDeliveryContext {
+  readonly spokenText?: string;
+  readonly remainingText: string;
+  readonly explicitPause?: boolean;
+}
+
+/**
+ * 业务投递的**完整播放**判据：只有「上游完整生成 + 全部音频都播完 + 未被截断」
+ * 三条同时成立才算真的送达。300 ms 的对话容差（`TRUNCATED_EPSILON_MS`）不适用
+ * 于投递账本：那会把「10 / 160 ms」判成送达，也会把流式半截切断当成播完。
+ *
+ * 不引入任何百分比阈值 —— 少听一毫秒就是没播完，由 {@link settlePlaybackToDeliveryOutcome}
+ * 按进度分成早段/大半段。
+ */
+export function isPlaybackDeliveryComplete(settlement: PlaybackSettlement): boolean {
+  return settlement.generationComplete === true
+    && Number.isFinite(settlement.totalAudioMs)
+    && settlement.totalAudioMs > 0
+    && Number.isFinite(settlement.heardMs)
+    && settlement.heardMs >= settlement.totalAudioMs
+    && settlement.truncated === false;
+}
+
+/**
+ * 把一次播放结算映射成 Outbox 的投递结果。
+ *
+ * - 零音频 / 非有限时长 → `null`：不写 attempt、不消耗早段重试次数，保持 `pending`；
+ * - 完整播放 → `spoken`（进入 `delivered`）；
+ * - 其余 → `interrupted`，按**真实进度尺子**分级：
+ *   - 上游完整生成时，用已听毫秒 / 总毫秒；
+ *   - 生成被截断时**绝不**拿截断的 `totalAudioMs` 当分母（否则 `1000/1000`
+ *     会被误判成「播了大半」），只能用口播文本与剩余文本的字数比；
+ *     两边没法比时退回 `early`，由调用方的显式暂停决定是否升格。
+ */
+export function settlePlaybackToDeliveryOutcome(
+  settlement: PlaybackSettlement,
+  context: PlaybackDeliveryContext,
+): DeliveryAttemptOutcome | null {
+  if (
+    !Number.isFinite(settlement.totalAudioMs)
+    || !Number.isFinite(settlement.heardMs)
+    || settlement.totalAudioMs <= 0
+    || settlement.heardMs <= 0
+  ) {
+    return null;
+  }
+  const spokenText = isNonBlankString(context.spokenText) ? context.spokenText : undefined;
+  if (isPlaybackDeliveryComplete(settlement)) {
+    return {
+      kind: 'spoken',
+      ...(spokenText === undefined ? {} : { spokenText }),
+    };
+  }
+  let progress: DeliveryInterruptProgress;
+  if (settlement.generationComplete === true) {
+    progress = classifyInterruptProgress({
+      audioConfirmed: true,
+      spokenMs: settlement.heardMs,
+      totalMs: settlement.totalAudioMs,
+    });
+  } else if (spokenText !== undefined && isNonBlankString(context.remainingText)) {
+    progress = classifyInterruptProgress({
+      audioConfirmed: true,
+      spokenChars: [...spokenText.trim()].length,
+      totalChars: [...context.remainingText.trim()].length,
+    });
+  } else {
+    progress = classifyInterruptProgress({ audioConfirmed: true });
+  }
+  return {
+    kind: 'interrupted',
+    progress,
+    ...(spokenText === undefined ? {} : { spokenText }),
+    remainingText: context.remainingText,
+    ...(context.explicitPause === true ? { explicitPause: true } : {}),
+  };
 }
 
 export interface InterruptProgressInput {

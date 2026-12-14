@@ -17,11 +17,9 @@ import {
   type TicketCoordinate,
 } from '../causal.ts';
 import type { BackgroundTaskReport, BackgroundTaskSource } from '../providers.ts';
-import { normalizeForCoverage, splitSpeechSentences } from '../speech-residue.ts';
 import {
   readAttemptRef,
   sameAttemptRef,
-  attemptRefKey,
   type AttemptRef,
   type TaskExecutionState,
 } from '../task-identity.ts';
@@ -435,82 +433,13 @@ export function listUnspokenReports(state: LiveSessionState): readonly LiveTaskR
 }
 
 /**
- * 前台这一轮是不是已经把某条后台结论讲给用户了。
- *
- * 现场：用户问「搜好没？」时后台刚好完成，`live-session-store` 把完整结论写进
- * Omni 单槽，`connection.ts` 也把同一条推入播报队列。Omni 读单槽讲了 25.6 s，
- * 回 `listening` 后队列不知道前台已经讲过，又重播 29.76 s。
- *
- * 判据用**去空白/标点后的 2-gram 重叠**，不是字符集合：集合会把「大贱/大剑」
- * 这种只差一个字的句子判成覆盖；2-gram 要求连续两个字都出现。短回执（「好的」
- * 「还在查，等下。」）先被 8 字门槛挡住，进度敷衍再被低重叠挡住。
- *
- * 长报告被 Omni 浓缩复述时命中率会掉到 30% 以下，所以还有第二条宽松路径：
- * 至少命中 20 个 2-gram，并且占**短侧**（复述或总结哪边更短）一半以上。
- * 短侧回退只服务「整份浓缩复述」；单项追问的 14–25 字回答不足以核销五项报告。
+ * 去空白/标点后的紧凑文本。供**实体匹配与 query 去重**使用。
  */
-export function foregroundCoveredReport(assistantSpoken: string, summary: string): boolean {
-  const spokenCompact = compactOverlapText(assistantSpoken);
-  const summaryCompact = compactOverlapText(summary);
-  if (codePointLength(spokenCompact) < 8 || summaryCompact === '') return false;
-  const summaryBigrams = bigramsOf(summaryCompact);
-  if (summaryBigrams.size === 0) return false;
-  const spokenBigrams = bigramsOf(spokenCompact);
-  let hits = 0;
-  for (const gram of summaryBigrams) {
-    if (spokenBigrams.has(gram)) hits += 1;
-  }
-  if (hits < 3) return false;
-  if (hits / summaryBigrams.size >= 0.30) return true;
-  return hits >= 20 && hits / Math.min(summaryBigrams.size, spokenBigrams.size) >= 0.50;
-}
-
-/**
- * 前台这一轮是不是已经把被打断公告的剩余正文讲完。
- *
- * 与整份报告代播口径区分：剩余正文包含多句未播条目时，单项追问回答不得误判覆盖。
- * 两侧都走 {@link normalizeForCoverage}（中文数字/阿拉伯数字、全半角对称归一），
- * 再做**整段** 2-gram 召回；**绝不走短侧子集回退** —— 那会把「只答了其中一项」
- * 的短回答误判成整段剩余正文。剩余正文实际有多句时，还要求多数实质句逐句达标。
- */
-export function foregroundCoveredRemaining(assistantSpoken: string, remainingText: string): boolean {
-  const spokenNorm = normalizeForCoverage(assistantSpoken);
-  const remainingNorm = normalizeForCoverage(remainingText);
-  if (codePointLength(spokenNorm) < 8 || remainingNorm === '') return false;
-  const remainingBigrams = bigramsOf(remainingNorm);
-  if (remainingBigrams.size === 0) return false;
-  const spokenBigrams = bigramsOf(spokenNorm);
-  let hits = 0;
-  for (const gram of remainingBigrams) {
-    if (spokenBigrams.has(gram)) hits += 1;
-  }
-  if (hits < 3 || hits / remainingBigrams.size < 0.50) return false;
-  const substantive = splitSpeechSentences(remainingText)
-    .filter((sentence) => codePointLength(normalizeForCoverage(sentence)) >= 4);
-  if (substantive.length >= 2) {
-    let coveredCount = 0;
-    for (const sentence of substantive) {
-      const sentenceBigrams = bigramsOf(normalizeForCoverage(sentence));
-      if (sentenceBigrams.size === 0) continue;
-      let sentenceHits = 0;
-      for (const gram of sentenceBigrams) {
-        if (spokenBigrams.has(gram)) sentenceHits += 1;
-      }
-      if (sentenceHits / sentenceBigrams.size >= 0.35) coveredCount += 1;
-    }
-    if (substantive.length === 2) {
-      if (coveredCount !== substantive.length) return false;
-    } else if (coveredCount < Math.ceil(substantive.length * 0.60)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 function compactOverlapText(text: string): string {
   return text.replace(COMPACT_DROP, '');
 }
 
+/** 紧凑文本的 2-gram 集合。供实体匹配与 query 去重使用。 */
 function bigramsOf(compact: string): ReadonlySet<string> {
   const chars = [...compact];
   const grams = new Set<string>();
@@ -700,32 +629,12 @@ function applyRecorded(
   const current = index >= 0 ? state.turns[index] : undefined;
   const lastAnsweredLane = turn.assistantSpoken.trim() !== '' ? turn.lane : state.lastAnsweredLane;
   const seq = state.seq + 1;
-  // 前台已经把结论讲出来时，后台任务不必再进空窗播报队列（否则就是双讲）。
-  // 有 AttemptRef 的任务只发 `mark_source_covered` 意图，由解释器先写 Outbox
-  // 再结算投影；reducer 自己绝不把 `pending` 改成 `spoken`。
-  // 零音频纯文本收尾（`audioConfirmed === false`）用户并未听见，严禁代播核销。
-  const covered = event.audioConfirmed === false
-    ? { tasks: state.tasks, refs: [], legacyCovered: [], coveredAnnounceIds: [] }
-    : markForegroundCoveredTasks(state, turn, seq);
-  const tasks = covered.tasks;
+  // **只记事实，不改投递状态**：`turn.recorded` 的 `assistantSpoken` 是自然语言内容，
+  // 它可能逐字复述了后台结论，也可能只是语义相近。投递状态只能由有明确投递身份的
+  // 播放结算或显式用户控制事件推进（ADR-0011），所以这里绝不产生
+  // `mark_source_covered`，也绝不把 `state.tasks` 的 `pending` 改成 `spoken`。
   const turnChanged = current === undefined || !sameTurn(current, turn);
-  const effects: LiveSessionEffect[] = covered.refs.length === 0
-    && covered.legacyCovered.length === 0
-    && covered.coveredAnnounceIds.length === 0
-    ? []
-    : [{
-      type: 'mark_source_covered',
-      refs: covered.refs,
-      ...(covered.legacyCovered.length === 0 ? {} : { legacyCovered: covered.legacyCovered }),
-      ...(covered.coveredAnnounceIds.length === 0 ? {} : { coveredAnnounceIds: covered.coveredAnnounceIds }),
-      reason: 'foreground_covered',
-    }];
-  if (
-    !turnChanged
-    && tasks === state.tasks
-    && lastAnsweredLane === state.lastAnsweredLane
-    && effects.length === 0
-  ) {
+  if (!turnChanged && lastAnsweredLane === state.lastAnsweredLane) {
     return null;
   }
   return {
@@ -733,104 +642,10 @@ function applyRecorded(
       ...state,
       seq,
       turns: turnChanged ? placeTurn(state.turns, turn) : state.turns,
-      tasks,
       lastAnsweredLane,
     },
-    effects,
+    effects: [],
   };
-}
-
-interface ForegroundCoverage {
-  readonly tasks: Readonly<Record<string, LiveTaskRecord>>;
-  readonly refs: readonly AttemptRef[];
-  readonly legacyCovered: readonly { readonly taskId: string; readonly announceId?: string }[];
-  /** 无 `AttemptRef` 的独立公告：由 `coverSources` 直接按 announceId 结算。 */
-  readonly coveredAnnounceIds: readonly string[];
-}
-
-/**
- * 前台代播消重。只认当前代际、非静默、已跑完、还没播过的任务。
- *
- * 带 `attemptId` 的任务不能只在 reducer 里改 `delivered`：把它收成合法
- * `AttemptRef` 交给 `mark_source_covered`，由 Outbox 的 1:1 / N:1 覆盖语义
- * 决定是否真的结清。无 `attemptId` 的旧投影同时记录到 `legacyCovered`，
- * 让解释器同步结清 Outbox 中对应的待播条目，避免重连或调度器重复播报。
- *
- * 部分播报注记同样在扫描范围内：前台这一轮把 `remainingText` 说完了，
- * 就等于替播报队列念过了尾段 —— 必须立刻核销，否则稍后的自动/手动续播会双播。
- * 有 `sourceRefs` 的走 `refs`（由 `coverSources` 先写 Outbox 再投影结算）；
- * 0 源的独立公告只能按 `announceId` 核销。
- */
-function markForegroundCoveredTasks(
-  state: LiveSessionState,
-  turn: LiveTurnRecord,
-  seq: number,
-): ForegroundCoverage {
-  if (turn.truncated || turn.assistantSpoken.trim() === '') {
-    return { tasks: state.tasks, refs: [], legacyCovered: [], coveredAnnounceIds: [] };
-  }
-  let tasks: Record<string, LiveTaskRecord> | null = null;
-  const refs: AttemptRef[] = [];
-  const legacyCovered: Array<{ readonly taskId: string; readonly announceId?: string }> = [];
-  // 已进入部分播报注记的任务只能由剩余正文判据结算；整份报告判据会把
-  // 「只答了其中一项」的追问误当成已播完整内容，绝不能让 state.tasks 抢先核销。
-  const partialRefKeys = new Set<string>();
-  for (const note of state.partialNotes ?? []) {
-    for (const raw of note.sourceRefs) {
-      const partialRef = readAttemptRef(raw);
-      if (partialRef !== null) partialRefKeys.add(attemptRefKey(partialRef));
-    }
-  }
-  if (turn.lane === 'live') {
-    for (const taskId of state.taskOrder) {
-      const task = state.tasks[taskId];
-      if (task === undefined || task.epoch !== state.epoch || isSilentTask(task)) continue;
-      if (task.state !== 'completed' && task.state !== 'failed') continue;
-      if (task.delivered !== 'pending') continue;
-      const ref = readAttemptRef(task);
-      if (ref !== null && partialRefKeys.has(attemptRefKey(ref))) continue;
-      // 完整核实稿也在比对范围内：Omni 念的是长报告的后半段时，160 字 summary
-      // 根本覆盖不到，只比 summary 会把已经讲过的任务又排进播报队列（双讲）。
-      const summary = task.summary?.trim() ?? '';
-      const verbatim = task.verbatim?.trim() ?? '';
-      const isCovered = (summary !== '' && foregroundCoveredReport(turn.assistantSpoken, summary))
-        || (verbatim !== '' && foregroundCoveredReport(turn.assistantSpoken, verbatim));
-      if (!isCovered) continue;
-      if (ref !== null) {
-        refs.push(ref);
-        continue;
-      }
-      // 无 attemptId 的旧投影保持 reducer 内更新，并交由解释器结清对应 Outbox 条目。
-      if (task.attemptId !== undefined) continue;
-      if (tasks === null) tasks = { ...state.tasks };
-      tasks[taskId] = { ...task, delivered: 'spoken', updatedSeq: seq };
-      legacyCovered.push({
-        taskId,
-        ...(task.announceId === undefined ? {} : { announceId: task.announceId }),
-      });
-    }
-  }
-  const coveredAnnounceIds: string[] = [];
-  const refKeys = new Set(refs.map((ref) => attemptRefKey(ref)));
-  const seenAnnounceIds = new Set<string>();
-  for (const note of state.partialNotes ?? []) {
-    if (!foregroundCoveredRemaining(turn.assistantSpoken, note.remainingText)) continue;
-    if (note.sourceRefs.length > 0) {
-      for (const raw of note.sourceRefs) {
-        const ref = readAttemptRef(raw);
-        if (ref === null) continue;
-        const key = attemptRefKey(ref);
-        if (refKeys.has(key)) continue;
-        refKeys.add(key);
-        refs.push(ref);
-      }
-      continue;
-    }
-    if (seenAnnounceIds.has(note.announceId)) continue;
-    seenAnnounceIds.add(note.announceId);
-    coveredAnnounceIds.push(note.announceId);
-  }
-  return { tasks: tasks ?? state.tasks, refs, legacyCovered, coveredAnnounceIds };
 }
 
 /** 只改票据完全相同的最后一条。对不上就原样返回，连序号都不动。 */

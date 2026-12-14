@@ -456,8 +456,14 @@ export class DialogRuntime {
         this.reconciledTickets.add(key);
         options.agent.reconcileTurnOutcome?.({
           // 边界：结算快照来自 `kernel-runtime.ts` 的裸数值端口，账本收品牌坐标。
+          // 七个字段必须整份透传：账本要按 `generationComplete` 与媒体时长区分
+          // 「完整播放」「播了一半」「根本没出声」，少一个就静默降级。
           ticket: { no: asTurnNo(turn.ticket.no), gen: asTurnGen(turn.ticket.gen) },
+          inject: turn.inject,
+          heardMs: turn.heardMs,
+          totalAudioMs: turn.totalAudioMs,
           truncated: turn.truncated,
+          generationComplete: turn.generationComplete,
           endedAtMs: turn.endedAtMs,
         });
       },

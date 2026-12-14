@@ -1341,6 +1341,7 @@ export class TurnRunner {
           totalAudioMs: 0,
           lane: null,
           endedAtMs: nowMs,
+          generationComplete: false,
         };
       }
       const inject = settlement.inject;
@@ -1687,6 +1688,16 @@ export class TurnRunner {
                 this.emitReplyFinal(raw, ev.speech, trace.path ?? undefined);
                 trace.uiFinalSent = true;
               }
+            }
+            // fail-closed：只有引擎明确自报「完整生成 + 完整播放」，且这一轮仍活着、
+            // 未被中止时，才把 `audioComplete` 当作播放区事实喂给内核。缺失 / false /
+            // 已中止都绝不喂 —— 迟到事件不能给已结算的轮次补一个假完整性。
+            if (
+              ev.audioComplete === true
+              && !this.isTurnDead(ticket)
+              && !turnAbort.signal.aborted
+            ) {
+              this.feed({ type: 'audioComplete', ticket });
             }
             break;
         }

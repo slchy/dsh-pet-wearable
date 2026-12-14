@@ -896,7 +896,7 @@ test('纯级联：快车道流式、动作轮走 dsh 并回落整段 TTS，没�
   }
 });
 
-test('现场 20261126-073558：前台 Omni 读单槽讲完后，后台播报队列不再重播', async () => {
+test('现场 20261126-073558：前台 Omni 逐字复述不核销，静音窗后仍按真实播报结算', async () => {
   const h = openLive();
   const summary = '北之战是漫画《大剑》的最终战役，克蕾雅与米里雅率领七剑对抗觉醒者与深渊者，组织真相也随之揭开。';
   try {
@@ -916,26 +916,23 @@ test('现场 20261126-073558：前台 Omni 读单槽讲完后，后台播报队�
     assert.equal(h.live.shouldSkipBackgroundReport({ taskId: report.taskId }), false);
 
     // 用户问「搜好没？」：Omni 直接看单槽，把完整结论用同一副嗓子讲出来。
+    // ADR-0011：自然语言逐字复述不是投递结算，Outbox 必须保持 pending。
     const createsBefore = h.socket.count('response.create');
     await completeUserTurn(h, '搜好没？', { transcript: summary });
     assert.equal(h.runtime.core.phase, 'listening');
-    assert.equal(h.live.shouldSkipBackgroundReport({ taskId: report.taskId }), true);
-    assert.match(latestInstructions(h.socket), /已口头告知哥/);
-    assert.doesNotMatch(latestInstructions(h.socket), /尚未播报给哥/);
+    assert.equal(h.live.shouldSkipBackgroundReport({ taskId: report.taskId }), false);
+    assert.match(latestInstructions(h.socket), /尚未播报给哥/);
+    assert.doesNotMatch(latestInstructions(h.socket), /已口头告知哥/);
     assert.equal(h.socket.count('response.create'), createsBefore + 1, '只该有前台这一轮');
 
-    // 回 listening 后队列空转：不开麦、不再让 omni 念、不调外部 TTS、0 字节。
+    // 回 listening 后静音窗到期：Outbox 仍是 pending，队列应正常播报并按真实播放结算。
     const outcomesBefore = h.outcomes.length;
-    const createsAfterTurn = h.socket.count('response.create');
-  await advance(h.clock, ANNOUNCE_QUIET_MS + 1_600);
-    assert.equal(h.outcomes.length, outcomesBefore, '不得再尝试播报同一条结论');
-    assert.equal(h.socket.count('response.create'), createsAfterTurn, '不得为旧结论再开一张 response');
-    assert.deepEqual(h.ttsTexts, []);
-    assert.equal(
-      userItemTexts(h.socket).some((text) => text.includes('用一两句口语')),
-      false,
-      '不得再给 omni 排一条「把这条后台结论说出来」的提示',
-    );
+    await playOmniReport(h, '北之战');
+    assert.equal(h.outcomes.length, outcomesBefore + 1, '文本复述不得吞掉待播条目');
+    assert.equal(h.outcomes.at(-1)?.outcome, 'spoken');
+    assert.deepEqual(h.ttsTexts, [], 'Pure Live 不走外部 TTS');
+    assert.equal(h.live.shouldSkipBackgroundReport({ taskId: report.taskId }), true);
+    assert.match(latestInstructions(h.socket), /已口头告知哥/);
     assert.equal(h.runtime.core.phase, 'listening');
     assert.equal(h.socket.sent.filter((frame) => frame.type === 'error').length, 0);
   } finally {

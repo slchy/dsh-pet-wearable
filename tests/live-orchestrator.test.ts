@@ -2221,7 +2221,7 @@ test('播报完成后 Outbox 收成 delivered，全程不堆旁注也不调外�
 
 const COVERED_REPORT = '北之战是漫画《大剑》的最终战役，克蕾雅与米里雅率领七剑对抗觉醒者与深渊者，组织真相也随之揭开。';
 
-test('前台 Omni 已读单槽讲完结论后，shouldSkipBackgroundReport 为真且不再二次发声', async () => {
+test('前台 Omni 逐字复述结论也不核销，空窗仍按真实播放结算', async () => {
   const dsh = fakeDsh({ text: COVERED_REPORT, speech: COVERED_REPORT });
   dsh.hold();
   const voice = scriptedTts();
@@ -2261,15 +2261,15 @@ test('前台 Omni 已读单槽讲完结论后，shouldSkipBackgroundReport 为�
   assert.ok(coveredSnapshot.includes(report.taskId), '动态上下文应刷新对应任务 ID');
   assert.ok(coveredSnapshot.includes(COVERED_REPORT), '完整结论进入动态上下文');
 
-  // 用户问「搜好没？」，Omni 直接读单槽把完整结论讲出来。
+  // 用户问「搜好没？」，Omni 直接读单槽把完整结论讲出来 —— 自然语言内容不是投递结算。
   const events = await collect(host.toEngine().respond(
     turnOf('搜好没？', { no: 2 }),
     new AbortController().signal,
   ));
   assert.equal(doneOf(events).speech, COVERED_REPORT);
-  assert.equal(host.shouldSkipBackgroundReport({ taskId: report.taskId }), true);
-  assert.equal(announcementForTask(host, report.taskId)?.status, 'delivered');
-  assert.ok(lastSnapshot(lane).includes(COVERED_REPORT), '已代播结论仍留在动态上下文');
+  assert.equal(host.shouldSkipBackgroundReport({ taskId: report.taskId }), false);
+  assert.equal(announcementForTask(host, report.taskId)?.status, 'pending');
+  assert.ok(lastSnapshot(lane).includes(COVERED_REPORT), '已复述结论仍留在动态上下文');
 
   const speaksBefore = lane.speaks.length;
   let played = 0;
@@ -2277,12 +2277,14 @@ test('前台 Omni 已读单槽讲完结论后，shouldSkipBackgroundReport 为�
     { speech: report.summary, taskId: report.taskId, query: report.query },
     async () => {
       played += 1;
-      return { spokenBytes: 0, interrupted: false, transcript: '' };
+      return { spokenBytes: 80, interrupted: false, transcript: report.summary };
     },
   );
-  assert.equal(outcome, 'spoken', '已代播的条目按已说出口返回，不能再排回队首');
-  assert.equal(played, 0, '0 字节：playAudio 一次都不调');
-  assert.equal(lane.speaks.length, speaksBefore, '不再向 Omni 排队第二条播报');
+  assert.equal(outcome, 'spoken');
+  assert.equal(played, 1, '文本复述不能把待播条目吞掉');
+  assert.equal(lane.speaks.length, speaksBefore + 1, '空窗仍向 Omni 排队播报');
+  assert.equal(host.shouldSkipBackgroundReport({ taskId: report.taskId }), true);
+  assert.equal(announcementForTask(host, report.taskId)?.status, 'delivered');
   assert.deepEqual(voice.texts, [], '全程不得调用外部 TTS');
 });
 

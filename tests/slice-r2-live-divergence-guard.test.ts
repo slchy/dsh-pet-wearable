@@ -218,7 +218,7 @@ test('S2.1 守护：有确认 PCM 时只播确认，dsh 零调用', async (t) =>
   assert.ok(lane.discards > 0, '推测直答应被丢弃');
   assert.deepEqual(lane.speaks, [{ prompt: buildAsrConfirmPrompt(FINAL, PARTIAL), kind: 'ack', query: FINAL }]);
   assert.deepEqual(audioOf(events), [CONFIRM_PCM]);
-  assert.deepEqual(events.at(-1), { type: 'done', fullText: transcript, speech: transcript });
+  assert.deepEqual(events.at(-1), { type: 'done', fullText: transcript, speech: transcript, audioComplete: true });
   assert.deepEqual(live.calls, []);
 });
 
@@ -243,7 +243,12 @@ for (const [label, lane, decision] of [
     const events = await withinDeadline(pending, 'dsh 释放后兜底轮应结束');
     assert.deepEqual(live.decisions, [decision]);
     assert.ok(events.some((event) => event.type === 'meta' && event.path === 'dsh' && !event.nonBlocking));
-    assert.deepEqual(events.at(-1), { type: 'done', fullText: BACKEND_RESULT, speech: BACKEND_RESULT });
+    assert.deepEqual(events.at(-1), {
+      type: 'done',
+      fullText: BACKEND_RESULT,
+      speech: BACKEND_RESULT,
+      ...(audioOf(events).length > 0 ? { audioComplete: true } : {}),
+    });
     assert.deepEqual(live.calls, [call]);
   });
 }
@@ -270,7 +275,7 @@ async function assertGuardedTurn(t: TestContext, turn: TurnInput, fabricatedChun
   assert.equal(lane.claims, 1, 'Omni 已认领了准备直出的回复');
   assert.ok(lane.discards > 0, '未核实的 Omni 回复应被丢弃');
   assert.deepEqual(audio, [ACK_PCM], '前台只播短应声');
-  assert.deepEqual(events.at(-1), { type: 'done', fullText: ACK_TEXT, speech: ACK_TEXT });
+  assert.deepEqual(events.at(-1), { type: 'done', fullText: ACK_TEXT, speech: ACK_TEXT, audioComplete: true });
   const call = await withinDeadline(live.started, '拦截后必须派后台任务');
   assert.equal(call.text, turn.text, '后台主查询必须保留定稿全文');
   assert.deepEqual(live.calls, [call]);

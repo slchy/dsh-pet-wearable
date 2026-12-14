@@ -12,6 +12,7 @@
  */
 import type { CommitSeq, TicketCoordinate } from './causal.ts';
 import type { TurnTicket } from './dialog-fsm.ts';
+import type { SettlementInject } from './engine-contract.ts';
 import type { AttemptRef } from './task-identity.ts';
 import type {
   AnnounceEvidence,
@@ -76,6 +77,16 @@ export type DelegateReason =
   | 'timeout'
   | 'empty'
   | 'error';
+
+export interface TurnOutcomeReconciliation {
+  readonly ticket: TicketCoordinate;
+  readonly truncated: boolean;
+  readonly endedAtMs: number;
+  readonly inject?: SettlementInject;
+  readonly heardMs?: number;
+  readonly totalAudioMs?: number;
+  readonly generationComplete?: boolean;
+}
 
 /** 给 Agent 的图片附件（与 `session.ts` 的 `ImageAttachment` 同构）。 */
 export interface AgentImage {
@@ -487,11 +498,7 @@ export interface AgentProvider {
    * 必须**什么都不做** —— 那是迟到的结算，落到别的轮次上就是把「听全了」改成
    * 「被打断」，下一轮会凭空多注一次不该注的记忆。
    */
-  reconcileTurnOutcome?(info: {
-    readonly ticket: TicketCoordinate;
-    readonly truncated: boolean;
-    readonly endedAtMs: number;
-  }): void;
+  reconcileTurnOutcome?(info: TurnOutcomeReconciliation): void;
   /**
    * 可选能力：**上一轮是谁答的**（账本口径，`null` = 还没有答过的轮次）。
    *

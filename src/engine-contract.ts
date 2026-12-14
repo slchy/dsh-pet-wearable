@@ -41,7 +41,7 @@
  * 把「此刻最大 commit 序号」「此刻几点」一起交进来（`DialogFsmContext`），内核把它
  * 写进票据。把 commit 序号塞进票据不等于让状态机去查 ASR：状态机仍然只读事件里的值。
  */
-import type { CommitSeq, TurnNo } from './causal.ts';
+import type { CommitSeq, TicketCoordinate, TurnNo } from './causal.ts';
 import type { TurnTicket } from './kernel.ts';
 import type { AsrCommitCandidate } from './voice/asr-commit-history.ts';
 
@@ -150,6 +150,17 @@ export interface TurnOutcome {
   readonly totalAudioMs: number;
 }
 
+/** 业务投递结算消费的完整播放事实快照。 */
+export interface PlaybackSettlement {
+  readonly ticket: TicketCoordinate;
+  readonly inject: SettlementInject;
+  readonly heardMs: number;
+  readonly totalAudioMs: number;
+  readonly truncated: boolean;
+  readonly generationComplete: boolean;
+  readonly endedAtMs: number;
+}
+
 /**
  * 判「少听了」的容差（ms）。
  *
@@ -251,8 +262,13 @@ export type EngineEvent =
     readonly delegate?: string;
     readonly nonBlocking?: boolean;
   }
-  /** 本轮结束。`speech` 是清洗后真正播出的文本（省略时由宿主使用 `fullText`） */
-  | { readonly type: 'done'; readonly fullText: string; readonly speech?: string };
+  /** 本轮结束。`speech` 是清洗后真正播出的文本（省略时由宿主使用 `fullText`）；`audioComplete` 仅在正文与音频均完整生成且未被取消时为 `true` */
+  | {
+    readonly type: 'done';
+    readonly fullText: string;
+    readonly speech?: string;
+    readonly audioComplete?: boolean;
+  };
 
 /**
  * 快车道语音引擎。

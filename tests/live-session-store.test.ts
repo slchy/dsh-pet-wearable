@@ -8,7 +8,6 @@ import { test } from 'node:test';
 import { asTurnGen, asTurnNo, type TurnGen, type TurnNo } from '../src/causal.ts';
 import { clipSummary } from '../src/background-task-bus.ts';
 import {
-  foregroundCoveredReport,
   hasVerifiedContextFor,
   initialLiveSessionState,
   listUnspokenReports,
@@ -974,34 +973,7 @@ const LONG_REPORT = '北之战是漫画《大剑》的最终战役，克蕾雅�
   + '并让所有战士在北方战场上做出各自的抉择。此外还交代了组织内部的派系斗争、战士们的过往与训练细节，'
   + '以及大剑这个名字在民间流传的由来。';
 
-test('前台代播覆盖：近原样、浓缩、短事实都算讲过，敷衍和闲聊不算', () => {
-  assert.equal(foregroundCoveredReport(LONG_REPORT, LONG_REPORT), true, '近原样复述');
-  assert.equal(
-    foregroundCoveredReport('北之战是漫画大剑的最终战役，克蕾雅与米里雅率七剑对抗觉醒者与深渊者。', LONG_REPORT),
-    true,
-    '长报告浓缩复述：整段 2-gram 几乎都在短侧出现',
-  );
-  assert.equal(
-    foregroundCoveredReport('今天北京多云，最高气温18度，出门记得带伞。', '今天北京多云，最高气温18度。'),
-    true,
-    '短事实：天气',
-  );
-  assert.equal(foregroundCoveredReport('好了，客厅灯已经打开了。', '客厅灯已经打开了'), true, '短事实：开灯');
-  assert.equal(foregroundCoveredReport('端口是9420，已经打开了。', '端口是9420'), true, '短事实：端口');
-
-  assert.equal(foregroundCoveredReport('还在查，等下。', LONG_REPORT), false, '短回执');
-  assert.equal(foregroundCoveredReport('还没呢，正在搜，稍等一下。', LONG_REPORT), false, '进度敷衍');
-  assert.equal(
-    foregroundCoveredReport('《少女革命》是部很特别的动画，里面的台词和分镜都值得反复看。', LONG_REPORT),
-    false,
-    '无关闲聊',
-  );
-  assert.equal(foregroundCoveredReport('好的', '客厅灯已经打开了'), false, '八个字以下一律不算');
-  assert.equal(foregroundCoveredReport(LONG_REPORT, ''), false, '空总结');
-  assert.equal(foregroundCoveredReport(LONG_REPORT, '。'), false, '只有标点');
-});
-
-test('turn.recorded 发现前台已代播时把任务改成 spoken，并刷新单槽', () => {
+test('turn.recorded 只记前台事实，不因逐字复述把任务改成 spoken', () => {
   let state = initialLiveSessionState();
   state = step(state, {
     type: 'turn.delegated',
@@ -1025,7 +997,7 @@ test('turn.recorded 发现前台已代播时把任务改成 spoken，并刷新�
   assert.match(done.state.lastSnapshot, /尚未播报给哥/);
   assert.deepEqual(listUnspokenReports(done.state).map((task) => task.taskId), ['bg-battle']);
 
-  const covered = step(done.state, {
+  const recorded = step(done.state, {
     type: 'turn.recorded',
     turnNo: 8,
     rawAsr: '搜好没？',
@@ -1033,18 +1005,16 @@ test('turn.recorded 发现前台已代播时把任务改成 spoken，并刷新�
     assistantSpoken: LONG_REPORT,
     endedAtMs: 25_600,
   });
-  assert.equal(taskOf(covered.state, 'bg-battle').delivered, 'spoken');
-  assert.equal(taskOf(covered.state, 'bg-battle').updatedSeq, covered.state.seq);
-  assert.equal(taskOf(covered.state, 'bg-battle').summary, LONG_REPORT);
-  assert.match(covered.state.lastSnapshot, /已口头告知哥/);
-  assert.doesNotMatch(covered.state.lastSnapshot, /尚未播报给哥/);
-  assert.deepEqual(listUnspokenReports(covered.state), []);
-  const sync = covered.effects.find((effect) => effect.type === 'sync_omni_snapshot');
-  assert.ok(sync !== undefined && sync.type === 'sync_omni_snapshot');
-  assert.equal(sync.snapshot, covered.state.lastSnapshot);
+  // ADR-0011：自然语言内容不得改变投递状态——逐字复述也不核销。
+  assert.equal(taskOf(recorded.state, 'bg-battle').delivered, 'pending');
+  assert.equal(taskOf(recorded.state, 'bg-battle').updatedSeq, done.state.tasks['bg-battle']?.updatedSeq);
+  assert.equal(taskOf(recorded.state, 'bg-battle').summary, LONG_REPORT);
+  assert.match(recorded.state.lastSnapshot, /尚未播报给哥/);
+  assert.doesNotMatch(recorded.state.lastSnapshot, /已口头告知哥/);
+  assert.deepEqual(listUnspokenReports(recorded.state).map((task) => task.taskId), ['bg-battle']);
 
-  // 同一条 turn 再来一遍：turn 没变、任务也没变，必须早退（不能因为任务判据误跳过上一次）。
-  const repeated = step(covered.state, {
+  // 同一条 turn 再来一遍：turn 没变，必须早退。
+  const repeated = step(recorded.state, {
     type: 'turn.recorded',
     turnNo: 8,
     rawAsr: '搜好没？',
@@ -1052,7 +1022,7 @@ test('turn.recorded 发现前台已代播时把任务改成 spoken，并刷新�
     assistantSpoken: LONG_REPORT,
     endedAtMs: 25_600,
   });
-  assert.equal(repeated.state, covered.state);
+  assert.equal(repeated.state, recorded.state);
   assert.deepEqual(repeated.effects, []);
 });
 
@@ -1225,7 +1195,7 @@ test('hasVerifiedContextFor 认已核实实体事实，拒绝空会话、无关�
   assert.equal(hasVerifiedContextFor(replaced, '黄仁勋离职'), false, '上一代际的任务不再算数');
 });
 
-test('前台口述长报告后半段也算代播，按 verbatim 覆盖而不是只看 160 字 summary', () => {
+test('前台口述长报告后半段也不核销投递，任务保持 pending 等待真实播报结算', () => {
   let state = step(initialLiveSessionState(), {
     type: 'turn.delegated',
     turnNo: 7,
@@ -1247,9 +1217,7 @@ test('前台口述长报告后半段也算代播，按 verbatim 覆盖而不是�
   assert.equal(taskOf(state, 'bg-nv').delivered, 'pending');
 
   const spoken = '第三，11月12日黄仁勋辞去CEO职务，11月23日复职；期间由临时管理委员会代行职责，管理层剧变引发市场关注。';
-  assert.equal(foregroundCoveredReport(spoken, NVIDIA_SUMMARY), false, '前半段 summary 覆盖不到第三点');
-
-  const covered = step(state, {
+  const recorded = step(state, {
     type: 'turn.recorded',
     turnNo: 8,
     rawAsr: '你刚刚查的管理层巨变是什么东西？',
@@ -1257,7 +1225,8 @@ test('前台口述长报告后半段也算代播，按 verbatim 覆盖而不是�
     assistantSpoken: spoken,
     endedAtMs: 20_000,
   });
-  assert.equal(taskOf(covered.state, 'bg-nv').delivered, 'spoken');
-  assert.match(covered.state.lastSnapshot, /已口头告知哥/);
-  assert.doesNotMatch(covered.state.lastSnapshot, /尚未播报给哥/);
+  assert.equal(taskOf(recorded.state, 'bg-nv').delivered, 'pending');
+  assert.match(recorded.state.lastSnapshot, /尚未播报给哥/);
+  assert.doesNotMatch(recorded.state.lastSnapshot, /已口头告知哥/);
+  assert.deepEqual(listUnspokenReports(recorded.state).map((task) => task.taskId), ['bg-nv']);
 });

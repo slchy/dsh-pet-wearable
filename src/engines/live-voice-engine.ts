@@ -70,6 +70,8 @@ export async function* streamLiveAnswer(
 
   const gate = createAbortGate(signal);
   let said = 0;
+  /** 真正交给设备的音频字节数。零字节不能自报「完整播放」。 */
+  let spokenBytes = 0;
   const chunks = answer.chunks[Symbol.asyncIterator]();
   try {
     for (;;) {
@@ -87,6 +89,7 @@ export async function* streamLiveAnswer(
       if (winner.done === true) {
         break;
       }
+      spokenBytes += winner.value.byteLength;
       yield { type: 'audio', pcm: winner.value, sampleRate: answer.sampleRate };
       // 转写是**活的**：随音频流增长。增长了多少就补多少文本增量。
       const text = answer.transcript();
@@ -125,7 +128,17 @@ export async function* streamLiveAnswer(
     };
   }
   const finalText = answer.transcript();
-  yield { type: 'done', fullText: finalText, speech: finalText };
+  // fail-closed：只有流自然走完、没有被中止、车道也没有取消，且真的产出过音频，
+  // 才敢对内核说「这一轮的音频完整生成了」。任何一条不满足都省略该字段。
+  const audioComplete = !signal.aborted
+    && answer.wasCancelled?.() !== true
+    && spokenBytes > 0;
+  yield {
+    type: 'done',
+    fullText: finalText,
+    speech: finalText,
+    ...(audioComplete ? { audioComplete: true } : {}),
+  };
 }
 
 export class LiveVoiceEngine implements FastVoiceEngine {

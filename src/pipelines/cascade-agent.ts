@@ -580,7 +580,9 @@ export class CascadeAgent implements AgentProvider {
       if (emitted !== '') {
         this.log(`  快车道    ✗ ${why}（已播出一部分，按现有文本收下）`);
         dsh?.catch(() => undefined);
-        return this.commit(userText, emitted, 0, dsh, ticket);
+        const partial = this.commit(userText, emitted, 0, dsh, ticket);
+        this.partialReplies.add(partial);
+        return partial;
       }
       const reason: DelegateReason = why.includes('超时') ? 'timeout' : 'error';
       const spent = (this.now() - startedAt).toFixed(0);
@@ -604,6 +606,13 @@ export class CascadeAgent implements AgentProvider {
       );
     }
     return this.commit(userText, answer.text, answer.firstTokenMs, dsh, ticket);
+  }
+
+  /** `reply()` 在快车道半途失败时按已吐前缀收尾：记在 WeakSet 上供引擎 fail-closed，不改公开返回形状。 */
+  private readonly partialReplies = new WeakSet<AgentReplyView>();
+
+  isPartialReply(reply: AgentReplyView): boolean {
+    return this.partialReplies.has(reply);
   }
 
   /**
@@ -764,7 +773,13 @@ export class CascadeAgent implements AgentProvider {
   ): AgentReplyView | null {
     if (!this.turnAborted(ticket)) return null;
     dsh?.catch(() => undefined);
-    return { text: '', speech: '' };
+    return this.cancelledReply();
+  }
+
+  private cancelledReply(): AgentReplyView {
+    const empty: AgentReplyView = { text: '', speech: '' };
+    this.partialReplies.add(empty);
+    return empty;
   }
 
   private turnAborted(ticket: TurnTicket): boolean {
@@ -831,10 +846,10 @@ export class CascadeAgent implements AgentProvider {
       try {
         answer = await this.startInner(userText, image, note, ticket);
       } catch (error) {
-        if (this.turnAborted(ticket)) return { text: '', speech: '' };
+        if (this.turnAborted(ticket)) return this.cancelledReply();
         throw error;
       }
-      if (this.turnAborted(ticket)) return { text: '', speech: '' };
+      if (this.turnAborted(ticket)) return this.cancelledReply();
       this.auditDshDone(startedAt, answer);
       if (answer.speech !== '') this.rememberDsh(answer.speech, userText, ticket);
       return { ...answer, path: 'dsh', delegate: reason };
@@ -1092,7 +1107,13 @@ class CascadeTurnEngine implements FastVoiceEngine {
      * 引擎自己的时钟；拿宿主 `clock.now()` 去减 `Date.now()` 会得到负值。
      */
     let firstAudioAtMs: number | undefined;
-    const markAudio = (): void => {
+    /** 真正交给设备的音频字节数：零字节不能自报完整生成 */
+    let audioBytes = 0;
+    /** 合成循环是否无异常自然结束（任何 catch 兜底都保持 false） */
+    let synthesisOk = false;
+    let synthesisFailed = false;
+    const markAudio = (bytes: number): void => {
+      audioBytes += bytes;
       if (firstAudioAtMs === undefined) firstAudioAtMs = this.now();
     };
     const markSynth = (): void => {
@@ -1110,13 +1131,22 @@ class CascadeTurnEngine implements FastVoiceEngine {
     }
     signal.addEventListener('abort', onAbort, { once: true });
     try {
-      const stream = this.tts.synthesizeStream;
+      const tts = this.tts;
+      const stream = tts.synthesizeStream;
       const pump = stream === undefined
         ? new SentencePump({
-          synthesize: (sentence, emotion) => this.tts.synthesize(sentence, emotion),
+          synthesize: async function* (sentence, emotion) {
+            try {
+              yield* tts.synthesize(sentence, emotion);
+            } catch (error) {
+              synthesisFailed = true;
+              throw error;
+            }
+          },
           onChunk: (pcm) => {
-            markAudio();
-            queue.push({ type: 'audio', pcm: asBuffer(pcm), sampleRate: this.tts.sampleRate });
+            const buffer = asBuffer(pcm);
+            markAudio(buffer.byteLength);
+            queue.push({ type: 'audio', pcm: buffer, sampleRate: this.tts.sampleRate });
           },
           clean: cleanForSpeech,
           resolveEmotion: (raw) => parseEmotion(raw).emotion,
@@ -1172,6 +1202,8 @@ class CascadeTurnEngine implements FastVoiceEngine {
           await this.playIterable(stream.call(this.tts, tokens), signal, queue, markAudio);
         } catch (error) {
           streamFailed = true;
+          // 流式合成半途抛错：即使随后整段兜底成功，这一轮也不得自报完整生成。
+          synthesisFailed = true;
           this.log(`  流式    ✗ ${(error as Error).message}，退回整段合成`);
         }
       })();
@@ -1185,8 +1217,14 @@ class CascadeTurnEngine implements FastVoiceEngine {
           turn.note,
           turn.ticket === undefined ? undefined : { ticket: turn.ticket },
         );
+        if (this.agent.isPartialReply(reply)) {
+          // 快车道吐出前缀后异常结束：TTS 即便把这段前缀合完，正文也不完整。
+          synthesisFailed = true;
+        }
       } catch (error) {
         this.log(`  级联    ✗ ${(error as Error).message}`);
+        // 正文没有完整生成：即使流式已经出过音频，也不得自报完整。
+        synthesisFailed = true;
         reply = null;
       } finally {
         // 属主校验解绑（S10.3）：旧轮 `finally` 晚到时不得摘掉新轮的 sink / signal。
@@ -1215,7 +1253,9 @@ class CascadeTurnEngine implements FastVoiceEngine {
       if (pump !== null && reply !== null && !signal.aborted) {
         try {
           await pump.drain(reply.speech);
+          synthesisOk = true;
         } catch (error) {
+          synthesisFailed = true;
           this.log(`  流式    ✗ 逐句合成失败：${(error as Error).message}`);
         }
       }
@@ -1228,12 +1268,25 @@ class CascadeTurnEngine implements FastVoiceEngine {
           await this.playIterable(
             this.tts.synthesize(reply.speech, reply.emotion), signal, queue, markAudio,
           );
+          // 整段兜底也完整跑完。但若主合成路径此前抛过错，`synthesisFailed`
+          // 已置位 —— 那一轮仍然不能自报「完整生成」。
+          if (!synthesisFailed) synthesisOk = true;
         } catch (error) {
+          synthesisFailed = true;
           this.log(`  流式    ✗ 整段合成失败：${(error as Error).message}`);
         }
+      } else if (pump === null && stream !== undefined && !streamFailed) {
+        synthesisOk = true;
       }
       if (signal.aborted) return;
-      this.emitTail(queue, reply, streamedRaw, firstSynthAtMs, firstAudioAtMs);
+      this.emitTail(
+        queue,
+        reply,
+        streamedRaw,
+        firstSynthAtMs,
+        firstAudioAtMs,
+        synthesisOk && !synthesisFailed && audioBytes > 0,
+      );
     } finally {
       signal.removeEventListener('abort', onAbort);
     }
@@ -1245,6 +1298,7 @@ class CascadeTurnEngine implements FastVoiceEngine {
     streamedRaw: string,
     firstSynthAtMs: number | undefined,
     firstAudioAtMs: number | undefined,
+    audioComplete: boolean,
   ): void {
     /**
      * 「首段送合成 → 首块音频」由**同一把 `this.now()`** 算好再交给宿主。
@@ -1259,7 +1313,12 @@ class CascadeTurnEngine implements FastVoiceEngine {
       : undefined;
     if (reply === null) {
       const speech = spokenFromStream(streamedRaw);
-      queue.push({ type: 'done', fullText: streamedRaw, speech });
+      queue.push({
+        type: 'done',
+        fullText: streamedRaw,
+        speech,
+        ...(audioComplete ? { audioComplete: true } : {}),
+      });
       queue.close();
       return;
     }
@@ -1275,7 +1334,12 @@ class CascadeTurnEngine implements FastVoiceEngine {
       ...(ttsFirstMs === undefined ? {} : { ttsFirstMs }),
       ...(reply.delegate === undefined ? {} : { delegate: reply.delegate }),
     });
-    queue.push({ type: 'done', fullText: raw, speech });
+    queue.push({
+      type: 'done',
+      fullText: raw,
+      speech,
+      ...(audioComplete ? { audioComplete: true } : {}),
+    });
     queue.close();
   }
 
@@ -1283,7 +1347,7 @@ class CascadeTurnEngine implements FastVoiceEngine {
     iterable: AsyncIterable<Buffer>,
     signal: AbortSignal,
     queue: EventQueue<EngineEvent>,
-    onFirstAudio: () => void,
+    onAudio: (bytes: number) => void,
   ): Promise<void> {
     const gate = createAbortGate(signal);
     const iter = iterable[Symbol.asyncIterator]();
@@ -1301,10 +1365,11 @@ class CascadeTurnEngine implements FastVoiceEngine {
         if (winner.kind === 'aborted' || signal.aborted) return;
         if (!winner.value.ok) throw winner.value.error;
         if (winner.value.step.done === true) return;
-        onFirstAudio();
+        const pcm = asBuffer(winner.value.step.value);
+        onAudio(pcm.byteLength);
         queue.push({
           type: 'audio',
-          pcm: asBuffer(winner.value.step.value),
+          pcm,
           sampleRate: this.tts.sampleRate,
         });
       }

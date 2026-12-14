@@ -54,6 +54,8 @@ export interface KernelSettlement {
   readonly lane: Lane | null;
   /** 结算时刻（宿主时钟） */
   readonly endedAtMs: number;
+  /** 上游音频与正文是否已完整生成 */
+  readonly generationComplete: boolean;
 }
 
 /** 解释器要动的那些东西。全部由装配层注入，内核与解释器都不自己 new */
@@ -109,6 +111,7 @@ export function applyEffects(effects: readonly Effect[], ports: KernelPorts): vo
             totalAudioMs: effect.outcome.totalAudioMs,
             lane: effect.lane,
             endedAtMs: effect.endedAtMs,
+            generationComplete: effect.generationComplete,
           });
           break;
       }

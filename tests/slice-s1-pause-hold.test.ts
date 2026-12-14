@@ -273,7 +273,7 @@ test('T9: 语音取消仍取消两条任务、作废待播并只说一次取消�
     { type: 'audio', pcm: rig.pcm, sampleRate: 24_000 },
   ]);
   assert.deepEqual(events.filter((event) => event.type === 'done'), [
-    { type: 'done', fullText: rig.ackText, speech: rig.ackText },
+    { type: 'done', fullText: rig.ackText, speech: rig.ackText, audioComplete: true },
   ]);
 });
 

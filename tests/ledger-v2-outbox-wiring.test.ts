@@ -458,7 +458,7 @@ test('S6.2 lane replacement preserves pending task delivery state without fabric
   assert.notEqual(reduced.state.tasks['task-1']?.delivered, 'dropped');
 });
 
-test('S6.2 foreground coverage emits mark_source_covered effect and supports 1:1 immediate delivery vs N:1 batch partial coverage', () => {
+test('S6.2 foreground recitation emits no mark_source_covered effect; structured 1:1 vs N:1 coverage still applies', () => {
   const state: LiveSessionState = {
     epoch: asEpoch(1),
     seq: 1,
@@ -493,14 +493,11 @@ test('S6.2 foreground coverage emits mark_source_covered effect and supports 1:1
     endedAtMs: 10,
   });
 
-  assert.ok(reduced.effects.some((effect) =>
-    effect.type === 'mark_source_covered'
-    && effect.reason === 'foreground_covered'
-    && effect.refs.some((ref) => ref.taskId === 'task-1' && ref.attemptId === 'attempt-1'),
-  ));
+  // ADR-0011：逐字复述不是投递结算事件，不得产出核销意图，也不得改投影。
+  assert.deepEqual(reduced.effects.filter((effect) => effect.type === 'mark_source_covered'), []);
   assert.equal(reduced.state.tasks['task-1']?.delivered, 'pending');
 
-  // Verify outbox coverage semantics for 1:1 vs N:1 batch when applying the emitted refs.
+  // Structured Outbox coverage semantics for 1:1 vs N:1 batch remain intact.
   const outbox = makeOutbox();
   const refA = makeAttemptRef('task-1', 'attempt-1');
   const refB = makeAttemptRef('task-2', 'attempt-1');

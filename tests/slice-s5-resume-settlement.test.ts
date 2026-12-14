@@ -533,7 +533,7 @@ test('守护 T3 没有可续播公告时「继续」照常走 Live 直答', asyn
   assert.deepEqual(rig.decisions, [{ decision: 'live_direct', awaitingBackend: false }]);
   assert.deepEqual(events.filter((event) => event.type === 'audio' || event.type === 'done'), [
     { type: 'audio', pcm: PCM, sampleRate: 24_000 },
-    { type: 'done', fullText: ANSWER, speech: ANSWER },
+    { type: 'done', fullText: ANSWER, speech: ANSWER, audioComplete: true },
   ]);
   assert.equal(rig.claim.mock.callCount(), 1);
   assert.equal(rig.discard.mock.callCount(), 0);
@@ -987,27 +987,23 @@ test('T7 代播结算让 interrupted 直达 spoken，保留执行终态', () => 
 });
 
 for (const withRefs of [true, false]) {
-  test(`T7 前台覆盖剩余文本按${withRefs ? '来源尝试' : '独立公告 ID'}发出核销意图`, () => {
+  test(`T7 前台复述${withRefs ? '带来源' : '无来源'}公告文本不产生核销意图`, () => {
     const note = { ...NOTE, sourceRefs: withRefs ? [REF] : [] };
-    const { state } = reduceLiveSession(withRefs ? projection('interrupted') : initialLiveSessionState(), {
+    const base = withRefs ? projection('interrupted') : initialLiveSessionState();
+    const { state } = reduceLiveSession(base, {
       type: 'outbox.partial_notes_synced', notes: [note],
     });
     const recorded = {
       type: 'turn.recorded', turnNo: 1, lane: 'live', rawAsr: '刚才剩下两点是什么？', endedAtMs: 100,
     } as const;
-    for (const assistantSpoken of [FIRST, ANSWER, '']) {
-      const { effects } = reduceLiveSession(state, { ...recorded, assistantSpoken });
-      assert.ok(!effects.some(({ type }) => type === 'mark_source_covered'));
+    for (const assistantSpoken of [FIRST, ANSWER, '', TAIL]) {
+      const { state: next, effects } = reduceLiveSession(state, { ...recorded, assistantSpoken });
+      assert.deepEqual(effects.filter(({ type }) => type === 'mark_source_covered'), []);
+      assert.equal(next.tasks[REF.taskId]?.delivered, withRefs ? 'interrupted' : undefined);
     }
-    const { state: next, effects } = reduceLiveSession(state, { ...recorded, assistantSpoken: TAIL });
-    const coverage = effects.filter((effect) => effect.type === 'mark_source_covered');
-    assert.deepEqual(coverage.map(({ refs, coveredAnnounceIds, reason }) => ({
-      refs, announceIds: coveredAnnounceIds ?? [], reason,
-    })), [{ refs: note.sourceRefs, announceIds: withRefs ? [] : [note.announceId], reason: 'foreground_covered' }]);
-    if (withRefs) assert.equal(next.tasks[REF.taskId]?.delivered, 'interrupted', '先核销 Outbox，再结算投影');
   });
 
-  test(`T7 前台覆盖${withRefs ? '带来源' : '无来源'}公告原文直接核销，随后不能双播`, async (t) => {
+  test(`T7 前台复述${withRefs ? '带来源' : '无来源'}公告原文不核销，Outbox 保持原状`, async (t) => {
     const rig = makeLive(t);
     const task = withRefs ? taskReport(rig) : undefined;
     const announcement = task?.announcement ?? rig.outbox.enqueue({ payload: { speech: REPORT, query: QUERY } });
@@ -1025,29 +1021,19 @@ for (const withRefs of [true, false]) {
     rig.io.foreground = REPORT;
     const events = await rig.respond('刚才那份报告完整内容是什么？');
     assert.deepEqual(events.filter(({ type }) => type === 'done'), [
-      { type: 'done', fullText: REPORT, speech: REPORT },
+      { type: 'done', fullText: REPORT, speech: REPORT, audioComplete: true },
     ]);
 
+    // ADR-0011：自然语言复述不是投递结算事件，逐字复述也不得核销。
     const saved = stored(rig, announcement);
-    assert.equal(saved.status, 'delivered');
-    assert.equal(saved.remainingText, undefined);
-    assert.deepEqual(saved.attempts.at(-1)?.outcome, { kind: 'covered_foreground', reason: 'foreground_covered' });
-    assert.deepEqual(saved.coveredRefs, partial.sourceRefs);
-    assert.deepEqual(rig.outbox.listPartialNotes(), []);
-    assert.equal(partialLine(rig.snapshots.at(-1) ?? '', announcement.announceId), undefined);
-    if (task !== undefined) assert.equal(deliveredState(rig, task.ref.taskId), 'spoken');
-    assert.equal(rig.orch.resumeAfterInquiry(), null);
-    assert.equal(rig.orch.resumePartialAnnouncement('user_resume'), null);
-    assert.equal(rig.orch.shouldSkipBackgroundReport(itemFor(announcement)), true);
-    const calls = rig.enqueueSpeech.mock.callCount();
-    const play = t.mock.fn(async () => ({
-      spokenBytes: 240_000, interrupted: false, transcript: TAIL,
-    }));
-    await rig.orch.speakBackgroundReport(itemFor(announcement), play);
-    assert.equal(play.mock.callCount(), 0);
-    assert.equal(rig.enqueueSpeech.mock.callCount(), calls);
-    assert.deepEqual(rig.reports, []);
-    assert.deepEqual(stored(rig, announcement), saved);
+    assert.equal(saved.status, 'partially_delivered');
+    assert.equal(saved.remainingText, REPORT);
+    assert.deepEqual(saved.attempts, partial.attempts);
+    assert.deepEqual(saved.coveredRefs, partial.coveredRefs);
+    assert.deepEqual(rig.outbox.listPartialNotes(), [partial]);
+    assert.ok(partialLine(rig.snapshots.at(-1) ?? '', announcement.announceId));
+    if (task !== undefined) assert.equal(deliveredState(rig, task.ref.taskId), 'interrupted');
+    assert.deepEqual(stored(rig, announcement), partial);
   });
 }
 
@@ -1179,7 +1165,7 @@ test('T9 显式暂停尚未 settle 时紧接「继续说」，落盘后自动接
   }]);
 });
 
-test('T9 无来源公告续播回 pending 后在静音窗内被前台念完，直接核销防双播', async (t) => {
+test('T9 无来源公告续播回 pending 后，前台念完原文也不核销', async (t) => {
   const rig = makeLive(t);
   const announcement = rig.outbox.enqueue({ payload: { speech: REPORT, query: QUERY } });
   await pauseReport(rig, announcement);
@@ -1189,22 +1175,19 @@ test('T9 无来源公告续播回 pending 后在静音窗内被前台念完，�
   rig.io.foreground = REPORT;
   await rig.respond('刚才那份报告完整内容是什么？');
   const saved = stored(rig, announcement);
-  assert.equal(saved.status, 'delivered');
-  assert.deepEqual(saved.attempts.at(-1)?.outcome, { kind: 'covered_foreground', reason: 'foreground_covered' });
-  assert.equal(rig.orch.shouldSkipBackgroundReport(itemFor(announcement)), true);
+  assert.equal(saved.status, 'pending');
+  assert.equal(saved.attempts.at(-1)?.outcome.kind, 'resumed');
+  assert.equal(rig.orch.shouldSkipBackgroundReport(itemFor(announcement)), false);
 });
 
-test('T9 DSH 兜底轮念完剩余内容同样核销部分播报，且续播提示不重复已含的 needsConfirm', () => {
+test('T9 DSH 兜底轮念完剩余内容不核销部分播报，且续播提示不重复已含的 needsConfirm', () => {
   const { state } = reduceLiveSession(projection('interrupted'), {
     type: 'outbox.partial_notes_synced', notes: [NOTE],
   });
   const { effects } = reduceLiveSession(state, {
     type: 'turn.recorded', turnNo: 2, lane: 'dsh', rawAsr: '剩下的呢', assistantSpoken: TAIL, endedAtMs: 200,
   });
-  assert.deepEqual(
-    effects.filter((effect) => effect.type === 'mark_source_covered').map(({ refs, reason }) => ({ refs, reason })),
-    [{ refs: [REF], reason: 'foreground_covered' }],
-  );
+  assert.deepEqual(effects.filter((effect) => effect.type === 'mark_source_covered'), []);
 
   const confirm = '备份文件已安全转存到归档目录。';
   const promptWithDup = buildLiveReportPrompt({

@@ -13,8 +13,6 @@ import type { LiveAudioLane } from '../src/engines/live-voice-engine.ts';
 import { VirtualClock } from '../src/pet/sim/clock.ts';
 import { LiveOrchestrator } from '../src/pipelines/live-orchestrator.ts';
 import {
-  foregroundCoveredRemaining,
-  foregroundCoveredReport,
   initialLiveSessionState,
   reduceLiveSession,
   type LiveSessionState,
@@ -55,65 +53,6 @@ const NVIDIA_VERBATIM = '英伟达最近有三件事。第一，第三季度财�
   + '补充背景：供应链、产能与回购计划的更多细节以公司公告为准。'.repeat(30)
   + NVIDIA_POINT3 + '\n信源：[英伟达投资者关系](https://example.com/earnings)';
 
-for (const [scenario, answer, report] of [
-  ['lotgh-7', LOTGH_ANSWER, LOTGH_REPORT],
-  ['sw-7', SW_ANSWER, SW_REPORT],
-] as const) {
-  test(`S6.1a ${scenario} 单项追问不足以覆盖五项报告`, () => {
-    assert.ok([...report].length >= 120);
-    assert.equal(foregroundCoveredReport(answer, report), false);
-  });
-}
-
-test('S6.1a 守护浓缩报告、长报告第三点和短事实仍可代播', () => {
-  assert.equal(foregroundCoveredReport(LONG_REPORT_RECAP, LONG_REPORT), true);
-  assert.equal(foregroundCoveredReport(NVIDIA_POINT3, NVIDIA_VERBATIM), true);
-  assert.equal(foregroundCoveredReport(
-    '今天北京多云，最高气温18度，出门记得带伞。', '今天北京多云，最高气温18度。',
-  ), true);
-});
-
-const SHORT_FIRE = '火势持续了三天。';
-const TWO_SENTENCES = LOTGH_SECOND + SHORT_FIRE;
-
-test('S6.1b/c 四句剩余正文只答第一句不算覆盖', () => {
-  assert.ok([...LOTGH_REMAINING].length >= 100);
-  assert.equal(foregroundCoveredRemaining(LOTGH_SECOND, LOTGH_REMAINING), false);
-});
-
-test('S6.1c 两句正文须两句都覆盖', () => {
-  assert.equal(foregroundCoveredRemaining(LOTGH_SECOND, TWO_SENTENCES), false, '第二句无命中');
-  assert.equal(foregroundCoveredRemaining(TWO_SENTENCES, TWO_SENTENCES), true);
-});
-
-test('S6.1c 四句正文同时要求多数实质句命中和整段过半', () => {
-  const twoFull = LOTGH_THIRD + LOTGH_FIFTH;
-  assert.equal(foregroundCoveredRemaining(twoFull, LOTGH_REMAINING), false, '只命中两句');
-  assert.equal(foregroundCoveredRemaining(
-    '此后成为新帝国的首都。被称为奥贝斯坦大割草。多敏尼克被拘留了。', LOTGH_REMAINING,
-  ), false, '三句各有命中，整段召回仍不足');
-  assert.equal(foregroundCoveredRemaining(
-    twoFull + '多敏尼克被拘留了两个月。', LOTGH_REMAINING,
-  ), true, '三句达标，整段召回过半');
-  assert.equal(foregroundCoveredRemaining(LOTGH_REMAINING, LOTGH_REMAINING), true);
-});
-
-test('S6.1c 中阿数字双向归一化后覆盖，仍须保留数值区别', () => {
-  const chinese = '两个月。十天。三年。';
-  const arabic = '2 个月。10 天。3 年。';
-  assert.equal(foregroundCoveredRemaining(chinese, arabic), true);
-  assert.equal(foregroundCoveredRemaining(arabic, chinese), true);
-  assert.equal(foregroundCoveredRemaining('9 个月。8 天。7 年。', chinese), false);
-});
-
-test('S6.1c 守护空文本、无二元组与极短文本都不算覆盖', () => {
-  assert.equal(foregroundCoveredRemaining('甲乙丙丁戊己𠮷。', '甲乙丙丁戊己𠮷。'), false);
-  assert.equal(foregroundCoveredRemaining(' ，。 ', LOTGH_REMAINING), false);
-  assert.equal(foregroundCoveredRemaining(LOTGH_REMAINING, ''), false);
-  assert.equal(foregroundCoveredRemaining(LOTGH_REMAINING, ' ，。 '), false);
-  assert.equal(foregroundCoveredRemaining(LOTGH_REMAINING, '费'), false);
-});
-
 const REF = { taskId: 'rubinsky', attemptId: 'rubinsky-attempt' };
 const KEYED_NOTE = { announceId: 'rubinsky-note', sourceRefs: [REF], remainingText: LOTGH_REMAINING };
 const UNKEYED_NOTE = { announceId: 'standalone-note', sourceRefs: [], remainingText: LOTGH_REMAINING };
@@ -143,17 +82,15 @@ test('S6.1b/c reducer 保留早段待播任务与部分播报注记，单项追�
   assert.deepEqual(effects.filter(({ type }) => type === 'mark_source_covered'), []);
 });
 
-test('S6.1b/c reducer 高重合完整代播发出核销意图', () => {
-  const { state, effects } = recordForeground(stateWithPartialNotes('interrupted'), LOTGH_REMAINING);
+test('S6.1b/c reducer 高重合完整复述也不发核销意图', () => {
+  const before = stateWithPartialNotes('interrupted');
+  const { state, effects } = recordForeground(before, LOTGH_REMAINING);
   assert.equal(state.tasks[REF.taskId]?.delivered, 'interrupted');
-  assert.deepEqual(effects.filter(({ type }) => type === 'mark_source_covered'), [{
-    type: 'mark_source_covered', refs: [REF], coveredAnnounceIds: [UNKEYED_NOTE.announceId],
-    reason: 'foreground_covered',
-  }]);
+  assert.deepEqual(state.partialNotes, [KEYED_NOTE, UNKEYED_NOTE]);
+  assert.deepEqual(effects.filter(({ type }) => type === 'mark_source_covered'), []);
 });
 
 test('S6.1b/c reducer 低重合单项回答不误判为覆盖', () => {
-  assert.equal(foregroundCoveredReport(LOTGH_SECOND, LOTGH_REPORT), true);
   for (const delivered of ['pending', 'interrupted'] as const) {
     const prior = stateWithPartialNotes(delivered);
     const { state, effects } = recordForeground(prior, LOTGH_SECOND);
@@ -359,7 +296,6 @@ test('S6.1b 带来源早段待播公告不因单项原样回答被核销', async
   const rig = makeLive(t);
   const announcement = queueTaskReport(rig);
   const cut = await interruptReport(rig, announcement);
-  assert.equal(foregroundCoveredReport(LOTGH_SECOND, LOTGH_REPORT), true);
 
   await rig.respond(LOTGH_INQUIRY, LOTGH_SECOND);
   assert.equal(stored(rig, announcement).status, 'pending');
@@ -541,9 +477,9 @@ function makeFallback(t: TestContext, speakAudio: boolean) {
 
 for (const [label, speakAudio, expectedStatus] of [
   ['零音频', false, 'pending'],
-  ['真实音频', true, 'delivered'],
+  ['真实音频', true, 'pending'],
 ] as const) {
-  test(`S6.1e fallbackDsh ${label}${speakAudio ? '仍可核销完整剩余正文' : '不得用文本核销待播公告'}`, async (t) => {
+  test(`S6.1e fallbackDsh ${label}不以文本核销待播公告`, async (t) => {
     const rig = makeFallback(t, speakAudio);
     const events = await rig.respond();
     const done = events.find((event) => event.type === 'done');
@@ -556,37 +492,30 @@ for (const [label, speakAudio, expectedStatus] of [
   });
 }
 
-for (const [label, inquiry, answer, covered] of [
-  ['只答第二项', LOTGH_INQUIRY, LOTGH_SECOND, false],
-  ['完整代播', '刚才剩下四项都是什么？', LOTGH_REMAINING, true],
+for (const [label, inquiry, answer] of [
+  ['只答第二项', LOTGH_INQUIRY, LOTGH_SECOND],
+  ['完整复述四项', '刚才剩下四项都是什么？', LOTGH_REMAINING],
 ] as const) {
-  test(`S6.1d 无来源待播公告带剩余正文时的核销对照（${label}）`, async (t) => {
+  test(`S6.1d 无来源待播公告带剩余正文时不因文本复述核销（${label}）`, async (t) => {
     const rig = makeLive(t);
     const announcement = rig.outbox.enqueue({ payload: { speech: LOTGH_REPORT, query: LOTGH_QUERY } });
     const cut = await interruptReport(rig, announcement);
     assert.deepEqual(cut.sourceRefs, []);
     assert.deepEqual(rig.outbox.listPartialNotes(), []);
     await rig.respond(inquiry, answer);
-    if (covered) {
-      const saved = stored(rig, announcement);
-      assert.equal(saved.status, 'delivered');
-      assert.deepEqual(saved.attempts.at(-1)?.outcome, { kind: 'covered_foreground', reason: 'foreground_covered' });
-      assert.deepEqual(rig.outbox.listPending(), []);
-    } else {
-      assert.equal(stored(rig, announcement).status, 'pending');
-      assert.deepEqual(rig.outbox.listPending(), [cut]);
-    }
+    assert.equal(stored(rig, announcement).status, 'pending');
+    assert.deepEqual(rig.outbox.listPending(), [cut]);
   });
 }
 
-test('S6.1d 守护无来源整份公告仍可由浓缩报告核销', async (t) => {
+test('S6.1d 无来源整份公告不因浓缩报告复述核销', async (t) => {
   const rig = makeLive(t);
   const announcement = rig.outbox.enqueue({ payload: { speech: LONG_REPORT } });
   assert.equal(announcement.remainingText, undefined);
   await rig.respond('刚才北之战那份报告说了什么？', LONG_REPORT_RECAP);
   const saved = stored(rig, announcement);
-  assert.equal(saved.status, 'delivered');
-  assert.deepEqual(saved.attempts.at(-1)?.outcome, { kind: 'covered_foreground', reason: 'foreground_covered' });
+  assert.equal(saved.status, 'pending');
+  assert.equal(saved.attempts.at(-1), undefined);
 });
 
 const ASR_TEXT = '阿索卡在哪儿帮丘巴卡翻译过伍基语？';

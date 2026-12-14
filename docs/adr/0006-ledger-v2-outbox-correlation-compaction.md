@@ -1,6 +1,6 @@
 # ADR-0006 后台任务账本 v2：Outbox 解耦、宿主显式关联与原子压缩
 
-- 状态：已落地实施
+- 状态：已落地实施（C1.1 的后续裁定见 [ADR-0011](0011-unified-outbox-playback-settlement.md)）
 - 替代：[ADR-0005 持久化后台任务账本与子代理续作](./0005-persistent-background-task-ledger.md)
 
 - 对应切片规格（Slice 1–7 实施记录，纯文本摘要，不链接到未跟踪的规格目录）：
@@ -14,6 +14,8 @@
 - 适用范围：后台任务执行账本、播报投递、宿主回调归属、子代理续作与账本压缩
 
 > 注（2026-12-10）：第二轮 S5 不改本文的执行 / 投递分离，也不把已移交 attempt 写成用户 `cancelled`。生产装配把 `VOICE_ASYNC_TIMEOUT_MS`（默认 `180000`；`0` 或非正值在总线上等于不设硬超时）传入 `LiveOrchestrator`。`dispose` 仍只停本地跟踪。正文不改。
+
+> 注（2026-12-14）：C1.1 的兼容裁定与后续路线以 [ADR-0011](0011-unified-outbox-playback-settlement.md) 为准。`attempt.speech_claimed` / `claimAttemptSpeech` 冻结为历史 WAL 回放兼容，生产唯一入队写路径是 `announce.enqueued`；Neon C1 片 2–4 已正式暂停 / 替代。前台按 2-gram 文本覆盖写 `covered_foreground` / `mark_source_covered` 的核销已取消（零例外）。本文其余执行 / 投递分离结论不变。
 
 本 ADR 保留 ADR-0005 关于跨进程事实、attempt 级身份、`unknown` 状态、单写者锁和显式取消的结论；改变的是执行与投递的建模、真相源数量、回调归属协议以及 WAL 的生命周期。
 
@@ -53,7 +55,7 @@ ADR-0005 把投递身份定义为 `deliveryId = taskId + ":" + attemptId`。这�
 
 **执行域不携带投递字段。** `PersistedBackgroundTaskV2` 与 `PersistedAttemptV2` 只记录任务、尝试、状态、绑定、结果、取消与 `deferredResult` 等执行事实；`PersistedAttemptV2.state` 为 `queued | running | completed | failed | cancelled | unknown`。任何 `delivery`、`deliveryId` 字段都不再出现在执行记录中。
 
-**投递域独立建模。** `AnnouncementOutbox` / `PersistedAnnouncement` 以独立随机 `announceId` 标识一条播报，`sourceRefs: AttemptRef[]` 关联来源，`coveredRefs` 记录前台已代播部分，`idempotencyKey` 承接宿主通知重放。关系不再是一对一：
+**投递域独立建模。** `AnnouncementOutbox` / `PersistedAnnouncement` 以独立随机 `announceId` 标识一条播报，`sourceRefs: AttemptRef[]` 关联来源，`coveredRefs` 记录显式结构化来源的已覆盖部分（U1 起不再由前台文本匹配写入），`idempotencyKey` 承接宿主通知重放。关系不再是一对一：
 
 | 关系 | 含义 | 典型场景 |
 | --- | --- | --- |
@@ -74,7 +76,7 @@ ADR-0005 把投递身份定义为 `deliveryId = taskId + ":" + attemptId`。这�
 
 **共享结算口。** `BackgroundTaskBus`、`LiveOrchestrator`、`AnnounceScheduler`、`CascadeAgent`（经 `CascadeLedgerBridge`）与 `VoiceConnection` 接入同一个 `AnnouncementOutbox`。`AnnounceScheduler` 只按 `announceId` / `sourceRefs` 调度，并把打断结果交回统一结算口，不维护第二份持久化待播状态。
 
-**所有出口回写。** Omni `speakBackgroundReport`、Cascade / 回落 `speakCanned`、仅文字降级 `emitAnnounceText`、重连 `VoiceConnection.start()`、`clear()` / `trimQueueToLimit`、前台代播 `markSourceCovered`、显式取消 `dismissPending` 都必须结算 Outbox；任何一条出口不得只改内存或只改队列。
+**所有出口回写。** Omni `speakBackgroundReport`、Cascade / 回落 `speakCanned`、仅文字降级 `emitAnnounceText`、重连 `VoiceConnection.start()`、`clear()` / `trimQueueToLimit`、结构化来源的 `markSourceCovered`（U1 起无生产调用方）、显式取消 `dismissPending` 都必须结算 Outbox；任何一条出口不得只改内存或只改队列。
 
 **重连零搬运。** `VoiceConnection.start()` 直接读取 `outbox.listPending()` 投影进播报队列；没有 `claim()` / `commit()`，条目在真正出声或覆盖前保持 `pending`。`evict()` / `onClose()` 只终止本连接的在途协程，不把队列回灌文件；下次重连自然补播。未带 `announceId` 的独立播报先 `outbox.enqueue({ sourceRefs, payload })` 取得身份，再进入调度。
 
@@ -94,7 +96,7 @@ ADR-0005 把投递身份定义为 `deliveryId = taskId + ":" + attemptId`。这�
 
 **作业精确关联。** `tool-jobs` 优先用显式 `source.jobId`；否则从 `data.content` 提取宿主固定格式 `background job <jobId>`，并与当前主会话、当前 SDK 代次的 `settledJobs` 交叉校验。未在 `settledJobs` 中的 ID 视为伪造，不绑定；没有显式 `source.jobId` 且正文提取不到 `background job <jobId>` 时不绑定任何任务，只记审计。同一 turn 的多条终局 `tool-jobs` 若各自唯一对应一个运行中的账本 attempt，则逐个结算并产出 `sourceRefs: [ref1, ref2, ...]` 的 N:1 合批播报；任一目标缺失或歧义则不猜、只审计。
 
-**删除猜测。** `pickByOverlap`、`overlapScore`、`bigramsOf` 已删除。挂账本时，无显式 `targetId` 且无 `evidences` 的回调一律只记审计，不结算任何 attempt；legacy 路径有 `targetId` 才精确匹配，无 `targetId` 且只有一个挂起任务时才结算该唯一任务，多于一个时按独立外部公告（`dsh_background`）发出，不再按重合度或 FIFO 分配。
+**删除猜测。** `BackgroundTaskBus` 的 `pickByOverlap`、`overlapScore` 与归属用 `bigramsOf` 已删除；`live-session-store` 内部供实体匹配 / query 去重使用的 `compactOverlapText` / `bigramsOf` 保留（[ADR-0011](0011-unified-outbox-playback-settlement.md) §6）。挂账本时，无显式 `targetId` 且无 `evidences` 的回调一律只记审计，不结算任何 attempt；legacy 路径有 `targetId` 才精确匹配，无 `targetId` 且只有一个挂起任务时才结算该唯一任务，多于一个时按独立外部公告（`dsh_background`）发出，不再按重合度或 FIFO 分配。
 
 **Per-Child Single-Flight。** `SubagentContinuationAdapter.continue()` 先查 `host.isChildBusy?.(childId)`，并在适配器内按 `childId` 维护在途集合；同一 child 已有续作在途或仍在运行，立即返回 `{ outcome: 'rejected', reason: 'child_busy' }`，在 `finally` 中释放锁。`BackgroundTaskRetrier.retry()` 在调用 `ledger.retry()` 前检查是否有其他任务的 `queued` / `running` attempt 绑定同一 `childId`，有则拒绝，不新建 attempt。`resumeForContinuation` 返回的 `leaseId` 必须是非空字符串，否则返回 `missing_lease` 且不调用 `askContinuation`。
 
@@ -118,12 +120,12 @@ ADR-0005 把投递身份定义为 `deliveryId = taskId + ":" + attemptId`。这�
 
 **自动压缩。** `open({ autoCompact })` 默认 `enabled: true`、`maxBytes: 1_048_576`（1 MiB）、`maxEvents: 2_000`；`0` 表示该维度不触发。回放并处理完尾部半行 / 未完成事务后，事件数或字节数超阈值即调用一次 `compact(...)`。自动压缩失败只记录日志，不阻断 `open()`：原 WAL 完整保留，内存保持回放态。
 
-**压缩后的口播认领标记 `speechEnqueued`（C1.1）。** `PersistedAttemptV2` 带可选单调标记 `readonly speechEnqueued?: true`，含义是该 attempt 的结果已被认领为口播。它是这一事实的唯一持久真相，全仓只有两条认领写路径（实时写入、WAL 回放与 `compact()` 生成的 `ledger.snapshot` 共用同一解析，所以标记随快照保留）：
+**压缩后的入队防重标记 `speechEnqueued`（C1.1）。** `PersistedAttemptV2` 带可选单调标记 `readonly speechEnqueued?: true`，含义是该 attempt 的结果已进入投递系统（仅表示入队防重，绝不表示用户已听到）。它是这一事实的唯一持久真相：生产写入只有 `announce.enqueued` 一条路径，`attempt.speech_claimed` 仅保留历史 WAL 回放兼容（见 [ADR-0011](0011-unified-outbox-playback-settlement.md)）。实时写入、WAL 回放与 `compact()` 生成的 `ledger.snapshot` 共用同一解析，所以标记随快照保留：
 
 - `applyEvent` 处理 `announce.enqueued` 时遍历公告的 `sourceRefs`，把对应 `(taskId, attemptId)` 的 attempt 置为 `speechEnqueued: true`；
-- 新事件 `attempt.speech_claimed`（信封带 `taskId` / `attemptId` / `processEpoch`，payload 只有 `{ atMs }`）在 `applyEvent` 里把该 attempt 置为 `speechEnqueued: true`。`atMs` 必须有限非负，非法 WAL 回放即失败且错误含 `attempt.speech_claimed`；task/attempt 不存在也失败。该事件允许作用于 running、非 active 或已 superseded 的现存 attempt（裁定 10），不要求已有 `result` 或处于终态。公开写入口是 `BackgroundTaskLedgerV2.claimAttemptSpeech(taskId, attemptId, atMs?)`：首次 +1 WAL；已认领返回 `false` 且零 WAL、`ledgerSeq` 不变。
+- 新事件 `attempt.speech_claimed`（信封带 `taskId` / `attemptId` / `processEpoch`，payload 只有 `{ atMs }`）在 `applyEvent` 里把该 attempt 置为 `speechEnqueued: true`。`atMs` 必须有限非负，非法 WAL 回放即失败且错误含 `attempt.speech_claimed`；task/attempt 不存在也失败。该事件允许作用于 running、非 active 或已 superseded 的现存 attempt（裁定 10），不要求已有 `result` 或处于终态。公开写入口是 `BackgroundTaskLedgerV2.claimAttemptSpeech(taskId, attemptId, atMs?)`：首次 +1 WAL；已认领返回 `false` 且零 WAL、`ledgerSeq` 不变。该事件与入口冻结为历史 WAL 回放兼容，U1 起禁止新增生产调用方。
 
-**唯一判据（INV-4）。** `src/background-task-ledger-v2.ts` 导出的 `isAttemptSpeechPending(task, attempt, ledgerProcessEpoch, options?)` 是待播义务的唯一实现：活动 attempt、未取代、同代次、`binding.delegated === true` 且目标非空、`state ∈ {completed, failed}`、有 `result` 且 `result.speech === undefined`、`speechEnqueued !== true`；缺省排除静默任务，只有 `options.includeSilent === true` 才计入。`compact()` 的必留集与 `src/ledger-spontaneous-bridge.ts` 的 `toAwaitingSpeechCandidate` 只调它；导出 `isAttemptAwaitingSpeech(ledger, ref, options?)` 是保持原签名的薄包装，`findAwaitingSpeechCandidates` 的签名也不变。Outbox 不参与「已播」判断（`collectOutboxSourceRefKeys` / `outboxHasSourceRef` 已删除），公告被压缩丢弃后标记仍阻止重入队。`BackgroundTaskBus.hasAnnouncedTerminalForTarget` 同样只读 `attempt.speechEnqueued`。
+**唯一判据（INV-4）。** `src/background-task-ledger-v2.ts` 导出的 `isAttemptSpeechPending(task, attempt, ledgerProcessEpoch, options?)` 是待播义务的唯一实现：活动 attempt、未取代、同代次、`binding.delegated === true` 且目标非空、`state ∈ {completed, failed}`、有 `result` 且 `result.speech === undefined`、`speechEnqueued !== true`；缺省排除静默任务，只有 `options.includeSilent === true` 才计入。`compact()` 的必留集与 `src/ledger-spontaneous-bridge.ts` 的 `toAwaitingSpeechCandidate` 只调它；导出 `isAttemptAwaitingSpeech(ledger, ref, options?)` 是保持原签名的薄包装，`findAwaitingSpeechCandidates` 的签名也不变。Outbox 不参与「已入队」判断（`collectOutboxSourceRefKeys` / `outboxHasSourceRef` 已删除），公告被压缩丢弃后标记仍阻止重入队。`BackgroundTaskBus.hasAnnouncedTerminalForTarget` 同样只读 `attempt.speechEnqueued`。
 
 **Phase B 硬闸（C1-08 / C1-10）。** `EnqueueAnnouncementInput.requireUnclaimed?: true` 只在 `requireUnclaimed === true` 时由账本 `enqueueAnnouncement` 执行，顺序固定为：① 完整参数校验（`atMs` 有限、`payload.speech` 非空白、`sourceRefs` 规范化、`maxEarlyRetries` 合法）→ ② 幂等键：命中且 `sourceRefs` 相同返回原公告（不抛，即使该 ref 已认领；同键不同 refs 抛原有 `AnnouncementIdempotencyConflictError`）→ ③ 逐个 `sourceRef` 检查（task/attempt 不存在则跳过），任一 attempt 已 `speechEnqueued === true` 即抛 `SpeechAlreadyClaimedError`（`taskId` / `attemptId` 字段、`name` 与 `message` 含 `taskId:attemptId`）→ ④ 写 `announce.enqueued`。拒绝时 `ledgerSeq`、Outbox 与内存视图都不变；`requireUnclaimed` 不进入公告记录。未带闸时顺序与行为保持不变（幂等命中先于参数校验）。所有 Phase B 入队点都传该闸并只对 `SpeechAlreadyClaimedError` 写含「已认领」与 `taskId:attemptId` 的审计日志、不 report、不 deliver；通用 `outbox.enqueue` 的 1:N 补播不传；`InMemoryAnnouncementOutbox` 忽略该字段。
 
@@ -131,7 +133,7 @@ ADR-0005 把投递身份定义为 `deliveryId = taskId + ":" + attemptId`。这�
 
 **合批兄弟可恢复（C1-06 / INV-10）。** `BackgroundTaskBus.settleLedgerEvidenceBatch` 先按 `speechEnqueued` 过滤已认领目标。running 但仍未认领的兄弟先以 Phase A 形状落盘（`recordResult(..., { enqueue: false })`，`result.speech` 不写，每个 +1 WAL），再对未认领集合带 `requireUnclaimed` 入队（+1 WAL）。已认领的 running 目标不得拖死整批：仅当该目标除它以外没有其它 running / 账本 running / 原生候选时，预检把它作为已过滤目标结束并 `continue`（否则仍按原歧义规则仅审计），且它同样写 Phase A `attempt.result`（`enqueue: false`、无 `result.speech`）；全部已认领时不入队、不 report、不挂兜底，但其中 running 目标仍写 Phase A（每条 +1 WAL）。入队遇 `SpeechAlreadyClaimedError` 时只审计、不 report、不 deliver：先取消这些未认领、非静默兄弟在原生 Phase A 时已挂的逐条回退计时器，再为整批只挂 1 个兜底计时器，正文取本批合批全文（`summary` / `verbatim` / `emotion` / `query` 与原公告 payload 一致）。到期用 `isAttemptSpeechPending`（缺省非静默口径）重过滤：为空则 no-op（0 WAL、0 report、0 deliver）；非空则以 `sourceRefs = stillUnclaimed`、`requireUnclaimed: true` 入队 1 条，成功后走既有 Phase B 交付路径 report 1 次、deliver 1 次；再次被拒只记日志后放弃，不重排、不 report、不 deliver，兄弟保持 Phase A 并继续是 INV-4 必留候选。全部 refs 在到期前已结算（认领或入队）时由账本订阅立即清除该计时器；`dispose()` 也会取消。已认领目标的句子仍可能留在合批全文里被再播一次（K-1）。
 
-**本片无前台认领调用方。** 生产代码没有任何地方调用 `claimAttemptSpeech`（调用方在后续片 2a/2b/3）；收编路径也不再按 `consumedInTurn` 提前认领。因此本片已念目标仍按今天行为兜底一次（at-least-once），但只限 `asyncConsumedInTurn` 未置的混合轮；`asyncConsumedInTurn === true` 时整轮已被前台消耗，任务按 HEAD 静默收编、不兜底（T-A12 覆盖）。混合轮未认领兄弟的重复上限仍为 1 次。
+**本片无前台认领调用方。** 生产代码没有任何地方调用 `claimAttemptSpeech`。C1.1 的认领原语只保留历史 WAL 回放兼容与既有测试；Neon C1 片 2–4 已由 [ADR-0011](0011-unified-outbox-playback-settlement.md) 正式暂停 / 替代，`announce.enqueued` 是原始结果进入投递系统的唯一生产写入路径。收编路径也不再按 `consumedInTurn` 提前认领，前台复述不核销 Outbox。因此已念目标在混合轮仍可能兜底一次（at-least-once）；U2 拔除 `asyncConsumedInTurn` 静默裁决前，`asyncConsumedInTurn === true` 时整轮按 HEAD 静默收编、不兜底（T-A12 覆盖）。允许适度重复，绝不漏播。
 
 `attempt.retry_started` 新建的 attempt 只带 `attemptId`、`state`、`processEpoch` 与 `binding`，不继承旧 attempt 的标记，重试后的新正文仍可入队一次。该标记关闭了同代次压缩后重新武装 Phase B 的 `Inv_NoDup` 缺陷；由 `tests/slice-c1.1-ledger-claim.test.ts` 的 T1/T2/T3/T4/T7/T8/T9/T10/T12 与 `tests/slice-a-async-text-protocol-removal.test.ts` 的 T-A13 验证。
 
@@ -191,6 +193,7 @@ Slice 5–6 在不改变上述执行 / 投递分离、单一账本与宿主显�
 - **单文件。** 执行事实与投递义务同写 `background-tasks.jsonl`，不再存在 `announce.jsonl` 双写。
 - **执行 / 投递分离。** `PersistedAttemptV2` 不含投递字段；`announceId` 独立生成，不由 `taskId` / `attemptId` 派生。
 - **不丢播。** 重启只把遗留 `queued` / `running` 收敛为 `unknown`，不丢弃任何 `pending` / `partially_delivered` 公告；静默任务不产生公告。
+- **文本不推进投递。** 投递状态只由带明确身份的播放结算或显式用户控制推进；前台复述、2-gram 覆盖与逐字相同文本都不得写 `covered_foreground` / `mark_source_covered`（[ADR-0011](0011-unified-outbox-playback-settlement.md)）。
 - **压缩安全。** 五条必留不变量优先于任何保留数量参数；压缩失败时原 WAL 逐字节不变。
 - **INV-A9。** `bargeIn` / 非取消用户输入不取消后台任务、不丢汇报，只推迟到安静窗；仅显式取消（`isCancelRequest → cancelAll`）才允许 `cancelled` / `clearGeneration + 1`。本决策不改变这条边界。
 
