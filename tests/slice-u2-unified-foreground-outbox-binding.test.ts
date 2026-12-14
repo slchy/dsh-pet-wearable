@@ -138,14 +138,14 @@ test('S1 fallbackDsh 在零音频后仍收编原生终局，任务保持可播�
   const ledger = makeLedger();
   const clock = new VirtualClock();
   const native = { settled: null as ((event: { readonly targetId: string; readonly kind: 'job'; readonly status: 'completed'; readonly detail: string }) => void) | null };
-  const reply: AgentReplyView = {
+  const reply = {
     text: '哥，我已经让他们去查了，一会儿告诉你。',
     speech: '哥，我已经让他们去查了，一会儿告诉你。',
     asyncDispatched: true,
     asyncTargetId: 'u2-job',
     asyncKind: 'job',
     asyncConsumedInTurn: true,
-  };
+  } as AgentReplyView;
   const inner: AgentProvider = {
     ...makeInner(async () => reply),
     setNativeSettledHandler(callback) { native.settled = callback as typeof native.settled; },
@@ -189,7 +189,7 @@ test('S1 Cascade settleAsync 忽略 asyncConsumedInTurn，retry 静默仅由 inp
   const inner = makeInner(async () => ({
     text: '正文已说明委派', speech: '正文已说明委派', asyncDispatched: true,
     asyncTargetId: 'cascade-job', asyncKind: 'job', asyncConsumedInTurn: true,
-  }));
+  } as AgentReplyView));
   const bridge = new CascadeLedgerBridge({ ledger, inner });
   const key = bridge.beginTurn();
   bridge.settleAsync(key, inner.reply('请查一下'), '请查一下');
@@ -659,7 +659,7 @@ test('S6 Live L2 后台移交及离线终局不依赖前台票据绑定，照常
     ...makeInner(async () => ({
       text: '', speech: '', asyncDispatched: true,
       asyncTargetId: 'l2-job', asyncKind: 'job', asyncConsumedInTurn: true,
-    })),
+    } as AgentReplyView)),
     setNativeSettledHandler(callback) { native.settled = callback; },
   };
   const live = new LiveOrchestrator({ inner, ledger, clock, now: () => clock.now() });

@@ -24,7 +24,7 @@ import type {
   AnnounceMeta,
   TurnContext,
 } from './voice/providers.ts';
-import { isLegalHostAsyncTarget } from './voice/session/types.ts';
+import { isLegalHostAsyncTarget, normalizeDispatchLabel } from './voice/session/types.ts';
 import type {
   AnnounceEvidence,
   AsyncDispatchTarget,
@@ -299,6 +299,13 @@ class TurnState {
   asyncKind: 'job' | 'continuable_subagent' | null = null;
   /** 可续作子代理的 child id（job 场景为 null）。 */
   asyncChildId: string | null = null;
+  /**
+   * 本轮观测到的全部合法宿主异步目标，按**首次出现顺序**保存。
+   *
+   * 键是 `${kind}:${targetId}`；重复登记不改变首次顺序，只补齐先前缺失的标签。
+   * `legalAsyncTargets()` 只从这里取值，不再按类型把 subagent 硬排在 job 前面。
+   */
+  readonly observedAsyncTargets = new Map<string, AsyncDispatchTarget>();
   error: Error | null = null;
   /** 当前续期中的看门狗句柄，`finally` 里清掉。 */
   watchdog: ReturnType<typeof setTimeout> | null = null;
@@ -346,55 +353,36 @@ class TurnState {
   }
 
   /**
+   * 登记一个本轮观测到的宿主异步目标。
+   *
+   * 非法目标（空白 id / 未知 kind）直接忽略；同一目标重复出现时保留首次顺序，
+   * 先前缺 `label` 而这次带了合法标签才补齐，已有合法标签则保留第一个。
+   */
+  recordAsyncTarget(target: AsyncDispatchTarget): void {
+    if (!isLegalHostAsyncTarget(target)) return;
+    const { label: rawLabel, ...rest } = target;
+    const label = normalizeDispatchLabel(rawLabel);
+    const key = `${target.kind}:${target.targetId}`;
+    const existing = this.observedAsyncTargets.get(key);
+    if (existing === undefined) {
+      this.observedAsyncTargets.set(key, {
+        ...rest,
+        ...(label === undefined ? {} : { label }),
+      });
+      return;
+    }
+    if (existing.label !== undefined || label === undefined) return;
+    this.observedAsyncTargets.set(key, { ...existing, label });
+  }
+
+  /**
    * 本轮观测到的全部合法宿主异步目标（A-S2.9 统一判据），按首次出现顺序去重。
    *
    * 只认本轮的 catalog / send_message / job 注册 id；没有 childId 的匿名派发
    * 无法按 id 匹配终局，不是合法目标。
    */
   legalAsyncTargets(): readonly AsyncDispatchTarget[] {
-    const targets: AsyncDispatchTarget[] = [];
-    const seen = new Set<string>();
-    const add = (targetId: string, kind: AsyncDispatchTarget['kind']): void => {
-      const key = `${kind}:${targetId}`;
-      if (seen.has(key)) return;
-      const target: AsyncDispatchTarget = { targetId, kind };
-      if (!isLegalHostAsyncTarget(target)) return;
-      seen.add(key);
-      targets.push(target);
-    };
-    for (const childId of this.startedSubagentIds) add(childId, 'continuable_subagent');
-    for (const jobId of this.startedJobIds) add(jobId, 'job');
-    // 单目标字段通常与上面的集合重复；只有它还没被登记时才补一次，避免
-    // `resolvedAsyncTargetId()` 改写过 `asyncKind` 后把同一 id 记成另一种目标。
-    if (
-      this.asyncTargetId !== null
-      && this.asyncKind !== null
-      && !this.startedSubagentIds.has(this.asyncTargetId)
-      && !this.startedJobIds.has(this.asyncTargetId)
-    ) {
-      add(this.asyncTargetId, this.asyncKind);
-    }
-    return targets;
-  }
-
-  /** 本轮是否观测到宿主侧异步目标：只认结构化 id，与正文、结算状态都无关。 */
-  hasObservedAsyncTarget(): boolean {
-    return this.legalAsyncTargets().length > 0;
-  }
-
-  /**
-   * A-S2.8：本轮每个合法目标都已观测到终局（`subagent.finished` /
-   * `job/settled` / `user/message` 的 `subagent-settled`）。
-   *
-   * 只看目标 id 是否在本轮结算集合里；是否可静默收编还要由调用方叠加
-   * 「清洗后正文非空」。任一目标未终局（或本轮根本没有合法目标）即返回 false。
-   */
-  allLegalTargetsConsumedInTurn(): boolean {
-    const targets = this.legalAsyncTargets();
-    if (targets.length === 0) return false;
-    return targets.every((target) => (target.kind === 'job'
-      ? this.settledJobIds.has(target.targetId)
-      : this.settledSubagentIds.has(target.targetId)));
+    return [...this.observedAsyncTargets.values()];
   }
 
   /**
@@ -412,7 +400,9 @@ class TurnState {
       ? undefined
       : targets.find((target) => target.targetId === primary);
     if (primaryTarget !== undefined && !settled(primaryTarget)) return primaryTarget.targetId;
-    const unsettled = targets.find((target) => !settled(target));
+    // 兼容既有单目标优先级：未结算子代理优先于未结算 job，再按首次出现顺序。
+    const unsettled = targets.find((target) => target.kind === 'continuable_subagent' && !settled(target))
+      ?? targets.find((target) => !settled(target));
     if (unsettled !== undefined) {
       this.asyncKind = unsettled.kind;
       this.asyncChildId = unsettled.kind === 'continuable_subagent' ? unsettled.targetId : null;
@@ -1381,12 +1371,30 @@ export class InProcessDshAgent implements AgentProvider {
     if (!turn.promptDispatched) return;
     if (turn.awaitingPriorTurnEnd && !turn.sawTurnStart) return;
     if (event.type === 'subagent/catalog') {
-      // catalog 可能挂在主会话上，也可能带子代理自己的 sessionId，两种都算派过活。
+      // catalog 可能挂在主会话上，也可能带子代理自己的 sessionId，两种都算派过活；
+      // 但若显式声明了属于其他父会话（如孙代子代理），watcher 只会转发当前主会话的
+      // `subagent.finished`，绝不能把其他父会话的目标收进本轮。
+      const explicitParent = typeof event.data?.['parentSessionId'] === 'string'
+        ? event.data['parentSessionId'].trim()
+        : '';
+      const turnSessionId = turn.sessionId.trim();
+      if (explicitParent !== '' && turnSessionId !== '' && explicitParent !== turnSessionId) {
+        return;
+      }
       // 又派了新活：之前夹入的通知不再代表本轮的收尾，尾步的遗留标记应恢复覆盖。
       turn.noticeSplicedAfterCommitted = false;
       const childId = typeof event.data?.['childId'] === 'string' ? event.data['childId'].trim() : '';
       if (childId !== '') {
         if (turn.pendingSubagentToolCalls > 0) turn.pendingSubagentToolCalls -= 1;
+        const catalogParentSessionId = explicitParent || turnSessionId;
+        const catalogLabel = normalizeDispatchLabel(event.data?.['label']);
+        turn.recordAsyncTarget({
+          targetId: childId,
+          kind: 'continuable_subagent',
+          childId,
+          ...(catalogParentSessionId === '' ? {} : { parentSessionId: catalogParentSessionId }),
+          ...(catalogLabel === undefined ? {} : { label: catalogLabel }),
+        });
         turn.startedSubagentIds.add(childId);
         turn.settledSubagentIds.delete(childId);
         turn.asyncTargetId = childId;
@@ -1422,6 +1430,14 @@ export class InProcessDshAgent implements AgentProvider {
         // 可续写子代理：`send_message` 是同一目标的下一波任务，绑定 id 便于回调归并。
         const targetId = subagentTargetIdFromToolCall(event.data);
         if (targetId !== '') {
+          const resumedLabel = normalizeDispatchLabel(parseToolArgs(event.data)['label']);
+          turn.recordAsyncTarget({
+            targetId,
+            kind: 'continuable_subagent',
+            childId: targetId,
+            ...(turn.sessionId.trim() === '' ? {} : { parentSessionId: turn.sessionId.trim() }),
+            ...(resumedLabel === undefined ? {} : { label: resumedLabel }),
+          });
           turn.startedSubagentIds.add(targetId);
           turn.settledSubagentIds.delete(targetId);
           turn.asyncTargetId = targetId;
@@ -1439,6 +1455,14 @@ export class InProcessDshAgent implements AgentProvider {
     if (event.type === 'job/registered') {
       const jobId = jobIdOf(event.data);
       if (jobId !== '') {
+        const jobLabel = normalizeDispatchLabel(
+          event.data?.['label'] ?? event.data?.['description'] ?? event.data?.['command'],
+        );
+        turn.recordAsyncTarget({
+          targetId: jobId,
+          kind: 'job',
+          ...(jobLabel === undefined ? {} : { label: jobLabel }),
+        });
         turn.startedJobIds.add(jobId);
         turn.noticeSplicedAfterCommitted = false;
         if (turn.asyncTargetId === null) {
@@ -1520,12 +1544,11 @@ export class InProcessDshAgent implements AgentProvider {
      * 宿主已经观测到异步目标 ⇒ 这一轮就是派活，立刻放开主对话；正文有可播内容时
      * 照常播报，只有清洗后无可播正文才置空。目标只认结构化 id，不看正文里写了什么。
      */
-    if (turn.hasObservedAsyncTarget()) {
+    const asyncDispatches = turn.legalAsyncTargets();
+    if (asyncDispatches.length > 0) {
       this.log('  dsh     已异步派发后台（subagent/job），立即释放主对话');
       const substantive = hasSubstantivePrefix(raw);
-      // A-S2.8：只有正文真的能播、且每个合法目标都已在本轮终局时，才把
-      // 「已消耗」交给收编方走静默路径；否则省略该键（不写 false）。
-      const consumedInTurn = substantive && speech !== '' && turn.allLegalTargetsConsumedInTurn();
+      // 先取完整目标列表再解析单目标兼容字段：后者会改写 `asyncKind`，不能反过来污染前者。
       const asyncTargetId = turn.resolvedAsyncTargetId();
       const asyncKind = turn.asyncKind ?? undefined;
       const asyncChildId = turn.asyncChildId ?? undefined;
@@ -1535,11 +1558,11 @@ export class InProcessDshAgent implements AgentProvider {
         emotion: parsed.emotion,
         path: 'dsh',
         asyncDispatched: true,
+        asyncDispatches,
         ...(asyncTargetId === undefined ? {} : { asyncTargetId }),
         ...(asyncKind === undefined ? {} : { asyncKind }),
         ...(asyncChildId === undefined ? {} : { asyncChildId }),
         ...(turn.sessionId.trim() === '' ? {} : { asyncParentSessionId: turn.sessionId }),
-        ...(consumedInTurn ? { asyncConsumedInTurn: true as const } : {}),
       };
     }
     if (!hasSubstantivePrefix(raw)) throw new Error('清洗后没有可朗读的内容');

@@ -340,12 +340,6 @@ export interface AgentReplyView {
   readonly asyncKind?: 'job' | 'continuable_subagent';
   /** 本轮观测到的全部宿主侧异步派发目标（含单轮多 subagent 并发扇出）。 */
   readonly asyncDispatches?: readonly AsyncDispatchTarget[];
-  /**
-   * @deprecated U2 已拔除这条静默裁决：根管线任何收编路径都不再读取它。
-   * 字段仅为 U3 与 Web `in-process-agent.ts` 的同批删除保留（避免破坏
-   * `typecheck-web`）；新代码不得写入或依赖。
-   */
-  readonly asyncConsumedInTurn?: true;
   /** 本轮 dsh 实际执行过的结构化工具回执（用于日志与档案观测）。 */
   readonly toolReceipts?: readonly SessionToolReceipt[];
 }

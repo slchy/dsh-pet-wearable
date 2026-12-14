@@ -137,7 +137,7 @@ test('T-A12 Web Cascade 使用审计帧序列，U2 不再因正文静默收编�
   openings.push(reply.speech);
   assert.equal(reply.asyncDispatched, true);
   assert.equal(reply.asyncTargetId, 'child-a');
-  assert.equal((reply as { asyncConsumedInTurn?: true }).asyncConsumedInTurn, true);
+  assert.equal(Object.hasOwn(reply, 'asyncConsumedInTurn'), false);
   await flush();
   assert.deepEqual(openings, ['北京今天晴']);
   assert.deepEqual(reports, []);
@@ -167,7 +167,7 @@ test('T-A12 Web Cascade 空 speech 不标已消耗，仍走原生回退', OPTION
   assert.equal(reply.asyncDispatched, true);
   assert.equal(reply.asyncTargetId, 'child-a');
   assert.equal(reply.speech, '');
-  assert.equal((reply as { asyncConsumedInTurn?: true }).asyncConsumedInTurn, undefined);
+  assert.equal((reply as unknown as Record<string, unknown>)['asyncConsumedInTurn'], undefined);
   assert.equal(Object.hasOwn(reply, 'asyncConsumedInTurn'), false);
   await flush();
   assert.deepEqual(openings, []);

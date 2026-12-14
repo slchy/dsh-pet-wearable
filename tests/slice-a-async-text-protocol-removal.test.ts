@@ -109,7 +109,6 @@ function enableFakeTimers(t: TestContext): void {
 function asyncReply(
   speech: string,
   targets: NonNullable<AgentReplyView['asyncDispatches']>,
-  consumedInTurn: boolean,
 ): AgentReplyView {
   const first = targets[0];
   assert.ok(first);
@@ -121,7 +120,6 @@ function asyncReply(
     asyncKind: first.kind,
     ...(first.kind === 'continuable_subagent' ? { asyncChildId: first.childId ?? first.targetId } : {}),
     asyncDispatches: targets,
-    ...(consumedInTurn ? { asyncConsumedInTurn: true as const } : {}),
   } as AgentReplyView;
 }
 
@@ -338,7 +336,7 @@ test('U2 仓根 Cascade 不再因正文已消耗静默收编，宿主终局照�
   enableFakeTimers(t);
   const ledger = new InMemoryBackgroundTaskLedgerV2();
   const speech = '北京今天晴';
-  const reply = asyncReply(speech, CHILD_TARGETS, true);
+  const reply = asyncReply(speech, CHILD_TARGETS);
   const { provider } = nativeProvider(reply, [settledChild(speech)]);
   const bridge = new CascadeLedgerBridge({ ledger, inner: provider, log: () => {} });
   const cascade = wrapCascadeWithLedger(provider, bridge);
@@ -350,8 +348,8 @@ test('U2 仓根 Cascade 不再因正文已消耗静默收编，宿主终局照�
   await flush();
   assert.equal(actual.asyncDispatched, true);
   assert.equal(actual.asyncTargetId, 'child-a');
-  // 回复本身仍带着旧字段，但桥的收编路径绝不读取它；收编前早到的宿主终局照常经暂存箱重放。
-  assert.equal((actual as { asyncConsumedInTurn?: true }).asyncConsumedInTurn, true);
+  // 回复不再携带旧的消耗字段；收编前早到的宿主终局照常经暂存箱重放。
+  assert.equal(Object.hasOwn(actual, 'asyncConsumedInTurn'), false);
   assert.equal(ledger.list()[0]?.silent, false);
 
   t.mock.timers.tick(DEFAULT_NATIVE_SPEECH_FALLBACK_MS + 1);
@@ -367,7 +365,7 @@ test('T-A12 仓根 Cascade 空 speech 不标已消耗，仍走原生回退', asy
   enableFakeTimers(t);
   const ledger = new InMemoryBackgroundTaskLedgerV2();
   const fallback = '空正文目标的原生终局。';
-  const reply = asyncReply('', CHILD_TARGETS, false);
+  const reply = asyncReply('', CHILD_TARGETS);
   const { provider } = nativeProvider(reply, [settledChild(fallback)]);
   const bridge = new CascadeLedgerBridge({ ledger, inner: provider, log: () => {} });
   const cascade = wrapCascadeWithLedger(provider, bridge);
@@ -380,7 +378,6 @@ test('T-A12 仓根 Cascade 空 speech 不标已消耗，仍走原生回退', asy
   assert.equal(actual.asyncDispatched, true);
   assert.equal(actual.asyncTargetId, 'child-a');
   assert.equal(actual.speech, '');
-  assert.equal((actual as { asyncConsumedInTurn?: true }).asyncConsumedInTurn, undefined);
   assert.equal(Object.hasOwn(actual, 'asyncConsumedInTurn'), false);
   await flush();
   assert.deepEqual(openings, []);
@@ -397,7 +394,7 @@ test('U2 仓根 Live 不再因正文已消耗静默收编，宿主终局照常�
   const clock = new VirtualClock();
   const ledger = new InMemoryBackgroundTaskLedgerV2({ now: () => clock.now() });
   const speech = '北京今天晴';
-  const reply = asyncReply(speech, CHILD_TARGETS, true);
+  const reply = asyncReply(speech, CHILD_TARGETS);
   const { provider } = nativeProvider(reply, [settledChild(speech)]);
   const live = new LiveOrchestrator({ inner: provider, ledger, clock, now: () => clock.now(), log: () => {} });
   t.after(() => live.dispose());
@@ -419,8 +416,8 @@ test('U2 仓根 Live 不再因正文已消耗静默收编，宿主终局照常�
 
   assert.equal(reply.asyncDispatched, true);
   assert.equal(reply.asyncTargetId, 'child-a');
-  // 回复本身仍带着旧字段，但编排器收编时已不再读取它；收编前早到的宿主终局照常重放。
-  assert.equal((reply as { asyncConsumedInTurn?: true }).asyncConsumedInTurn, true);
+  // 回复不再携带旧的消耗字段；编排器收编前早到的宿主终局照常重放。
+  assert.equal(Object.hasOwn(reply, 'asyncConsumedInTurn'), false);
   assert.equal(events.filter((event) => event.type === 'audio').length, 1);
   assert.equal(events.some((event) => event.type === 'done' && event.speech === speech), true);
   assert.equal(prompts.length, 1);
@@ -439,7 +436,7 @@ test('T-A12 Live 空 speech 不标已消耗，仍走原生回退', async (t) => 
   const clock = new VirtualClock();
   const ledger = new InMemoryBackgroundTaskLedgerV2({ now: () => clock.now() });
   const fallback = '空正文目标的原生终局。';
-  const reply = asyncReply('', CHILD_TARGETS, false);
+  const reply = asyncReply('', CHILD_TARGETS);
   const { provider } = nativeProvider(reply, [settledChild(fallback)]);
   const live = new LiveOrchestrator({ inner: provider, ledger, clock, now: () => clock.now(), log: () => {} });
   t.after(() => live.dispose());
@@ -462,8 +459,6 @@ test('T-A12 Live 空 speech 不标已消耗，仍走原生回退', async (t) => 
   assert.equal(reply.asyncDispatched, true);
   assert.equal(reply.asyncTargetId, 'child-a');
   assert.equal(reply.speech, '');
-  assert.equal((reply as { asyncConsumedInTurn?: true }).asyncConsumedInTurn, undefined);
-  assert.equal(Object.hasOwn(reply, 'asyncConsumedInTurn'), false);
   assert.equal(Object.hasOwn(reply, 'asyncConsumedInTurn'), false);
   assert.equal(events.filter((event) => event.type === 'audio').length, 1);
   assert.equal(prompts.length, 1);
@@ -482,7 +477,7 @@ test('T-A13 K6 混合轮不置 asyncConsumedInTurn，两个目标都普通收编
   ];
   const consumedSpeech = '本轮正文已说过的目标结论。';
   const laterSpeech = '另一目标之后返回的结论。';
-  const reply = asyncReply(consumedSpeech, targets, false);
+  const reply = asyncReply(consumedSpeech, targets);
   const { provider, settle } = nativeProvider(reply, [settledChild(consumedSpeech, 'child-done')]);
   const bridge = new CascadeLedgerBridge({ ledger, inner: provider, log: () => {} });
   const cascade = wrapCascadeWithLedger(provider, bridge);
@@ -493,7 +488,7 @@ test('T-A13 K6 混合轮不置 asyncConsumedInTurn，两个目标都普通收编
   const actual = await cascade.reply('核实两个目标');
   assert.equal(actual.asyncDispatched, true);
   assert.equal(actual.asyncTargetId, 'child-done');
-  assert.equal((actual as { asyncConsumedInTurn?: true }).asyncConsumedInTurn, undefined);
+  assert.equal(Object.hasOwn(actual, 'asyncConsumedInTurn'), false);
   await flush();
   assert.deepEqual(ledger.list().map((task) => task.attempts[0]?.binding?.asyncTargetId).sort(), ['child-done', 'job-open']);
   assert.equal(ledger.list().every((task) => task.silent === false), true);
