@@ -27,6 +27,7 @@ import {
 } from '../background-task-bus.ts';
 import {
   MAX_PARTIAL_NOTES,
+  SpeechAlreadyClaimedError,
   classifyInterruptProgress,
   type AnnouncementOutbox,
   type AnnouncementPayload,
@@ -41,9 +42,11 @@ import {
 } from '../playback-delivery-binder.ts';
 import {
   InMemoryBackgroundTaskLedgerV2,
+  isAttemptSpeechPending,
   type BackgroundTaskLedgerV2,
   type LedgerV2Event,
   type PersistedAttemptV2,
+  type PersistedBackgroundTaskV2,
 } from '../background-task-ledger-v2.ts';
 import { readAttemptRef, sameAttemptRef, type AttemptRef } from '../task-identity.ts';
 import { TTS_CHARS_PER_SEC } from '../interrupted-tail.ts';
@@ -1003,8 +1006,43 @@ export class LiveOrchestrator implements AgentProvider {
           } catch (err) {
             // 中止轮里 agent 可能已观测到宿主异步目标，但正文清洗为空而抛错；
             // 错误对象上带着只读目标证据时同样要定向收尾，不能留下孤儿任务。
-            if (execSignal.aborted && err !== null && typeof err === 'object') {
-              this.reapAbortedHandoff(err as AgentReplyView);
+            if (execSignal.aborted) {
+              if (err !== null && typeof err === 'object') {
+                this.reapAbortedHandoff(err as AgentReplyView);
+              }
+              throw err;
+            }
+            // 派发轮的信封正文畸形，但宿主已明确观测到合法异步目标：正文必须丢弃，
+            // 目标必须原样移交，不能把已创建的子代理/作业连同错误一起丢掉。
+            if (err instanceof Error && err.message === '任务结果信封不合法') {
+              const observed = err as unknown as AgentReplyView;
+              if (!hasObservedAsyncDispatches(observed)) throw err;
+              this.writeLog('  后台    派发轮返回畸形信封，丢弃文本并保留宿主异步移交');
+              const dshSessionId = this.inner.sessionId;
+              const resolvedTargetId = (observed.asyncTargetId ?? '').trim()
+                || (observed.asyncChildId ?? '').trim();
+              return {
+                text: '',
+                speech: '',
+                asyncDispatched: true,
+                ...(observed.asyncDispatches === undefined || observed.asyncDispatches.length === 0
+                  ? {}
+                  : { asyncDispatches: observed.asyncDispatches }),
+                ...(resolvedTargetId === ''
+                  ? {}
+                  : { asyncTargetId: resolvedTargetId }),
+                ...(observed.asyncChildId === undefined || observed.asyncChildId === ''
+                  ? {}
+                  : { asyncChildId: observed.asyncChildId }),
+                ...(observed.asyncParentSessionId === undefined
+                  || observed.asyncParentSessionId === ''
+                  ? {}
+                  : { asyncParentSessionId: observed.asyncParentSessionId }),
+                ...(typeof dshSessionId !== 'string' || dshSessionId === ''
+                  ? {}
+                  : { asyncDshSessionId: dshSessionId }),
+                ...(observed.asyncKind === undefined ? {} : { asyncKind: observed.asyncKind }),
+              };
             }
             throw err;
           } finally {
@@ -1363,6 +1401,7 @@ export class LiveOrchestrator implements AgentProvider {
       this.bus.hasActiveReportable()
       || this.hasPendingAnnouncements()
       || this.hasPartialAnnouncements()
+      || this.listPhaseAPendingTasks().length > 0
     )) {
       this.cancelReportable();
       return { text: CANCEL_LINE, speech: CANCEL_LINE, path: 'omni' };
@@ -1653,6 +1692,89 @@ export class LiveOrchestrator implements AgentProvider {
   }
 
   /**
+   * 作废一条仍处 Phase A（执行已终态、正文尚未入 Outbox）的待播义务。
+   *
+   * 严格遵守 ADR-0011：只经 Outbox 的 `enqueue(requireUnclaimed)` + `dismissed`
+   * 投影收口，绝不走旧认领写接口。入队成功后立刻作废，保证 `speechEnqueued`
+   * 单调置位，迟到 Phase B 不能再把已取消的结论播出去。
+   */
+  private dismissPhaseAPendingSpeech(
+    canonicalTaskId: string,
+    reason: string,
+    expectedAttemptId?: string,
+  ): number {
+    const taskId = canonicalTaskId.trim();
+    if (taskId === '') return 0;
+    const expectedAttempt = expectedAttemptId?.trim() ?? '';
+    let persisted: PersistedBackgroundTaskV2 | undefined;
+    try {
+      persisted = this.ledger.get(taskId);
+    } catch (error) {
+      this.writeLog(`  后台    读取 Phase A 待播任务失败 ${taskId}（${describeError(error)}）`);
+      return 0;
+    }
+    if (persisted === undefined) return 0;
+    const attempt = persisted.attempts
+      .find((entry) => entry.attemptId === persisted.activeAttemptId);
+    if (attempt === undefined) return 0;
+    if (expectedAttempt !== '' && attempt.attemptId !== expectedAttempt) return 0;
+    if (persisted.silent || persisted.source === 'memory_silent') return 0;
+    let pending = false;
+    try {
+      pending = isAttemptSpeechPending(persisted, attempt, this.ledger.processEpoch);
+    } catch (error) {
+      this.writeLog(`  后台    读取 Phase A 待播状态失败 ${taskId}（${describeError(error)}）`);
+      return 0;
+    }
+    if (!pending) return 0;
+    const query = this.phaseAQueryFor(persisted, attempt);
+    const speech = attempt.result?.summary?.trim() || query || '已取消';
+    let created: PersistedAnnouncement | undefined;
+    try {
+      created = this.announcementOutbox.enqueue({
+        sourceRefs: [{ taskId: persisted.taskId, attemptId: attempt.attemptId }],
+        payload: {
+          speech,
+          summary: speech,
+          ...(query === '' ? {} : { query }),
+        },
+        requireUnclaimed: true,
+      });
+    } catch (error) {
+      if (error instanceof SpeechAlreadyClaimedError) {
+        return this.dismissExclusivePendingAnnouncements(
+          persisted.taskId,
+          reason,
+          attempt.attemptId,
+        );
+      }
+      this.writeLog(`  后台    Phase A 待播入队失败 ${taskId}（${describeError(error)}）`);
+      return 0;
+    }
+    if (created === undefined) return 0;
+    try {
+      const updated = this.announcementOutbox.recordAttempt(created.announceId, {
+        kind: 'dismissed',
+        reason,
+      });
+      this.projectAnnouncementSettlement(
+        {
+          announceId: updated.announceId,
+          sourceRefs: updated.sourceRefs,
+          ...(query === '' ? {} : { query }),
+        },
+        updated,
+        'dropped',
+      );
+      this.releaseBackgroundTaskPriority(persisted.taskId);
+      return updated.status === 'dismissed' ? 1 : 0;
+    } catch (error) {
+      this.writeLog(`  后台    Phase A 待播作废失败 ${taskId}（${describeError(error)}）`);
+      return 0;
+    }
+  }
+
+  /**
    * S1-6：按控制面候选取消一条任务。`pending_announce` 不取消已完成的执行账，
    * 只作废它独占的待播公告（按已校验的 `attemptId` 隔离，绝不误删新重试公告）；
    * 活跃任务走正常定向取消，并保证回执带 query。
@@ -1665,6 +1787,10 @@ export class LiveOrchestrator implements AgentProvider {
     if (candidate.state === 'pending_announce') {
       return this.withDeferredPriorityRelease((): LiveCancelOutcomeView => {
         const dismissed = this.dismissExclusivePendingAnnouncements(
+          candidate.taskId,
+          reason,
+          expectedAttemptId,
+        ) + this.dismissPhaseAPendingSpeech(
           candidate.taskId,
           reason,
           expectedAttemptId,
@@ -1681,7 +1807,8 @@ export class LiveOrchestrator implements AgentProvider {
     // 任务刚转终态、但结论仍在等待播报：补作废独占公告，并按用户实际目的记作已取消。
     if (result.status === 'already_completed' || result.status === 'already_failed') {
       const dismissed = this.withDeferredPriorityRelease(() =>
-        this.dismissExclusivePendingAnnouncements(candidate.taskId, reason, expectedAttemptId));
+        this.dismissExclusivePendingAnnouncements(candidate.taskId, reason, expectedAttemptId)
+        + this.dismissPhaseAPendingSpeech(candidate.taskId, reason, expectedAttemptId));
       if (dismissed > 0) status = 'cancelled';
     }
     return {
@@ -3222,13 +3349,21 @@ export class LiveOrchestrator implements AgentProvider {
       this.lastCancelledInFlight = null;
       this.pendingResumeAfterSettle = null;
       const beforeActive = this.activeCancelCandidates();
+      const phaseAPending = this.listPhaseAPendingTasks();
       const cancelled = this.bus.cancelAll('user_cancel');
       const hostBusy = this.inner.hasActiveBackgroundWork?.() === true;
       const pending = this.hasPendingAnnouncements();
       // 只剩部分投递、没有活跃任务也没有待播条目时，用户这句「算了/取消」仍是
       // 对它有效的作废指令：不清掉注记，稍后自动续播还会把旧尾段念出来。
       const partials = this.listAllPartialAnnouncements();
-      if (!cancelled && !hostBusy && !pending && partials.length === 0 && beforeActive.length === 0) {
+      if (
+        !cancelled
+        && !hostBusy
+        && !pending
+        && partials.length === 0
+        && beforeActive.length === 0
+        && phaseAPending.length === 0
+      ) {
         this.releaseBackgroundTaskPriority();
         return { handled: false, outcomes: [], remainingActive: [], hasRejected: false };
       }
@@ -3267,6 +3402,15 @@ export class LiveOrchestrator implements AgentProvider {
             `  播报    取消部分播报失败 ${announcement.announceId}（${describeError(error)}）`,
           );
         }
+      }
+      // 执行已终态、正文仍在 Phase A 的独占待播义务同样必须在全量取消里收口；
+      // 迟到的 Phase B 因此只会命中已 dismissed 的公告，不会补播已取消的结论。
+      for (const entry of phaseAPending) {
+        this.dismissPhaseAPendingSpeech(
+          entry.task.taskId,
+          'user_cancel',
+          entry.attempt.attemptId,
+        );
       }
       this.syncPartialNotes();
       let hostCancelError: string | undefined;
@@ -3348,6 +3492,51 @@ export class LiveOrchestrator implements AgentProvider {
       this.writeLog(`  播报    列举部分播报失败（${describeError(error)}）`);
       return [];
     }
+  }
+
+  /** Phase A 待播任务的展示/回执查询：精化查询优先，其次结果查询、投影与账本原句。 */
+  private phaseAQueryFor(task: PersistedBackgroundTaskV2, attempt: PersistedAttemptV2): string {
+    return attempt.binding?.refinedQuery?.trim()
+      || attempt.result?.query?.trim()
+      || this.state.tasks[task.taskId]?.query?.trim()
+      || task.query.trim();
+  }
+
+  /**
+   * 列出仍背负 Phase A 待播义务的任务（非静默）。
+   *
+   * 判据唯一取账本 {@link isAttemptSpeechPending}：这些任务已完成执行但正文还没
+   * 进入 Outbox，控制面与无路由器回退都必须把它们当作可播候选，否则用户点名
+   * 「先播那条」时会找不到目标。
+   */
+  private listPhaseAPendingTasks(): Array<{
+    readonly task: PersistedBackgroundTaskV2;
+    readonly attempt: PersistedAttemptV2;
+  }> {
+    const pending: Array<{
+      readonly task: PersistedBackgroundTaskV2;
+      readonly attempt: PersistedAttemptV2;
+    }> = [];
+    let tasks: readonly PersistedBackgroundTaskV2[] = [];
+    try {
+      tasks = this.ledger.list();
+    } catch (error) {
+      this.writeLog(`  后台    列举 Phase A 待播任务失败（${describeError(error)}）`);
+      return pending;
+    }
+    for (const task of tasks) {
+      if (task.silent || task.source === 'memory_silent') continue;
+      const attempt = task.attempts.find((entry) => entry.attemptId === task.activeAttemptId);
+      if (attempt === undefined) continue;
+      try {
+        if (isAttemptSpeechPending(task, attempt, this.ledger.processEpoch)) {
+          pending.push({ task, attempt });
+        }
+      } catch (error) {
+        this.writeLog(`  后台    读取 Phase A 待播状态失败 ${task.taskId}（${describeError(error)}）`);
+      }
+    }
+    return pending;
   }
 
   /** 总线拒绝（队列满/已释放）或句柄已取消：这一笔不能写进 Live 账本。 */
@@ -4276,7 +4465,10 @@ export class LiveOrchestrator implements AgentProvider {
       seen.add(taskId);
       const refAttempt = announcement.sourceRefs[0]?.attemptId?.trim() ?? '';
       const ledgerAttempt = this.activeAttemptTokenFor(taskId);
-      const attemptToken = ledgerAttempt !== '' && refAttempt !== ''
+      // 同一 attempt 在 `await router.resolve()` 期间从 running → Phase A → Outbox
+      // 待播时令牌必须保持 `attemptId` 本身，不能因来源多一段账本令牌而被误判成
+      // 换了尝试；只有两侧确实指向不同 attempt（重试）时才拼接以保留 TOCTOU 拦截。
+      const attemptToken = ledgerAttempt !== '' && refAttempt !== '' && ledgerAttempt !== refAttempt
         ? `${ledgerAttempt}:${refAttempt}`
         : (refAttempt !== '' ? refAttempt : ledgerAttempt);
       entries.push({
@@ -4289,6 +4481,21 @@ export class LiveOrchestrator implements AgentProvider {
           ?? this.state.tasks[taskId]?.startedAt
           ?? announcement.createdAtMs
           ?? Number.MAX_SAFE_INTEGER,
+        order: order++,
+      });
+    }
+    // Outbox 之外还有一类「执行已终态、正文尚未入队」的 Phase A 任务：它们同样
+    // 可被点名优先，必须补进控制面快照；已出现过的任务不重复。
+    for (const { task, attempt } of this.listPhaseAPendingTasks()) {
+      if (seen.has(task.taskId) || this.isSilentTask(task.taskId)) continue;
+      seen.add(task.taskId);
+      entries.push({
+        taskId: task.taskId,
+        query: this.phaseAQueryFor(task, attempt),
+        state: 'pending_announce',
+        attemptToken: attempt.attemptId,
+        pendingAttemptId: attempt.attemptId,
+        createdAtMs: task.createdAtMs,
         order: order++,
       });
     }
@@ -4530,8 +4737,14 @@ export class LiveOrchestrator implements AgentProvider {
         seen.add(taskId);
         continue;
       }
+      const refinedQuery = attempt?.binding?.refinedQuery?.trim() ?? '';
+      // 投影仍停在派发时的合并原句时，用账本里的精化查询替代，避免控制面
+      // 向用户展示「两句合并」的旧文本而无法与真实子任务对上。
+      const query = refinedQuery !== '' && task.query === persisted?.query
+        ? refinedQuery
+        : task.query;
       entries.push({
-        candidate: { taskId, query: task.query, state: effectiveState },
+        candidate: { taskId, query, state: effectiveState },
         startedAt: persisted?.createdAtMs ?? task.startedAt ?? Number.MAX_SAFE_INTEGER,
         order: order++,
       });
@@ -4550,7 +4763,11 @@ export class LiveOrchestrator implements AgentProvider {
         continue;
       }
       entries.push({
-        candidate: { taskId: task.taskId, query: task.query, state: attempt.state },
+        candidate: {
+          taskId: task.taskId,
+          query: attempt.binding?.refinedQuery?.trim() || task.query,
+          state: attempt.state,
+        },
         startedAt: task.createdAtMs,
         order: order++,
       });
@@ -4608,6 +4825,21 @@ export class LiveOrchestrator implements AgentProvider {
           ?? this.state.tasks[taskId]?.startedAt
           ?? announcement.createdAtMs
           ?? Number.MAX_SAFE_INTEGER,
+        order: order++,
+      });
+    }
+    // Outbox 尚未入队、但执行已终态并欠着正文的 Phase A 任务同样是可提升目标；
+    // 静默任务与已出现过的任务不重复纳入。
+    for (const { task, attempt } of this.listPhaseAPendingTasks()) {
+      if (seen.has(task.taskId) || this.isSilentTask(task.taskId)) continue;
+      seen.add(task.taskId);
+      entries.push({
+        candidate: {
+          taskId: task.taskId,
+          query: this.phaseAQueryFor(task, attempt),
+          state: 'running',
+        },
+        createdAtMs: task.createdAtMs,
         order: order++,
       });
     }
@@ -4824,7 +5056,8 @@ export class LiveOrchestrator implements AgentProvider {
         && (this.bus.hasActiveReportable()
           || this.inner.hasActiveBackgroundWork?.() === true
           || this.hasPendingAnnouncements()
-          || this.hasPartialAnnouncements());
+          || this.hasPartialAnnouncements()
+          || this.listPhaseAPendingTasks().length > 0);
       selectiveCancelActive = !cancelActive && referentialCancel;
       pauseRequest = isPauseRequest(turn.text);
       resumePartial = isResumeRequest(turn.text)

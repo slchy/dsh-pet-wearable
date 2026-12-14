@@ -5178,8 +5178,58 @@ export class BackgroundTaskBus {
       this.finishOk(task, result);
     } catch (err) {
       // 宿主侧取消不算失败：不播「刚才那个任务没跑成」。
-      if (isAbortError(err)) this.cancelAbortedLocal(task, 'host_aborted');
-      else this.finishErr(task, err);
+      if (isAbortError(err)) {
+        this.cancelAbortedLocal(task, 'host_aborted');
+        return;
+      }
+      // 派发轮信封正文畸形、但宿主已观测到合法异步目标：丢弃文本按 handoff 继续等
+      // 回调；没有任何合法目标时仍 fail-closed，绝不把畸形正文当完成句播出去。
+      if (err instanceof Error && err.message === '任务结果信封不合法') {
+        const asyncDispatches = readAsyncDispatches(err);
+        const rawTargetId = readAsyncTargetId(err);
+        const asyncChildId = readAsyncString(err, 'asyncChildId');
+        const asyncParentSessionId = readAsyncString(err, 'asyncParentSessionId');
+        const asyncDshSessionId = readAsyncString(err, 'asyncDshSessionId');
+        const rawKind = readAsyncKind(err);
+        const legacyTarget = rawTargetId ?? asyncChildId;
+        const legacyKind: 'job' | 'continuable_subagent' = rawKind
+          ?? (asyncChildId !== undefined && asyncChildId === legacyTarget
+            ? 'continuable_subagent'
+            : 'job');
+        const fallbackTarget: AsyncDispatchTarget | undefined = legacyTarget === undefined
+          ? undefined
+          : {
+              targetId: legacyTarget,
+              kind: legacyKind,
+              ...(legacyKind === 'continuable_subagent' && asyncChildId !== undefined
+                ? { childId: asyncChildId }
+                : {}),
+              ...(asyncParentSessionId === undefined
+                ? {}
+                : { parentSessionId: asyncParentSessionId }),
+            };
+        const targets = normalizeAsyncDispatchTargets(
+          asyncDispatches,
+          fallbackTarget,
+          asyncParentSessionId,
+        );
+        if (targets.length > 0) {
+          this.writeLog(
+            `  后台    派发轮返回畸形信封，丢弃文本并按观测到的异步目标移交 ${task.taskId}`,
+          );
+          this.handoffAsync(
+            task,
+            legacyTarget,
+            asyncChildId,
+            asyncParentSessionId,
+            asyncDshSessionId,
+            legacyKind,
+            asyncDispatches,
+          );
+          return;
+        }
+      }
+      this.finishErr(task, err);
     } finally {
       task.controller = null;
     }
