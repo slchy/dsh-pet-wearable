@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { WebSocket, type RawData } from 'ws';
 
-import { HostSecurityGuard } from '../src/host-security.ts';
+import { HostSecurityGuard, type HostPeerScope } from '../src/host-security.ts';
 import {
   ASSETS_PREFIX,
   CONFIG_PATH,
@@ -829,6 +829,7 @@ function createHostAdapter(server: HttpServer): {
   const exact = new Map<string, HostWebRoute['handler']>();
   const prefixes: HostWebRoute[] = [];
   const upgrades = new Map<string, HostWebUpgradeRoute['handler']>();
+  const owner: HostPeerScope = { principal: { kind: 'owner' } };
   const taps: Array<(html: string) => string> = [];
 
   const onRequest = (req: IncomingMessage, res: import('node:http').ServerResponse): void => {
@@ -844,7 +845,7 @@ function createHostAdapter(server: HttpServer): {
       return;
     }
     try {
-      const result = handler(req, res);
+      const result = handler(req, res, owner);
       void Promise.resolve(result).catch(() => {
         if (!res.headersSent && !res.writableEnded) {
           res.statusCode = 500;
@@ -866,7 +867,7 @@ function createHostAdapter(server: HttpServer): {
       socket.destroy();
       return;
     }
-    void Promise.resolve(handler(req, socket, head)).catch(() => {
+    void Promise.resolve(handler(req, socket, head, owner)).catch(() => {
       socket.destroy();
     });
   };

@@ -144,9 +144,6 @@ class MockController implements HostSessionController {
   readonly cancels: Array<{ sessionId: string }> = [];
   readonly follows: string[] = [];
   items: HostSessionSummary[] = [];
-  /** 这些子会话 id 的 `cancel` 返回 rejected Promise，用来验证旧回退不吞错。 */
-  rejectCancelFor: string | null = null;
-  cancelError: Error = new Error('取消被宿主拒绝');
 
   private readonly scripts: Array<(signal: AbortSignal) => AsyncIterable<HostSessionFollowFrame>> = [];
   private created = 0;
@@ -188,11 +185,8 @@ class MockController implements HostSessionController {
 
   cancel(
     request: { readonly sessionId: string },
-  ): { readonly accepted: true } | Promise<{ readonly accepted: true }> {
+  ): { readonly accepted: true } {
     this.cancels.push({ sessionId: request.sessionId });
-    if (this.rejectCancelFor === request.sessionId) {
-      return Promise.reject(this.cancelError);
-    }
     return { accepted: true };
   }
 
@@ -328,34 +322,34 @@ async function captureUnhandled(run: () => Promise<void>): Promise<unknown[]> {
 
 // ------------------------------------------------------------------ S1
 
-test('S1 readSubagentController 认 interrupt / interruptByParent，缺服务或形状不符时为 null', OPTS, () => {
+test('S1 readSubagentController 认 interrupt / interruptByUser，缺服务或形状不符时为 null', OPTS, () => {
   const withInterrupt = readSubagentController(hostContext({
     subagents: { interrupt: () => ({ accepted: true }) },
   }));
   assert.notEqual(withInterrupt, null);
   assert.equal(typeof withInterrupt?.interrupt, 'function');
 
-  const withByParent = readSubagentController(hostContext({
-    subagents: { interruptByParent: () => ({ accepted: true }) },
+  const withByUser = readSubagentController(hostContext({
+    subagents: { interruptByUser: () => ({ accepted: true }) },
   }));
-  assert.notEqual(withByParent, null);
-  assert.equal(typeof withByParent?.interruptByParent, 'function');
+  assert.notEqual(withByUser, null);
+  assert.equal(typeof withByUser?.interruptByUser, 'function');
 
   const full = readSubagentController(hostContext({
     subagents: {
       interrupt: () => ({ accepted: true }),
-      interruptByParent: () => ({ accepted: true }),
+      interruptByUser: () => ({ accepted: true }),
     },
   }));
   assert.notEqual(full, null);
   assert.equal(typeof full?.interrupt, 'function');
-  assert.equal(typeof full?.interruptByParent, 'function');
+  assert.equal(typeof full?.interruptByUser, 'function');
 
   assert.equal(readSubagentController(hostContext({})), null);
   assert.equal(readSubagentController(hostContext({ subagents: null })), null);
   assert.equal(readSubagentController(hostContext({ subagents: {} })), null);
   assert.equal(readSubagentController(hostContext({ subagents: { interrupt: 'nope' } })), null);
-  assert.equal(readSubagentController(hostContext({ subagents: { interruptByParent: 1 } })), null);
+  assert.equal(readSubagentController(hostContext({ subagents: { interruptByUser: 1 } })), null);
 });
 
 test('S1 构造后才注册的 subagent / job 控制器，在无票据取消瞬间仍能取到', OPTS, async () => {
@@ -391,7 +385,7 @@ test('S1 构造后才注册的 subagent / job 控制器，在无票据取消瞬�
   await delay(10);
 
   assert.deepEqual(interrupts, [
-    { childId: 'child-1', reason: { kind: 'user', parentSessionId: 'sess-1' } },
+    { childId: 'child-1', reason: { kind: 'user' } },
   ]);
   assert.deepEqual(kills, [{ sessionId: 'sess-1', jobId: 'j1' }]);
   assert.deepEqual(mock.cancels, []);
@@ -402,7 +396,6 @@ test('S1 构造后才注册的 subagent / job 控制器，在无票据取消瞬�
 test('S2 有 interrupt 时按用户取消子代理，绝不再调 sessionController.cancel', OPTS, async () => {
   const mock = new MockController();
   const interrupts: Array<{ readonly childId: string; readonly reason: unknown }> = [];
-  const byParent: string[] = [];
   const kills: Array<{ readonly sessionId: string; readonly jobId: string }> = [];
   const agent = new InProcessDshAgent({
     controller: mock,
@@ -410,10 +403,6 @@ test('S2 有 interrupt 时按用户取消子代理，绝不再调 sessionControl
     subagentController: {
       interrupt(childId, reason) {
         interrupts.push({ childId, reason });
-        return { accepted: true };
-      },
-      interruptByParent(childId, parentSessionId, mode) {
-        byParent.push(`${childId}/${parentSessionId}/${mode}`);
         return { accepted: true };
       },
     },
@@ -430,26 +419,21 @@ test('S2 有 interrupt 时按用户取消子代理，绝不再调 sessionControl
   await delay(10);
 
   assert.deepEqual(interrupts, [
-    { childId: 'child-1', reason: { kind: 'user', parentSessionId: 'sess-1' } },
+    { childId: 'child-1', reason: { kind: 'user' } },
   ]);
-  assert.deepEqual(byParent, []);
   assert.deepEqual(kills, [{ sessionId: 'sess-1', jobId: 'j1' }]);
   assert.deepEqual(mock.cancels, []);
 });
 
-test('S2 仅有 interruptByParent 时按 continuable 模式中断', OPTS, async () => {
+test('S2 仅有 interruptByUser 时按 childId 中断', OPTS, async () => {
   const mock = new MockController();
-  const byParent: Array<{
-    readonly childId: string;
-    readonly parentSessionId: string;
-    readonly mode: 'continuable';
-  }> = [];
+  const byUser: string[] = [];
   const agent = new InProcessDshAgent({
     controller: mock,
     workDir: WORK,
     subagentController: {
-      interruptByParent(childId, parentSessionId, mode) {
-        byParent.push({ childId, parentSessionId, mode });
+      interruptByUser(childId) {
+        byUser.push(childId);
         return { accepted: true };
       },
     },
@@ -459,9 +443,7 @@ test('S2 仅有 interruptByParent 时按 continuable 模式中断', OPTS, async 
   agent.cancelTurn();
   await delay(10);
 
-  assert.deepEqual(byParent, [
-    { childId: 'child-1', parentSessionId: 'sess-1', mode: 'continuable' },
-  ]);
+  assert.deepEqual(byUser, ['child-1']);
   assert.deepEqual(mock.cancels, []);
 });
 
@@ -532,15 +514,11 @@ test('S2 interrupt 同步抛错要记日志，子代理仍留在活跃集合里�
   assert.deepEqual(mock.cancels, []);
 });
 
-test('S2 未注入 subagentController 时保留旧回退，异步拒绝也要进日志', OPTS, async () => {
+test('S2 未注入 subagentController 时不会向会话控制器取消子代理', OPTS, async () => {
   const mock = new MockController();
-  mock.rejectCancelFor = 'child-1';
-  mock.cancelError = new Error('会话控制器拒绝取消子代理');
-  const logs: string[] = [];
   const agent = new InProcessDshAgent({
     controller: mock,
     workDir: WORK,
-    log: (line) => { logs.push(line); },
   });
   await replyWithAsyncChild(mock, agent, 1, 'child-1', '查天气');
 
@@ -550,11 +528,7 @@ test('S2 未注入 subagentController 时保留旧回退，异步拒绝也要进
   });
 
   assert.deepEqual(rejections, []);
-  assert.deepEqual(mock.cancels, [{ sessionId: 'child-1' }]);
-  assert.equal(
-    logs.some((line) => line.includes('child-1') && line.includes('会话控制器拒绝取消子代理')),
-    true,
-  );
+  assert.deepEqual(mock.cancels, []);
 });
 
 // ------------------------------------------------------------------ S3

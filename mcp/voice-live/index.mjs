@@ -8,14 +8,15 @@
  * 流式和取消，SDK 这层不支持 —— 要让长回答（后台任务完成汇报）早点出声，就得
  * 在 dsh 进程内把 token 捞出来。
  *
- * `llm/stream` 是 cordis 的 waterfall 拦截点：
+ * DSH 0.3 用 `agent/assistant-stream` 事件广播流式帧：
  *
  * ```
- *   ctx.on('llm/stream', (options, next) => AsyncIterable<StreamChunk>)
+ *   ctx.on('agent/assistant-stream', (payload) => void)
  * ```
  *
- * 我们**只旁听不改写**：`yield` 原样转发每个 chunk，顺手把 `text-delta` 抄一份
- * 写进本地 TCP 连接。任何异常都吞掉 —— 这个插件出问题不能影响正常对话。
+ * 我们**只旁听不改写**：从 `payload.agent.session.id` 取会话、从 `payload.frame`
+ * 取帧，把 `text-delta` 抄一份写进本地 TCP 连接。任何异常都吞掉 ——
+ * 这个插件出问题不能影响正常对话。
  *
  * <h2>通道</h2>
  *
@@ -80,24 +81,56 @@ export function apply(ctx) {
   };
   connectOnce();
 
-  ctx.on('llm/stream', (options, next) => {
-    const sessionId = options?.sessionId;
-    // 没有 sessionId 的是旁路调用（压缩、会话标题这类），不往语音链路上送
-    if (typeof sessionId !== 'string' || sessionId === '') {
-      return next();
-    }
+  const tokenCounts = new Map();
 
-    const inner = next();
-    return (async function* tapped() {
-      let tokens = 0;
-      for await (const chunk of inner) {
-        if (chunk?.type === 'text-delta' && typeof chunk.text === 'string' && chunk.text !== '') {
-          tokens += 1;
+  ctx.on('agent/assistant-stream', (payload) => {
+    try {
+      const sessionId = payload?.agent?.session?.id;
+      // 只认 payload.agent.session.id；畸形值静默忽略，绝不读取顶层 sessionId。
+      if (typeof sessionId !== 'string' || sessionId === '') {
+        return;
+      }
+
+      const frame = payload?.frame;
+      if (frame?.type === 'start') {
+        // 新一轮开始：丢弃同一会话上一段未收尾的计数。
+        tokenCounts.set(sessionId, 0);
+        return;
+      }
+      if (frame?.type === 'chunk') {
+        const chunk = frame?.chunk;
+        if (
+          chunk?.type === 'text-delta'
+          && typeof chunk.text === 'string'
+          && chunk.text !== ''
+        ) {
+          tokenCounts.set(sessionId, (tokenCounts.get(sessionId) ?? 0) + 1);
           write({ t: 'delta', s: sessionId, text: chunk.text });
         }
-        yield chunk;
+        return;
       }
-      write({ t: 'end', s: sessionId, tokens });
-    })();
-  }, { global: true });
+
+      if (frame?.type === 'end') {
+        const tokens = tokenCounts.get(sessionId) ?? 0;
+        tokenCounts.delete(sessionId);
+        write({ t: 'end', s: sessionId, tokens });
+      }
+    } catch {
+      // 旁听失败一律吞掉，永不抛错或阻断宿主。
+    }
+  });
+
+  ctx.on('agent/disposed', (payload) => {
+    try {
+      const sessionId = payload?.session?.id
+        ?? payload?.agent?.session?.id
+        ?? payload?.sessionId;
+      if (typeof sessionId !== 'string' || sessionId === '') {
+        return;
+      }
+      tokenCounts.delete(sessionId);
+    } catch {
+      // 旁听失败一律吞掉，永不抛错或阻断宿主。
+    }
+  });
 }

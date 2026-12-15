@@ -26,10 +26,11 @@ import {
   type HostPetState,
   type HostWebServer,
 } from './host-mount.ts'
-import { HostSecurityGuard, type ConnectionFence } from './host-security.ts'
+import { HostSecurityGuard, type ConnectionFence, type HostPeerAdmission } from './host-security.ts'
 import {
   InProcessDshAgent,
   type HostJobController,
+  type HostJobsService,
   type HostSessionController,
   type HostSubagentController,
 } from './in-process-agent.ts'
@@ -181,32 +182,36 @@ export function readJobController(ctx: Context): HostJobController | null {
 /**
  * 宿主子代理控制器（`ctx.subagents`）：用户取消时真正中断运行中的子代理会话。
  *
- * 只认 `interrupt` / `interruptByParent` 两种入口 —— 精简宿主可能完全没有这个服务，
- * 或只挂了别的形状；缺了只影响取消得干不干净，不影响对话。
+ * 纯 0.3 接线：只认 `interrupt` / `interruptByUser` 两种入口 —— 精简宿主可能完全没有
+ * 这个服务，或只挂了别的形状；缺了只影响取消得干不干净，不影响对话。
  */
 export function readSubagentController(ctx: Context): HostSubagentController | null {
   const value = readHostService(ctx, 'subagents')
   if (typeof value !== 'object' || value === null) return null
   const controller = value as Partial<HostSubagentController>
-  if (typeof controller.interrupt !== 'function' && typeof controller.interruptByParent !== 'function') {
+  if (typeof controller.interrupt !== 'function' && typeof controller.interruptByUser !== 'function') {
     return null
   }
   return value as HostSubagentController
 }
 
-function resolveConnectionFence(ctx: Context): ConnectionFence | null {
+export function readJobsService(ctx: Context): HostJobsService | null {
+  const value = readHostService(ctx, 'jobs')
+  if (typeof value !== 'object' || value === null) return null
+  const service = value as Partial<HostJobsService>
+  if (typeof service.kill !== 'function') return null
+  return value as HostJobsService
+}
+
+export function resolveConnectionFence(ctx: Context): ConnectionFence | null {
   const connection = readHostService(ctx, 'connection')
   if (typeof connection !== 'object' || connection === null) return null
-  const requestRejection = (connection as { requestRejection?: unknown }).requestRejection
-  if (typeof requestRejection !== 'function') return null
-  const call = requestRejection as (this: unknown, req: IncomingMessage) => unknown
+  const admit = (connection as { admit?: unknown }).admit
+  if (typeof admit !== 'function') return null
+  const call = admit as (this: unknown, req: IncomingMessage) => HostPeerAdmission
   return {
-    requestRejection(req) {
-      const code = call.call(connection, req)
-      if (typeof code === 'number' || typeof code === 'boolean' || code === null || code === undefined) {
-        return code
-      }
-      return 403
+    admit(req) {
+      return call.call(connection, req)
     },
   }
 }
@@ -268,6 +273,7 @@ export function mountHostPlugin(
       workDir,
       sessionId: effectiveSessionId,
       log: report,
+      jobsServiceOf: () => readJobsService(ctx),
       // 仅为预启动 UI 会话列表占位：`boot-voice-stack.ts` 启动语音栈时会先 dispose 本实例，
       // 再换成持有唯一 `AnnouncementOutbox` 的实例。此处传 `null` 是刻意为之。
       outbox: null,

@@ -49,6 +49,7 @@
   config:
     provider: spawn
     toolName: subagent
+    maxDepth: 1
     agentOptions:
       reasoningEffort: max
 
@@ -56,8 +57,14 @@
   config:
     provider: fork
     toolName: subagent_fork
+    maxDepth: 1
     agentOptions:
       reasoningEffort: max
+
+# DSH 0.3 的 interrupt_agent 由 tool-subagent-control 提供。
+- id: tool-subagent-control
+  config:
+    interrupt: true
 
 # 显式写死这两项，不靠默认值：
 # - `promoteOnTimeout`：超时不杀，转后台。**这是 1 s 安全的前提** —— 如果它被关掉，
@@ -132,7 +139,7 @@
     # 把 dsh 内部的流式文本转成 harness 的侧通道（`VOICE_LIVE_PORT` 指到哪就发到哪）。
     #
     # 为什么不在 SDK 层做：`assistant/message` 是整段交付的，等它到齐，长回答
-    # （后台任务汇报）已经等了几秒。`llm/stream` 是 cordis 的 waterfall，能拿到
+    # （后台任务汇报）已经等了几秒。DSH 0.3 的 `agent/assistant-stream` 事件能拿到
     # 逐 token 的 delta。门槛（20 token 内不流式）在 harness 侧，不在插件里。
     - id: voice-live
       name: voice-live

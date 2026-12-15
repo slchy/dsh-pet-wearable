@@ -151,7 +151,7 @@ export class FakeSdk extends EventEmitter implements DshChild {
         if (sessionId !== undefined && this.resumeFailures.has(sessionId)) {
           this.send({ id, error: { code: -32001, message: 'fixture resume failure' } });
         } else {
-          this.send({ id, result: { sessionId } });
+          this.send({ id, result: {} });
         }
         return;
       case 'session/prompt': {

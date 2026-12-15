@@ -57,9 +57,10 @@
 - id: tool-subagent-fork
   disabled: true
 
-# 主对话一次只挂一个子代理，不需要列名单
-- id: tool-subagent-list-agents
-  disabled: true
+# DSH 0.3 的 interrupt_agent 由 tool-subagent-control 提供。
+- id: tool-subagent-control
+  config:
+    interrupt: true
 
 # ---- 关掉主对话用不到的工具 ----
 #
@@ -78,8 +79,6 @@
 - id: tool-goal           # 1731（create / update / get_goal）
   disabled: true
 - id: tool-skill          # 332
-  disabled: true
-- id: tool-working-directory  # 360
   disabled: true
 - id: tool-plugin-manager
   disabled: true

@@ -9,7 +9,7 @@
  * |---|---|
  * | `job/registered` | `{jobId, owner, kind, label, startedAt}` —— `bash run_in_background` 开跑 |
  * | `job/settled` | 同一个 `jobId` —— 结算；紧接着 dsh 自己开一轮汇报 |
- * | `subagent/catalog` | `{childId, label, childCreatedAt}` —— 派出了子代理 |
+ * | `subagent/catalog` | `{childId, name?, label, childCreatedAt}` —— 派出了子代理 |
  *
  * 两个容易踩的事实（都是实测）：
  * 1. **子代理的事件带自己的 sessionId**，而且子代理自己跑的 bash 也发 `job/registered`。
@@ -38,6 +38,8 @@ export interface ChildFact {
   readonly childId: string;
   readonly label: string;
   readonly at: number;
+  /** DSH 0.3 catalog 携带的子代理名称（用于 source_ids 等名称别名）。 */
+  readonly name?: string;
 }
 
 /** 结算后还能记多久（用户追问「刚才那个好了吗」的窗口） */
@@ -95,23 +97,34 @@ export class TaskBoard {
       const job = this.running.get(jobId);
       if (job === undefined) return;
       this.running.delete(jobId);
+      const finishedAt = data?.['finishedAt'];
+      const settledAt = data?.['settledAt'];
       this.recent.unshift({
         kind: job.kind,
         label: job.label,
-        settledAt: typeof data?.['settledAt'] === 'number' ? data['settledAt'] : this.now(),
+        settledAt: typeof finishedAt === 'number'
+          ? finishedAt
+          : typeof settledAt === 'number'
+            ? settledAt
+            : this.now(),
       });
       if (this.recent.length > RECENT_MAX) this.recent.length = RECENT_MAX;
       return;
     }
     if (type === 'subagent/catalog') {
-      // catalog 是「当前有哪些子代理」的版本化快照；version 0 带 childId + label
+      // catalog 是「当前有哪些子代理」的版本化快照；version 0 带 childId + name + label
       const childId = typeof data?.['childId'] === 'string' ? data['childId'] : '';
       const label = typeof data?.['label'] === 'string' ? data['label'] : '';
       if (childId === '') return;
+      const rawName = data?.['name'];
+      const name = typeof rawName === 'string' && rawName.trim() !== ''
+        ? rawName.trim()
+        : undefined;
       this.children.set(childId, {
         childId,
         label,
         at: typeof data?.['childCreatedAt'] === 'number' ? data['childCreatedAt'] : this.now(),
+        ...(name === undefined ? {} : { name }),
       });
       return;
     }

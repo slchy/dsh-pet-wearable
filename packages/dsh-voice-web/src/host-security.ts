@@ -12,8 +12,18 @@
 import { STATUS_CODES, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 
+export interface HostPeerScope {
+  readonly id?: string;
+  readonly principal?: { readonly kind?: string };
+  readonly signal?: { readonly aborted?: boolean };
+}
+
+export type HostPeerAdmission =
+  | { readonly peer: HostPeerScope }
+  | { readonly rejection: 401 | 403 | 503 };
+
 export interface ConnectionFence {
-  requestRejection(req: IncomingMessage): number | boolean | null | undefined;
+  admit(req: IncomingMessage): HostPeerAdmission;
 }
 
 /**
@@ -38,7 +48,7 @@ export function isLoopbackHostname(hostname: string): boolean {
 }
 
 export interface HostSecurityOptions {
-  /** Optional host connection service providing requestRejection(req) */
+  /** Optional DSH 0.3 host connection service providing admit(req) */
   readonly getConnectionFence?: () => ConnectionFence | null;
   /** Extra allowed Host / Host:port entries when host fence is unavailable (e.g. DSHV_TRUSTED_HOSTS) */
   readonly trustedHosts?: readonly string[];
@@ -80,17 +90,17 @@ export class HostSecurityGuard {
   }
 
   /** `null` 放行；否则是要写回的 HTTP 状态码。 */
-  rejectionCode(req: IncomingMessage): number | null {
+  rejectionCode(req: IncomingMessage, peer?: HostPeerScope): number | null {
     try {
-      return this.#decide(req);
+      return this.#decide(req, peer);
     } catch {
       return 403;
     }
   }
 
   /** 拒绝时写下状态码并结束响应。返回值表示这次是不是拒绝。 */
-  rejectIfNeeded(req: IncomingMessage, res: ServerResponse): boolean {
-    const code = this.rejectionCode(req);
+  rejectIfNeeded(req: IncomingMessage, res: ServerResponse, peer?: HostPeerScope): boolean {
+    const code = this.rejectionCode(req, peer);
     if (code === null) return false;
     res.statusCode = code;
     const phrase = reasonPhrase(code);
@@ -103,8 +113,8 @@ export class HostSecurityGuard {
    * 升级请求没有正常的响应对象。拒绝时写一行最小的 HTTP 错误然后拆掉套接字。
    * 返回值表示这次是不是拒绝。
    */
-  rejectUpgradeIfNeeded(req: IncomingMessage, socket: Duplex): boolean {
-    const code = this.rejectionCode(req);
+  rejectUpgradeIfNeeded(req: IncomingMessage, socket: Duplex, peer?: HostPeerScope): boolean {
+    const code = this.rejectionCode(req, peer);
     if (code === null) return false;
     const phrase = reasonPhrase(code) ?? 'Error';
     const payload = `HTTP/1.1 ${code} ${phrase}\r\nConnection: close\r\n\r\n`;
@@ -121,7 +131,7 @@ export class HostSecurityGuard {
     return true;
   }
 
-  #decide(req: IncomingMessage): number | null {
+  #decide(req: IncomingMessage, peer?: HostPeerScope): number | null {
     const resolved = resolveHost(req);
     if (resolved === null) return 403;
 
@@ -141,10 +151,16 @@ export class HostSecurityGuard {
       this.#emit('write', '已拒绝非回环写请求：Host 不在 adminHosts 中。');
       return 403;
     }
+    if (peer !== undefined) return validatePeer(peer);
     if (loaded.kind === 'missing') return null;
 
     try {
-      return interpretFence(loaded.fence.requestRejection(req));
+      const result = interpretAdmission(loaded.fence.admit(req));
+      if (!result.ok) {
+        this.#emit('fence', '宿主连接栅栏返回了无法识别的准入结果，已拒绝该请求。');
+        return 403;
+      }
+      return result.code;
     } catch {
       this.#emit('fence', '宿主连接栅栏出错，已拒绝该请求。');
       return 403;
@@ -292,16 +308,30 @@ function isCrossSite(req: IncomingMessage): boolean {
 function originAllowed(req: IncomingMessage, hostUrl: URL): boolean {
   const raw = req.headers?.origin;
   if (raw === undefined) return true;
-  if (Array.isArray(raw)) return false;
+  if (typeof raw !== 'string') return false;
   const origin = raw.trim();
-  if (origin.length === 0 || origin.toLowerCase() === 'null') return true;
+  if (origin.length === 0 || origin.toLowerCase() === 'null') return false;
   let originUrl: URL;
   try {
     originUrl = new URL(origin);
   } catch {
     return false;
   }
+  if (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') return false;
   if (originUrl.host === '') return false;
+  // 严格校验 Origin 原始文本：去协议后不得出现路径（含 `/.`）、查询、锚点、凭据或空白。
+  const afterScheme = origin.replace(/^https?:\/\//i, '');
+  if (
+    afterScheme === ''
+    || /[/?#@\\\s]/.test(afterScheme)
+    || originUrl.pathname !== '/'
+    || originUrl.search !== ''
+    || originUrl.hash !== ''
+    || originUrl.username !== ''
+    || originUrl.password !== ''
+  ) {
+    return false;
+  }
   return originUrl.host.toLowerCase() === hostUrl.host.toLowerCase();
 }
 
@@ -309,14 +339,66 @@ function isWriteMethod(method: string | undefined): boolean {
   return method !== undefined && WRITE_METHODS.has(method.toUpperCase());
 }
 
-function interpretFence(verdict: unknown): number | null {
-  if (typeof verdict === 'number') {
-    if (!Number.isFinite(verdict)) return 403;
-    return verdict;
+function validatePeer(peer: HostPeerScope): number | null {
+  if (peer.signal?.aborted === true) return 401;
+  if (peer.principal?.kind !== 'owner') return 403;
+  return null;
+}
+
+type AdmissionResult =
+  | { readonly ok: true; readonly code: number | null }
+  | { readonly ok: false };
+
+function checkThenableAdmission(admission: unknown): 'thenable' | 'plain' | 'throw' {
+  if (admission === null) return 'plain';
+  if (typeof admission !== 'object' && typeof admission !== 'function') return 'plain';
+  try {
+    return typeof Reflect.get(admission, 'then') === 'function' ? 'thenable' : 'plain';
+  } catch {
+    return 'throw';
   }
-  if (verdict === true) return 403;
-  if (verdict === false || verdict === null || verdict === undefined) return null;
-  return 403;
+}
+
+function swallowRejectedAdmission(admission: PromiseLike<unknown>): void {
+  try {
+    const chained: unknown = admission.then(() => {}, () => {});
+    if (chained === null || chained === undefined) return;
+    if (typeof chained !== 'object' && typeof chained !== 'function') return;
+    const then = Reflect.get(chained, 'then');
+    if (typeof then !== 'function') return;
+    try {
+      (chained as PromiseLike<unknown>).then(() => {}, () => {});
+    } catch {
+      // then 链自身同步抛错也不能把请求处理打穿。
+    }
+  } catch {
+    // then 读/调用抛错同样按失败关闭处理。
+  }
+}
+
+function interpretAdmission(admission: unknown): AdmissionResult {
+  // 异步主机栅栏返回的 Promise / thenable 或敌意 `then` getter 一律失败关闭，
+  // 并在 thenable 场景同步挂上空处理器吞掉异步拒绝，避免宿主进程因 unhandledRejection 崩溃。
+  const thenableKind = checkThenableAdmission(admission);
+  if (thenableKind === 'throw') return { ok: false };
+  if (thenableKind === 'thenable') {
+    swallowRejectedAdmission(admission as PromiseLike<unknown>);
+    return { ok: false };
+  }
+  if (typeof admission !== 'object' || admission === null) return { ok: false };
+  if ('rejection' in admission) {
+    const rejection = Reflect.get(admission, 'rejection');
+    if (rejection === 401 || rejection === 403 || rejection === 503) {
+      return { ok: true, code: rejection };
+    }
+    return { ok: false };
+  }
+  if ('peer' in admission) {
+    const peer = Reflect.get(admission, 'peer');
+    if (typeof peer !== 'object' || peer === null) return { ok: false };
+    return { ok: true, code: validatePeer(peer as HostPeerScope) };
+  }
+  return { ok: false };
 }
 
 function reasonPhrase(code: number): string | undefined {

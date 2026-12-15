@@ -490,6 +490,10 @@ export class DshSession {
    * 只恢复**已持久化的预期 parent**：本地指针不一致、headless、或已有别的
    * 会话打开时都返回失败，绝不改指针、不落新会话、不发 prompt。宿主恢复出的
    * 实际 sessionId 与预期不一致，同样按失败返回。
+   *
+   * DSH 0.3 的 `session/resume` 成功可能只返回 `{}`（不回显 id），按确认恢复了
+   * 请求的 expected 处理并发放 continuation lease；非对象 / null 结果或带不同
+   * 非空字符串 `sessionId` 的响应仍 fail-closed 拒绝。
    */
   async resumeForContinuation(expectedParentSessionId: string): Promise<{
     readonly sessionId: string | null;
@@ -515,17 +519,27 @@ export class DshSession {
     }
 
     await this.sdk.ensure();
-    const result = await this.sdk.rpc('session/resume', { sessionId: expected });
-    const rawId = result !== null && typeof result === 'object'
-      ? (result as { sessionId?: unknown }).sessionId
-      : undefined;
-    // 续作必须拿到宿主显式返回的实际 sessionId；`{}` 或空 id 不是恢复证据。
-    const actual = typeof rawId === 'string' && rawId !== '' ? rawId : null;
-    if (actual !== expected) {
-      // 没拿到实际 id，或宿主打开了另一个会话：文件里的旧 parent 指针保持不变，
-      // 但不能再声称预期会话已打开。
+    const result: unknown = await this.sdk.rpc('session/resume', { sessionId: expected });
+    // DSH 0.3 成功返回 `{}`（不回显 id）：确认恢复的就是本次请求的 expected。
+    // 除此之外只接受显式回显同一 sessionId 且未声明 `resumed: false` 的响应；
+    // 非对象 / null / 数组 / 其它任意非空对象一律 fail-closed 拒绝。
+    if (result === null || typeof result !== 'object') {
       this.openSessionId = null;
-      return { sessionId: actual, resumed: false };
+      return { sessionId: null, resumed: false };
+    }
+    const proto = Object.getPrototypeOf(result);
+    if (proto !== Object.prototype && proto !== null) {
+      this.openSessionId = null;
+      return { sessionId: null, resumed: false };
+    }
+    const record = result as Record<string, unknown>;
+    const emptyObject = Object.keys(record).length === 0;
+    const rawId = record['sessionId'];
+    const matchingId = typeof rawId === 'string' && rawId === expected;
+    const accepted = emptyObject || (matchingId && record['resumed'] !== false);
+    if (!accepted) {
+      this.openSessionId = null;
+      return { sessionId: null, resumed: false };
     }
     this.openSessionId = expected;
     return this.issueContinuationLease(expected);

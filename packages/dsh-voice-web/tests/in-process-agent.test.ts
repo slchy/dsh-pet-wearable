@@ -844,7 +844,7 @@ test('队列模式忽略旧轮的 turn/end，不把上一轮收尾当本轮结�
     {
       type: 'snapshot',
       cursor,
-      status: 'running',
+      assistantStream: {},
       records: [],
       hasMore: false,
     },
@@ -1041,12 +1041,19 @@ test('常驻看门狗只念自发结论：网页输入、语音 prompt、空回�
 
 test('无票据 cancelTurn 在主轮空闲时也停掉子代理和后台 job', OPTS, async () => {
   const mock = new MockController();
+  const interrupts: unknown[][] = [];
   const kills: Array<{ sessionId: string; jobId: string }> = [];
   const logs: string[] = [];
   const agent = new InProcessDshAgent({
     controller: mock,
     workDir: WORK,
     log: (line) => { logs.push(line); },
+    subagentController: {
+      interrupt(...args) {
+        interrupts.push(args);
+        return { accepted: true };
+      },
+    },
     jobController: {
       kill(request) {
         kills.push({ sessionId: request.sessionId, jobId: request.jobId });
@@ -1070,7 +1077,8 @@ test('无票据 cancelTurn 在主轮空闲时也停掉子代理和后台 job', O
 
   agent.cancelTurn();
 
-  assert.deepEqual(mock.cancels, [{ sessionId: 'child-9' }]);
+  assert.deepEqual(mock.cancels, []);
+  assert.deepEqual(interrupts, [['child-9', { kind: 'user' }]]);
   assert.deepEqual(kills, [{ sessionId: 'sess-1', jobId: 'j9' }]);
   assert.equal(agent.taskStatus(), '后台任务：现在没有任何后台任务在跑，也没刚结束的。');
   assert.equal(logs.some((line) => line.includes('已停掉 1 个子代理、1 个后台任务')), true);
@@ -1366,7 +1374,17 @@ test('tool-jobs 回调轮用 tool/call(job_output) 的 job_id 作为 meta.target
 
 test('send_message 唤醒的子代理可被无票据 cancelTurn 取消', OPTS, async () => {
   const mock = new MockController();
-  const agent = new InProcessDshAgent({ controller: mock, workDir: WORK });
+  const interrupts: unknown[][] = [];
+  const agent = new InProcessDshAgent({
+    controller: mock,
+    workDir: WORK,
+    subagentController: {
+      interrupt(...args) {
+        interrupts.push(args);
+        return { accepted: true };
+      },
+    },
+  });
 
   mock.enqueue([
     { type: 'snapshot', cursor: 1, records: [], hasMore: false },
@@ -1384,6 +1402,7 @@ test('send_message 唤醒的子代理可被无票据 cancelTurn 取消', OPTS, a
 
   agent.cancelTurn();
 
-  assert.deepEqual(mock.cancels, [{ sessionId: 'child-cont' }]);
+  assert.deepEqual(mock.cancels, []);
+  assert.deepEqual(interrupts, [['child-cont', { kind: 'user' }]]);
   assert.equal(agent.taskStatus(), '后台任务：现在没有任何后台任务在跑，也没刚结束的。');
 });

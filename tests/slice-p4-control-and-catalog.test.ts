@@ -167,7 +167,7 @@ test('P4.2 apply exposes descriptions from tool schemas while denying those exte
   };
   const ctx = {
     tools: {
-      schemas: () => schemas,
+      getAll: () => schemas,
       guard: (_handler: unknown) => undefined,
     },
     on(event: string, listener: EventListener) {

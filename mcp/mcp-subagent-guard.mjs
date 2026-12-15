@@ -318,7 +318,7 @@ export function createVoiceReportTool() {
   return {
     name: VOICE_REPORT_TOOL_NAME,
     description:
-      '把要播报给用户的最终结论作为结构化事实条目提交，并结束本轮。汇总核实结果、后台任务结果或需要逐条确认的汇报时，优先用 entries 提交结构化条目；source_ids 直接照抄自完成通知首行「Background subagent <UUID> finished」或派发返回的真实 ID，严禁编造。每条 items 是一句可直接念出的事实，不要寒暄、来源脚注或免责套话。',
+      '把要播报给用户的最终结论作为结构化事实条目提交，并结束本轮。汇总核实结果、后台任务结果或需要逐条确认的汇报时，优先用 entries 提交结构化条目；source_ids 照抄完成通知首行「Background subagent <name> finished」中的 <name>，或派发返回的真实 name 或后台 jobId，严禁编造。每条 items 是一句可直接念出的事实，不要寒暄、来源脚注或免责套话。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -331,7 +331,7 @@ export function createVoiceReportTool() {
         },
         entries: {
           type: 'array',
-          description: '可选结构化播报条目；汇报关联后台 subagent/job 结果时优先使用 entries，每项独立任务单独一个 entry，source_ids 直接照抄自完成通知首行「Background subagent <UUID> finished」或派发返回的真实 ID，严禁编造。',
+          description: '可选结构化播报条目；汇报关联后台 subagent/job 结果时优先使用 entries，每项独立任务单独一个 entry，source_ids 照抄完成通知首行「Background subagent <name> finished」中的 <name>，或派发返回的真实 name 或后台 jobId，严禁编造。',
           items: {
             type: 'object',
             additionalProperties: false,
@@ -340,7 +340,7 @@ export function createVoiceReportTool() {
               speech: { type: 'string', description: '可直接朗读的单条事实结论。' },
               source_ids: {
                 type: 'array',
-                description: '可选：本条对应的宿主异步目标 ID（subagent childId 或 jobId）。优先用 entries 提交结构化结论时，source_ids 直接照抄自完成通知首行「Background subagent <UUID> finished」或派发返回的真实 ID，严禁编造。',
+                description: '可选：本条对应的宿主异步目标 ID（subagent childId 或 jobId）。优先用 entries 提交结构化结论时，source_ids 照抄完成通知首行「Background subagent <name> finished」中的 <name>，或派发返回的真实 name 或后台 jobId，严禁编造。',
                 items: { type: 'string' },
               },
             },
@@ -537,7 +537,7 @@ export function evaluateMainAgentMcpGuard(execution, config) {
 }
 
 function readToolSchemas(ctx) {
-  return typeof ctx?.tools?.schemas === 'function' ? ctx.tools.schemas() : [];
+  return typeof ctx?.tools?.getAll === 'function' ? ctx.tools.getAll() : null;
 }
 
 function releaseRestriction(entry) {
@@ -576,7 +576,12 @@ export function apply(ctx, config) {
       return;
     }
 
-    const { toolNames } = collectExternalMcpTools(readToolSchemas(ctx), config);
+    const initialSchemas = readToolSchemas(ctx);
+    // 缺失 DSH 0.3 `ctx.tools.getAll()` 时保持 fail-closed：绝不按空清单释放现有 deny 限制。
+    if (initialSchemas === null) {
+      return;
+    }
+    const { toolNames } = collectExternalMcpTools(initialSchemas, config);
     const nextKey = toolNames.join('\0');
 
     // 重入防护：restrict() 与 restriction disposer 都可能同步触发 tools/change。
@@ -595,7 +600,11 @@ export function apply(ctx, config) {
         if (tracked.get(agent) !== entry) {
           return;
         }
-        const current = collectExternalMcpTools(readToolSchemas(ctx), config).toolNames;
+        const roundSchemas = readToolSchemas(ctx);
+        if (roundSchemas === null) {
+          return;
+        }
+        const current = collectExternalMcpTools(roundSchemas, config).toolNames;
         const currentKey = current.join('\0');
         entry.resyncPending = false;
         if (currentKey === entry.lastDenyKey) {
@@ -697,7 +706,7 @@ export function apply(ctx, config) {
         order: VOICE_REPORT_CATALOG_CONTEXT_ORDER,
         // 动态读取：目录随 tools/change 更新，但不改静态系统前缀，缓存不受影响。
         text: () => {
-          const schemas = readToolSchemas(ctx);
+          const schemas = readToolSchemas(ctx) ?? [];
           const { serverNames } = collectExternalMcpTools(schemas, config);
           return buildExternalMcpCatalogText(
             serverNames,

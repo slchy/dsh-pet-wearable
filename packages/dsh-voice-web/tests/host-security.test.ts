@@ -6,7 +6,9 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { test } from 'node:test';
 import type { Duplex } from 'node:stream';
 
-import { HostSecurityGuard, isLoopbackHostname } from '../src/host-security.ts';
+import { HostSecurityGuard, isLoopbackHostname, type HostPeerAdmission } from '../src/host-security.ts';
+
+const ownerAdmission: HostPeerAdmission = { peer: { principal: { kind: 'owner' } } };
 
 function request(
   method: string,
@@ -114,7 +116,7 @@ test('回环 GET 放行；坏 Host、跨站和不一致的 Origin 一律 403', (
   );
   assert.equal(
     guard.rejectionCode(request('GET', { host: 'localhost', origin: 'null' })),
-    null,
+    403,
   );
   assert.equal(
     guard.rejectionCode(request('GET', { host: 'localhost', origin: 'not a url' })),
@@ -137,10 +139,10 @@ test('非回环主机：无栅栏且不在 trustedHosts 时拒绝，在名单里
   let seen = 0;
   const delegated = new HostSecurityGuard({
     getConnectionFence: () => ({
-      requestRejection(req) {
+      admit(req) {
         seen += 1;
         assert.equal(req.headers.host, 'app.example');
-        return null;
+        return ownerAdmission;
       },
     }),
   });
@@ -162,9 +164,9 @@ test('POST 在非回环上即使栅栏放行也拒绝，除非列入 adminHosts'
   const warnings: string[] = [];
   const guarded = new HostSecurityGuard({
     getConnectionFence: () => ({
-      requestRejection() {
+      admit() {
         seen += 1;
-        return false;
+        return ownerAdmission;
       },
     }),
     warn(message) {
@@ -183,19 +185,19 @@ test('POST 在非回环上即使栅栏放行也拒绝，除非列入 adminHosts'
 
   const trustedOnly = new HostSecurityGuard({
     trustedHosts: ['app.example'],
-    getConnectionFence: () => ({ requestRejection: () => false }),
+    getConnectionFence: () => ({ admit: () => ownerAdmission }),
   });
   assert.equal(trustedOnly.rejectionCode(request('POST', { host: 'app.example' })), 403);
 
   const admin = new HostSecurityGuard({
     adminHosts: ['app.example:9443'],
-    getConnectionFence: () => ({ requestRejection: () => 401 }),
+    getConnectionFence: () => ({ admit: () => ({ rejection: 401 }) }),
   });
   assert.equal(admin.rejectionCode(request('POST', { host: 'app.example:9443' })), 401);
 
   const adminByName = new HostSecurityGuard({
     adminHosts: ['app.example'],
-    getConnectionFence: () => ({ requestRejection: () => false }),
+    getConnectionFence: () => ({ admit: () => ownerAdmission }),
   });
   assert.equal(adminByName.rejectionCode(request('POST', { host: 'app.example:9443' })), null);
 
@@ -205,29 +207,27 @@ test('POST 在非回环上即使栅栏放行也拒绝，除非列入 adminHosts'
   );
 });
 
-test('栅栏的 401、true 和抛错按失败关闭解释', () => {
+test('栅栏透传拒绝状态码，允许 owner，抛错时失败关闭', () => {
   const unauthorized = new HostSecurityGuard({
-    getConnectionFence: () => ({ requestRejection: () => 401 }),
+    getConnectionFence: () => ({ admit: () => ({ rejection: 401 }) }),
   });
   assert.equal(unauthorized.rejectionCode(request('GET', { host: 'app.example' })), 401);
   assert.equal(unauthorized.rejectionCode(request('GET', { host: 'localhost' })), 401);
 
   const forbidden = new HostSecurityGuard({
-    getConnectionFence: () => ({ requestRejection: () => true }),
+    getConnectionFence: () => ({ admit: () => ({ rejection: 403 }) }),
   });
   assert.equal(forbidden.rejectionCode(request('GET', { host: 'localhost' })), 403);
 
-  for (const verdict of [false, null, undefined] as const) {
-    const allowed = new HostSecurityGuard({
-      getConnectionFence: () => ({ requestRejection: () => verdict }),
-    });
-    assert.equal(allowed.rejectionCode(request('GET', { host: 'app.example' })), null, String(verdict));
-  }
+  const allowed = new HostSecurityGuard({
+    getConnectionFence: () => ({ admit: () => ownerAdmission }),
+  });
+  assert.equal(allowed.rejectionCode(request('GET', { host: 'app.example' })), null);
 
   const warnings: string[] = [];
   const broken = new HostSecurityGuard({
     getConnectionFence: () => ({
-      requestRejection() {
+      admit() {
         throw new Error('fence down');
       },
     }),
@@ -267,7 +267,7 @@ test('自检里的意外异常失败关闭为 403', () => {
 
 test('rejectIfNeeded 拒绝时写状态码并结束响应，放行时不动响应', () => {
   const guard = new HostSecurityGuard({
-    getConnectionFence: () => ({ requestRejection: () => 401 }),
+    getConnectionFence: () => ({ admit: () => ({ rejection: 401 }) }),
   });
 
   const rejected = response();
@@ -295,7 +295,7 @@ test('rejectUpgradeIfNeeded 在坏 Origin 上写 HTTP 403 并拆掉套接字', (
   assert.deepEqual(socket.events(), ['write', 'destroy']);
 
   const unauthorized = new HostSecurityGuard({
-    getConnectionFence: () => ({ requestRejection: () => 401 }),
+    getConnectionFence: () => ({ admit: () => ({ rejection: 401 }) }),
   });
   const denied = upgradeSocket();
   assert.equal(

@@ -25,15 +25,15 @@ const { createVoiceReportTool } = await import(
   createVoiceReportTool(): { readonly description: string; readonly parameters: Schema };
 };
 
-const FINISHED_NOTICE = /Background\s+subagent\s+<UUID>\s+finished/iu;
+const FINISHED_NOTICE = /Background\s+subagent\s+<name>\s+finished/iu;
 const FIRST_LINE = /首行|第一行|开头一行|first line/iu;
-const RETURNED_ID = /(?:派发|调度|dispatch)[^。；\n]{0,30}(?:返回|return)[^。；\n]{0,30}(?:真实|实际|real|actual)[^。；\n]{0,15}\b(?:UUID|ID|childId|jobId)\b/iu;
 const NO_INVENTED_IDS = /(?:严禁|禁止|不得|不要|不许|不能|不可|绝不|别)[^。；\n]{0,10}(?:编造|捏造|伪造|瞎填|虚构)|(?:never|do not)\s+(?:invent|fabricate|make up)/iu;
 const PREFER_ENTRIES = /(?:优先|首选|prefer)[^。；\n]{0,35}\bentries\b|\bentries\b[^。；\n]{0,20}(?:优先|首选)/iu;
 
 function assertNoticeSource(description: string): void {
-  assert.match(description, FINISHED_NOTICE, '必须给出完成通知的真实 ID 格式');
-  assert.match(description, FIRST_LINE, '必须指明 ID 在完成通知首行');
+  assert.match(description, FINISHED_NOTICE, '完成通知首行提供子代理 name');
+  assert.doesNotMatch(description, /<UUID>/iu);
+  assert.match(description, FIRST_LINE, '必须指明 name 在完成通知首行');
   assert.match(description, /抄写|照抄|原样|复制|提取|取自|copy|extract/iu);
   assert.match(description, NO_INVENTED_IDS);
 }
@@ -84,11 +84,7 @@ test('S1 headless callback rules use voice_report entries with real source_ids',
   assert.match(prompt, /\bvoice_report\b/u);
   assert.match(prompt, /\bentries\b/u);
   assert.match(prompt, /\bsource_ids\b/u);
-  assert.ok(
-    (FINISHED_NOTICE.test(prompt) && FIRST_LINE.test(prompt)) || RETURNED_ID.test(prompt),
-    'source_ids 必须来自完成通知首行或派发返回的真实 ID',
-  );
-  assert.match(prompt, NO_INVENTED_IDS);
+  assertNoticeSource(prompt);
 });
 
 const FALLBACK_MS = 1_000;

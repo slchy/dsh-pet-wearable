@@ -11,6 +11,7 @@ import { randomUUID } from 'node:crypto';
 
 import type { AnnouncementOutbox } from './voice/announcement-outbox.ts';
 import type { BackgroundTaskLedgerV2 } from './voice/background-task-ledger-v2.ts';
+import { isAbortBackendError } from './voice/backend-error.ts';
 import { hasSubstantivePrefix, splitLeadingControlTags } from './voice/control-tags.ts';
 import type { TurnTicket } from './voice/dialog-fsm.ts';
 import { cleanForSpeech, containsLegacyAsyncMarker, parseEmotion } from './voice/emotion.ts';
@@ -160,6 +161,7 @@ export interface HostSessionController {
   follow(
     request: {
       readonly address: { readonly kind: 'session'; readonly sessionId: string };
+      readonly activate?: boolean;
       readonly assistantStream?: true;
       readonly maxMessages?: number;
     },
@@ -177,17 +179,18 @@ export interface HostJobController {
   kill(request: { readonly sessionId: string; readonly jobId: string }): unknown;
 }
 
-/** 宿主 `subagents` 服务：负责按子会话 id 真正中断运行中的子代理。 */
+/** 可选底层 `ctx.jobs` 服务（`jobController` 不可用时的 0.3 回退）。 */
+export interface HostJobsService {
+  kill(id: string, caller?: string, reason?: string): unknown;
+}
+
+/** 宿主 `subagents` 服务：负责按子会话 id 真正中断运行中的子代理（DSH 0.3 入口）。 */
 export interface HostSubagentController {
   interrupt?(
     childSessionId: string,
-    reason?: { readonly kind: 'user' | 'parent' | 'system'; readonly parentSessionId?: string },
+    authority?: { readonly kind: 'user' },
   ): unknown;
-  interruptByParent?(
-    childSessionId: string,
-    parentSessionId: string,
-    mode: 'continuable',
-  ): unknown;
+  interruptByUser?(childSessionId: string): unknown;
 }
 
 export interface InProcessDshAgentOptions {
@@ -208,6 +211,10 @@ export interface InProcessDshAgentOptions {
   readonly jobController?: HostJobController | null;
   /** 可选：延迟读取宿主 `jobController`，兼容晚注册服务。 */
   readonly jobControllerOf?: () => HostJobController | null;
+  /** 可选：底层 `ctx.jobs` 服务（`jobController` 缺失时的 0.3 回退）。 */
+  readonly jobsService?: HostJobsService | null;
+  /** 可选：延迟读取宿主 `ctx.jobs`。 */
+  readonly jobsServiceOf?: () => HostJobsService | null;
   /** 可选：停运行中 `subagent` 用（宿主 `ctx.subagents`）。 */
   readonly subagentController?: HostSubagentController | null;
   /** 可选：延迟读取宿主 `ctx.subagents`，兼容晚注册服务。 */
@@ -286,6 +293,8 @@ class TurnState {
   readonly startedSubagentIds = new Set<string>();
   /** 本轮内已经收到 `subagent-settled` 通知的子代理 id。 */
   readonly settledSubagentIds = new Set<string>();
+  /** 已发出 `interrupt_agent`、尚未收到匹配 `tool/result` 的调用（callId → targetId）。 */
+  readonly pendingInterruptCalls = new Map<string, string>();
   /** 这一轮注册过的后台 `job`（`run_in_background: true`）。 */
   readonly startedJobIds = new Set<string>();
   /** 已经结算的后台 `job`；`job/settled` 可能永远不来（aborted）。 */
@@ -468,6 +477,13 @@ interface ChildFact {
   readonly at: number;
 }
 
+interface SnapshotCatalogEntry {
+  readonly sessionId: string | null;
+  readonly childId: string;
+  readonly name: string;
+  readonly data: Record<string, unknown>;
+}
+
 const TASK_RECENT_MS = 120_000;
 const TASK_RECENT_MAX = 4;
 const TASK_LABEL_MAX = 28;
@@ -478,6 +494,10 @@ class TaskMemo {
   private readonly recent: SettledFact[] = [];
   private readonly children = new Map<string, ChildFact>();
   private readonly mainSessionId: () => string | null;
+  /** 会话级 `subagent/catalog` 别名表：同一名称可能对应多个 childId（重名歧义）。 */
+  private readonly subagentNameToIds = new Map<string, Set<string>>();
+  /** 已在 `subagent/catalog` 登记过的规范 childId。 */
+  private readonly knownSubagentIds = new Set<string>();
 
   constructor(mainSessionId: () => string | null) {
     this.mainSessionId = mainSessionId;
@@ -493,7 +513,7 @@ class TaskMemo {
     return [...this.running.values()].sort((a, b) => a.startedAt - b.startedAt);
   }
 
-  /** 还没回结果的子代理会话 id。取消时按它 `controller.cancel`。 */
+  /** 还没回结果的子代理会话 id。取消时按它走宿主 `subagents.interrupt`。 */
   activeChildIds(): readonly string[] {
     return [...this.children.keys()];
   }
@@ -506,11 +526,81 @@ class TaskMemo {
     for (const jobId of jobIds) this.running.delete(jobId);
   }
 
+  /**
+   * 把工具参数里的目标引用解析为规范 childId。
+   *
+   * 规范 ID 优先：已登记的 `knownSubagentIds` 原样保留，绝不被另一子代理的
+   * 同名别名改写；未登记的引用按会话内唯一名称解析，重名歧义 fail-closed 返回
+   * 空串；完全未知的原始值原样保留（兼容既有显式 childId 参数）。
+   */
+  resolveSubagentTarget(reference: string): string {
+    const raw = reference.trim();
+    if (raw === '') return '';
+    if (this.knownSubagentIds.has(raw)) return raw;
+    const ids = this.subagentNameToIds.get(raw);
+    if (ids === undefined) return raw;
+    if (ids.size !== 1) return '';
+    const only = ids.values().next();
+    return only.done === true ? '' : only.value;
+  }
+
+  /**
+   * 事件是否归属于当前绑定的主会话：显式父会话必须一致，事件自身的
+   * sessionId 只能是空（主会话流）或主会话 id；孙代/异父 catalog 不得污染别名表。
+   */
+  private catalogOwnedByMain(
+    eventSessionId: string | null,
+    data: Record<string, unknown> | undefined,
+    mainOverride?: string,
+  ): boolean {
+    const main = (mainOverride ?? this.mainSessionId() ?? '').trim();
+    if (main === '') return false;
+    const rawParent = data?.['parentSessionId'];
+    if (rawParent !== undefined && rawParent !== null) {
+      if (typeof rawParent !== 'string') return false;
+      const parent = rawParent.trim();
+      if (parent !== '') return parent === main;
+    }
+    if (eventSessionId !== null && eventSessionId.trim() !== main) return false;
+    return true;
+  }
+
+  private registerSubagentAlias(childId: string, name: string): void {
+    if (childId === '') return;
+    this.knownSubagentIds.add(childId);
+    if (name === '') return;
+    let ids = this.subagentNameToIds.get(name);
+    if (ids === undefined) {
+      ids = new Set<string>();
+      this.subagentNameToIds.set(name, ids);
+    }
+    ids.add(childId);
+  }
+
+  /** 从开场 / 恢复 snapshot 预热子代理别名表（历史 catalog 不算活跃任务）。 */
+  prewarmSnapshot(mainSessionId: string, frame: HostSessionFollowFrame): void {
+    const main = (this.mainSessionId() ?? mainSessionId).trim();
+    if (main === '') return;
+    for (const entry of catalogEntriesFromSnapshotRecords(frame.records)) {
+      if (!this.catalogOwnedByMain(entry.sessionId, entry.data, main)) continue;
+      this.registerSubagentAlias(entry.childId, entry.name);
+    }
+    const projections = asRecord(frame.projections);
+    const values = projections === null ? null : asRecord(projections['values']);
+    const catalog = values?.['subagentCatalog'] ?? projections?.['subagentCatalog'];
+    for (const entry of catalogEntriesFromProjection(catalog)) {
+      if (!this.catalogOwnedByMain(entry.sessionId, entry.data, main)) continue;
+      this.registerSubagentAlias(entry.childId, entry.name);
+    }
+  }
+
   /** 换绑 / 重置 / 关闭：旧会话上的事实全部作废。 */
   clearAll(): void {
     this.running.clear();
     this.recent.length = 0;
     this.children.clear();
+    this.subagentNameToIds.clear();
+    this.knownSubagentIds.clear();
   }
 
   /**
@@ -523,6 +613,7 @@ class TaskMemo {
     type: string,
     data: Record<string, unknown> | undefined,
     aborted = false,
+    eventSessionId: string | null = sessionId,
   ): void {
     if (type === 'job/registered') {
       const jobId = typeof data?.['jobId'] === 'string' ? data['jobId'] : '';
@@ -541,20 +632,30 @@ class TaskMemo {
       const job = this.running.get(jobId);
       if (job === undefined) return;
       this.running.delete(jobId);
+      const finishedAt = data?.['finishedAt'];
+      const settledAt = data?.['settledAt'];
       this.recent.unshift({
         kind: job.kind,
         label: job.label,
-        settledAt: typeof data?.['settledAt'] === 'number' ? data['settledAt'] : Date.now(),
+        settledAt: typeof finishedAt === 'number' && Number.isFinite(finishedAt)
+          ? finishedAt
+          : typeof settledAt === 'number' && Number.isFinite(settledAt)
+            ? settledAt
+            : Date.now(),
       });
       if (this.recent.length > TASK_RECENT_MAX) this.recent.length = TASK_RECENT_MAX;
       return;
     }
     if (type === 'subagent/catalog') {
-      // 只有 catalog 带真正的 `childId`（= 子代理会话 id，取消时要按它 `cancel`）。
+      // 只有 catalog 带真正的 `childId`（= 子代理会话 id，取消时要按它 `interrupt`）。
       // `tool/call` 里没有这个 id，所以不在这里造占位：用假 id 取消会打到不存在的会话。
-      const childId = typeof data?.['childId'] === 'string' ? data['childId'] : '';
-      const label = typeof data?.['label'] === 'string' ? data['label'] : '';
+      const childId = typeof data?.['childId'] === 'string' ? data['childId'].trim() : '';
       if (childId === '') return;
+      // 孙代 / 异父子代理的 catalog 不属于当前绑定主会话：忽略，避免同名污染别名表。
+      if (!this.catalogOwnedByMain(eventSessionId, data)) return;
+      const rawName = typeof data?.['name'] === 'string' ? data['name'].trim() : '';
+      this.registerSubagentAlias(childId, rawName);
+      const label = typeof data?.['label'] === 'string' ? data['label'] : rawName;
       this.children.set(childId, {
         childId,
         label,
@@ -567,9 +668,21 @@ class TaskMemo {
      * 这里补一条占位，用户说「别查了」时才能按 `sessionId` 取消到它。
      */
     if (type === 'tool/call' && sessionId === this.mainSessionId() && toolNameOf(data) === 'send_message') {
-      const targetId = subagentTargetIdFromToolCall(data);
+      const targetId = this.resolveSubagentTarget(subagentTargetReferenceFromToolCall(data));
       if (targetId === '' || targetId === this.mainSessionId() || this.children.has(targetId)) return;
       this.children.set(targetId, { childId: targetId, label: '继续子代理', at: Date.now() });
+      return;
+    }
+    /*
+     * DSH 0.3 宿主内建 `interrupt_agent` 工具：解析到的规范目标已由宿主停掉，
+     * 从活跃子代理集合里移除；重名歧义 / 未解析时什么也不删，绝不误停。
+     */
+    if (type === 'tool/call' && sessionId === this.mainSessionId() && toolNameOf(data) === 'interrupt_agent') {
+      // 带 callId 的调用要等匹配 tool/result 确认成功后才移出活跃集合；
+      // 无 callId 的极简夹具保持原有即时收敛。
+      if (toolCallIdOf(data) !== '') return;
+      const targetId = this.resolveSubagentTarget(subagentTargetReferenceFromToolCall(data));
+      if (targetId !== '' && targetId !== this.mainSessionId()) this.children.delete(targetId);
       return;
     }
     if (type === 'subagent/settled' || type === 'subagent/end') {
@@ -666,6 +779,8 @@ interface WatcherTurn {
   spawnedSubagent: boolean;
   readonly startedJobIds: Set<string>;
   readonly settledJobIds: Set<string>;
+  /** 已发出 `interrupt_agent`、尚未收到匹配 `tool/result` 的调用（callId → targetId）。 */
+  readonly pendingInterruptCalls: Map<string, string>;
 }
 
 function newWatcherTurn(seq: number): WatcherTurn {
@@ -687,6 +802,7 @@ function newWatcherTurn(seq: number): WatcherTurn {
     spawnedSubagent: false,
     startedJobIds: new Set<string>(),
     settledJobIds: new Set<string>(),
+    pendingInterruptCalls: new Map<string, string>(),
   };
 }
 
@@ -709,6 +825,8 @@ export class InProcessDshAgent implements AgentProvider {
   private readonly ledger: BackgroundTaskLedgerV2 | null;
   private readonly jobController: HostJobController | null;
   private readonly jobControllerOf: (() => HostJobController | null) | null;
+  private readonly jobsService: HostJobsService | null;
+  private readonly jobsServiceOf: (() => HostJobsService | null) | null;
   private readonly subagentController: HostSubagentController | null;
   private readonly subagentControllerOf: (() => HostSubagentController | null) | null;
   /**
@@ -762,6 +880,8 @@ export class InProcessDshAgent implements AgentProvider {
     this.outbox = options.outbox === undefined ? (this.ledger?.outbox ?? null) : options.outbox;
     this.jobController = options.jobController ?? null;
     this.jobControllerOf = options.jobControllerOf ?? null;
+    this.jobsService = options.jobsService ?? null;
+    this.jobsServiceOf = options.jobsServiceOf ?? null;
     this.subagentController = options.subagentController ?? null;
     this.subagentControllerOf = options.subagentControllerOf ?? null;
     this.watchSpontaneous = options.watchSpontaneous === true;
@@ -1123,10 +1243,18 @@ export class InProcessDshAgent implements AgentProvider {
     try {
       iterable = this.controller.follow({
         address: { kind: 'session', sessionId: turn.sessionId },
+        activate: true,
         assistantStream: true,
         maxMessages: 1,
       }, turn.abort.signal);
     } catch (error) {
+      if (isAbortBackendError(error)) {
+        turn.cancelled = true;
+        turn.hostAborted = true;
+        turn.error = createTurnAbortedError();
+        this.markDone(turn);
+        throw turn.error;
+      }
       turn.error = asError(error);
       this.markDone(turn);
       throw turn.error;
@@ -1135,6 +1263,12 @@ export class InProcessDshAgent implements AgentProvider {
     const iterator = iterable[Symbol.asyncIterator]();
     void this.pump(turn, iterator, gate, pending).catch((error: unknown) => {
       if (turn.settled) return;
+      if (isAbortBackendError(error)) {
+        turn.cancelled = true;
+        if (!hasSubstantivePrefix((turn.committed ?? turn.streamed).trim())) turn.hostAborted = true;
+        this.markDone(turn);
+        return;
+      }
       turn.error = asError(error);
       this.markDone(turn);
     });
@@ -1169,12 +1303,18 @@ export class InProcessDshAgent implements AgentProvider {
         }, turn.abort.signal);
       } catch (error) {
         if (!turn.settled) {
-          if (turn.cancelled || isAbortError(error)) this.markDone(turn);
-          else {
+          if (turn.cancelled) this.markDone(turn);
+          else if (isAbortBackendError(error)) {
+            // 宿主侧取消错误：与宿主中止路径一致，先置位取消标记再 markDone，
+            // 让 reply() 抛标准 TURN_ABORTED 而不是退化成普通空响应错误。
+            turn.cancelled = true;
+            turn.hostAborted = true;
+            this.markDone(turn);
+          } else {
             turn.error = asError(error);
             this.markDone(turn);
           }
-        } else if (turn.error === null && !isAbortError(error)) {
+        } else if (turn.error === null && !isAbortBackendError(error)) {
           turn.error = asError(error);
         }
       }
@@ -1204,7 +1344,15 @@ export class InProcessDshAgent implements AgentProvider {
         try {
           next = await iterator.next();
         } catch (error) {
-          if (turn.settled || turn.cancelled || isAbortError(error)) {
+          if (turn.settled || turn.cancelled || isAbortBackendError(error)) {
+            if (!turn.settled && !turn.cancelled && isAbortBackendError(error)) {
+              // 尚未产出实质正文时按宿主中止抛标准 TURN_ABORTED；已有实质正文时
+              // 保留已累计回复（不置 cancelled），防止尾段中断吞掉可播内容。
+              if (!hasSubstantivePrefix((turn.committed ?? turn.streamed).trim())) {
+                turn.cancelled = true;
+                turn.hostAborted = true;
+              }
+            }
             if (!turn.settled) this.markDone(turn);
             return;
           }
@@ -1238,7 +1386,14 @@ export class InProcessDshAgent implements AgentProvider {
       }
     } catch (error) {
       if (!turn.settled) {
-        turn.error = asError(error);
+        if (isAbortBackendError(error)) {
+          turn.cancelled = true;
+          if (!hasSubstantivePrefix((turn.committed ?? turn.streamed).trim())) {
+            turn.hostAborted = true;
+          }
+        } else {
+          turn.error = asError(error);
+        }
         this.markDone(turn);
       }
     } finally {
@@ -1281,7 +1436,13 @@ export class InProcessDshAgent implements AgentProvider {
     if (event === null) return;
     if (event.seq !== null && event.seq <= turn.baseline) return;
     const owner = event.sessionId ?? turn.sessionId;
-    this.tasks.observe(owner, event.type, event.data, isAbortedTerminal(event.type, event.data));
+    this.tasks.observe(
+      owner,
+      event.type,
+      event.data,
+      isAbortedTerminal(event.type, event.data),
+      event.sessionId,
+    );
     this.noteAsyncWork(turn, event);
     if (event.sessionId !== null && event.sessionId !== turn.sessionId) return;
     turn.touch(this.now());
@@ -1428,7 +1589,7 @@ export class InProcessDshAgent implements AgentProvider {
         turn.noticeSplicedAfterCommitted = false;
       } else if (name === 'send_message') {
         // 可续写子代理：`send_message` 是同一目标的下一波任务，绑定 id 便于回调归并。
-        const targetId = subagentTargetIdFromToolCall(event.data);
+        const targetId = this.tasks.resolveSubagentTarget(subagentTargetReferenceFromToolCall(event.data));
         if (targetId !== '') {
           const resumedLabel = normalizeDispatchLabel(parseToolArgs(event.data)['label']);
           turn.recordAsyncTarget({
@@ -1449,7 +1610,26 @@ export class InProcessDshAgent implements AgentProvider {
         } else {
           turn.spawnedAnonymousSubagent = true;
         }
+      } else if (name === 'interrupt_agent') {
+        // DSH 0.3 宿主内建工具：只把解析到的规范目标移出活跃集合并记取消墓碑，
+        // 绝不制造新的异步工作、也不置匿名子代理标记（已有正文不得被吞）。
+        const targetId = this.tasks.resolveSubagentTarget(subagentTargetReferenceFromToolCall(event.data));
+        if (targetId !== '') {
+          const callId = toolCallIdOf(event.data);
+          if (callId !== '') {
+            // 工具失败不得误删活跃目标 / 打墓碑：先挂起，等匹配 tool/result 确认。
+            turn.pendingInterruptCalls.set(callId, targetId);
+          } else {
+            this.tasks.forgetChildren([targetId]);
+            this.rememberCancelledChild(targetId);
+            if (turn.startedSubagentIds.has(targetId)) turn.settledSubagentIds.add(targetId);
+          }
+        }
       }
+      return;
+    }
+    if (event.type === 'tool/result') {
+      this.resolveForegroundInterruptResult(turn, event.data);
       return;
     }
     if (event.type === 'job/registered') {
@@ -1480,11 +1660,33 @@ export class InProcessDshAgent implements AgentProvider {
 
   /** 开场与运行中的 snapshot：只更新基线，以及「打开时会话是否还忙」。 */
   private applySnapshot(turn: TurnState, frame: HostSessionFollowFrame): void {
+    // 恢复会话时开场 snapshot 可能自带历史 subagent/catalog：先预热别名表，
+    // 后续 send_message / interrupt_agent 无需等新的 catalog 事件即可按名称解析。
+    this.tasks.prewarmSnapshot(turn.sessionId, frame);
     if (!turn.sawSnapshot) {
       turn.baseline = cursorOf(frame);
       turn.sawSnapshot = true;
     }
     if (!turn.promptDispatched) turn.awaitingPriorTurnEnd = isSnapshotBusy(frame);
+  }
+
+  /** 前台 `interrupt_agent` 的 `tool/result`：成功才移出活跃集合并记墓碑。 */
+  private resolveForegroundInterruptResult(
+    turn: TurnState,
+    data: Record<string, unknown> | undefined,
+  ): void {
+    const callId = toolResultCallIdOf(data);
+    if (callId === '') return;
+    const targetId = turn.pendingInterruptCalls.get(callId);
+    if (targetId === undefined) return;
+    turn.pendingInterruptCalls.delete(callId);
+    if (toolResultFailed(data)) {
+      this.log(`  取消    ✗ interrupt_agent(${callId}) 失败，保留活跃子代理 ${targetId}`);
+      return;
+    }
+    this.tasks.forgetChildren([targetId]);
+    this.rememberCancelledChild(targetId);
+    if (turn.startedSubagentIds.has(targetId)) turn.settledSubagentIds.add(targetId);
   }
 
   private consumeAssistant(turn: TurnState, frame: HostSessionFollowFrame): void {
@@ -1679,6 +1881,12 @@ export class InProcessDshAgent implements AgentProvider {
     return this.jobControllerOf?.() ?? null;
   }
 
+  /** `jobController` 缺失时的 0.3 回退：读取底层 `ctx.jobs` 服务（同样支持晚注册）。 */
+  private resolveJobsService(): HostJobsService | null {
+    if (this.jobsService !== null) return this.jobsService;
+    return this.jobsServiceOf?.() ?? null;
+  }
+
   /** 记下有界墓碑：最旧的先淘汰，重复取消同一个 id 时挪到最新。 */
   private rememberCancelledChild(childId: string): void {
     this.recentSettledChildren.delete(childId);
@@ -1719,9 +1927,9 @@ export class InProcessDshAgent implements AgentProvider {
    * async-first 模式下主轮早就结束了，`matchTurn()` 找不到东西可取消 —— 真正
    * 该停的是 `subagent` 会话和 `run_in_background` 作业。
    *
-   * 子代理必须走宿主 `ctx.subagents`：`sessionController.cancel` 对子代理会话会被
-   * `hasApiSessionSubagentOwner` 一律拒绝，拿它当取消手段等于什么都没停。只在没有
-   * `subagents` 服务的旧宿主上保留那条回退，失败也一律留日志、不吞 Promise 拒绝。
+   * 子代理必须走宿主 `ctx.subagents`（DSH 0.3 `interrupt` / `interruptByUser`）；
+   * 缺失 `subagents` 服务时绝不回退 `sessionController.cancel`，按未取消处理并
+   * 保留活跃状态，失败一律留日志、不吞 Promise 拒绝。
    */
   private cancelBackgroundWork(): void {
     const childIds = this.tasks.activeChildIds();
@@ -1729,29 +1937,25 @@ export class InProcessDshAgent implements AgentProvider {
     if (childIds.length === 0 && jobs.length === 0) return;
     const subagentController = this.resolveSubagentController();
     const jobController = this.resolveJobController();
-    const parentSessionId = this.boundSessionId ?? '';
+    const jobsService = jobController === null ? this.resolveJobsService() : null;
     const cancelledChildren: string[] = [];
     for (const childId of childIds) {
       try {
         let result: unknown;
         if (subagentController !== null && typeof subagentController.interrupt === 'function') {
-          result = subagentController.interrupt(childId, {
-            kind: 'user',
-            ...(parentSessionId !== '' ? { parentSessionId } : {}),
-          });
+          result = subagentController.interrupt(childId, { kind: 'user' });
         } else if (
           subagentController !== null
-          && parentSessionId !== ''
-          && typeof subagentController.interruptByParent === 'function'
+          && typeof subagentController.interruptByUser === 'function'
         ) {
-          result = subagentController.interruptByParent(childId, parentSessionId, 'continuable');
+          result = subagentController.interruptByUser(childId);
         } else if (subagentController === null) {
-          // 旧宿主 / 兼容单测：没有 `subagents` 服务，只能退回会话控制器。
-          // 这条路径对子代理多半会被拒绝，但错误必须写进日志，且不能产生 unhandledRejection。
-          result = this.controller.cancel({ sessionId: childId });
+          // DSH 0.3：缺少 `subagents` 服务时绝不回退 `sessionController.cancel`，
+          // 那对子代理会话注定被拒；按未取消处理，留它在活跃集合里等下一次重试。
+          this.log(`  取消    ✗ 子代理 ${childId}：宿主没有 subagents 服务`);
+          continue;
         } else {
-          // 控制器存在却没有可用入口（例如只有 interruptByParent，而这次没有父会话 id）：
-          // 不把注定报错的会话取消打在子代理上，留它在活跃集合里等下一次重试。
+          // 控制器存在却没有可用入口：留它在活跃集合里等下一次重试。
           this.log(`  取消    ✗ 子代理 ${childId}：宿主 subagents 没有可用的中断入口`);
           continue;
         }
@@ -1777,27 +1981,62 @@ export class InProcessDshAgent implements AgentProvider {
       }
     }
     const cancelledJobs: string[] = [];
-    if (jobs.length > 0 && jobController === null) {
-      this.log(`  取消    ✗ 宿主没有 jobController，停不掉 ${jobs.length} 个后台任务`);
-    } else if (jobController !== null) {
-      for (const job of jobs) {
-        try {
-          const result = jobController.kill({ sessionId: job.owner, jobId: job.jobId });
-          if (isThenable(result)) {
-            void Promise.resolve(result).then(
-              () => {
-                this.tasks.forgetJobs([job.jobId]);
-                this.log(`  取消    已停掉后台任务 ${job.jobId}`);
-              },
-              (error: unknown) => {
-                this.log(`  取消    ✗ 后台任务 ${job.jobId}：${asError(error).message}`);
-              },
-            );
-          } else {
-            cancelledJobs.push(job.jobId);
+    if (jobs.length > 0) {
+      if (jobController === null && jobsService === null) {
+        this.log(`  取消    ✗ 宿主没有 jobController 或 jobs 服务，停不掉 ${jobs.length} 个后台任务`);
+      } else {
+        for (const job of jobs) {
+          try {
+            let result: unknown;
+            if (jobController !== null) {
+              result = jobController.kill({ sessionId: job.owner, jobId: job.jobId });
+            } else if (jobsService !== null) {
+              result = jobsService.kill(job.jobId, job.owner, 'cancelled by user');
+            } else {
+              continue;
+            }
+            if (isThenable(result)) {
+              void Promise.resolve(result)
+                .then(
+                  (value: unknown) => {
+                    if (jobKillOutcomeIsAlreadyFinished(value)) {
+                      this.tasks.forgetJobs([job.jobId]);
+                      this.log(`  取消    后台任务 ${job.jobId} 已结束，移出活跃集合`);
+                      return;
+                    }
+                    this.tasks.forgetJobs([job.jobId]);
+                    this.log(`  取消    已停掉后台任务 ${job.jobId}`);
+                  },
+                  (error: unknown) => {
+                    if (isDeadJobError(error)) {
+                      this.tasks.forgetJobs([job.jobId]);
+                      this.log(`  取消    后台任务 ${job.jobId} 已结束（${asError(error).message}），移出活跃集合`);
+                      return;
+                    }
+                    this.log(`  取消    ✗ 后台任务 ${job.jobId}：${asError(error).message}`);
+                  },
+                )
+                .catch((error: unknown) => {
+                  try {
+                    this.log(`  取消    ✗ 后台任务 ${job.jobId}：${asError(error).message}`);
+                  } catch {
+                    // 日志本身失败也不能逃逸成未捕获拒绝。
+                  }
+                });
+            } else if (jobKillOutcomeIsAlreadyFinished(result)) {
+              this.tasks.forgetJobs([job.jobId]);
+              this.log(`  取消    后台任务 ${job.jobId} 已结束，移出活跃集合`);
+            } else {
+              cancelledJobs.push(job.jobId);
+            }
+          } catch (error) {
+            if (isDeadJobError(error)) {
+              this.tasks.forgetJobs([job.jobId]);
+              this.log(`  取消    后台任务 ${job.jobId} 已结束（${asError(error).message}），移出活跃集合`);
+            } else {
+              this.log(`  取消    ✗ 后台任务 ${job.jobId}：${asError(error).message}`);
+            }
           }
-        } catch (error) {
-          this.log(`  取消    ✗ 后台任务 ${job.jobId}：${asError(error).message}`);
         }
       }
     }
@@ -1876,6 +2115,7 @@ export class InProcessDshAgent implements AgentProvider {
     try {
       iterable = this.controller.follow({
         address: { kind: 'session', sessionId },
+        activate: true,
         assistantStream: true,
         maxMessages: 1,
       }, abort.signal);
@@ -1910,11 +2150,15 @@ export class InProcessDshAgent implements AgentProvider {
         // 打开时还没拿到 snapshot：此刻的帧都是「历史」，别当成新播报。
         if (!opened) {
           if (frame.type !== 'snapshot') continue;
+          this.tasks.prewarmSnapshot(sessionId, frame);
           baseline = cursorOf(frame);
           opened = true;
           continue;
         }
-        if (frame.type === 'snapshot') continue;
+        if (frame.type === 'snapshot') {
+          this.tasks.prewarmSnapshot(sessionId, frame);
+          continue;
+        }
         if (isAssistantType(frame.type)) {
           this.consumeWatcherAssistant(turn, frame);
           continue;
@@ -1924,7 +2168,7 @@ export class InProcessDshAgent implements AgentProvider {
         if (event.seq !== null && event.seq <= baseline) continue;
         const owner = event.sessionId ?? sessionId;
         const aborted = isAbortedTerminal(event.type, event.data);
-        this.tasks.observe(owner, event.type, event.data, aborted);
+        this.tasks.observe(owner, event.type, event.data, aborted, event.sessionId);
         // `subagent/catalog` 可能带子代理自己的 sessionId；先记进本轮异步标记，再按主会话过滤。
         // 不在此处删 cancelledChildren：双流延迟送达的 catalog 不得抹掉已记下的取消墓碑（续写由 send_message 清墓碑）。
         if (event.type === 'subagent/catalog') {
@@ -1934,15 +2178,29 @@ export class InProcessDshAgent implements AgentProvider {
             : '';
           if (catalogChildId !== '') this.recentSettledChildren.delete(catalogChildId);
         }
-        if (
-          event.type === 'tool/call'
-          && owner === sessionId
-          && toolNameOf(event.data) === 'send_message'
-        ) {
-          const resumedId = subagentTargetIdFromToolCall(event.data);
-          if (resumedId !== '') {
-            this.cancelledChildren.delete(resumedId);
-            this.recentSettledChildren.delete(resumedId);
+        if (event.type === 'tool/call' && owner === sessionId) {
+          const toolName = toolNameOf(event.data);
+          if (toolName === 'send_message') {
+            const resumedId = this.tasks.resolveSubagentTarget(
+              subagentTargetReferenceFromToolCall(event.data),
+            );
+            if (resumedId !== '') {
+              this.cancelledChildren.delete(resumedId);
+              this.recentSettledChildren.delete(resumedId);
+            }
+          } else if (toolName === 'interrupt_agent') {
+            const targetId = this.tasks.resolveSubagentTarget(
+              subagentTargetReferenceFromToolCall(event.data),
+            );
+            if (targetId !== '') {
+              const callId = toolCallIdOf(event.data);
+              if (callId !== '') {
+                // 等匹配的 tool/result 确认成功后才打墓碑；失败则保留活跃目标。
+                turn.pendingInterruptCalls.set(callId, targetId);
+              } else {
+                this.rememberCancelledChild(targetId);
+              }
+            }
           }
         }
         // 某些宿主把 `subagent.finished` 的 `event.sessionId` 写成主会话或 childSessionId。
@@ -1953,6 +2211,10 @@ export class InProcessDshAgent implements AgentProvider {
         }
         // 子代理的事件只喂 TaskMemo（它自己的 `job/*` 也要记），不参与本轮累加。
         if (event.sessionId !== null && event.sessionId !== sessionId) continue;
+        if (event.type === 'tool/result') {
+          this.resolveWatcherInterruptResult(turn, event.data);
+          continue;
+        }
         // 一步结束 / 下一步开始：先封存当前步，后一步的遗留标记才不会盖掉正文。
         if (event.type === 'step/start' || event.type === 'step/end') {
           this.sealWatcherStep(turn);
@@ -2055,6 +2317,22 @@ export class InProcessDshAgent implements AgentProvider {
           return;
         }
       }
+      let stopReason = '';
+      if (kind === 'subagent-settled') {
+        stopReason = typeof source?.['stopReason'] === 'string'
+          ? source['stopReason'].trim().toLowerCase()
+          : '';
+        if (isAbortReason(stopReason)) {
+          // DSH 0.3 宿主明确回报子代理被中止：按取消过滤，不结算、不播报。
+          turn.stepIgnored = true;
+          if (turn.evidences.length === 0) {
+            turn.sourceKind = kind;
+            turn.sourceTargetId = senderSessionId;
+          }
+          if (senderSessionId !== '') this.rememberCancelledChild(senderSessionId);
+          return;
+        }
+      }
       if (
         kind === 'subagent-settled'
         && senderSessionId !== ''
@@ -2075,6 +2353,20 @@ export class InProcessDshAgent implements AgentProvider {
       turn.sourceKind = kind;
       turn.sourceTargetId = senderSessionId;
       if (senderSessionId === '') return;
+      const settledStatus: HostSettledStatus = stopReason === 'error'
+        || stopReason === 'refusal'
+        || stopReason === 'failed'
+        ? 'failed'
+        : 'completed';
+      if (kind === 'subagent-settled') {
+        const summary = typeof source?.['summary'] === 'string' ? source['summary'].trim() : '';
+        this.dispatchNativeSettled({
+          targetId: senderSessionId,
+          kind: 'continuable_subagent',
+          status: settledStatus,
+          ...(summary === '' ? {} : { detail: summary }),
+        });
+      }
       const noticeId = noticeIdOf(data);
       if (kind === 'agent-message') {
         upsertWatcherEvidence(turn, {
@@ -2091,6 +2383,7 @@ export class InProcessDshAgent implements AgentProvider {
         kind: 'continuable_subagent',
         sourceKind: 'subagent-settled',
         isProgress: false,
+        status: settledStatus,
         ...(noticeId === '' ? {} : { noticeId }),
       });
       return;
@@ -2120,9 +2413,18 @@ export class InProcessDshAgent implements AgentProvider {
       /*
        * 没有显式 `source.jobId` 时，只认正文里点名、且主会话确实观察过
        * `job/settled` 的 id。伪造 / 其他会话的 id 一律拒绝，不再拿最近一次
-       * `job/settled` 无校验兜底。
+       * `job/settled` 无校验兜底。DSH 0.3 通知正文可能解析不到 id，回退从
+       * `source.summary` 解析（仍委托共享 `host-notice-parser`）。
        */
-      const bodyJobIds = extractBackgroundJobIdsFromNotice(data);
+      let bodyJobIds: readonly string[] = extractBackgroundJobIdsFromNotice(data);
+      if (bodyJobIds.length === 0) {
+        const summary = typeof source?.['summary'] === 'string' ? source['summary'] : '';
+        if (summary.trim() !== '') {
+          bodyJobIds = extractBackgroundJobIdsFromNotice({
+            content: [{ type: 'text', text: summary }],
+          });
+        }
+      }
       if (bodyJobIds.length > 0) turn.toolJobNoticeNamed = true;
       for (const jobId of bodyJobIds) {
         const candidate = settledJobs.get(jobId);
@@ -2169,6 +2471,7 @@ export class InProcessDshAgent implements AgentProvider {
       || rawStatus === 'error'
       || stopReason === 'error'
       || stopReason === 'failed'
+      || stopReason === 'refusal'
       ? 'failed'
       : 'completed';
     const detail = subagentLastMessage(data);
@@ -2178,6 +2481,24 @@ export class InProcessDshAgent implements AgentProvider {
       status,
       ...(detail === '' ? {} : { detail }),
     });
+  }
+
+  /** 看门狗里 `interrupt_agent` 的 `tool/result`：成功才忘掉目标并记墓碑。 */
+  private resolveWatcherInterruptResult(
+    turn: WatcherTurn,
+    data: Record<string, unknown> | undefined,
+  ): void {
+    const callId = toolResultCallIdOf(data);
+    if (callId === '') return;
+    const targetId = turn.pendingInterruptCalls.get(callId);
+    if (targetId === undefined) return;
+    turn.pendingInterruptCalls.delete(callId);
+    if (toolResultFailed(data)) {
+      this.log(`  取消    ✗ interrupt_agent(${callId}) 失败，保留活跃子代理 ${targetId}`);
+      return;
+    }
+    this.tasks.forgetChildren([targetId]);
+    this.rememberCancelledChild(targetId);
   }
 
   /** 自发轮自己又派了活：这一轮只是转手，不是结果，别念。 */
@@ -2633,9 +2954,187 @@ function readArgId(record: Record<string, unknown>, keys: readonly string[]): st
   return '';
 }
 
-/** `send_message` 的目标子代理 id：`agent_id` / `agentId` / `sessionId` / `childId`。 */
-function subagentTargetIdFromToolCall(data: Record<string, unknown> | undefined): string {
-  return readArgId(parseToolArgs(data), ['agent_id', 'agentId', 'sessionId', 'childId']);
+/**
+ * `send_message` / `interrupt_agent` 的目标子代理原始引用。
+ *
+ * DSH 0.3 优先 `arguments.agent`；同时兼容显式 `agent_id` / `agentId` /
+ * `sessionId` / `childId` / `target`。名称 → 规范 childId 的归一由会话级
+ * `TaskMemo.resolveSubagentTarget` 负责（重名歧义 fail-closed）。
+ */
+const CONTROL_TOOL_TARGET_KEYS = [
+  'agent',
+  'agent_id',
+  'agentId',
+  'sessionId',
+  'childId',
+  'target',
+] as const;
+
+function subagentTargetReferenceFromToolCall(data: Record<string, unknown> | undefined): string {
+  return readArgId(parseToolArgs(data), CONTROL_TOOL_TARGET_KEYS);
+}
+
+/** `tool/call` 的调用 id：优先 `callId`，兼容 `toolCallId` 与嵌套 message。 */
+function toolCallIdOf(data: Record<string, unknown> | undefined): string {
+  if (data === undefined) return '';
+  const direct = readArgId(data, ['callId', 'toolCallId']);
+  if (direct !== '') return direct;
+  for (const key of ['message', 'result'] as const) {
+    const nested = asRecord(data[key]);
+    if (nested === null) continue;
+    const id = readArgId(nested, ['toolCallId', 'callId']);
+    if (id !== '') return id;
+  }
+  return '';
+}
+
+/** `tool/result` 对应的调用 id：顶层或 `message.toolCallId` / `result.toolCallId`。 */
+function toolResultCallIdOf(data: Record<string, unknown> | undefined): string {
+  if (data === undefined) return '';
+  const direct = readArgId(data, ['callId', 'toolCallId']);
+  if (direct !== '') return direct;
+  for (const key of ['message', 'result'] as const) {
+    const nested = asRecord(data[key]);
+    if (nested === null) continue;
+    const id = readArgId(nested, ['toolCallId', 'callId']);
+    if (id !== '') return id;
+    const innerMessage = asRecord(nested['message']);
+    if (innerMessage === null) continue;
+    const innerId = readArgId(innerMessage, ['toolCallId', 'callId']);
+    if (innerId !== '') return innerId;
+  }
+  return '';
+}
+
+/** `tool/result` 是否失败：`isError === true || accepted === false || error != null`。 */
+function toolResultFailed(data: Record<string, unknown> | undefined): boolean {
+  if (data === undefined) return false;
+  const records: Record<string, unknown>[] = [data];
+  for (const key of ['message', 'result'] as const) {
+    const nested = asRecord(data[key]);
+    if (nested === null) continue;
+    records.push(nested);
+    const innerMessage = asRecord(nested['message']);
+    if (innerMessage !== null) records.push(innerMessage);
+  }
+  for (const rec of records) {
+    if (rec['isError'] === true) return true;
+    if (rec['accepted'] === false) return true;
+    if (rec['error'] !== undefined && rec['error'] !== null) return true;
+  }
+  return false;
+}
+
+function snapshotCatalogEntryOf(
+  value: unknown,
+  fallbackChildId?: string,
+): SnapshotCatalogEntry | null {
+  const fallback = fallbackChildId === undefined ? '' : fallbackChildId.trim();
+  const rec = asRecord(value);
+  if (rec === null) {
+    if (typeof value === 'string' && fallback !== '') {
+      const name = value.trim();
+      if (name === '') return null;
+      return {
+        sessionId: null,
+        childId: fallback,
+        name,
+        data: { childId: fallback, name },
+      };
+    }
+    return null;
+  }
+  const rawChildId = rec['childId'];
+  const childId = typeof rawChildId === 'string' && rawChildId.trim() !== ''
+    ? rawChildId.trim()
+    : fallback;
+  if (childId === '') return null;
+  const name = typeof rec['name'] === 'string' ? rec['name'].trim() : '';
+  const rawSession = rec['sessionId'];
+  const sessionId = typeof rawSession === 'string' && rawSession.trim() !== ''
+    ? rawSession.trim()
+    : null;
+  return { sessionId, childId, name, data: rec };
+}
+
+/** snapshot.records 里的历史 `subagent/catalog`（兼容直接记录与嵌套 `{ event }`）。 */
+function catalogEntriesFromSnapshotRecords(
+  records: readonly unknown[] | undefined,
+): readonly SnapshotCatalogEntry[] {
+  if (!Array.isArray(records)) return [];
+  const out: SnapshotCatalogEntry[] = [];
+  for (const record of records) {
+    const rec = asRecord(record);
+    if (rec === null) continue;
+    let source: Record<string, unknown> | null = null;
+    if (rec['type'] === 'subagent/catalog') {
+      source = rec;
+    } else {
+      const nested = asRecord(rec['event']);
+      if (nested !== null && nested['type'] === 'subagent/catalog') source = nested;
+    }
+    if (source === null) continue;
+    let data = asRecord(source['data'])
+      ?? (typeof source['childId'] === 'string' ? source : undefined);
+    if (data !== undefined && data['parentSessionId'] === undefined) {
+      const fallbackParent = typeof source['parentSessionId'] === 'string'
+        ? source['parentSessionId']
+        : typeof rec['parentSessionId'] === 'string'
+          ? rec['parentSessionId']
+          : undefined;
+      if (fallbackParent !== undefined) {
+        data = { ...data, parentSessionId: fallbackParent };
+      }
+    }
+    const entry = snapshotCatalogEntryOf(data ?? source);
+    if (entry === null) continue;
+    const rawSession = source['sessionId'] ?? rec['sessionId'];
+    const sessionId = typeof rawSession === 'string' && rawSession.trim() !== ''
+      ? rawSession.trim()
+      : entry.sessionId;
+    out.push({ ...entry, sessionId });
+  }
+  return out;
+}
+
+/** `projections.values.subagentCatalog`：数组或对象条目（支持单条与映射）。 */
+function catalogEntriesFromProjection(value: unknown): readonly SnapshotCatalogEntry[] {
+  if (value === null || value === undefined) return [];
+  const out: SnapshotCatalogEntry[] = [];
+  const push = (entry: unknown, fallback?: string): void => {
+    const normalized = snapshotCatalogEntryOf(entry, fallback);
+    if (normalized !== null) out.push(normalized);
+  };
+  if (Array.isArray(value)) {
+    for (const item of value) push(item);
+    return out;
+  }
+  const rec = asRecord(value);
+  if (rec === null) return out;
+  if (typeof rec['childId'] === 'string' && rec['childId'].trim() !== '') {
+    push(rec);
+    return out;
+  }
+  for (const key of ['entries', 'items', 'list', 'catalog'] as const) {
+    const nested = rec[key];
+    if (Array.isArray(nested)) {
+      for (const item of nested) push(item);
+      if (out.length > 0) return out;
+    }
+  }
+  const metadataKeys = new Set(['kind', 'asOfSeq', 'version', 'total', 'count']);
+  for (const [key, entry] of Object.entries(rec)) {
+    if (metadataKeys.has(key)) continue;
+    const entryRec = asRecord(entry);
+    if (entryRec !== null) {
+      push(entryRec, key);
+      continue;
+    }
+    if (typeof entry === 'string' && key.trim() !== '') {
+      push({ childId: key, name: entry });
+    }
+  }
+  return out;
 }
 
 /** 读后台 job 结果的工具调用里带的 `job_id` / `jobId`。 */
@@ -2804,14 +3303,6 @@ function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
-function isAbortError(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) return false;
-  const name = (error as { name?: unknown }).name;
-  if (name === 'AbortError') return true;
-  const code = (error as { code?: unknown }).code;
-  return code === 20 || code === 'ABORT_ERR';
-}
-
 function cursorOf(frame: HostSessionFollowFrame): number {
   if (typeof frame.cursor === 'number' && Number.isFinite(frame.cursor)) return frame.cursor;
   const rec = asRecord(frame);
@@ -2869,8 +3360,24 @@ function isTerminalEvent(type: string, data: Record<string, unknown> | undefined
   return false;
 }
 
-/** `snapshot` 的 `status` / `projections` 里任一处说会话还在跑。 */
+/**
+ * `snapshot` 是否处于轮次进行中（DSH 0.3 忙态判定）。
+ *
+ * 优先认 0.3 的活跃轮次信号：存在 `assistantStream`，或 `records` 末尾仍是
+ * 未闭合的 `turn/start`（已有后续 `turn/end` 闭合则不判忙）；同时保留旧的
+ * `status` / `projections` 兜底判定，兼容既有单测夹具。
+ */
 function isSnapshotBusy(frame: HostSessionFollowFrame): boolean {
+  if (frame.assistantStream !== undefined) return true;
+  if (Array.isArray(frame.records)) {
+    let open = false;
+    for (const record of frame.records) {
+      const boundary = turnBoundaryTypeOf(record);
+      if (boundary === 'turn/start') open = true;
+      else if (boundary === 'turn/end') open = false;
+    }
+    if (open) return true;
+  }
   if (frame.status === 'running' || frame.status === 'busy') return true;
   const projections = asRecord(frame.projections);
   if (projections === null) return false;
@@ -2879,6 +3386,18 @@ function isSnapshotBusy(frame: HostSessionFollowFrame): boolean {
   if (values === null) return false;
   if (values['running'] === true) return true;
   return values['status'] === 'running';
+}
+
+/** `snapshot.records` 里的轮次边界事件：兼容直接记录与嵌套 `{ event }` 两种形状。 */
+function turnBoundaryTypeOf(record: unknown): string {
+  const rec = asRecord(record);
+  if (rec === null) return '';
+  const direct = rec['type'];
+  if (direct === 'turn/start' || direct === 'turn/end') return direct;
+  const nested = asRecord(rec['event']);
+  const nestedType = nested?.['type'];
+  if (nestedType === 'turn/start' || nestedType === 'turn/end') return nestedType;
+  return '';
 }
 
 function isAbortReason(value: unknown): boolean {
@@ -2993,4 +3512,79 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
   return (typeof value === 'object' || typeof value === 'function')
     && value !== null
     && typeof (value as { readonly then?: unknown }).then === 'function';
+}
+
+function safeReadErrorField(target: object, key: string): unknown {
+  try {
+    return (target as Record<string, unknown>)[key];
+  } catch {
+    return undefined;
+  }
+}
+
+const DEAD_JOB_CODES: ReadonlySet<string> = new Set([
+  'job/not_found',
+  'job_not_found',
+  'already_finished',
+  'job/already_finished',
+]);
+
+function normalizeDeadJobCode(text: string): string {
+  return text.trim().toLowerCase().replace(/[\s-]+/gu, '_');
+}
+
+function isDeadJobCode(text: string): boolean {
+  return DEAD_JOB_CODES.has(normalizeDeadJobCode(text));
+}
+
+function isDeadJobMessage(text: string): boolean {
+  const normalized = normalizeDeadJobCode(text);
+  return normalized === 'job/not_found'
+    || normalized === 'job_not_found'
+    || normalized === 'already_finished'
+    || normalized === 'job/already_finished'
+    || /^job[\s_-]+(?:not[\s_-]+found|already[\s_-]+finished)\b/iu.test(text.trim())
+    || /\bjob\/not-found\b/iu.test(text);
+}
+
+/** `jobController.kill` / `jobs.kill` 抛出的死作业错误（`job/not-found` / `already-finished` 类）。 */
+function isDeadJobError(error: unknown): boolean {
+  const seen = new Set<object>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && current !== null && current !== undefined; depth += 1) {
+    if (typeof current === 'string') return isDeadJobMessage(current);
+    if (typeof current !== 'object' && typeof current !== 'function') return false;
+    const node = current as object;
+    if (seen.has(node)) return false;
+    seen.add(node);
+    let hasUnrelatedCode = false;
+    for (const key of ['code', 'remoteCode'] as const) {
+      const value = safeReadErrorField(node, key);
+      if (typeof value === 'string' && value.trim() !== '') {
+        if (isDeadJobCode(value)) return true;
+        hasUnrelatedCode = true;
+      }
+    }
+    if (!hasUnrelatedCode) {
+      for (const key of ['name', 'message'] as const) {
+        const value = safeReadErrorField(node, key);
+        if (typeof value === 'string' && isDeadJobMessage(value)) return true;
+      }
+    }
+    current = safeReadErrorField(node, 'cause');
+  }
+  return false;
+}
+
+function jobKillOutcomeIsAlreadyFinished(value: unknown): boolean {
+  try {
+    const rec = asRecord(value);
+    if (rec === null) return false;
+    const outcome = rec['outcome'];
+    if (typeof outcome !== 'string') return false;
+    const normalized = outcome.trim().toLowerCase().replace(/[\s_]+/gu, '-');
+    return normalized === 'already-finished';
+  } catch {
+    return false;
+  }
 }

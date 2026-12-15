@@ -116,7 +116,7 @@ function makeEventContext(initialSchemas: unknown[]) {
         guards.push(fn);
         return () => undefined;
       },
-      schemas() {
+      getAll() {
         return schemas;
       },
     },

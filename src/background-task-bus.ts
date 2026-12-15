@@ -20,6 +20,7 @@ import { SystemClock, type Cancel, type Clock } from './app/clock.ts';
 import {
   BACKEND_FAILURE_SPEECH,
   classifyBackendError,
+  isAbortBackendError,
 } from './backend-error.ts';
 import { isAttemptSpeechPending } from './background-task-ledger-v2.ts';
 import type {
@@ -602,14 +603,6 @@ function errorText(err: unknown): string {
   } catch {
     return '[unprintable error]';
   }
-}
-
-/** 上游因宿主侧取消抛出的错（`InProcessDshAgent` 的 `TURN_ABORTED` 走这里）。 */
-function isAbortError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  if (err.name === 'AbortError') return true;
-  const code = (err as { code?: unknown }).code;
-  return code === 'ABORT_ERR' || code === 'TURN_ABORTED';
 }
 
 function preview(text: string): string {
@@ -5678,7 +5671,7 @@ export class BackgroundTaskBus {
       this.finishOk(task, result);
     } catch (err) {
       // 宿主侧取消不算失败：不播「刚才那个任务没跑成」。
-      if (isAbortError(err)) {
+      if (isAbortBackendError(err)) {
         this.cancelAbortedLocal(task, 'host_aborted');
         return;
       }

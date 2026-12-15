@@ -23,6 +23,7 @@ import {
   loadDshHomeDotEnv,
   loadPersistedSessionId,
   readJobController,
+  readJobsService,
   readSessionController,
   readSubagentController,
 } from './host-lifecycle.ts'
@@ -282,6 +283,8 @@ export async function bootVoiceStack(
         // 取消瞬间再读一次才不会拿到启动时的 null。
         jobController: readJobController(ctx),
         jobControllerOf: () => readJobController(ctx),
+        jobsService: readJobsService(ctx),
+        jobsServiceOf: () => readJobsService(ctx),
         subagentController: readSubagentController(ctx),
         subagentControllerOf: () => readSubagentController(ctx),
         // 后台 `subagent` / `job` 跑完后 dsh 自己开一轮说结果，那一轮要念出来。

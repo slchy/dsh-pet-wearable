@@ -102,30 +102,56 @@ async function writeSdkFixture(directory: string, content: string): Promise<stri
   return file;
 }
 
-test('S1 --check 只接受带定向取消能力的 v2 补丁', async (t) => {
-  const directory = await temporaryDirectory(t);
-  const unpatched = await writeSdkFixture(join(directory, 'unpatched'), sdkFixture());
-  const v2 = await writeSdkFixture(
-    join(directory, 'v2'),
-    sdkFixture([
-      '\t\t\tcase "session/cancel": {',
-      '\t\t\t\tconst childIds = params?.childIds;',
-      '\t\t\t\treturn { accepted: true, interruptedChildren: [], killedJobs: [], childIds };',
-      '\t\t\t}',
-    ].join('\n')),
-  );
+const ancestorCancelCase = [
+  '\t\t\tcase "session/cancel": {',
+  '\t\t\t\tconst { sessionId, childIds, jobIds } = params;',
+  '\t\t\t\tconst rec = this.sessions.get(sessionId);',
+  '\t\t\t\tconst subagents = this.ctx.get("subagents");',
+  '\t\t\t\tconst interruptedChildren = [];',
+  '\t\t\t\tfor (const childId of childIds ?? []) {',
+  '\t\t\t\t\tawait subagents.interrupt(childId, { kind: "ancestor", agent: rec.handle.agent });',
+  '\t\t\t\t\tinterruptedChildren.push(childId);',
+  '\t\t\t\t}',
+  '\t\t\t\tconst jobs = this.ctx.get("jobs");',
+  '\t\t\t\tconst jobController = this.ctx.get("jobController");',
+  '\t\t\t\tconst killedJobs = [];',
+  '\t\t\t\tfor (const jobId of jobIds ?? []) {',
+  '\t\t\t\t\tif (jobs) await jobs.kill(jobId, sessionId, "cancelled by user");',
+  '\t\t\t\t\telse await jobController.kill({ sessionId, jobId });',
+  '\t\t\t\t\tkilledJobs.push(jobId);',
+  '\t\t\t\t}',
+  '\t\t\t\treturn { accepted: true, interruptedChildren, killedJobs };',
+  '\t\t\t}',
+].join('\n');
 
-  const statuses = [unpatched, v2].map((file) => runPatch(['--check', file]).status);
-  assert.deepEqual(statuses, [3, 0]);
+test('S1 --check 要求祖先权限、两条作业取消路径和无旧权限入口', async (t) => {
+  const directory = await temporaryDirectory(t);
+  const cases = [
+    ['unpatched', '', 3],
+    ['ancestor', ancestorCancelCase, 0],
+    ['missing-jobs-kill', ancestorCancelCase.replace('jobs.kill', 'jobs.stop'), 3],
+    ['missing-controller-kill', ancestorCancelCase.replace('jobController.kill', 'jobController.stop'), 3],
+    ['legacy-parent-session', ancestorCancelCase.replace('kind: "ancestor",', 'kind: "ancestor", parentSessionId: sessionId,'), 3],
+    ['legacy-user-interrupt', ancestorCancelCase.replace('interruptedChildren.push(childId);',
+      'await subagents.interruptByUser(childId); interruptedChildren.push(childId);'), 3],
+  ] as const;
+  for (const [name, cancelCase, expected] of cases) {
+    await t.test(name, async () => {
+      const source = sdkFixture(cancelCase);
+      const file = await writeSdkFixture(join(directory, name), source);
+      assert.equal(runPatch(['--check', file]).status, expected);
+      assert.equal(await readFile(file, 'utf8'), source);
+    });
+  }
 });
 
-test('S1 补丁可升级未补丁文件，且 v2 重复执行幂等', async (t) => {
+test('S1 取消补丁可写入未打补丁文件，重复执行幂等', async (t) => {
   const directory = await temporaryDirectory(t);
   const unpatched = await writeSdkFixture(join(directory, 'unpatched'), sdkFixture());
   const status = runPatch([unpatched]).status;
   const upgraded = await readFile(unpatched, 'utf8');
   assert.equal(status, 0);
-  assert.ok(upgraded.includes('childIds') && upgraded.includes('interruptedChildren'));
+  assert.doesNotMatch(upgraded, /\b(?:interruptByUser|parentSessionId)\b/u);
   assert.equal(runPatch(['--check', unpatched]).status, 0);
   const repeatedStatus = runPatch([unpatched]).status;
   assert.equal(repeatedStatus, 0);
@@ -150,7 +176,7 @@ function loadFakeSdkServer(file: string, services: Map<string, unknown>, calls: 
     new Map([[MAIN, rec]]),
     { get(name) { return services.get(name); } },
   );
-  return { server, calls };
+  return { server, calls, agent: rec.handle.agent };
 }
 
 async function patchedFixture(t: TestContext, name: string): Promise<string> {
@@ -171,11 +197,14 @@ test('S1 老参数默认只取消主轮并保留原取消选项', async (t) => {
 test('S1 定向取消逐项捕获失败并继续中断后续子代理与作业', async (t) => {
   const file = await patchedFixture(t, 'targeted-cancel');
   const services = new Map<string, unknown>();
-  const { server, calls } = loadFakeSdkServer(file, services);
+  const { server, calls, agent } = loadFakeSdkServer(file, services);
   const order: unknown[][] = [];
   services.set('subagents', {
-    async interrupt(childId: string, reason: unknown) {
-      order.push(['child', childId, reason]);
+    async interrupt(childId: string, authority?: { kind: string; agent?: unknown }) {
+      order.push(['child', childId, authority]);
+      if (authority?.kind !== 'ancestor' || authority.agent !== agent) {
+        throw Object.assign(new Error('invalid ancestor authority'), { code: 'UNAUTHORIZED' });
+      }
       if (childId === 'c1') throw new Error('interrupt failed');
     },
   });
@@ -193,8 +222,8 @@ test('S1 定向取消逐项捕获失败并继续中断后续子代理与作业',
   assert.deepEqual(result, { accepted: true, interruptedChildren: ['c2'], killedJobs: ['j1'] });
   assert.deepEqual(calls, [], 'cancelMain=false 不得取消主轮');
   assert.deepEqual(order, [
-    ['child', 'c1', { kind: 'user', parentSessionId: MAIN }],
-    ['child', 'c2', { kind: 'user', parentSessionId: MAIN }],
+    ['child', 'c1', { kind: 'ancestor', agent }],
+    ['child', 'c2', { kind: 'ancestor', agent }],
     ['job', 'j1', MAIN, 'cancelled by user'],
   ]);
 });

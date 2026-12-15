@@ -14,7 +14,7 @@ import { resolve, sep } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, type RawData, type WebSocket } from 'ws';
 
-import type { HostSecurityGuard } from './host-security.ts';
+import type { HostPeerScope, HostSecurityGuard } from './host-security.ts';
 import type { FetchModelsOutcome } from './model-catalog.ts';
 import {
   sanitizeFetchModelsRequest,
@@ -78,18 +78,21 @@ export type PetUiEvent =
   | { readonly type: 'announce'; readonly text: string; readonly emotion: string };
 
 export type HostWebRouteKind = 'exact' | 'prefix';
+export type HostWebAuthPolicy = 'anonymous' | 'required' | 'deny';
 
 export interface HostWebRoute {
   kind: HostWebRouteKind;
   /** 绝对路径，无末尾斜杠。 */
   path: string;
-  handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
+  auth?: HostWebAuthPolicy;
+  handler: (req: IncomingMessage, res: ServerResponse, peer?: HostPeerScope) => void | Promise<void>;
 }
 
 export interface HostWebUpgradeRoute {
   /** 绝对路径，无末尾斜杠。 */
   path: string;
-  handler: (req: IncomingMessage, socket: Duplex, head: Buffer) => void | Promise<void>;
+  auth?: HostWebAuthPolicy;
+  handler: (req: IncomingMessage, socket: Duplex, head: Buffer, peer?: HostPeerScope) => void | Promise<void>;
 }
 
 export interface HostWebServer {
@@ -347,12 +350,12 @@ export function mountVoiceHost(options: HostMountOptions): HostMountHandle {
   };
 
   const guard = (
-    handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>,
-  ): ((req: IncomingMessage, res: ServerResponse) => Promise<void>) => {
-    return async (req, res) => {
-      if (security.rejectIfNeeded(req, res)) return;
+    handler: (req: IncomingMessage, res: ServerResponse, peer?: HostPeerScope) => void | Promise<void>,
+  ): ((req: IncomingMessage, res: ServerResponse, peer?: HostPeerScope) => Promise<void>) => {
+    return async (req, res, peer) => {
+      if (security.rejectIfNeeded(req, res, peer)) return;
       try {
-        await handler(req, res);
+        await handler(req, res, peer);
       } catch (error) {
         if (res.headersSent || res.writableEnded) return;
         log(`[dsh-voice] 路由失败: ${errorMessage(error)}`);
@@ -365,6 +368,7 @@ export function mountVoiceHost(options: HostMountOptions): HostMountHandle {
     disposers.push(webServer.register({
       kind: 'exact',
       path: WIDGET_SCRIPT_PATH,
+      auth: 'required',
       handler: guard((req, res) => {
         if (methodOf(req) !== 'GET') {
           writeMethodNotAllowed(res, 'GET');
@@ -390,6 +394,7 @@ export function mountVoiceHost(options: HostMountOptions): HostMountHandle {
     disposers.push(webServer.register({
       kind: 'prefix',
       path: ASSETS_PREFIX,
+      auth: 'required',
       handler: guard((req, res) => {
         if (methodOf(req) !== 'GET') {
           writeMethodNotAllowed(res, 'GET');
@@ -429,6 +434,7 @@ export function mountVoiceHost(options: HostMountOptions): HostMountHandle {
     disposers.push(webServer.register({
       kind: 'exact',
       path: STATE_PATH,
+      auth: 'required',
       handler: guard(async (_req, res) => {
         if (methodOf(_req) !== 'GET') {
           writeMethodNotAllowed(res, 'GET');
@@ -444,6 +450,7 @@ export function mountVoiceHost(options: HostMountOptions): HostMountHandle {
     disposers.push(webServer.register({
       kind: 'exact',
       path: SESSION_PATH,
+      auth: 'required',
       handler: guard(async (req, res) => {
         if (methodOf(req) !== 'POST') {
           writeMethodNotAllowed(res, 'POST');
@@ -487,6 +494,7 @@ export function mountVoiceHost(options: HostMountOptions): HostMountHandle {
     disposers.push(webServer.register({
       kind: 'exact',
       path: CONFIG_PATH,
+      auth: 'required',
       handler: guard(async (req, res) => {
         if (methodOf(req) !== 'POST') {
           writeMethodNotAllowed(res, 'POST');
@@ -528,6 +536,7 @@ export function mountVoiceHost(options: HostMountOptions): HostMountHandle {
     disposers.push(webServer.register({
       kind: 'exact',
       path: MODELS_PATH,
+      auth: 'required',
       handler: guard(async (req, res) => {
         if (methodOf(req) !== 'POST') {
           writeMethodNotAllowed(res, 'POST');
@@ -580,11 +589,12 @@ export function mountVoiceHost(options: HostMountOptions): HostMountHandle {
     serveModels();
     disposers.push(webServer.registerUpgrade({
       path: WS_UPGRADE_PATH,
-      handler: (req, socket, head) => {
+      auth: 'required',
+      handler: (req, socket, head, peer) => {
         socket.on('error', () => {
           // 拒绝升级时会拆套接字；没人听 error 的话进程会被打崩。
         });
-        if (security.rejectUpgradeIfNeeded(req, socket)) return;
+        if (security.rejectUpgradeIfNeeded(req, socket, peer)) return;
         try {
           wss.handleUpgrade(req, socket, head, (ws) => {
             attachPipe(ws);

@@ -60,7 +60,19 @@ const NETWORK_ERROR_CODES: ReadonlySet<string> = new Set([
   'UND_ERR_CONNECT_TIMEOUT',
 ]);
 
-const ABORT_CODES: ReadonlySet<string> = new Set(['ABORT_ERR']);
+const ABORT_CODES: ReadonlySet<string> = new Set([
+  'ABORT_ERR',
+  'ABORTED',
+  'ABORTED_BEFORE_DISPATCH',
+  'TURN_ABORTED',
+]);
+
+const ABORT_REMOTE_CODES: ReadonlySet<string> = new Set([
+  'abort_err',
+  'aborted',
+  'aborted_before_dispatch',
+  'turn_aborted',
+]);
 
 const BILLING_TEXT_PATTERNS: readonly (string | RegExp)[] = [
   /(?<![0-9a-z_])402(?![0-9a-z_])/,
@@ -289,7 +301,11 @@ function findStructuredCategory(
     }
   }
   for (const node of nodes) {
-    if (node.name === 'AbortError' || hasCode(node, ABORT_CODES)) {
+    if (
+      node.name === 'AbortError'
+      || hasCode(node, ABORT_CODES)
+      || matchesRemoteCode(node.remoteCode, ABORT_REMOTE_CODES)
+    ) {
       return { category: 'cancelled', node };
     }
   }
@@ -335,4 +351,16 @@ export function classifyBackendError(err: unknown): ClassifiedBackendError {
     ...(status === undefined ? {} : { status }),
     ...(remoteCode === undefined ? {} : { remoteCode }),
   };
+}
+
+/**
+ * 这条错误是不是宿主侧取消（`cancelled`）。
+ *
+ * 复用 {@link collectErrorChain} 的安全属性读取（敌意 getter 不抛错、沿 `cause`
+ * 链遍历）与 {@link findStructuredCategory} 的类别优先级，保证比
+ * `billing_quota` / `rate_limit` / `timeout` / `upstream_unavailable` 低的取消
+ * 判定与 {@link classifyBackendError} 完全一致；不按自由文本猜。
+ */
+export function isAbortBackendError(err: unknown): boolean {
+  return findStructuredCategory(collectErrorChain(err).nodes)?.category === 'cancelled';
 }

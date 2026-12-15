@@ -4,7 +4,7 @@
 
 [![npm version](https://img.shields.io/npm/v/dsh-voice-web.svg)](https://www.npmjs.com/package/dsh-voice-web)
 [![CI](https://github.com/slchy/dsh-pet-wearable/actions/workflows/ci.yml/badge.svg)](https://github.com/slchy/dsh-pet-wearable/actions/workflows/ci.yml)
-[![Node.js](https://img.shields.io/badge/node-%3E%3D22.18.0-brightgreen.svg)](https://nodejs.org/)
+[![Node.js](https://img.shields.io/badge/node-%5E24.22.3%20%7C%7C%20%3E%3D26.13.1-brightgreen.svg)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-blue.svg)](https://www.typescriptlang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/slchy/dsh-pet-wearable/blob/main/LICENSE)
 
@@ -20,7 +20,7 @@
 
 ## 快速安装
 
-环境要求：**Node.js >= 22.18.0**（与 `dsh` 宿主同进程运行）。
+环境要求：**Node.js `^24.22.3 || >=26.13.1`**，宿主 **DSH 0.3.x**（`>=0.3.0-alpha.1 <0.4.0-0`），与 `dsh` 同进程运行。
 
 ### 1. 作为 `dsh` 插件安装（推荐）
 

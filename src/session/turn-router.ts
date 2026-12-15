@@ -294,13 +294,51 @@ function renderVoiceReport(report: StructuredVoiceReport): string {
     : body;
 }
 
-/** 结构化汇报的来源只保留宿主登记过的目标；过滤为空时省略 `targetIds`。 */
+/**
+ * 按本会话 `subagent/catalog` 登记的重名表把名称解析为唯一 `childId`。
+ *
+ * 仅当该名称恰好对应一个 `childId` 时返回；未登记或重名（`size > 1`）返回
+ * `undefined`，由调用方 fail-closed 丢弃，绝不猜最新一个。
+ */
+function resolveUniqueSubagentId(
+  name: string,
+  subagentNameToIds: ReadonlyMap<string, ReadonlySet<string>>,
+): string | undefined {
+  const ids = subagentNameToIds.get(name);
+  if (ids === undefined || ids.size !== 1) return undefined;
+  const only = ids.values().next();
+  return only.done === true ? undefined : only.value;
+}
+
+/**
+ * 结构化汇报的来源只保留宿主登记过的目标；过滤为空时省略 `targetIds`。
+ *
+ * 每条 `source_ids` 先 trim：直接命中 `allowedTargets` 就保留（规范 ID 优先）；
+ * 否则按本会话 `subagent/catalog` 的唯一 `name → childId` 别名归一后再命中，
+ * 重名（歧义）或未命中一律丢弃（fail-closed，不做模糊匹配），并保序去重。
+ */
 function filterReportItems(
   items: readonly StructuredReportItem[],
   allowedTargets: ReadonlySet<string>,
+  subagentNameToIds: ReadonlyMap<string, ReadonlySet<string>>,
 ): StructuredReportItem[] {
   return items.map((item) => {
-    const targetIds = (item.targetIds ?? []).filter((id) => allowedTargets.has(id));
+    const targetIds: string[] = [];
+    for (const rawId of item.targetIds ?? []) {
+      const id = rawId.trim();
+      if (id === '') continue;
+      const resolved = allowedTargets.has(id)
+        ? id
+        : resolveUniqueSubagentId(id, subagentNameToIds);
+      if (
+        resolved === undefined
+        || !allowedTargets.has(resolved)
+        || targetIds.includes(resolved)
+      ) {
+        continue;
+      }
+      targetIds.push(resolved);
+    }
     return targetIds.length === 0
       ? { speech: item.speech }
       : { speech: item.speech, targetIds };
@@ -440,13 +478,25 @@ function argumentString(
 }
 
 /**
- * `send_message` 的目标子代理 id，只从工具参数这一条宿主证据取。
+ * `send_message` / `interrupt_agent` 的目标子代理 id，只从工具参数这一条宿主证据取。
  *
- * 真实宿主的 `tool/call.arguments` 是 JSON 字符串 `{ agent_id, message }`；
- * 不是合法 JSON 或没有 `agent_id` 时没有目标（不拿别的字段猜）。
+ * DSH 0.3 的工具参数用 `{ agent }`；同时兼容已有 `agent_id` / `agentId` /
+ * `sessionId` / `childId` / `target`。不是合法 JSON 或没有目标字段时没有目标
+ * （不拿别的字段猜）。调用方只在入参不是已知规范 ID 时用会话内唯一别名表
+ * 把名称归一成真实 `childId`，重名歧义一律丢弃。
  */
-function sendMessageTargetId(data: Record<string, unknown> | undefined): string | undefined {
-  return argumentString(toolArguments(data), ['agent_id']);
+const CONTROL_TOOL_TARGET_KEYS = [
+  'agent',
+  'agent_id',
+  'agentId',
+  'sessionId',
+  'childId',
+  'target',
+] as const;
+
+/** 本轮控制类工具：目标子代理可用于回执与取消，只有 send_message 构成异步派发。 */
+function isControlToolName(name: string): boolean {
+  return name === 'send_message' || name === 'interrupt_agent';
 }
 
 /** 是否已有可播的实质正文（先剥控制头、再播报前清洗后非空）。 */
@@ -726,6 +776,15 @@ export class TurnRouter {
    */
   private subagentLabels = new Map<string, string>();
   private jobLabels = new Map<string, string>();
+  /**
+   * 本会话 `subagent/catalog` 登记的 `name → Set<childId>` 别名表（DSH 0.3 工具参数/
+   * `source_ids` 可能给名称而不是 UUID）。集合大小为 1 才是唯一可解析别名；
+   * 重名（大小 > 1）按歧义 fail-closed 丢弃，绝不覆盖成最新 child。只由宿主事件
+   * 写入；`clearTurnState`（`reset()` / stop / 换代）与 `clearActiveTargets` 清空。
+   */
+  private readonly subagentNameToIds = new Map<string, Set<string>>();
+  /** 本会话 `subagent/catalog` 登记过的规范 childId；工具入参命中它时绝不按别名改写。 */
+  private readonly knownSubagentIds = new Set<string>();
   /** 当前主会话仍存活的可续作子代理（id → 单调激活序号，用于过滤迟到取消确认）。 */
   private activeSubagents = new Map<string, number>();
   /** 当前主会话仍存活的后台作业（id → 单调激活序号，用于过滤迟到取消确认）。 */
@@ -750,9 +809,13 @@ export class TurnRouter {
   private leaseStructuredReport = false;
   /** 本轮 `voice_report` 的 `callId → turn`；无 `meta` 时只认这里登记过的回退。 */
   private readonly voiceReportCalls = new Map<string, number>();
-  /** 前台轮已通过宿主目标表过滤的结构化条目；`finishForeground` 前由 session 取走。 */
+  /**
+   * 前台轮 `voice_report` 的**原始**结构化条目：保留到读取/回合结算时再按最新的
+   * `observedHostTargets` 与 `subagentNameToIds` 过滤，确保同轮晚到的
+   * `subagent/catalog` 仍能正确归因。`finishForeground` 前由 session 取走。
+   */
   private foregroundReportItems: StructuredReportItem[] | undefined;
-  /** 放手租约轮的结构化条目；`turn/end` 结算时随 announce 一并交出。 */
+  /** 放手租约轮的原始结构化条目；`turn/end` 结算时再按最新登记表过滤并随 announce 交出。 */
   private leaseReportItems: StructuredReportItem[] | undefined;
   /**
    * 自发轮 `voice_report` 的**原始**结构化条目；发出 announce 时再按本轮终局证据过滤，
@@ -937,6 +1000,7 @@ export class TurnRouter {
   view(): TurnView {
     const compat = legacyTurnView(this.state);
     const foreground = this.state.foreground;
+    const reportItems = this.filteredForegroundReportItems();
     return {
       turnPhase: compat.turnPhase,
       detachedLease: compat.detachedLease,
@@ -947,9 +1011,7 @@ export class TurnRouter {
       spontaneous: this.spontaneous,
       firstTokenMs: this.firstTokenMs,
       usage: this.turnUsage,
-      ...(this.foregroundReportItems === undefined
-        ? {}
-        : { reportItems: this.foregroundReportItems }),
+      ...(reportItems === undefined ? {} : { reportItems }),
     };
   }
 
@@ -966,9 +1028,16 @@ export class TurnRouter {
     return this.assistantText;
   }
 
-  /** 前台轮已通过宿主目标表过滤的结构化汇报条目；`finishForeground` 后清空。 */
+  /** 前台轮的结构化汇报条目（按最新宿主目标/别名表过滤）；`finishForeground` 后清空。 */
   readReportItems(): readonly StructuredReportItem[] | undefined {
-    return this.foregroundReportItems;
+    return this.filteredForegroundReportItems();
+  }
+
+  /** 延迟解析前台轮的原始 `voice_report` 条目：读取时按最新登记表过滤。 */
+  private filteredForegroundReportItems(): StructuredReportItem[] | undefined {
+    const raw = this.foregroundReportItems;
+    if (raw === undefined) return undefined;
+    return filterReportItems(raw, this.observedHostTargets, this.subagentNameToIds);
   }
 
   readFirstToken(): number | null {
@@ -1094,7 +1163,9 @@ export class TurnRouter {
         return false;
       }
       this.leaseStructuredReport = true;
-      this.leaseReportItems = filterReportItems(report.reportItems, this.observedHostTargets);
+      // 保留原始条目：同轮晚到的 `subagent/catalog` 可能在 `turn/end` 之前到达，
+      // 到 lease 结算时再按最新登记表过滤。
+      this.leaseReportItems = report.reportItems;
       return true;
     }
     if (target === 'spontaneous') {
@@ -1107,7 +1178,8 @@ export class TurnRouter {
     }
     this.assistantText = rendered;
     this.foregroundStructuredReport = true;
-    this.foregroundReportItems = filterReportItems(report.reportItems, this.observedHostTargets);
+    // 保留原始条目：晚到的 `subagent/catalog` 到达后，读取 / 回合结算时再解析。
+    this.foregroundReportItems = report.reportItems;
     return true;
   }
 
@@ -1156,6 +1228,7 @@ export class TurnRouter {
     const message = recordField(data, 'message');
     // 真实 `tool/result` 的 callId 在 `message.toolCallId`；顶层 callId 只兼容旧 fixture。
     const callId = stringField(message, 'toolCallId') ?? stringField(data, 'callId') ?? stringField(nested, 'callId');
+    // 显式 top-level targetId（含 tool/result 目标）是规范 ID：绝不按别名表改写。
     const explicitTarget = stringField(data, 'targetId')
       ?? stringField(message, 'targetId')
       ?? stringField(nested, 'targetId');
@@ -1163,8 +1236,13 @@ export class TurnRouter {
     if (type === 'tool/call') {
       const name = stringField(data, 'name') ?? stringField(nested, 'name');
       if (name === undefined) return;
-      // `send_message` 的目标通常在工具参数里；顶层 targetId 只是兼容旧 fixture。
-      const targetId = explicitTarget ?? (name === 'send_message' ? sendMessageTargetId(data) : undefined);
+      // `send_message` / `interrupt_agent` 的目标通常在工具参数里；顶层 targetId 只是兼容旧 fixture。
+      // 工具入参只在不是已知规范 ID 时按唯一别名解析；重名歧义返回 undefined（丢弃未归因目标）。
+      const targetId = explicitTarget !== undefined
+        ? explicitTarget
+        : isControlToolName(name)
+          ? this.resolveToolArgumentTarget(argumentString(toolArguments(data), CONTROL_TOOL_TARGET_KEYS))
+          : undefined;
       const observedCall: ToolCallObservation = {
         name,
         ...(callId === undefined ? {} : { callId }),
@@ -1209,6 +1287,21 @@ export class TurnRouter {
         this.foregroundNoticeSplicedAfterText = false;
       }
     }
+  }
+
+  /**
+   * 模型侧工具入参的目标归一（`send_message` / `interrupt_agent` 的 `arguments.agent` 等）。
+   *
+   * - 已存在于 `knownSubagentIds` 或 `observedHostTargets` 的规范 ID 原样保留；
+   * - 未登记的名称按 `subagentNameToIds` 唯一别名解析；
+   * - 重名歧义（集合大小 > 1）返回 `undefined`，绝不猜某个子代理；
+   * - 完全未知的原始值保留（兼容既有显式 childId 参数）。
+   */
+  private resolveToolArgumentTarget(raw: string | undefined): string | undefined {
+    if (raw === undefined) return undefined;
+    if (this.knownSubagentIds.has(raw) || this.observedHostTargets.has(raw)) return raw;
+    if (!this.subagentNameToIds.has(raw)) return raw;
+    return resolveUniqueSubagentId(raw, this.subagentNameToIds);
   }
 
   /**
@@ -1391,6 +1484,12 @@ export class TurnRouter {
     // 开着的是别的 SDK 代次的窗口：旧代事件即使漏到这一层也不能收货。
     if (!this.windowGenerationMatches(generation)) return null;
 
+    if (type === 'subagent/catalog') {
+      // `subagent/catalog` 的身份/别名映射属于会话级事实：只要主会话与代次合法就无条件登记，
+      // 不再被已关闭的 `turn` 门控丢弃（保证晚到的同名登记也能标出重名歧义）。
+      this.recordSubagentCatalogIdentity(data);
+    }
+
     if (type === 'job/registered') {
       const toolCall = recordField(data, 'toolCall');
       const callId = stringField(toolCall, 'callId') ?? stringField(data, 'callId');
@@ -1428,6 +1527,25 @@ export class TurnRouter {
   private noteSettledTargetInTurn(targetId: string): void {
     const id = targetId.trim();
     if (id !== '') this.settledTargetsInTurn.add(id);
+  }
+
+  /** 会话级 `subagent/catalog` 身份与别名登记（仅用于规范 ID 优先与重名消歧，不扩充宿主目标表）。 */
+  private recordSubagentCatalogIdentity(
+    data: Record<string, unknown> | undefined,
+  ): void {
+    const childId = stringField(data, 'childId');
+    if (childId === undefined) return;
+    this.knownSubagentIds.add(childId);
+    const rawName = data?.['name'];
+    const name = typeof rawName === 'string' ? rawName.trim() : '';
+    if (name !== '') {
+      let ids = this.subagentNameToIds.get(name);
+      if (ids === undefined) {
+        ids = new Set<string>();
+        this.subagentNameToIds.set(name, ids);
+      }
+      ids.add(childId);
+    }
   }
 
   /** 窗口内直接观察到的宿主事实。 */
@@ -1944,6 +2062,8 @@ export class TurnRouter {
     this.registeredJobs.clear();
     this.subagentLabels.clear();
     this.jobLabels.clear();
+    this.subagentNameToIds.clear();
+    this.knownSubagentIds.clear();
     this.activeSubagents.clear();
     this.activeJobs.clear();
     this.foregroundNoticeSplicedAfterText = false;
@@ -2166,6 +2286,8 @@ export class TurnRouter {
   clearActiveTargets(): void {
     this.activeSubagents.clear();
     this.activeJobs.clear();
+    this.subagentNameToIds.clear();
+    this.knownSubagentIds.clear();
     // 换主会话：上一个会话登记的目标不能再给新会话的汇报当来源。
     this.observedHostTargets.clear();
   }
@@ -2286,9 +2408,13 @@ export class TurnRouter {
     const output = result.output;
     if (output === undefined || output.type !== 'lease_settled') return [];
     // 租约已结算：结构化锁存与条目随答案一起交出去，不能带到下一轮。
+    // 原始条目在此按最新的宿主目标表与别名表过滤，晚到的 `subagent/catalog` 可正确归因。
     this.leaseStructuredReport = false;
-    const reportItems = this.leaseReportItems;
+    const rawReportItems = this.leaseReportItems;
     this.leaseReportItems = undefined;
+    const reportItems = rawReportItems === undefined
+      ? undefined
+      : filterReportItems(rawReportItems, this.observedHostTargets, this.subagentNameToIds);
 
     const userText = output.lease.userText;
     const text = output.lease.text.trim();
@@ -2493,6 +2619,7 @@ export class TurnRouter {
                 .map((item) => item.targetId.trim())
                 .filter((targetId) => targetId !== ''),
             ),
+            this.subagentNameToIds,
           );
       // 主证据优先选终局（非进度）；全是进度时退到最后一个，保证不丢归属。
       const evidence = evidences.find((item) => item.isProgress !== true)
